@@ -74,7 +74,11 @@ def main():
             expect(page.locator('#waiting-stage')).to_be_visible(timeout=25000)
             expect(page.locator('#portal-browser')).to_have_attribute('src',__import__('re').compile('/browser/vnc.html'))
             assert page.request.get(base+'/browser/vnc.html').status==200
-            page.wait_for_timeout(2000)
+            for _ in range(20):
+                if page.request.get(base+'/auth/status').json().get('login_page_ready'):break
+                page.wait_for_timeout(1000)
+            assert page.request.get(base+'/auth/status').json()['login_page_ready'], 'Actual BlackBox password field is not ready'
+            page.screenshot(path='/tmp/blackbox-login.png',full_page=True)
             assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
             assert not errors,errors
             browser.close()

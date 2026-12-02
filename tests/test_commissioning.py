@@ -196,3 +196,23 @@ def test_connect_returns_while_browser_restore_is_busy(tmp_path):
         await service.login_task
         assert service.state=='awaiting_login'
     asyncio.run(run())
+
+
+def test_stale_container_browser_locks_preserve_session_data(tmp_path):
+    first=PortalService(Inventory(tmp_path/'inventory.sqlite3'))
+    first.profile=tmp_path/'private-profile';first.profile.mkdir()
+    cookies=first.profile/'Cookies';cookies.write_bytes(b'preserve-session-database')
+    for name in ('SingletonLock','SingletonSocket','SingletonCookie'):
+        (first.profile/name).symlink_to('old-container-123')
+    first.acquire_profile()
+    assert cookies.read_bytes()==b'preserve-session-database'
+    assert not any((first.profile/n).is_symlink() for n in ('SingletonLock','SingletonSocket','SingletonCookie'))
+    other=PortalService(first.store);other.profile=first.profile
+    try:
+        other.acquire_profile()
+        assert False,'A live profile owner must not be displaced'
+    except ValueError:pass
+    finally:
+        if other.profile_guard:other.profile_guard.close();other.profile_guard=None
+        first.profile_guard.close();first.profile_guard=None
+    other.acquire_profile();other.profile_guard.close()

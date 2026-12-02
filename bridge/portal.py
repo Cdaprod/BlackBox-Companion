@@ -2,6 +2,7 @@
 from __future__ import annotations
 import asyncio
 import base64
+import fcntl
 import json
 import os
 import re
@@ -59,6 +60,7 @@ class PortalService:
         self.timer = None
         self.monitor = None
         self.login_task = None
+        self.profile_guard = None
         self.last_authenticated = False
         self.error_kind = None
         self.login_page_ready = False
@@ -98,6 +100,30 @@ class PortalService:
             await self.context.close()
         if self.playwright:
             await self.playwright.stop()
+        if self.profile_guard:
+            self.profile_guard.close()
+            self.profile_guard = None
+
+    def acquire_profile(self):
+        self.profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.profile_guard = self.profile_guard or (self.profile / '.companion-session.lock').open('a+b')
+        try:
+            fcntl.flock(self.profile_guard.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('Another Companion instance is already using this private browser profile') from None
+        # Browser locks contain a container hostname. A recreated container cannot
+        # reuse those stale links, even though its cookies and databases are valid.
+        # Never remove a live local Chromium lock or any session database.
+        marker = ('--user-data-dir=' + str(self.profile)).encode()
+        for file in Path('/proc').glob('[0-9]*/cmdline'):
+            try:
+                if marker in file.read_bytes():
+                    raise ValueError('The private browser is already running; wait for it to close')
+            except OSError:
+                pass
+        for name in ('SingletonLock', 'SingletonSocket', 'SingletonCookie'):
+            link = self.profile / name
+            if link.is_symlink(): link.unlink()
 
     async def ensure_browser(self):
         if not self.enabled:
@@ -106,9 +132,11 @@ class PortalService:
             return
         from playwright.async_api import async_playwright
         self.profile.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.acquire_profile()
         self.playwright = await async_playwright().start()
         options = {'headless': False, 'viewport': {'width': 1280, 'height': 900},
-                   'args': ['--disable-dev-shm-usage', '--no-first-run', '--disable-save-password-bubble']}
+                   'args': ['--disable-dev-shm-usage', '--no-first-run', '--disable-save-password-bubble',
+                            '--disable-gpu', '--no-zygote', '--window-size=1280,900', '--start-maximized']}
         executable = os.getenv('CHROMIUM_EXECUTABLE')
         if executable:
             options['executable_path'] = executable
