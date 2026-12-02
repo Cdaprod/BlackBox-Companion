@@ -6,23 +6,21 @@
 
 ![Responsive phone layout](dashboard-preview-mobile.png)
 
-**Version:** 0.3.0 (2026-12-02)
+**Version:** 0.4.0 (2026-12-02)
 **Purpose:** One offline-capable HTML dashboard to carry between devices; optional self-hosted secure HTTP-to-FTPS and video-vision AI bridge.  
 **Status:** Functional independent prototype with automated tests. **Not** connected to or endorsed by BlackBox Global.
 
-## Permanent account commissioning (v0.3.0)
+## Permanent account commissioning (v0.4.0)
 
 **Status: implemented, awaiting live BlackBox authentication and ChatGPT end-to-end commissioning.** The account screenshots are a dated reference only (December 2, 2026: 59 submitted, zero workspace, $2,808.56 lifetime, $105.62 past 90 days). They do not populate production inventory or prove a live account connection.
 
-Open the hosted dashboard's **My BlackBox → Connect & synchronize BlackBox** panel. Everything needed for normal authentication, verification, synchronization and expired-session recovery is there:
+The hosted dashboard starts with a dedicated **Companion sign-in** screen. It never asks for a service token. After Companion sign-in, a separate **Connect BlackBox** screen opens the real BlackBox portal in the private browser. Successful BlackBox login is detected automatically and queues portfolio synchronization. After a successful sync, **My Portfolio** becomes the landing page. Account recovery and advanced controls are under **Account**.
 
-1. Sign in with the private **Companion operator password**, which is separate from BlackBox credentials.
-2. Select **Connect / reconnect BlackBox**. The embedded noVNC view shows the actual BlackBox login page in Companion's dedicated Chromium profile. A full-screen browser link is available for phones.
-3. Enter BlackBox credentials directly into that page, including any required provider verification. Companion does not return passwords or cookies in tool responses.
-4. Select **Verify session**. Successful verification automatically queues an inventory sync. **Synchronize inventory** also starts a sync on demand.
-5. Search the captured portfolio and inspect dated earnings. If the session expires, reconnect and verify again; no terminal or Codex session is needed for these operations.
+For the first visit from a phone, an authenticated owner can issue a thirty-minute, single-use **private setup invitation** through Account settings or authenticated `POST /auth/operator/invitations`. Its token travels in the URL fragment, is immediately removed from browser history, and is exchanged only in an HTTPS POST. The recipient chooses their own Companion password; no MacBook files or `.env` access is required. The server stores only a salted scrypt password hash and invitation hashes in `operator.sqlite3` alongside the inventory database. Redeeming a setup invitation replaces the Companion password and revokes outstanding invitations and previous operator sessions. Existing service credentials and `.env` are unchanged. Expired/reused invitations are rejected. Future device invitations are available from Account settings.
 
-The explicit states are `disconnected`, `awaiting_login`, `authenticated`, `expired`, `synchronizing`, and `error`. Status polling displays failures and the last successful sync. **Disconnect BlackBox** clears portal cookies and portal local/session storage, closes Chromium, and retains inventory. **Lock Companion** removes this browser's operator cookie without disconnecting BlackBox. Operator access expires after twelve hours; the provider controls the lifetime of its own session.
+The UI handles locked, disconnected, awaiting authentication, authenticated/importing, synchronizing, connected, expired, and failed-update states. Failed imports preserve the last successful portfolio. A connection failure is distinguished from a Companion sign-in error. The existing metadata preparation and FTPS features remain available after sign-in.
+
+The previous “Invalid bridge token” message was reproducible on **unauthenticated** inventory requests; the same requests succeeded after a valid operator login. Frontend polling made this worse by overwriting the password error. Hosted frontend requests now always use the current origin and secure session cookie, clear obsolete saved connection/token settings, and never send a bearer token. Locked screens poll only the operator-session check. Backend requests without a session or service credential return “Sign in to Companion first”; actual service-credential failures are reported separately.
 
 ### Container deployment on cda-macbook.local
 
@@ -184,3 +182,24 @@ The automated tests mock BlackBox FTPS and the vision provider. **No real upload
 ## Design priorities for later revisions
 
 Keep the core HTML independently portable and BlackBox-neutral. Evolve the bridge via versioned APIs rather than hard-coding BlackBox UI HTML. Use connector adapters for official partner APIs if BlackBox eventually documents one. Consider background transfers to remove iOS tab-lifecycle limitations and local video preflight transcoding (FFmpeg) as separate bridge features rather than browser-heavy dependencies.
+
+### Deployed onboarding regression
+
+`tests/deployed_onboarding.py` is an opt-in check against the actual Caddy HTTPS origin. It uses an ephemeral Linux Chromium profile with the exported Companion CA explicitly trusted (certificate checking stays enabled), never the production browser profile. It verifies signed-out isolation, a persistent incorrect-password message, valid operator sign-in, cookie-authorized inventory requests, legacy token migration, reload, account settings, logout, protected BlackBox login, and mobile widths of 320, 375, 390 and 430 pixels. It does not redeem a production setup invitation, change the real password, enter BlackBox credentials, or seed production inventory. Run it in an ephemeral container on the Compose network with `LIVE_CA` pointing at the public CA certificate. The unit enrollment tests use temporary credential databases.
+
+## Local automatic metadata and the BlackBox plugin
+
+The deployed bridge uses **local Ollama vision inference**, with `qwen3-vl:2b-instruct` on the MacBook. No paid API key, keyword credits, or cloud fallback is used in this mode. Browser video import automatically samples chronological frames and generates a title, description, keywords, category and rights-review flags. You can edit or regenerate the result. Inferred metadata is a draft, not a guarantee of factual accuracy, releases, or approval. If the local model is unavailable, generation fails explicitly instead of charging an external provider.
+
+Metadata drafts are stored persistently alongside inventory with generation time, model, sampled-frame hashes and an optional previous-metadata baseline. Existing submitted metadata can be used to draft an improvement; this does not modify an approved/submitted portal asset. Whether BlackBox permits a particular remote edit still requires authenticated portal verification.
+
+Three additional MCP tools are available: `generate_video_metadata` (automatic local inference, optionally against an existing asset), `list_metadata_drafts`, and `export_video_metadata` (CSV or XML). The dashboard also exports XML sidecars. **XML is Companion's own sidecar schema, not a claimed BlackBox XML import format.** For BlackBox CSV import, use the official template mapping already supported by the dashboard. Model generation and revision drafting do not upload or submit footage.
+
+The default Compose deployment includes the Ollama inference container and a persistent model volume. A one-shot initializer pulls the configured local model automatically before the application starts. Thus the application, browser, database and inference service can migrate together. CPU execution is slower than native Mac GPU inference. For optional native acceleration, set `OLLAMA_URL=http://host.docker.internal:11434` and run the same local model in native Ollama. Never select a `-cloud` model when local-only operation is required. Model/API usage is separate from the ChatGPT subscription.
+
+References: [Ollama vision API](https://docs.ollama.com/capabilities/vision), [structured outputs](https://docs.ollama.com/capabilities/structured-outputs), and the [local vision model](https://ollama.com/library/qwen3-vl:2b-instruct).
+
+The intended product is an invocable **@BlackBox** plugin with account inventory, earnings and metadata tools. This repository now exposes eleven MCP tools; that is not evidence of an installed ChatGPT plugin. BlackBox account authentication, live inventory commissioning, secure ChatGPT connectivity/OAuth, installation and an actual iPhone conversation remain required before that integration is complete. Plugin Management was checked for an existing BlackBox provider; no relevant provider was returned, so this remains a custom integration.
+
+
+Commissioning validation (December 2, 2026): 28 regression tests passed; the real Caddy HTTPS mobile onboarding check passed; a real local vision inference completed inside the Ollama container using an isolated test database. Production account inventory is not seeded with test assets. Following a Docker storage journal failure, the preserved SQLite databases passed integrity checks and persistent write/read recovery was verified. The live BlackBox portfolio and ChatGPT plugin installation remain pending personal authentication/authorization.

@@ -76,7 +76,7 @@ def test_api_and_mcp_protocol(store, monkeypatch):
         r = client.post('/mcp/', headers=headers, json={'jsonrpc':'2.0','id':2,'method':'tools/list'})
         assert r.status_code == 200, r.text
         tools = {t['name']:t for t in r.json()['result']['tools']}
-        assert len(tools) == 8
+        assert len(tools) == 11
         assert tools['sync_inventory']['annotations']['readOnlyHint'] is False
         r = client.post('/mcp/', headers=headers, json={'jsonrpc':'2.0','id':3,'method':'tools/call',
              'params':{'name':'list_submitted_videos','arguments':{'offset':50,'limit':10}}})

@@ -1,3 +1,4 @@
+import os
 """Commissioning tests use temporary stores and synthetic browsers, never production profiles."""
 import asyncio
 import sys
@@ -112,7 +113,7 @@ def test_portal_adapter_six_pages_and_earnings(tmp_path):
     async def run():
         from playwright.async_api import async_playwright
         async with async_playwright() as p:
-            browser=await p.chromium.launch(headless=True)
+            browser=await p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'), headless=True)
             page=await browser.new_page()
             svc=PortalService(Inventory(tmp_path/'test.sqlite3'))
             svc.page=page
@@ -128,4 +129,70 @@ def test_portal_adapter_six_pages_and_earnings(tmp_path):
             await page.set_content('<p>Showing 0-0 of 0 entries</p><p>No data found</p><table><thead><tr><th>File Name</th></tr></thead><tbody></tbody></table>')
             assert (await svc.capture_collection('workspace',{})).expected_total==0
             await browser.close()
+    asyncio.run(run())
+
+
+def test_phone_enrollment_is_single_use_and_password_is_hashed(tmp_path, monkeypatch):
+    import sqlite3
+    monkeypatch.setattr(server,'TOKEN','x'*32)
+    monkeypatch.setenv('OPERATOR_PASSWORD','p'*32)
+    monkeypatch.setenv('COMPANION_ORIGIN','https://companion.test')
+    client=TestClient(server.app,base_url='https://companion.test')
+    assert client.post('/auth/operator/invitations').status_code==401
+    invite=client.post('/auth/operator/invitations',headers={'Authorization':'Bearer '+'x'*32}).json()
+    assert client.post('/auth/operator/login',json={'password':'p'*32}).status_code==200
+    old_cookie=client.cookies.get('blackbox_operator')
+    password='a new phone password for Companion'
+    r=client.post('/auth/operator/enroll',json={'token':invite['token'],'password':password})
+    assert r.status_code==200
+    assert client.get('/api/inventory').status_code==200
+    stale_client=TestClient(server.app,base_url='https://companion.test',cookies={'blackbox_operator':old_cookie})
+    assert stale_client.get('/auth/operator/check').status_code==401
+    assert client.post('/auth/operator/enroll',json={'token':invite['token'],'password':password}).status_code==401
+    assert client.post('/auth/operator/logout').status_code==200
+    assert client.post('/auth/operator/login',json={'password':password}).status_code==200
+    assert client.post('/auth/operator/login',json={'password':'p'*32}).status_code==401
+    data=(tmp_path/'operator.sqlite3').read_bytes()
+    assert password.encode() not in data and invite['token'].encode() not in data
+    invite=client.post('/auth/operator/invitations').json()
+    with sqlite3.connect(tmp_path/'operator.sqlite3') as db: db.execute('UPDATE invitations SET expires=0')
+    assert client.post('/auth/operator/enroll',json={'token':invite['token'],'password':password}).status_code==401
+
+
+def test_blackbox_login_is_detected_without_manual_verification(tmp_path):
+    async def run():
+        service=PortalService(Inventory(tmp_path/'test.sqlite3'))
+        service.profile=tmp_path/'private-profile';service.profile.mkdir()
+        service.page=type('Page',(),{'url':'https://portal.blackbox.global/dashboard'})();service.state='awaiting_login'
+        queued=[]
+        async def authenticated():return True
+        service.is_authenticated=authenticated
+        service.queue_sync=lambda:queued.append(True)
+        task=asyncio.create_task(service.watch_authentication())
+        try:
+            await asyncio.sleep(3.1)
+            assert queued and service.state=='authenticated'
+            assert (service.profile/'.authenticated').exists()
+        finally:
+            task.cancel()
+            try:await task
+            except asyncio.CancelledError:pass
+    asyncio.run(run())
+
+
+def test_connect_returns_while_browser_restore_is_busy(tmp_path):
+    async def run():
+        service=PortalService(Inventory(tmp_path/'test.sqlite3'));service.enabled=True
+        navigating=asyncio.Event()
+        class Page:
+            url='https://portal.blackbox.global/auth/login'
+            async def goto(self,*args,**kwargs):navigating.set()
+        async def browser():service.page=Page()
+        service.ensure_browser=browser
+        async with service.lock:
+            result=await asyncio.wait_for(service.login(),timeout=1)
+            assert result['state']=='awaiting_login' and not navigating.is_set()
+        await asyncio.wait_for(navigating.wait(),timeout=1)
+        await service.login_task
+        assert service.state=='awaiting_login'
     asyncio.run(run())

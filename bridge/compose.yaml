@@ -16,6 +16,12 @@ services:
       PORTAL_PROFILE_DIR: /var/lib/blackbox-browser/chromium
       PORTAL_CONFIG: /var/lib/blackbox/portal-config.json
       PORTAL_BROWSER_ENABLED: "true"
+      METADATA_BACKEND: ollama
+      OLLAMA_URL: ${OLLAMA_URL:-http://ollama:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3-vl:2b-instruct}
+    depends_on:
+      ollama-model-init:
+        condition: service_completed_successfully
     shm_size: 512mb
     security_opt:
       - no-new-privileges:true
@@ -41,7 +47,29 @@ services:
         condition: service_healthy
     security_opt:
       - no-new-privileges:true
+  ollama:
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    security_opt:
+      - no-new-privileges:true
+  ollama-model-init:
+    image: ollama/ollama:latest
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    command: ["pull", "${OLLAMA_MODEL:-qwen3-vl:2b-instruct}"]
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: on-failure
 volumes:
+  ollama-models:
   blackbox-spool:
   blackbox-data:
   blackbox-browser:

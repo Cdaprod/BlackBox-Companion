@@ -57,7 +57,11 @@ class PortalService:
         self.last_success = None
         self.task = None
         self.timer = None
+        self.monitor = None
+        self.login_task = None
         self.last_authenticated = False
+        self.error_kind = None
+        self.login_page_ready = False
 
     def status(self):
         if not self.last_success:
@@ -67,10 +71,12 @@ class PortalService:
         return {'state': self.state, 'message': self.message, 'enabled': self.enabled,
                 'portal_connected': self.state in ('authenticated', 'synchronizing'),
                 'last_success': self.last_success, 'browser_url': '/browser/vnc.html?autoconnect=1&resize=scale&path=browser/websockify',
-                'session_private': True, 'production_inventory': True}
+                'session_private': True, 'production_inventory': True, 'error_kind': self.error_kind,
+                'login_page_ready': self.login_page_ready}
 
-    def set_state(self, state, message):
+    def set_state(self, state, message, error_kind=None):
         self.state, self.message = state, message
+        self.error_kind = error_kind if state == 'error' else None
 
     async def start(self):
         if not self.enabled:
@@ -78,12 +84,13 @@ class PortalService:
         # Restore session automatically; task failure never prevents serving cached inventory.
         self.task = asyncio.create_task(self.restore())
         self.timer = asyncio.create_task(self.schedule())
+        self.monitor = asyncio.create_task(self.watch_authentication())
 
     async def stop(self):
-        for task in (self.task, self.timer):
+        for task in (self.task, self.timer, self.monitor, self.login_task):
             if task:
                 task.cancel()
-        for task in (self.task, self.timer):
+        for task in (self.task, self.timer, self.monitor, self.login_task):
             if task:
                 try: await task
                 except asyncio.CancelledError: pass
@@ -141,14 +148,30 @@ class PortalService:
             if valid:
                 await self.synchronize()
         except Exception as exc:
-            self.set_state('error', 'Browser restore failed (' + type(exc).__name__ + '); cached inventory is preserved')
+            if self.login_task and not self.login_task.done(): return
+            self.set_state('error', 'BlackBox did not respond during connection recovery. Connect your account to retry; cached inventory is preserved.', 'connection')
 
     async def login(self):
-        async with self.lock:
-            await self.ensure_browser()
-            await self.page.goto(PORTAL + '/auth/login?returnUrl=%2Fdashboard', wait_until='domcontentloaded')
-            self.set_state('awaiting_login', 'Enter your BlackBox credentials in the actual portal page, then Verify session')
+        if not self.enabled:
+            raise ValueError('Private account browser is not available')
+        if self.login_task and not self.login_task.done():
+            return self.status()
+        self.login_page_ready = False
+        self.set_state('awaiting_login', 'Opening BlackBox securely. Complete login in the private browser.')
+        self.login_task = asyncio.create_task(self.open_login_page())
         return self.status()
+
+    async def open_login_page(self):
+        try:
+            async with self.lock:
+                await self.ensure_browser()
+                self.set_state('awaiting_login', 'Complete BlackBox login in the private browser')
+                await self.page.goto(PORTAL + '/auth/login?returnUrl=%2Fdashboard', wait_until='commit', timeout=15000)
+        except Exception:
+            if self.page and remote_url(self.page.url):
+                self.set_state('awaiting_login', 'BlackBox is taking longer to load. Complete login in the private browser when it appears.')
+            else:
+                self.set_state('error', 'BlackBox could not be opened. Please reconnect; your saved portfolio is preserved.', 'connection')
 
     async def verify(self):
         async with self.lock:
@@ -168,6 +191,23 @@ class PortalService:
             self.last_authenticated = False
             self.set_state('disconnected', 'BlackBox session disconnected; last successful inventory retained')
         return self.status()
+
+    async def watch_authentication(self):
+        while True:
+            await asyncio.sleep(3)
+            if self.state not in ('awaiting_login', 'expired') or self.lock.locked() or not self.page:
+                continue
+            try:
+                # Observe the existing page; never navigate away while a person is typing.
+                if remote_url(self.page.url) and re.search(r'/auth/|/login', urlparse(self.page.url).path, re.I):
+                    self.login_page_ready = await self.page.locator('input[type=password]').count() > 0
+                if await self.is_authenticated():
+                    self.last_authenticated = True
+                    (self.profile / '.authenticated').touch(mode=0o600)
+                    self.set_state('authenticated', 'Account connected. Importing your portfolio…')
+                    self.queue_sync()
+            except Exception:
+                pass
 
     async def schedule(self):
         interval = max(60, int(os.getenv('PORTAL_SYNC_INTERVAL_SECONDS', '3600')))
@@ -291,7 +331,7 @@ class PortalService:
             if self.page and re.search(r'/auth/|/login', urlparse(self.page.url).path, re.I):
                 self.set_state('expired', 'BlackBox session expired; sign in again. Previous inventory retained')
             else:
-                self.set_state('error', 'Synchronization failed: ' + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__) + '. Previous inventory retained')
+                self.set_state('error', 'Synchronization failed: ' + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__) + '. Previous inventory retained', 'synchronization')
         return self.status()
 
     def queue_sync(self):

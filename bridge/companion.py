@@ -12,10 +12,12 @@ from mcp.types import ToolAnnotations
 from mcp.server.transport_security import TransportSecuritySettings
 try:
     from .inventory import Inventory, Snapshot
+    from .local_metadata import LocalMetadata
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
     from inventory import Inventory, Snapshot
+    from local_metadata import LocalMetadata
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -33,6 +35,7 @@ class PortalConfig(BaseModel):
 
 store = Inventory()
 portal = PortalService(store)
+drafts = LocalMetadata(store)
 mcp = FastMCP('BlackBox Companion', stateless_http=True, json_response=True, streamable_http_path='/',
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
         allowed_hosts=[x.strip() for x in os.getenv('MCP_ALLOWED_HOSTS', 'localhost:*,127.0.0.1:*').split(',')],
@@ -98,6 +101,33 @@ def match_source_media(filenames: list[str]) -> dict:
     return store.match(filenames)
 
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+async def generate_video_metadata(filename: str, frames: list[str], batch: str = '', video_id: str | None = None) -> dict:
+    """Automatically draft metadata from chronological video JPEG frames using a local vision model.
+
+    No paid API or credits. Optional video_id drafts an improvement against existing captured
+    metadata. Saves a new local draft only; never changes submitted portal records or submits footage.
+    """
+    previous=store.get(video_id) if video_id else None
+    original={k:previous[k] for k in ('id','filename','title','description','keywords','status')} if previous else None
+    return await drafts.generate(filename,frames,batch,original)
+
+
+@mcp.tool(annotations=read)
+def list_metadata_drafts() -> dict:
+    """Read durable generated metadata drafts, including model, frame hashes and revision baseline."""
+    return {'drafts':drafts.list()}
+
+
+@mcp.tool(annotations=read)
+def export_video_metadata(draft_ids: list[str], format: Literal['csv','xml'] = 'csv') -> dict:
+    """Export selected generated drafts. CSV is canonical draft columns; XML is a Companion sidecar.
+
+    Neither claims an unverified BlackBox schema. Official CSV templates can be mapped in the dashboard.
+    """
+    return {'format':format,'content':drafts.export(draft_ids,format),'blackbox_import_schema_verified':False}
+
+
 class AuthenticatedMCP:
     def __init__(self, inner, require_auth):
         self.inner, self.require_auth = inner, require_auth
@@ -157,6 +187,11 @@ def install(app, require_auth):
         require_auth(req)
         return store.earnings()
 
+    @app.get('/api/metadata/drafts')
+    async def metadata_drafts(req: Request):
+        require_auth(req)
+        return {'drafts':drafts.list()}
+
     @app.get('/auth/status')
     async def auth_status(req: Request):
         require_auth(req)
@@ -167,7 +202,7 @@ def install(app, require_auth):
         try:
             return await action()
         except Exception as exc:
-            portal.set_state('error', 'Browser action failed (' + type(exc).__name__ + '); inventory retained')
+            portal.set_state('error', 'BlackBox could not be reached. Please reconnect; your portfolio is preserved.', 'connection')
             raise HTTPException(503, portal.message) from None
 
     @app.post('/auth/login')

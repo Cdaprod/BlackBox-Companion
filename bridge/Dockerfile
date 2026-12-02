@@ -6,10 +6,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends chromium xvfb x
     && useradd --create-home --uid 10001 companion \
     && mkdir -p /var/spool/blackbox /var/lib/blackbox /var/lib/blackbox-browser /tmp/blackbox-logs \
     && chown -R companion:companion /app /var/spool/blackbox /var/lib/blackbox /var/lib/blackbox-browser /tmp/blackbox-logs
-RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libnss3-tools && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
-COPY server.py inventory.py companion.py portal.py operator_auth.py /app/
+COPY server.py inventory.py companion.py portal.py operator_auth.py local_metadata.py /app/
 COPY supervisord.conf /app/supervisord.conf
 USER companion
 EXPOSE 8795 6080

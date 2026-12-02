@@ -64,7 +64,7 @@ def require_auth(req: Request, allow_operator: bool = True) -> None:
             return
     incoming = req.headers.get('Authorization', '')
     if not hmac.compare_digest(incoming, 'Bearer ' + TOKEN):
-        raise HTTPException(401, 'Invalid bridge token')
+        raise HTTPException(401, 'Invalid service credentials' if incoming else 'Sign in to Companion first')
 
 
 def ftp_ready() -> bool:
@@ -223,13 +223,18 @@ class AnalyzeInput(BaseModel):
 @app.get('/api/health')
 async def health(req: Request):
     require_auth(req)
-    return {'ok': True, 'ftp_configured': ftp_ready(), 'ai_configured': bool(AI_KEY) or not AI_URL.startswith('https://api.openai.com'),
+    return {'ok': True, 'ftp_configured': ftp_ready(), 'ai_configured': os.getenv('METADATA_BACKEND') == 'ollama' or bool(AI_KEY) or not AI_URL.startswith('https://api.openai.com'),
             'provider': 'BlackBox Global (independent companion)', 'max_upload_bytes': MAX_UPLOAD_BYTES}
 
 
 @app.post('/api/metadata')
 async def metadata(req: Request, body: AnalyzeInput):
     require_auth(req)
+    if os.getenv('METADATA_BACKEND', '') == 'ollama':
+        try:
+            return await local_drafts.generate(body.filename, body.frames, body.batch)
+        except ValueError as exc:
+            raise HTTPException(503, str(exc)) from None
     if AI_URL.startswith('https://api.openai.com') and not AI_KEY:
         raise HTTPException(503, 'Configure AI_API_KEY on the bridge or use an OpenAI-compatible local vision endpoint')
     if any(not frame.startswith('data:image/jpeg;base64,') or len(frame) > 1_000_000 for frame in body.frames):
@@ -414,6 +419,9 @@ async def complete_chunked_upload(req: Request, upload_id: str):
 # Preserve all existing upload and metadata routes; inventory is an additive service.
 try:
     from .companion import install
+    from .local_metadata import LocalMetadata
 except ImportError:
     from companion import install
+    from local_metadata import LocalMetadata
+local_drafts = LocalMetadata()
 install(app, require_auth)
