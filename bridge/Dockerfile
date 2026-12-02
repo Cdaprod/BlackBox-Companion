@@ -1,8 +1,17 @@
-FROM python:3.12-slim
-ENV PYTHONUNBUFFERED=1
+FROM python:3.12-slim-bookworm
+ENV PYTHONUNBUFFERED=1 DISPLAY=:99 CHROMIUM_EXECUTABLE=/usr/bin/chromium
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends chromium xvfb x11vnc novnc websockify openbox supervisor fonts-liberation ca-certificates tini \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 companion \
+    && mkdir -p /var/spool/blackbox /var/lib/blackbox /var/lib/blackbox-browser /tmp/blackbox-logs \
+    && chown -R companion:companion /app /var/spool/blackbox /var/lib/blackbox /var/lib/blackbox-browser /tmp/blackbox-logs
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /app/
-RUN pip install --no-cache-dir -r requirements.txt && mkdir -p /var/spool/blackbox
-COPY server.py /app/
-EXPOSE 8795
-CMD ["uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8795", "--proxy-headers"]
+RUN pip install --no-cache-dir -r requirements.txt
+COPY server.py inventory.py companion.py portal.py operator_auth.py /app/
+COPY supervisord.conf /app/supervisord.conf
+USER companion
+EXPOSE 8795 6080
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["supervisord", "-c", "/app/supervisord.conf"]

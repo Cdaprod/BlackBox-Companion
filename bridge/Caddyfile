@@ -1,0 +1,35 @@
+{
+    admin off
+    skip_install_trust
+}
+{$COMPANION_ADDRESS:cda-macbook.local:8443} {
+    tls internal
+    encode zstd gzip
+    header {
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        Content-Security-Policy "frame-ancestors 'self'; object-src 'none'; base-uri 'self'"
+    }
+    @foreign_browser_origin {
+        header Origin *
+        not header Origin {$COMPANION_ORIGIN}
+    }
+    handle_path /browser/* {
+        route {
+            respond @foreign_browser_origin "Origin denied" 403
+            forward_auth blackbox-bridge:8795 {
+                uri /auth/operator/check
+            }
+            reverse_proxy blackbox-bridge:6080
+        }
+    }
+    @bridge path /api/* /auth/* /mcp /mcp/*
+    handle @bridge {
+        reverse_proxy blackbox-bridge:8795
+    }
+    handle {
+        root * /srv/dashboard
+        try_files {path} /blackbox-portable-dashboard.html
+        file_server
+    }
+}

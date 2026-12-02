@@ -6,11 +6,85 @@
 
 ![Responsive phone layout](dashboard-preview-mobile.png)
 
-**Version:** 0.2.0 (2026-11-16)  
+**Version:** 0.3.0 (2026-12-02)
 **Purpose:** One offline-capable HTML dashboard to carry between devices; optional self-hosted secure HTTP-to-FTPS and video-vision AI bridge.  
 **Status:** Functional independent prototype with automated tests. **Not** connected to or endorsed by BlackBox Global.
 
-## Real BlackBox account access (v0.2.0)
+## Permanent account commissioning (v0.3.0)
+
+**Status: implemented, awaiting live BlackBox authentication and ChatGPT end-to-end commissioning.** The account screenshots are a dated reference only (December 2, 2026: 59 submitted, zero workspace, $2,808.56 lifetime, $105.62 past 90 days). They do not populate production inventory or prove a live account connection.
+
+Open the hosted dashboard's **My BlackBox → Connect & synchronize BlackBox** panel. Everything needed for normal authentication, verification, synchronization and expired-session recovery is there:
+
+1. Sign in with the private **Companion operator password**, which is separate from BlackBox credentials.
+2. Select **Connect / reconnect BlackBox**. The embedded noVNC view shows the actual BlackBox login page in Companion's dedicated Chromium profile. A full-screen browser link is available for phones.
+3. Enter BlackBox credentials directly into that page, including any required provider verification. Companion does not return passwords or cookies in tool responses.
+4. Select **Verify session**. Successful verification automatically queues an inventory sync. **Synchronize inventory** also starts a sync on demand.
+5. Search the captured portfolio and inspect dated earnings. If the session expires, reconnect and verify again; no terminal or Codex session is needed for these operations.
+
+The explicit states are `disconnected`, `awaiting_login`, `authenticated`, `expired`, `synchronizing`, and `error`. Status polling displays failures and the last successful sync. **Disconnect BlackBox** clears portal cookies and portal local/session storage, closes Chromium, and retains inventory. **Lock Companion** removes this browser's operator cookie without disconnecting BlackBox. Operator access expires after twelve hours; the provider controls the lifetime of its own session.
+
+### Container deployment on cda-macbook.local
+
+`bridge/compose.yaml` runs the bridge, a private Chromium/Xvfb/openbox/noVNC stack, and Caddy. Only Caddy's TLS port 8443 is available on the LAN; the bridge's development port is bound to host loopback. Raw VNC is bound to container loopback. noVNC HTTP/WebSocket requests pass a Caddy forward-auth check against a signed HttpOnly, Secure, SameSite=Strict operator cookie. MCP does not accept the operator cookie and still requires its own bearer token.
+
+The service runs as a non-root user. Browser, SQLite, upload spool, and Caddy certificate data use separate named volumes. The Chromium profile survives container restarts. The browser profile and database are not embedded in a Docker image or committed to Git. No BlackBox password is required in `.env` for portal authentication.
+
+For a new deployment, copy `bridge/.env.example` to `bridge/.env`, configure a random `BRIDGE_TOKEN` and independent random `OPERATOR_PASSWORD` (each at least 24 characters), and set the hostname/origin consistently. Keep `.env` private (mode 600). Start with `docker compose up -d --build` from `bridge/`. The initial development origin is `https://cda-macbook.local:8443/#account`. Runtime secrets for this commissioning host, when generated, are stored only in ignored local files; `.blackbox/operator-access.txt` contains the operator login information.
+
+Caddy uses its internal CA for the `.local` hostname. Export **only** its public root certificate for installation on your own devices:
+
+```sh
+docker compose cp caddy:/data/caddy/pki/authorities/local/root.crt ../.blackbox/companion-root.crt
+```
+
+Transfer that certificate to the iPhone, install the downloaded profile in Settings, then enable trust for this specific Companion CA under **Settings → General → About → Certificate Trust Settings**. Confirm the certificate fingerprint against the copy exported on the Mac. Do not bypass a browser TLS warning. Use the dashboard over your trusted LAN or VPN; `.local` is not an internet address. For internet reachability, configure a domain/VPN and publicly trusted TLS deliberately; no public tunnel or DNS record is created by Compose.
+
+Caddy mounts the portable HTML directly, so UI changes do not need a frontend build. For migration, stop Companion, back up all five named volumes plus `.env`, move them to the next host, and adjust the hostname/origin/allowed-host settings. Preserve the browser volume as sensitive account access. Do not run two Chromium instances against one profile. Do not use `docker compose down -v` when upgrading.
+
+### Inventory correctness and recovery
+
+A single dedicated browser handles authentication and read-only inventory capture. The service verifies visible account markers, reads available dashboard totals, navigates collection tabs, captures table metadata and rendered thumbnails, and follows visibly labeled Next controls. Stable remote asset IDs and a verified collection total are mandatory. Filenames and row numbers are never substituted for IDs. Per-asset earnings fields/links are retained when present; aggregate earnings are never distributed across assets or presented as sales-level associations.
+
+All pages of both submitted and workspace collections are captured **before** one SQLite transaction reconciles either collection or earnings. Duplicate IDs, repeated pages, missing metadata/IDs, incomplete totals, stale captures, expired authentication and browser/network errors preserve the last successful snapshot. Removed assets remain accessible by ID with `present=false`. Empty workspace capture requires both a verified zero total and a visible empty-state message. Automatic sync runs after successful session restoration and hourly while authenticated; the dashboard provides manual retries.
+
+The adapter uses observed portal labels and table headers, with optional persisted collection URL/table/Next overrides. **Portal adapter settings** in the dashboard can load/save those overrides without terminal access. Only HTTPS URLs on the official portal are allowed; configuration does not accept scripts or credentials. Actual portal structure and stable IDs still need verification after the first live login. The service reports an error rather than fabricating a successful capture if its assumptions do not match the portal.
+
+Production uses `PORTAL_BROWSER_ENABLED=true` and rejects manual snapshot imports through HTTP and MCP, preventing sample snapshots from entering the live database. Regression tests use temporary databases and isolated synthetic browser pages, never the production profile/volumes. The optional operator CLI `bridge/capture_inventory.py` remains available for offline import mode, but is not required for ordinary deployed authentication or sync.
+
+### MCP and ChatGPT registration
+
+The official Python MCP SDK serves Streamable HTTP at `/mcp/`, with initialization, discovery, typed inputs and tool annotations. All HTTP inventory routes require bearer or authenticated operator access; MCP requires a bearer token. Never put tokens or cookies in a plugin manifest, URL, chat, workspace export, or public repository.
+
+| Tool | Behavior |
+| --- | --- |
+| `list_submitted_videos` | Read captured submissions with dates, total and pagination |
+| `get_video` | Read a stable remote asset ID, including presence and available metadata |
+| `search_videos` | Search filenames, titles, descriptions and keywords |
+| `list_workspace` | Read captured portal workspace separately from local upload files |
+| `get_earnings` | Return dated captured earnings or explicitly unavailable |
+| `sync_inventory` | Queue live browser synchronization; supplied snapshots allowed only in offline mode |
+| `export_inventory` | Export all records as JSON/CSV, independent of display pagination |
+| `match_source_media` | Return filename candidates from caller-supplied archive names, not proof of a content match |
+
+On December 2, 2026, the commissioning account's actual ChatGPT web UI exposed **Plugins → Add → Add custom MCP server**, with **Server URL / Tunnel** and OAuth choices. This is an observed account control, not a blanket statement about Plus eligibility or mobile support. No connection has yet been authorized or created. The current bridge bearer mode alone cannot satisfy that form's OAuth flow; OAuth/secure connectivity must be commissioned before registration. The MacBook `.local` URL cannot be reached by OpenAI's servers directly.
+
+The official [connection guide](https://developers.openai.com/plugins/deploy/connect-chatgpt) documents HTTPS or a [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels). The latter requires Platform tunnel permissions and a restricted runtime key; it is separate from a Plus subscription. A [Sites-hosted plugin](https://help.openai.com/en/articles/20001547-hosting-a-plugin-with-chatgpt-sites) is another documented route, requiring a verified secure connection to the private backend. Neither is treated as provisioned by this code. Local desktop plugin installation does not establish regular iPhone availability.
+
+Completion requires: live login, verification of all actual portfolio records and available fields, successful restart/session recovery, authorized ChatGPT registration, and an actual `@BlackBox` inventory query from the intended iPhone surface. Passing protocol tests is not completion.
+
+### Regression tests
+
+```sh
+python -m venv .venv
+.venv/bin/pip install -r bridge/requirements.txt pytest httpx
+.venv/bin/python -m playwright install chromium
+.venv/bin/python -m pytest -q tests
+```
+
+Browser tests also need ffmpeg. Tests cover existing mocked FTPS/vision behavior, persistence, complete exports beyond 1,000 records, pagination, stable IDs, duplicate/incomplete/stale capture rejection, transactional recovery, CSV escaping, MCP initialize/list/call, operator cookie/CSRF boundaries, production sample-import rejection, mobile rendering and six-page synthetic capture. They do not submit footage, enter real credentials, or call an AI provider.
+
+## Existing FTPS account access (v0.2.0)
 
 In **My BlackBox**, **Sign in to BlackBox** opens the official `https://portal.blackbox.global/login` page. Website login, earnings, and clip approval statuses remain under BlackBox's control and cannot be read through a private website session by this independent HTML client.
 
@@ -47,7 +121,7 @@ Browsers cannot directly create arbitrary FTP/FTPS TCP connections. To get FTP u
 - `Upload batch`: browser uploads original footage in sequential **16 MiB** HTTP chunks. The bridge spools one clip on local disk, then independently transfers it using explicit FTPS with encrypted data channel. The browser polls transfer progress. Interrupted browser-to-bridge uploads can resume using the same session identifier if kept in the browser workspace. A completed HTTP intake runs its FTPS transfer on the bridge even if the browser tab closes.
 - `Export CSV`: generated metadata is mapped into the **exact header names/order** from your actual imported BlackBox template. Where BlackBox changes its CSV schema, re-import its template and remap columns. No portal-side field values are invented, and unused columns remain blank.
 
-**Current integration boundary:** FTP uploads are genuine when the bridge is configured; they have **not** been tested against a live BlackBox account here. CSV application and final clip submission **still occur in BlackBox's official authenticated portal** because this build has no verified public metadata-submission API. It will not scrape private site cookies or fake a logged-in session. FTP completion does not guarantee BlackBox ingested or accepted the clip.
+**Current integration boundary:** FTP uploads are genuine when the bridge is configured; they have **not** been tested against a live BlackBox account here. CSV application and final clip submission **still occur in BlackBox's official authenticated portal** because this build has no verified public metadata-submission API. Optional inventory capture uses a separate operator-authenticated local browser profile. FTP completion does not guarantee BlackBox ingested or accepted the clip.
 
 ## Setup once: containerized bridge
 
@@ -64,7 +138,8 @@ The bridge is bound to **127.0.0.1:8795** in Compose. Example Caddy configuratio
 ```caddyfile
 blackbox.example.com {
     encode zstd gzip
-    handle /api/* {
+    @bridge path /api/* /mcp /mcp/* /auth/status
+    handle @bridge {
         reverse_proxy 127.0.0.1:8795
     }
     handle {

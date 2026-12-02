@@ -1,3 +1,4 @@
+name: blackbox-companion
 services:
   blackbox-bridge:
     build: .
@@ -7,9 +8,42 @@ services:
     env_file: .env
     volumes:
       - blackbox-spool:/var/spool/blackbox
+      - blackbox-data:/var/lib/blackbox
+      - blackbox-browser:/var/lib/blackbox-browser
     environment:
       UPLOAD_SPOOL_DIR: /var/spool/blackbox
+      INVENTORY_DB: /var/lib/blackbox/inventory.sqlite3
+      PORTAL_PROFILE_DIR: /var/lib/blackbox-browser/chromium
+      PORTAL_CONFIG: /var/lib/blackbox/portal-config.json
+      PORTAL_BROWSER_ENABLED: "true"
+    shm_size: 512mb
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,os; r=urllib.request.Request('http://127.0.0.1:8795/api/health',headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN']}); urllib.request.urlopen(r,timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "${COMPANION_BIND_IP:-0.0.0.0}:8443:8443"
+    env_file: .env
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ../blackbox-portable-dashboard.html:/srv/dashboard/blackbox-portable-dashboard.html:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on:
+      blackbox-bridge:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
 volumes:
   blackbox-spool:
+  blackbox-data:
+  blackbox-browser:
+  caddy-data:
+  caddy-config:

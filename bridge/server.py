@@ -50,9 +50,18 @@ upload_mutex = asyncio.Lock()
 MAX_CHUNK_BYTES = 16 * 1024**2
 
 
-def require_auth(req: Request) -> None:
+def require_auth(req: Request, allow_operator: bool = True) -> None:
     if len(TOKEN) < 24:
         raise HTTPException(503, 'BRIDGE_TOKEN must be configured with at least 24 characters')
+    if allow_operator:
+        try:
+            from .operator_auth import authorized, same_origin
+        except ImportError:
+            from operator_auth import authorized, same_origin
+        if authorized(req, TOKEN):
+            if req.method not in ('GET', 'HEAD', 'OPTIONS'):
+                same_origin(req)
+            return
     incoming = req.headers.get('Authorization', '')
     if not hmac.compare_digest(incoming, 'Bearer ' + TOKEN):
         raise HTTPException(401, 'Invalid bridge token')
@@ -401,3 +410,10 @@ async def complete_chunked_upload(req: Request, upload_id: str):
         manifest.unlink(missing_ok=True)
         executor.submit(ftps_transfer, upload_id, path, info['filename'], info['size'])
         return snapshot_job(upload_id)
+
+# Preserve all existing upload and metadata routes; inventory is an additive service.
+try:
+    from .companion import install
+except ImportError:
+    from companion import install
+install(app, require_auth)

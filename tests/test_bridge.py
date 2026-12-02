@@ -12,6 +12,7 @@ os.environ['BLACKBOX_FTP_USER'] = 'dummy'
 os.environ['BLACKBOX_FTP_PASSWORD'] = 'dummy'
 os.environ['UPLOAD_SPOOL_DIR'] = tempfile.mkdtemp(prefix='bbtest-')
 os.environ['CORS_ORIGINS'] = 'null'
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'bridge'))
 spec = importlib.util.spec_from_file_location('server', Path(__file__).resolve().parents[1] / 'bridge/server.py')
 server = importlib.util.module_from_spec(spec)
 sys.modules['server'] = server
