@@ -6,3 +6,5 @@ bridge/.env
 *.sqlite3*
 .blackbox/
 tests/sample.mp4
+
+.env.local

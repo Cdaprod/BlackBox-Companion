@@ -33,6 +33,20 @@ services:
       timeout: 10s
       retries: 3
       start_period: 60s
+  chatgpt-tunnel:
+    profiles: [chatgpt]
+    build:
+      context: .
+      dockerfile: Dockerfile.tunnel
+    restart: unless-stopped
+    env_file: ../.env.local
+    volumes:
+      - ./tunnel.yaml:/etc/tunnel.yaml:ro
+    depends_on:
+      blackbox-bridge:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped

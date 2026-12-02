@@ -1,0 +1,11 @@
+control_plane:
+  api_key: env:CONTROL_PLANE_API_KEY
+mcp:
+  startup_wait_timeout: 90s
+  server_urls:
+    - channel: main
+      url: http://blackbox-bridge:8795/mcp-read/
+  extra_headers:
+    Authorization: env:MCP_READ_AUTH
+health:
+  listen_addr: 127.0.0.1:8080

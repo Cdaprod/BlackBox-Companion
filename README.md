@@ -206,3 +206,16 @@ Commissioning validation (December 2, 2026): 34 regression tests passed; the rea
 
 
 Persistent-browser recovery now uses a stable Compose hostname and an exclusive profile guard before removing stale Chromium Singleton symlinks from a recreated container. Live browser owners are not displaced; cookies and session databases are preserved. The deployed HTTPS browser check additionally waits for the actual BlackBox password field to be present, rather than accepting only a loaded noVNC frame.
+
+
+## Private ChatGPT tunnel
+
+The optional `chatgpt` Compose profile runs the official OpenAI tunnel client as an outbound-only container. It targets `/mcp-read/` on the internal bridge network. That endpoint requires a separate `MCP_READ_TOKEN` and registers only six read tools: submitted videos, workspace, individual video, search, earnings, and inventory export. Upload, FTPS, session controls, synchronization, administration, and metadata generation are absent from this surface. The existing dashboard retains its local functionality. No new host ports are published.
+
+Each self-hosted deployment must provision its own tunnel associated with its intended personal ChatGPT workspace, its own runtime key with tunnel Read + Use access, and its own random MCP read token. Never reuse this commissioning account's secrets or tunnel identity. Store the control-plane key, tunnel identity, and `MCP_READ_AUTH=Bearer <read-token>` in ignored `.env.local` with mode 600; store the matching `MCP_READ_TOKEN` in private `bridge/.env`. The runtime key remains inside the tunnel container; only the MCP bearer reaches the internal read endpoint.
+
+Start or recover using `docker compose -f bridge/compose.yaml --profile chatgpt up -d --build`. Both services restart automatically with Docker. The tunnel waits up to 90 seconds for the bridge listener. Check readiness using `docker compose -f bridge/compose.yaml exec -T chatgpt-tunnel python -c "import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8080/readyz').status)"`. The health UI remains container-loopback only. Preserve all browser/database volumes when migrating hosts. The stable tunnel identity survives container and host changes; this does not use an ephemeral public URL.
+
+In ChatGPT Plugins, add a custom MCP server named BlackBox, select Tunnel, select the deployment's tunnel ID, and choose No authentication for the additional app-level OAuth selection. This is appropriate only with the private workspace tunnel and backend static authentication configured as above. Review discovered tools before installing. An actual regular iPhone conversation must still be verified separately.
+
+To revoke access immediately, stop `chatgpt-tunnel` with Compose. Remove the BlackBox plugin from ChatGPT, revoke its dedicated runtime key in Platform, and delete the tunnel when no longer needed. Rotate `MCP_READ_TOKEN` independently to invalidate backend access. These actions do not require logging out of BlackBox or deleting inventory/profile volumes. Local generation uses Ollama; unlimited retries here do not invoke OpenAI model APIs. Generation and remote submission are not exposed by this read-only registration.

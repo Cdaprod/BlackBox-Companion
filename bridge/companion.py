@@ -128,6 +128,18 @@ def export_video_metadata(draft_ids: list[str], format: Literal['csv','xml'] = '
     return {'format':format,'content':drafts.export(draft_ids,format),'blackbox_import_schema_verified':False}
 
 
+read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
+for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
+    read_mcp.tool(annotations=read)(tool)
+
+
+def require_read_token(req):
+    import hmac
+    token = os.getenv('MCP_READ_TOKEN', '')
+    if len(token) < 24 or not hmac.compare_digest(req.headers.get('authorization', ''), 'Bearer '+token):
+        raise HTTPException(401, 'MCP authentication required')
+
+
 class AuthenticatedMCP:
     def __init__(self, inner, require_auth):
         self.inner, self.require_auth = inner, require_auth
@@ -145,13 +157,14 @@ class AuthenticatedMCP:
 def install(app, require_auth):
     @asynccontextmanager
     async def lifespan(app):
-        async with mcp.session_manager.run():
+        async with mcp.session_manager.run(), read_mcp.session_manager.run():
             await portal.start()
             try:
                 yield
             finally:
                 await portal.stop()
     app.router.lifespan_context = lifespan
+    app.mount('/mcp-read', AuthenticatedMCP(read_mcp.streamable_http_app(), require_read_token))
     app.mount('/mcp', AuthenticatedMCP(mcp.streamable_http_app(), lambda req: require_auth(req, False)))
     # Resolve the bridge token lazily to preserve operator credential rotation.
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
