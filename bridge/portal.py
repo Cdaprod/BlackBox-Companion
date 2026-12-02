@@ -3,8 +3,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import fcntl
+import hashlib
 import json
 import os
+import logging
+import time
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,6 +16,8 @@ try:
     from .inventory import Snapshot, Video
 except ImportError:
     from inventory import Snapshot, Video
+
+logger = logging.getLogger('blackbox.sync')
 
 PORTAL = 'https://portal.blackbox.global'
 
@@ -40,6 +45,10 @@ def stable_id(row):
         match = re.search(r'/(?:asset|video|content)s?/(?:detail/|edit/)?([A-Za-z0-9_-]+)(?:/|$)', parsed.path, re.I)
         if match and match[1].lower() not in ('submitted', 'workspace', 'list', 'detail', 'edit'):
             return unquote(match[1])
+    thumbnail = urlparse(row.get('thumbnail', ''))
+    match = re.fullmatch(r'/api/[a-f0-9-]+/thumbnail/([a-f0-9-]{36})', thumbnail.path, re.I)
+    if thumbnail.hostname == 'portal.blackbox.global' and match:
+        return match[1]
     raise ValueError('Portal rows do not expose a verified stable asset ID; previous inventory preserved')
 
 
@@ -64,17 +73,31 @@ class PortalService:
         self.last_authenticated = False
         self.error_kind = None
         self.login_page_ready = False
+        self.progress = {}
+        self.network_diagnostics = []
+        self.rate_limit_until = 0
+        self.next_detail_at = 0
+
+    def report(self, stage, **details):
+        self.progress.update(stage=stage, **details)
+        self.progress['duration_seconds'] = round(time.monotonic() - self.started, 1) if hasattr(self, 'started') else 0
+        logger.info('sync_progress %s', json.dumps(self.progress))
 
     def status(self):
         if not self.last_success:
             history = self.store.list(limit=1)['sync_history']
             if history:
                 self.last_success = history[0]['synced_at']
+        progress = dict(self.progress)
+        if self.state == 'synchronizing' and hasattr(self, 'started'):
+            progress['duration_seconds'] = round(time.monotonic() - self.started, 1)
+            if progress.get('waiting_reason'):
+                progress['retry_after_seconds'] = max(0, round(max(self.rate_limit_until, self.next_detail_at)-time.monotonic()))
         return {'state': self.state, 'message': self.message, 'enabled': self.enabled,
-                'portal_connected': self.state in ('authenticated', 'synchronizing'),
+                'portal_connected': self.last_authenticated and self.state not in ('disconnected', 'expired', 'awaiting_login'),
                 'last_success': self.last_success, 'browser_url': '/browser/vnc.html?autoconnect=1&resize=scale&path=browser/websockify',
                 'session_private': True, 'production_inventory': True, 'error_kind': self.error_kind,
-                'login_page_ready': self.login_page_ready}
+                'login_page_ready': self.login_page_ready, 'progress': progress}
 
     def set_state(self, state, message, error_kind=None):
         self.state, self.message = state, message
@@ -134,15 +157,31 @@ class PortalService:
         self.profile.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.acquire_profile()
         self.playwright = await async_playwright().start()
-        options = {'headless': False, 'viewport': {'width': 1280, 'height': 900},
+        options = {'headless': False, 'chromium_sandbox': True, 'viewport': {'width': 1280, 'height': 900},
                    'args': ['--disable-dev-shm-usage', '--no-first-run', '--disable-save-password-bubble',
-                            '--disable-gpu', '--no-zygote', '--window-size=1280,900', '--start-maximized']}
+                            '--disable-gpu', '--hide-crash-restore-bubble', '--window-size=1280,900', '--start-maximized']}
         executable = os.getenv('CHROMIUM_EXECUTABLE')
         if executable:
             options['executable_path'] = executable
         self.context = await self.playwright.chromium.launch_persistent_context(str(self.profile), **options)
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         self.page.set_default_timeout(20000)
+        self.page.on('response', self.observe_response)
+
+    async def observe_response(self, response):
+        # Retain transport diagnostics only: never headers, cookies, query strings,
+        # or response bodies (the portal's inventory payload is opaque).
+        if not remote_url(response.url) or not urlparse(response.url).path.startswith('/api/'):
+            return
+        retry_after = response.headers.get('retry-after', '')
+        if response.status == 429:
+            try: delay = max(1, int(retry_after))
+            except ValueError: delay = 60
+            self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + delay)
+            logger.warning('portal_rate_limit retry_after_seconds=%s', delay)
+        self.network_diagnostics.append({'retry_after': retry_after if retry_after.isdigit() else None, 'path': urlparse(response.url).path,
+            'status': response.status, 'method': response.request.method})
+        self.network_diagnostics = self.network_diagnostics[-30:]
 
     async def is_authenticated(self):
         if not remote_url(self.page.url):
@@ -251,33 +290,82 @@ class PortalService:
                 raise ValueError('Configured inventory URL must remain on the BlackBox portal')
             await self.page.goto(url, wait_until='domcontentloaded')
         else:
-            # Use observed portal labels rather than guessing private routes.
-            label = 'Submitted Content' if collection == 'submitted' else 'Workspace'
-            tab = self.page.get_by_text(re.compile(r'^' + label + r'(?:\s*\d+)?$', re.I))
-            if not await tab.count():
-                menu = self.page.get_by_text(re.compile(r'^My Blackbox$', re.I))
-                if await menu.count():
-                    await menu.first.click()
-                tab = self.page.get_by_text(re.compile(r'^' + label + r'(?:\s*\d+)?$', re.I))
-            await tab.first.click()
+            # Wait for the actual portal navigation to render before inspecting tabs.
+            menu = self.page.locator('a[href="/my-blackbox"]')
+            await menu.first.wait_for(state='visible')
+            await menu.first.click()
+            route = '/my-blackbox/submitted-content' if collection == 'submitted' else '/my-blackbox/workspace'
+            await self.page.locator('a[href="' + route + '"]').click()
+            await self.page.wait_for_url(lambda url: urlparse(url).path.startswith(route))
         await self.page.locator(config.get('table', 'table')).first.wait_for()
         first = self.page.get_by_role('button', name='1', exact=True)
         if await first.count() and await first.first.is_enabled():
             await first.first.click()
 
+    async def capture_details(self, table, row_index, filename):
+        if not await table.locator('tbody tr').nth(row_index).get_by_text('View', exact=True).count():
+            return {}
+        for attempt in range(3):
+            delay = max(self.rate_limit_until, self.next_detail_at)-time.monotonic()
+            if delay > 0:
+                reason = 'BlackBox rate limit; waiting to retry' if self.rate_limit_until > time.monotonic() else 'Waiting before the next metadata request'
+                self.report('extract_metadata', waiting_reason=reason, retry_after_seconds=round(delay))
+                await asyncio.sleep(delay)
+            self.report('extract_metadata', waiting_reason=None, retry_after_seconds=None)
+            try:
+                details = await self.capture_details_once(table, row_index, filename)
+                self.next_detail_at = time.monotonic()+6
+                return details
+            except Exception:
+                if self.rate_limit_until <= time.monotonic() or attempt == 2: raise
+                self.next_detail_at = self.rate_limit_until
+        raise ValueError('BlackBox metadata could not be retrieved after rate-limit recovery')
+
+    async def capture_details_once(self, table, row_index, filename):
+        row = table.locator('tbody tr').nth(row_index)
+        view = row.get_by_text('View', exact=True)
+        if not await view.count():
+            return {}
+        await view.click()
+        detail = self.page.locator('app-footage-details')
+        await detail.wait_for(state='visible')
+        try:
+            await self.page.wait_for_function("(name) => document.querySelector('app-footage-details input[name=originalFileName]')?.value === name", arg=filename)
+            more = detail.get_by_text('Click to see metadata details.', exact=True)
+            if not await detail.locator('textarea[name=keywords]').count():
+                await more.wait_for(state='visible')
+                await more.click()
+            await detail.locator('textarea[name=keywords]').wait_for(state='visible')
+            return await detail.evaluate(r"""el => ({
+                fields:Object.fromEntries([...el.querySelectorAll('input:not([type=password]),textarea,select')].filter(x=>x.name).map(x=>[x.name, x.tagName==='SELECT'?{value:x.value,label:x.selectedOptions[0]?.textContent.trim()||''}:x.value])),
+                releases:[...el.querySelectorAll('.more-details .form-group')].filter(x=>/Release\(s\):/.test(x.textContent)).map(x=>x.innerText.trim()),
+                revenue_sharers:[...el.querySelectorAll('.more-details .form-group')].filter(x=>/Revenue Sharers:/.test(x.textContent)).map(x=>x.innerText.trim())
+            })""")
+        except Exception:
+            logger.error('detail_capture_failed fields=%s text=%s', await detail.locator('input,textarea,select').evaluate_all('(els)=>els.map(e=>e.name)'), (await detail.inner_text())[:400])
+            raise
+        finally:
+            close = detail.get_by_role('button', name='Close', exact=True)
+            if await close.count(): await close.click()
+            await detail.wait_for(state='hidden')
+
     async def capture_collection(self, collection, config):
         await self.navigate_collection(collection, config)
+        await self.page.wait_for_function("(collection) => /Showing\\s+[\\d,]+\\s*[-–]\\s*[\\d,]+\\s+of\\s+[\\d,]+\\s+entries/i.test(document.body.innerText) || (collection === 'workspace' && /No available footage/i.test(document.body.innerText))", arg=collection)
         text = await self.page.locator('body').inner_text()
+        if collection == 'workspace' and re.search(r'WORKSPACE\s*0\b', text, re.I) and re.search(r'No available footage', text, re.I):
+            return Snapshot(source='authenticated BlackBox portal capture', observed_at=datetime.now(timezone.utc), collection=collection, expected_total=0, videos=[])
         match = re.search(r'Showing\s+[\d,]+\s*[-–]\s*[\d,]+\s+of\s+([\d,]+)\s+entries', text, re.I)
         if not match:
             raise ValueError('Cannot verify the portal collection total; cached inventory preserved')
         total = int(match[1].replace(',', ''))
         videos, seen = [], set()
+        self.report('extract_metadata', expected_count=total, collection=collection, page=1)
         table = self.page.locator(config.get('table', 'table')).filter(has_text=re.compile(r'File\s*Name', re.I)).first
         if total == 0:
             if not re.search(r'no (?:matching )?(?:records|data)|no .*found', text, re.I):
                 raise ValueError('Empty collection lacks a visible empty-state confirmation')
-        for _ in range(1000 if total else 0):
+        for page_index in range(1000 if total else 0):
             raw = await table.evaluate('''table => {
               const norm = s => s.toLowerCase().replace(/[^a-z0-9]/g,'');
               const headers = [...table.querySelectorAll('thead th')].map(x=>norm(x.innerText));
@@ -291,7 +379,10 @@ class PortalService:
             }''')
             if not raw:
                 raise ValueError('Inventory table schema unavailable')
+            if page_index == 0:
+                self.report('extract_metadata', expected_pages=(total+len(raw)-1)//len(raw))
             for row_index, row in enumerate(raw):
+                asset_id = stable_id(row)
                 image = table.locator('tbody tr').nth(row_index).locator('img').first
                 if await image.count() and await image.is_visible():
                     try:
@@ -299,35 +390,53 @@ class PortalService:
                         row['thumbnail'] = 'data:image/jpeg;base64,' + base64.b64encode(data).decode()
                     except Exception:
                         pass
-                asset_id = stable_id(row)
                 if asset_id in seen:
                     raise ValueError('Repeated asset ID or page; cached inventory preserved')
                 seen.add(asset_id)
                 f = row['fields']
+                keywords = [x.strip() for x in re.split(r'[;,]', f.get('keywords', '')) if x.strip()]
                 filename = f.get('filename') or f.get('file')
                 if not filename:
                     raise ValueError('Inventory row has no filename')
+                fingerprint = hashlib.sha256(json.dumps(f, sort_keys=True).encode()).hexdigest()
+                details = self.store.cached_details(asset_id, fingerprint)
+                if details is None:
+                    details = await self.capture_details(table, row_index, filename)
+                    details['observed_at'] = datetime.now(timezone.utc).isoformat()
+                    if details.get('fields'): self.store.cache_details(asset_id, fingerprint, details)
+                detail_fields = details.get('fields', {})
+                if detail_fields.get('keywords'):
+                    keywords = [x.strip() for x in re.split(r'[;,]', detail_fields['keywords']) if x.strip()]
                 videos.append(Video(id=asset_id, filename=filename, collection=collection,
                     title=f.get('title', ''), description=f.get('description', ''),
-                    keywords=[x.strip() for x in re.split(r'[;,]', f.get('keywords', '')) if x.strip()],
-                    status=f.get('status', ''), batch=f.get('batchname', ''), thumbnail_url=row['thumbnail'], metadata={**f, '_detail_links': row['links']}))
+                    keywords=keywords,
+                    status=f.get('status', ''), batch=f.get('batchname', ''), thumbnail_url=row['thumbnail'], metadata={**f, '_detail_links': row['links'], 'details': details}))
+                self.report('extract_metadata', page=page_index+1, records_discovered=len(videos))
+            self.report('extract_metadata', pages_retrieved=page_index+1, page=page_index+1, records_discovered=len(videos), expected_pages=self.progress.get('expected_pages'))
             if len(videos) >= total:
                 break
             previous = await table.inner_text()
-            next_button = self.page.locator(config['next']) if config.get('next') else self.page.get_by_role('button', name=re.compile(r'^(?:Next|›|>|»)$', re.I))
+            # ng-zorro renders next as a labelled list item containing an icon.
+            next_button = self.page.locator(config['next']) if config.get('next') else self.page.locator('li.ant-pagination-next[title="Next Page"]').first
+            if not await next_button.count():
+                next_button = self.page.get_by_role('button', name=re.compile(r'^(?:Next|›|>|»)$', re.I))
             if not await next_button.count():
                 next_button = self.page.get_by_role('link', name=re.compile(r'^(?:Next|›|>|»)$', re.I))
-            label = ((await next_button.first.inner_text()) + ' ' + (await next_button.first.get_attribute('aria-label') or '')).strip()
+            if not await next_button.count():
+                raise ValueError('Next-page control unavailable before the expected inventory total')
+            label = ' '.join([await next_button.first.inner_text(), await next_button.first.get_attribute('aria-label') or '', await next_button.first.get_attribute('title') or '']).strip()
             if not re.fullmatch(r'(?:Next(?:\s+page)?|[›>»])(?:\s+(?:Next(?:\s+page)?|[›>»]))?', label, re.I):
                 raise ValueError('Pagination control is not visibly labeled Next; refusing an unknown action')
             await next_button.first.click()
             await self.page.wait_for_function('(old) => [...document.querySelectorAll("table")].some(t => /File\\s*Name/i.test(t.innerText) && t.innerText !== old)', arg=previous)
+            await self.page.wait_for_timeout(300)
         return Snapshot(source='authenticated BlackBox portal capture', observed_at=datetime.now(timezone.utc),
                         collection=collection, expected_total=total, videos=videos)
 
     async def dashboard_earnings(self):
         # Values only when visibly associated with a named account total. Per-asset earnings
         # are retained in row metadata when present; never distribute account revenue to assets.
+        await self.page.wait_for_function("() => /Total revenue to date\\s*\\$\\s*[\\d,]+\\.\\d{2}/i.test(document.body.innerText)")
         text = await self.page.locator('body').inner_text()
         earnings = {}
         for key, label in [('lifetime_usd', 'Total revenue to date'), ('month_usd', 'Revenue this month'),
@@ -339,27 +448,38 @@ class PortalService:
     async def synchronize(self):
         if self.lock.locked():
             return self.status()
+        self.started = time.monotonic()
+        self.progress = {'pages_retrieved': 0, 'records_discovered': 0, 'expected_count': None}
         try:
             async with self.lock:
+                self.report('verify_session')
                 if not await self.verify_locked():
                     return self.status()
                 self.set_state('synchronizing', 'Reading all portal pages; previous inventory remains available')
+                self.report('retrieve_earnings')
                 earnings = await self.dashboard_earnings()
                 config = json.loads(self.config_path.read_text()) if self.config_path.exists() else {}
                 captures = []
                 # Capture every collection before committing either, preserving data on auth/network failure.
                 for collection in ('submitted', 'workspace'):
+                    self.report('discover_content', collection=collection, page=None)
                     await self.page.goto(PORTAL + '/dashboard', wait_until='domcontentloaded')
                     captures.append(await self.capture_collection(collection, config.get(collection, {})))
                 captures[0].earnings = earnings
+                self.report('reconcile_inventory')
                 self.store.sync_batch(captures)
+                self.report('complete')
                 self.last_success = datetime.now(timezone.utc).isoformat()
                 self.set_state('authenticated', 'Inventory synchronized successfully, including every captured page')
         except Exception as exc:
+            logger.exception('sync_failed stage=%s exception=%s', self.progress.get('stage'), type(exc).__name__)
+            failed_stage = self.progress.get('stage')
+            reason = str(exc) if isinstance(exc, ValueError) else ('BlackBox did not finish loading in time' if type(exc).__name__ == 'TimeoutError' else type(exc).__name__)
+            self.report('failed', failed_stage=failed_stage, failure_reason=reason)
             if self.page and re.search(r'/auth/|/login', urlparse(self.page.url).path, re.I):
                 self.set_state('expired', 'BlackBox session expired; sign in again. Previous inventory retained')
             else:
-                self.set_state('error', 'Synchronization failed: ' + (str(exc) if isinstance(exc, ValueError) else type(exc).__name__) + '. Previous inventory retained', 'synchronization')
+                self.set_state('error', 'Import stopped during ' + str(failed_stage).replace('_', ' ') + ': ' + reason + '. Your saved portfolio is preserved. Try again to resume a fresh import.', 'synchronization')
         return self.status()
 
     def queue_sync(self):

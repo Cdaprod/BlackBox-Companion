@@ -226,6 +226,21 @@ def install(app, require_auth):
         require_auth(req)
         return portal.queue_sync()
 
+    @app.get('/api/portal/diagnostics')
+    async def portal_diagnostics(req: Request):
+        require_auth(req)
+        result = {'status': portal.status(), 'network': portal.network_diagnostics}
+        if portal.page and '/auth/' not in portal.page.url and '/login' not in portal.page.url:
+            result['page'] = await portal.page.evaluate("""() => ({
+                path:location.pathname,
+                text:document.body.innerText.slice(0,25000),
+                pagination:[...document.querySelectorAll('nz-pagination')].map(x=>x.outerHTML),
+                dialogs:[...document.querySelectorAll('[role=dialog], .modal.show, .ant-modal')].filter(x=>x.getBoundingClientRect().height>0).map(x=>({fields:[...x.querySelectorAll('input:not([type=password]),textarea,select')].map(i=>({name:i.name,value:i.value}))})),
+                links:[...document.querySelectorAll('a')].map(a=>({text:a.innerText,href:a.getAttribute('href')})),
+                tables:[...document.querySelectorAll('table')].map(t=>({headers:[...t.querySelectorAll('th')].map(x=>x.innerText),rows:[...t.querySelectorAll('tbody tr')].slice(0,2).map(r=>({attributes:[...r.attributes].map(a=>[a.name,a.value]),cells:[...r.querySelectorAll('td')].map(c=>({text:c.innerText,attributes:[...c.attributes].map(a=>[a.name,a.value]),images:[...c.querySelectorAll('img')].map(i=>i.getAttribute('src'))}))}))}))
+            })""")
+        return result
+
     @app.get('/api/portal/config')
     async def read_config(req: Request):
         require_auth(req)

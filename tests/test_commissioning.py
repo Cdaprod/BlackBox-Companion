@@ -216,3 +216,97 @@ def test_stale_container_browser_locks_preserve_session_data(tmp_path):
         if other.profile_guard:other.profile_guard.close();other.profile_guard=None
         first.profile_guard.close();first.profile_guard=None
     other.acquire_profile();other.profile_guard.close()
+
+
+def test_portal_thumbnail_identity_requires_official_host():
+    import pytest
+    row={'attrs':{},'fields':{},'links':[], 'thumbnail':'https://portal.blackbox.global/api/11111111-1111-1111-1111-111111111111/thumbnail/22222222-2222-2222-2222-222222222222?folder=39'}
+    assert stable_id(row)=='22222222-2222-2222-2222-222222222222'
+    row['thumbnail']=row['thumbnail'].replace('portal.blackbox.global','untrusted.example')
+    with pytest.raises(ValueError): stable_id(row)
+
+
+def test_observed_portal_navigation_and_icon_pagination(tmp_path):
+    async def run():
+        from playwright.async_api import async_playwright
+        async with async_playwright() as p:
+            browser=await p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+            page=await browser.new_page()
+            svc=PortalService(Inventory(tmp_path/'isolated.sqlite3'))
+            svc.page=page
+            shell='<a href="/my-blackbox">My Blackbox</a><a href="/my-blackbox/submitted-content">SUBMITTED CONTENT 59</a><a href="/my-blackbox/workspace">WORKSPACE 0</a>'
+            submitted=shell+"""<p id="total">Loading</p><table><thead><tr><th>File Name</th><th>Description</th><th>Status</th></tr></thead><tbody></tbody></table>
+            <ul><li class="ant-pagination-next" title="Next Page"><button title="Next Page"><svg></svg></button></li></ul>
+            <script>let n=0;function render(){document.querySelector('#total').textContent='Showing '+(n*10+1)+'-'+Math.min(n*10+10,59)+' of 59 entries';document.querySelector('tbody').innerHTML=Array.from({length:Math.min(10,59-n*10)},(_,i)=>`<tr data-asset-id="asset-${n*10+i}"><td>clip-${n*10+i}.mov</td><td>Nature</td><td>online</td></tr>`).join('')};document.querySelector('li').onclick=()=>{n++;setTimeout(render,50)};setTimeout(render,150)</script>"""
+            async def route(r):
+                if 'submitted-content' in r.request.url: body=submitted
+                elif '/my-blackbox' in r.request.url: body=shell+'<table><tr><td>No available footage</td></tr></table>'
+                else: body='<a href="/my-blackbox">My Blackbox</a>'
+                await r.fulfill(body=body,content_type='text/html')
+            await page.route('https://portal.blackbox.global/**',route)
+            await page.goto('https://portal.blackbox.global/dashboard')
+            capture=await svc.capture_collection('submitted',{})
+            assert capture.expected_total==59 and len(capture.videos)==59
+            assert svc.progress['pages_retrieved']==6 and svc.progress['records_discovered']==59
+            empty=await svc.capture_collection('workspace',{})
+            assert empty.expected_total==0 and empty.videos==[]
+            await browser.close()
+    asyncio.run(run())
+
+
+def test_read_only_metadata_detail_expansion(tmp_path):
+    async def run():
+        from playwright.async_api import async_playwright
+        async with async_playwright() as p:
+            browser=await p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+            page=await browser.new_page()
+            svc=PortalService(Inventory(tmp_path/'isolated.sqlite3'));svc.page=page
+            await page.set_content("""<table><tbody><tr><td>test.mov</td><td><button id="view">View</button></td></tr></tbody></table>
+            <app-footage-details style="display:none"><input name="originalFileName" value="test.mov" disabled><textarea name="description" disabled>Nature footage</textarea><button id="more">Click to see metadata details.</button><div id="fields"></div><button id="close">Close</button></app-footage-details>
+            <script>const detail=document.querySelector('app-footage-details');document.querySelector('#view').onclick=()=>{detail.style.display='block'};document.querySelector('#more').onclick=()=>setTimeout(()=>{document.querySelector('#fields').innerHTML='<textarea name="keywords" disabled>nature,forest,trees</textarea><select name="category" disabled><option value="11" selected>Nature</option></select>'},50);document.querySelector('#close').onclick=()=>{detail.style.display='none'};</script>""")
+            details=await svc.capture_details(page.locator('table'),0,'test.mov')
+            assert details['fields']['keywords']=='nature,forest,trees'
+            assert details['fields']['category']=={'value':'11','label':'Nature'}
+            assert not await page.locator('app-footage-details').is_visible()
+            await browser.close()
+    asyncio.run(run())
+
+
+def test_detail_cache_isolated_expires_and_rejects_changed_rows(tmp_path):
+    db=Inventory(tmp_path/'cache-test.sqlite3')
+    data={'fields':{'keywords':'nature,trees'},'observed_at':'2026-12-02T00:00:00Z'}
+    db.cache_details('asset-1','fingerprint-1',data)
+    assert db.cached_details('asset-1','fingerprint-1')==data
+    assert db.cached_details('asset-1','changed-fingerprint') is None
+    assert db.cached_details('asset-1','fingerprint-1',max_age=-1) is None
+    assert db.list()['total']==0
+    other=Inventory(tmp_path/'other.sqlite3')
+    assert other.cached_details('asset-1','fingerprint-1') is None
+
+
+def test_metadata_rate_limit_retries_without_changing_inventory(tmp_path):
+    async def run():
+        from unittest.mock import AsyncMock,patch
+        import time
+        svc=PortalService(Inventory(tmp_path/'isolated.sqlite3'))
+        class View:
+            async def count(self): return 1
+        class Row:
+            def nth(self,*a): return self
+            def locator(self,*a): return self
+            def get_by_text(self,*a,**k): return View()
+        calls=[]
+        async def capture(*args):
+            calls.append(1)
+            if len(calls)==1:
+                svc.rate_limit_until=time.monotonic()+60
+                raise RuntimeError('Rate-limited fixture')
+            return {'fields':{'keywords':'nature'}}
+        svc.capture_details_once=capture
+        with patch('portal.asyncio.sleep',new_callable=AsyncMock) as sleep:
+            result=await svc.capture_details(Row(),0,'test.mov')
+            assert result['fields']['keywords']=='nature'
+            sleep.assert_awaited_once()
+            assert sleep.await_args.args[0]>59
+        assert svc.store.list()['total']==0
+    asyncio.run(run())

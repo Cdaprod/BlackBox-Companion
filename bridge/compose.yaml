@@ -23,6 +23,7 @@ services:
     depends_on:
       ollama-model-init:
         condition: service_completed_successfully
+    stop_grace_period: 45s
     shm_size: 512mb
     security_opt:
       - no-new-privileges:true

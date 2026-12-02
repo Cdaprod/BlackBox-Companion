@@ -48,6 +48,7 @@ class Inventory:
         db = sqlite3.connect(self.path, timeout=30)
         db.row_factory = sqlite3.Row
         db.executescript('''
+        CREATE TABLE IF NOT EXISTS portal_details (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, payload TEXT NOT NULL, observed_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, collection TEXT NOT NULL,
           payload TEXT NOT NULL, observed_at TEXT NOT NULL, synced_at TEXT NOT NULL, present INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS syncs (id INTEGER PRIMARY KEY, source TEXT, collection TEXT,
@@ -56,6 +57,24 @@ class Inventory:
           observed_at TEXT, source TEXT);
         ''')
         return db
+
+    def cached_details(self, asset_id, fingerprint, max_age=86400):
+        db = self.connect()
+        try:
+            row = db.execute('SELECT payload, observed_at FROM portal_details WHERE id=? AND fingerprint=?', (asset_id, fingerprint)).fetchone()
+            if row and (datetime.now(timezone.utc)-datetime.fromisoformat(row['observed_at'])).total_seconds() < max_age:
+                return json.loads(row['payload'])
+            return None
+        finally:
+            db.close()
+
+    def cache_details(self, asset_id, fingerprint, details):
+        db = self.connect()
+        try:
+            with db:
+                db.execute('INSERT OR REPLACE INTO portal_details VALUES (?,?,?,?)', (asset_id, fingerprint, json.dumps(details), now()))
+        finally:
+            db.close()
 
     def sync(self, snapshot: Snapshot):
         return self.sync_batch([snapshot])[0]

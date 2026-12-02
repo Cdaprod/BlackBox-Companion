@@ -19,9 +19,18 @@
             respond @foreign_browser_origin "Origin denied" 403
             forward_auth blackbox-bridge:8795 {
                 uri /auth/operator/check
+                header_up -Upgrade
+                header_up -Connection
             }
             reverse_proxy blackbox-bridge:6080
         }
+    }
+    handle /trust/companion-root.crt {
+        root * /data/caddy/pki/authorities/local
+        rewrite * /root.crt
+        header Content-Type application/x-x509-ca-cert
+        header Content-Disposition "attachment; filename=BlackBox-Companion-Root.crt"
+        file_server
     }
     @bridge path /api/* /auth/* /mcp /mcp/*
     handle @bridge {
