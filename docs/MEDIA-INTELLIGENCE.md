@@ -102,3 +102,24 @@ The initial contracts now exist in `bridge/media_intelligence.py` and `bridge/bl
 ## Current published guide observations
 
 The authenticated workspace guide link resolved through bit.ly to the official BlackBox Notion publication. Sections 1.5, 2, 5, 6 and 7 were read in the rendered guide. Structured guide facts now include landscape/portrait resolutions, codec/container combinations and excluded ProRes profiles, audio-stream exclusion, filename length, frame-rate labels, duration guidance, metadata/batch semantics, release form date and accepted-signature guidance. The byte basis of GB limits, crop-count inconsistencies, bitrate context and the FAQ/guide 720p discrepancy remain unresolved. Current portal template downloads, exact category IDs, release templates and account-specific limits are still not verified. No full copyrighted guide text is committed.
+
+
+## Native operational pipeline increment
+
+The native Swift build compiles and installs at the stable Application Support path. The successful pre-integration report was independently read from the running app: three 640×360 frames, 1.414 s sampling, 98,861,056-byte process high-water RSS, 455,310 playback-log bytes, original-resource error 3164 before and after. These measurements do not establish total provider transfers or caching. The error is now interpreted through `PHPhotosError.Code.networkAccessRequired`, and unavailable playback counters become null.
+
+`bridge/native_agents.py` implements source-scoped revocable agent tokens (only hashes stored server-side), canonical cloud/node identities independent of filenames, outbound discovery/polling, atomic leases and chronological bounded JPEG validation. Discovery currently covers the 100 most recent accessible videos, not incremental Photos history. The native app executes jobs and uses a separate player item for interactive playback. No native HTTP listener is introduced. Loopback HTTP is allowed only on the host; other agent connections require validated HTTPS and redirects are refused.
+
+The analysis identity includes source revision observations, fast representation, model digest, analysis version and sampling settings. Completed results are reused and concurrent requests coalesce. SQLite stores inferred L0/L3 observations and parent relationships, without fabricating L1 scenes or L2 action boundaries from three frames. Source changes hide stale embeddings while preserving historical observations. Local `all-minilm:22m` text embeddings use explicit model/digest/dimensions/modality/normalization spaces and exact cosine ranking (capacity capped at 10,000 observations). Visual embeddings and adaptive hierarchy remain pending. Virtual clips validate source revision and bounds and do not approve production.
+
+The regression baseline passed 49 tests. FastAPI is pinned to 0.128.0 after a newly resolved FastAPI/OpenTelemetry combination broke request handling during regression. The native Mac Ollama runtime reports qwen3.5:9b with vision support and an MLX runner. Docker retains qwen3-vl:2b-instruct plus all-minilm:22m. Model capability reports alone do not prove accuracy.
+
+The operational pipeline has been deployed, but live Photos-to-Ollama commissioning is pending: the Mac locked before the updated native agent could be restarted. No successful live inference is claimed at this checkpoint.
+
+### Agent operations and recovery
+
+An authenticated operator can POST `/api/media/agents/pair` with a name, receive the scoped credential once, and place `{url, token, agent_id}` in `~/Library/Application Support/BlackBoxCompanion/apple-agent.json` with mode 0600. The current host was paired automatically without exposing its token. Launch the installed Companion Photos Probe and grant Photos access if macOS requests it. An authorized library is registered at launch; keep the app running while using Assets → Analyze. The app remains the current execution host; a standalone/background service and iOS runtime are not yet commissioned.
+
+Agent status: authenticated GET `/api/media/agents`. Revoke: authenticated DELETE `/api/media/agents/{agent_id}`. Cancel analysis: POST `/api/assets/analysis/{key}/cancel`. Revocation prevents subsequent agent requests and final result commits. Tokens never authorize inventory, noVNC, operator login or pairing. After backend restart, interrupted inference can be requested again; expired sampling leases can be reclaimed. Completed observations remain searchable when the source goes offline.
+
+The private ChatGPT read endpoint exposes catalog/segment/analysis reads, with no agent setup, frames, credentials or original media payloads. Analysis initiation is available only on the full private MCP/API. Existing installed ChatGPT tool catalogs may need refreshing before new read tools appear.

@@ -1,0 +1,307 @@
+"""Outbound, narrowly scoped source-side agents. No original media or frames persisted."""
+import asyncio
+import base64
+import hashlib
+import json
+import math
+import os
+import secrets
+import time
+import uuid
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+try:
+    from .media_intelligence import Observation, analysis_identity
+except ImportError:
+    from media_intelligence import Observation, analysis_identity
+
+VERSION='photos-chronological-v1'
+SAMPLING={'fractions':[.14,.50,.84],'max_edge':768,'max_frames':3,'representation':'fast'}
+
+class Strict(BaseModel):
+    model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+
+class Pair(Strict):
+    name:str=Field(min_length=1,max_length=100)
+
+class NativeAsset(Strict):
+    local_identifier:str=Field(min_length=1,max_length=500)
+    cloud_identifier:str|None=Field(default=None,max_length=1000)
+    revision:str=Field(min_length=1,max_length=200)
+    filename:str=Field(min_length=1,max_length=300)
+    duration:float=Field(gt=0,le=86400)
+    width:int=Field(gt=0,le=32768)
+    height:int=Field(gt=0,le=32768)
+
+class Discovery(Strict):
+    assets:list[NativeAsset]=Field(max_length=100)
+
+class Frame(Strict):
+    requested_seconds:float=Field(ge=0)
+    actual_seconds:float=Field(ge=0)
+    jpeg:str=Field(max_length=1_333_336)
+
+class Frames(Strict):
+    revision:str=Field(min_length=1,max_length=200)
+    frames:list[Frame]=Field(min_length=1,max_length=3)
+    # Only allow aggregate telemetry. Credentials/URLs cannot be persisted in reports.
+    sampling_seconds:float=Field(ge=0)
+    native_peak_memory_bytes:int=Field(ge=0)
+    original_network_required_before:bool|None=None
+    original_network_required_after:bool|None=None
+
+class VirtualClip(Strict):
+    asset_id:str
+    revision:str
+    start:float=Field(ge=0)
+    end:float=Field(gt=0)
+    name:str=Field(min_length=1,max_length=100)
+
+class NativeAgents:
+    def __init__(self,runtime):
+        self.r=runtime
+        with self.r.db() as db:
+            db.executescript('''CREATE TABLE IF NOT EXISTS media_agents(id TEXT PRIMARY KEY,name TEXT,token_hash TEXT UNIQUE,last_seen REAL,revoked INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS native_assets(asset_id TEXT,agent_id TEXT,local_id TEXT,payload TEXT,PRIMARY KEY(asset_id,agent_id));
+CREATE TABLE IF NOT EXISTS native_jobs(key TEXT PRIMARY KEY,agent_id TEXT,payload TEXT,lease_until REAL);
+CREATE TABLE IF NOT EXISTS media_nodes(id TEXT PRIMARY KEY,asset_id TEXT,analysis_key TEXT,parent_id TEXT,level TEXT,start REAL,end REAL,payload TEXT);
+CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,dimensions INTEGER,vector TEXT,payload TEXT);
+CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
+
+    def pair(self,name):
+        token=secrets.token_urlsafe(48);agent=uuid.uuid4().hex
+        with self.r.db() as db:
+            db.execute('INSERT INTO media_agents VALUES(?,?,?,?,0)',(agent,name,hashlib.sha256(token.encode()).hexdigest(),0))
+        return {'agent_id':agent,'token':token,'scope':['photos:discover','photos:claim','photos:frames'],'token_shown_once':True}
+
+    def authenticate(self,req):
+        token=req.headers.get('authorization','').removeprefix('Bearer ')
+        digest=hashlib.sha256(token.encode()).hexdigest()
+        with self.r.db() as db:
+            row=db.execute('SELECT id FROM media_agents WHERE token_hash=? AND revoked=0',(digest,)).fetchone()
+            if not row:raise HTTPException(401,'Native agent authentication required')
+            db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),row[0]))
+        return row[0]
+
+    def discover(self,agent,body):
+        result=[]
+        with self.r.db() as db:
+            for a in body.assets:
+                # Identity scoped to this Companion installation, not a globally exposed identifier.
+                identity=('cloud:'+a.cloud_identifier) if a.cloud_identifier else ('node:'+agent+':'+a.local_identifier)
+                asset_id=hashlib.sha256(('apple_photos:'+identity).encode()).hexdigest()
+                source='apple_photos';locator=identity
+                db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?) ON CONFLICT(source,locator) DO UPDATE SET revision=excluded.revision,filename=excluded.filename',
+                    (asset_id,source,locator,a.filename,a.revision,None))
+                db.execute('INSERT OR REPLACE INTO native_assets VALUES(?,?,?,?)',(asset_id,agent,a.local_identifier,a.model_dump_json()))
+                result.append({'asset_id':asset_id,'local_identifier':a.local_identifier,'revision':a.revision})
+        return {'assets':result,'coverage':'100 most recent accessible videos; incremental change history not yet implemented'}
+
+    async def analyze(self,asset_id):
+        a=self.r.get(asset_id)
+        with self.r.db() as db:
+            node=db.execute('SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1',(asset_id,)).fetchone()
+        if not node:raise ValueError('No authorized Photos agent')
+        model=os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
+        if 'cloud' in model.lower():raise ValueError('Local models only')
+        tags=await asyncio.to_thread(self.r.ollama,'/api/tags')
+        digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
+        if not digest:raise ValueError('Configured local model unavailable')
+        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,VERSION,SAMPLING)
+        payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':SAMPLING,'model':model,'digest':digest}
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
+            if old and (old[0]=='completed' or old[0] in ('queued','sampling','running') and time.time()-old[1]<900):
+                self.r.metrics['cache_hits' if old[0]=='completed' else 'duplicates_prevented']+=1
+                return self.r.job(key)
+            if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]>=100:raise ValueError('Analysis queue full')
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state="queued",updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],'queued',time.time(),None,None))
+            db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,node[0],json.dumps(payload)))
+        return self.r.job(key)
+
+    def claim(self,agent):
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            # One transient batch across all agents. An offline node cannot fill RAM with queued JPEGs.
+            active=db.execute('SELECT count(*) FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE (a.state="sampling" AND j.lease_until>?) OR (a.state="running" AND a.updated>?)',(time.time(),time.time()-900)).fetchone()[0]
+            if active:return {'job':None}
+            row=db.execute('SELECT j.key,j.payload FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.agent_id=? AND (a.state="queued" OR a.state="sampling" AND j.lease_until<?) ORDER BY a.updated LIMIT 1',(agent,time.time())).fetchone()
+            if not row:return {'job':None}
+            db.execute('UPDATE media_analysis SET state="sampling",updated=? WHERE key=?',(time.time(),row[0]))
+            db.execute('UPDATE native_jobs SET lease_until=? WHERE key=?',(time.time()+180,row[0]))
+        return {'job':{'key':row[0],**json.loads(row[1]),'deadline_seconds':180}}
+
+    def accept(self,agent,key,body):
+        # Validate bounded JPEGs before claiming inference; no frame bytes reach SQLite/logs.
+        with self.r.db() as db:
+            row=db.execute('SELECT j.payload,a.state,j.lease_until FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.key=? AND j.agent_id=?',(key,agent)).fetchone()
+        if not row or row[1]!='sampling' or row[2]<time.time():raise ValueError('Job is not actively leased')
+        p=json.loads(row[0]);a=self.r.get(p['asset_id'])
+        if body.revision!=p['revision'] or a['revision']!=p['revision']:raise ValueError('Photos asset revision changed')
+        if len(body.frames)!=3:raise ValueError('Complete chronological frame batch required')
+        previous=-1
+        for f,fraction in zip(body.frames,SAMPLING['fractions']):
+            if f.actual_seconds<previous or f.actual_seconds>p['duration']+.2 or abs(f.requested_seconds-p['duration']*fraction)>.1 or abs(f.actual_seconds-f.requested_seconds)>1:
+                raise ValueError('Invalid chronological coverage')
+            previous=f.actual_seconds
+            raw=base64.b64decode(f.jpeg,validate=True)
+            if len(raw)>1_000_000 or not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):raise ValueError('Invalid bounded JPEG')
+            # Decode header without persisting pixels, reject decompression bombs.
+            from PIL import Image
+            import io
+            with Image.open(io.BytesIO(raw)) as image:
+                if image.format!='JPEG' or max(image.size)>768:raise ValueError('Frame exceeds resolution policy')
+                image.verify()
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            changed=db.execute('UPDATE media_analysis SET state="running",updated=? WHERE key=? AND state="sampling"',(time.time(),key)).rowcount
+            if changed!=1:raise ValueError('Frame batch already accepted')
+        task=asyncio.create_task(self.infer(key,p,body))
+        self.r.tasks.add(task);task.add_done_callback(self.r.tasks.discard)
+        return {'key':key,'state':'running'}
+
+    async def infer(self,key,p,body):
+        started=time.monotonic()
+        try:
+            async with self.r.worker:
+                stamps=[f.actual_seconds for f in body.frames]
+                response=await asyncio.to_thread(self.r.ollama,'/api/chat',{'model':p['model'],'stream':False,'format':'json','messages':[{'role':'user','images':[f.jpeg for f in body.frames], 'content':f'These frames are chronological at seconds {stamps}. Describe visible subjects, setting, actions and changes only. Never infer identity, exact location, releases or unseen events. Return JSON: description (string), keywords (array of strings), uncertainty (string), frames (array of three objects with description string, one per supplied frame).'}],'options':{'temperature':0,'num_predict':900,'num_ctx':4096}})
+                value=json.loads(response['message']['content'])
+                if not isinstance(value.get('description'),str) or not value['description'] or len(value['description'])>4000:raise ValueError('Invalid model description')
+                if not isinstance(value.get('frames'),list) or len(value['frames'])!=3:raise ValueError('Invalid frame observations')
+                evidence=['sha256:'+hashlib.sha256(base64.b64decode(f.jpeg)).hexdigest() for f in body.frames]
+                semantic=[Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L0',start_seconds=stamps[0],end_seconds=stamps[-1],predicate='sampled_video_description',value=value['description'],epistemic_state='inferred',evidence_ids=evidence,coverage='sampled_frames',producer=p['model']+':'+p['digest'])]
+                for i,f in enumerate(body.frames):
+                    semantic.append(Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L3',start_seconds=f.actual_seconds,end_seconds=f.actual_seconds,predicate='visible_frame_description',value=value['frames'][i]['description'],epistemic_state='inferred',evidence_ids=[evidence[i]],coverage='sampled_frames',producer=p['model']+':'+p['digest']))
+                report={'asset_id':p['asset_id'],'revision':p['revision'],'representation':'fast','model':p['model'],'model_digest':p['digest'],'sampling':SAMPLING,'observations':[o.model_dump() for o in semantic],'keywords':value.get('keywords',[]),'uncertainty':value.get('uncertainty','Not reported'),'metrics':{'inference_seconds':time.monotonic()-started,'sampling_seconds':body.sampling_seconds,'native_peak_memory_bytes':body.native_peak_memory_bytes,'jpeg_bytes':sum(len(base64.b64decode(f.jpeg)) for f in body.frames),'persistent_media_bytes':0,'source_bytes_transferred':None,'provider_cache_writes':None},'original_network_required_before':body.original_network_required_before,'original_network_required_after':body.original_network_required_after,'limitations':['Sparse frame coverage; L1 scene and L2 action boundaries are not established.','Apple provider caching and original materialization are unverified.','Model output requires semantic accuracy review.']}
+                with self.r.db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    state=db.execute('SELECT state FROM media_analysis WHERE key=?',(key,)).fetchone()[0]
+                    current=db.execute('SELECT revision FROM media_assets WHERE id=?',(p['asset_id'],)).fetchone()[0]
+                    authorized=db.execute('SELECT 1 FROM native_jobs j JOIN media_agents a ON a.id=j.agent_id WHERE j.key=? AND a.revoked=0',(key,)).fetchone()
+                    if state!='running' or current!=p['revision'] or not authorized:raise ValueError('Analysis cancelled, agent revoked or revision changed')
+                    root=key+':L0'
+                    for i,o in enumerate(semantic):
+                        encoded=o.model_dump_json();oid=hashlib.sha256(encoded.encode()).hexdigest()
+                        db.execute('INSERT OR IGNORE INTO semantic_observations VALUES(?,?,?,?,?,?)',(oid,o.asset_id,key,o.start_seconds,o.end_seconds,encoded))
+                        node=root if i==0 else key+':L3:'+str(i)
+                        db.execute('INSERT OR REPLACE INTO media_nodes VALUES(?,?,?,?,?,?,?,?)',(node,o.asset_id,key,None if i==0 else root,o.level,o.start_seconds,o.end_seconds,encoded))
+                    db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
+                try:
+                    report['retrieval']=await asyncio.to_thread(self.index,report,key)
+                except Exception:
+                    report['retrieval']={'state':'unavailable','reason':'Text embedding model or index unavailable; observations preserved'}
+                with self.r.db() as db:db.execute('UPDATE media_analysis SET result=? WHERE key=? AND state="completed"',(json.dumps(report),key))
+                self.r.record_representation(p['asset_id'],'fast' ,p['revision'],'verified',['frame_sampling'],{'frame_count':3,'timestamps':stamps,'original_network_required_after':body.original_network_required_after})
+        except asyncio.CancelledError:
+            self.fail(key,'interrupted','Worker stopped; request analysis again');raise
+        except Exception:
+            self.fail(key,'error','Local inference failed validation or source revision changed; previous observations preserved')
+        finally:
+            # Drop transient frame payloads; never include them in results or diagnostics.
+            body.frames.clear()
+
+    def fail(self,key,state,message):
+        with self.r.db() as db:db.execute('UPDATE media_analysis SET state=?,error=?,updated=? WHERE key=? AND state IN ("queued","sampling","running")',(state,message,time.time(),key))
+
+    def embedding_space(self):
+        model=os.getenv('OLLAMA_EMBED_MODEL','all-minilm:22m')
+        tags=self.r.ollama('/api/tags')
+        digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
+        if not digest or 'cloud' in model.lower():raise ValueError('Local text embedding model unavailable')
+        return model,digest
+
+    @staticmethod
+    def normalized(vector):
+        if not vector or len(vector)>4096 or any(not isinstance(v,(int,float)) or not math.isfinite(v) for v in vector):raise ValueError('Invalid embedding')
+        norm=math.sqrt(sum(v*v for v in vector))
+        if norm<=0:raise ValueError('Zero embedding')
+        return [v/norm for v in vector]
+
+    def index(self,report,key):
+        model,digest=self.embedding_space()
+        observations=report['observations']
+        response=self.r.ollama('/api/embed',{'model':model,'input':[o['value'] for o in observations],'truncate':False})
+        vectors=response['embeddings']
+        if len(vectors)!=len(observations):raise ValueError('Incomplete embedding result')
+        normalized=[self.normalized(v) for v in vectors]
+        dimensions=len(normalized[0])
+        if any(len(v)!=dimensions for v in normalized):raise ValueError('Incompatible embedding dimensions')
+        space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':dimensions,'normalization':'l2','version':1},sort_keys=True)
+        with self.r.db() as db:
+            for i,(o,v) in enumerate(zip(observations,normalized)):
+                db.execute('INSERT OR REPLACE INTO media_embeddings VALUES(?,?,?,?,?,?,?)',(key+':'+str(i),report['asset_id'],report['revision'],space,dimensions,json.dumps(v),json.dumps(o)))
+        return {'state':'indexed','space':json.loads(space),'observations':len(observations)}
+
+    def search(self,query,limit=20):
+        if not query.strip() or len(query)>1000:raise ValueError('Search requires 1–1000 characters')
+        model,digest=self.embedding_space()
+        vector=self.normalized(self.r.ollama('/api/embed',{'model':model,'input':query,'truncate':False})['embeddings'][0])
+        space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':len(vector),'normalization':'l2','version':1},sort_keys=True)
+        with self.r.db() as db:
+            count=db.execute('SELECT count(*) FROM media_embeddings WHERE space=?',(space,)).fetchone()[0]
+            if count>10000:raise ValueError('Exact search capacity exceeded; configure a scalable index')
+            rows=db.execute('SELECT e.asset_id,e.payload,e.vector FROM media_embeddings e JOIN media_assets a ON a.id=e.asset_id AND a.revision=e.revision WHERE e.space=?',(space,)).fetchall()
+        results=[]
+        for asset,payload,encoded in rows:
+            values=json.loads(encoded)
+            if len(values)!=len(vector):continue
+            results.append({'asset_id':asset,'score':sum(a*b for a,b in zip(vector,values)),'observation':json.loads(payload)})
+        return {'query':query,'space':json.loads(space),'matches':sorted(results,key=lambda r:r['score'],reverse=True)[:max(1,min(limit,50))],'ranking':'exact cosine similarity; scores are not confidence'}
+
+    def clip(self,b):
+        a=self.r.get(b.asset_id)
+        with self.r.db() as db:row=db.execute('SELECT payload FROM native_assets WHERE asset_id=? LIMIT 1',(b.asset_id,)).fetchone()
+        if a['revision']!=b.revision or not row or b.end<=b.start or b.end>json.loads(row[0])['duration']:raise ValueError('Invalid virtual clip interval or revision')
+        payload=b.model_dump();key=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
+        with self.r.db() as db:db.execute('INSERT OR IGNORE INTO virtual_clips VALUES(?,?)',(key,json.dumps(payload)))
+        return {'clip_id':key,**payload,'media_written':False,'production_approved':False}
+
+
+def install(app,native,require_auth):
+    @app.post('/api/media/agents/pair')
+    def pair(req:Request,b:Pair):require_auth(req);return native.pair(b.name)
+    @app.get('/api/media/agents')
+    def agents(req:Request):
+        require_auth(req)
+        with native.r.db() as db:rows=db.execute('SELECT id,name,last_seen,revoked FROM media_agents').fetchall()
+        return {'agents':[dict(zip(('agent_id','name','last_seen','revoked'),r)) for r in rows]}
+    @app.delete('/api/media/agents/{agent}')
+    def revoke(req:Request,agent:str):
+        require_auth(req)
+        with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+        return {'revoked':True}
+    @app.post('/api/media/agent/discover')
+    def discover(req:Request,b:Discovery):return native.discover(native.authenticate(req),b)
+    @app.post('/api/media/agent/claim')
+    def claim(req:Request):return native.claim(native.authenticate(req))
+    @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)
+    async def frames(req:Request,key:str):
+        agent=native.authenticate(req)
+        # Bound the complete request even for chunked transfers; reject before JSON decoding.
+        data=bytearray()
+        async for chunk in req.stream():
+            if len(data)+len(chunk)>4_100_000:raise HTTPException(413,'Frame batch exceeds policy limit')
+            data.extend(chunk)
+        try:return native.accept(agent,key,Frames.model_validate_json(data))
+        except (ValueError,TypeError,KeyError,OSError):raise HTTPException(422,'Invalid, expired or already accepted frame batch')
+    @app.post('/api/media/agent/jobs/{key}/fail')
+    def fail(req:Request,key:str):
+        agent=native.authenticate(req)
+        with native.r.db() as db:row=db.execute('SELECT 1 FROM native_jobs WHERE key=? AND agent_id=?',(key,agent)).fetchone()
+        if not row:raise HTTPException(404,'Job not found')
+        native.fail(key,'error','Photos sampling unavailable or timed out; previous observations preserved')
+        return {'state':'error'}
+    @app.post('/api/assets/analysis/{key}/cancel')
+    def cancel(req:Request,key:str):require_auth(req);native.fail(key,'cancelled','Operator cancelled');return native.r.job(key)
+    @app.get('/api/media/search')
+    async def search(req:Request,query:str,limit:int=20):
+        require_auth(req)
+        try:return await asyncio.to_thread(native.search,query,limit)
+        except ValueError:raise HTTPException(422,'Semantic index unavailable or invalid query')
+    @app.post('/api/media/clips')
+    def clip(req:Request,b:VirtualClip):
+        require_auth(req)
+        try:return native.clip(b)
+        except ValueError:raise HTTPException(422,'Invalid virtual clip or source revision')

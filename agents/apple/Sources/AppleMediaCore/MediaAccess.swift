@@ -67,7 +67,8 @@ public enum MediaAccess {
                               "delivered_chunk_bytes":data.count,"network_allowed":false,"full_original_residency":"unverified"])
             },completionHandler:{ error in
                 if let error=error as NSError? {
-                    state.finish(["state":"unavailable_or_error","error_domain":error.domain,"error_code":error.code,"network_allowed":false])
+                    let requiresNetwork = error.domain == PHPhotosErrorDomain && error.code == PHPhotosError.Code.networkAccessRequired.rawValue
+                    state.finish(["state":requiresNetwork ? "network_required" : "unavailable_or_error","error_domain":error.domain,"error_code":error.code,"network_allowed":false])
                 } else {state.finish(["state":"resource_read_completed","network_allowed":false])}
             })
             state.setCancellation {manager.cancelDataRequest(id)}
@@ -103,9 +104,10 @@ public enum MediaAccess {
     public static func accessTelemetry(_ item: AVPlayerItem) -> [[String:Any]] {
         (item.accessLog()?.events ?? []).map { event in
             // Do not include URIs/server addresses: they may contain playback credentials.
-            ["playback_bytes_transferred":event.numberOfBytesTransferred,"observed_bitrate":event.observedBitrate,
-             "transfer_duration_seconds":event.transferDuration,"startup_seconds":event.startupTime,
-             "dropped_video_frames":event.numberOfDroppedVideoFrames]
+            func known(_ value:Double) -> Any {value.isFinite && value >= 0 ? value as Any : NSNull()}
+            return ["playback_bytes_transferred":known(Double(event.numberOfBytesTransferred)),"observed_bitrate":known(event.observedBitrate),
+             "transfer_duration_seconds":known(event.transferDuration),"startup_seconds":known(event.startupTime),
+             "dropped_video_frames":known(Double(event.numberOfDroppedVideoFrames))]
         }
     }
 }

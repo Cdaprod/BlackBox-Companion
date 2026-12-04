@@ -15,6 +15,7 @@ try:
     from .inventory import Inventory, Snapshot
     from .local_metadata import LocalMetadata
     from .assets import Runtime as AssetRuntime, install as install_assets
+    from .native_agents import NativeAgents, install as install_native
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
@@ -22,6 +23,7 @@ except ImportError:
     from inventory import Inventory, Snapshot
     from local_metadata import LocalMetadata
     from assets import Runtime as AssetRuntime, install as install_assets
+    from native_agents import NativeAgents, install as install_native
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -41,6 +43,8 @@ store = Inventory()
 portal = PortalService(store)
 drafts = LocalMetadata(store)
 assets = AssetRuntime(store)
+native = NativeAgents(assets)
+assets.native = native
 mcp = FastMCP('BlackBox Companion', stateless_http=True, json_response=True, streamable_http_path='/',
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
         allowed_hosts=[x.strip() for x in os.getenv('MCP_ALLOWED_HOSTS', 'localhost:*,127.0.0.1:*').split(',')],
@@ -152,8 +156,29 @@ def inspect_segment(asset_id: str, start: float = 0, end: float | None = None, a
     return {'asset_id':asset_id,'observations':assets.observations.list(asset_id,analysis_key,start,end)}
 
 
+@mcp.tool(annotations=read)
+def list_assets(query: str = '', offset: int = 0) -> dict:
+    """Read canonical media references and persisted representation capabilities; no originals."""
+    return {'assets':assets.catalog(query,max(0,offset))}
+
+@mcp.tool(annotations=read)
+async def search_segments(query: str, limit: int = 20) -> dict:
+    """Local text-vector semantic search over persisted timestamped observations. No source media access."""
+    import asyncio
+    return await asyncio.to_thread(native.search,query,limit)
+
+@mcp.tool(annotations=read)
+def get_media_analysis(key: str) -> dict:
+    """Read persisted semantic observations, representation provenance and measured limitations."""
+    return assets.job(key)
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+async def analyze_video(asset_id: str) -> dict:
+    """Queue source-side bounded sampling and local inference. Reuses completed analysis; never exports originals."""
+    return await assets.analyze(asset_id)
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
-for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
+for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory, list_assets, search_segments, get_media_analysis, inspect_segment):
     read_mcp.tool(annotations=read)(tool)
 
 
@@ -193,6 +218,7 @@ def install(app, require_auth):
     app.mount('/mcp', AuthenticatedMCP(mcp.streamable_http_app(), lambda req: require_auth(req, False)))
     # Resolve the bridge token lazily to preserve operator credential rotation.
     install_assets(app, assets, require_auth)
+    install_native(app, native, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
 
     @app.get('/api/destination/resources/discover')

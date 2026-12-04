@@ -159,6 +159,8 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         return json.loads(raw)
 
     async def analyze(self, asset_id):
+        if self.get(asset_id)['source']=='apple_photos':
+            return await self.native.analyze(asset_id)
         asset,_=self.resolve(asset_id)
         model=os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower(): raise ValueError('Local models only')
