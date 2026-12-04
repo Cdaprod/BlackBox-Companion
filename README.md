@@ -4,7 +4,11 @@
 
 ![Dashboard with batch queue](dashboard-preview-with-clip.png)
 
-![Responsive phone layout](dashboard-preview-mobile.png)
+![Desktop portfolio showing 59 submitted videos, $2,808.56 lifetime earnings, and submitted video thumbnails with metadata](portfolio-preview-account-desktop.png)
+
+![Responsive phone portfolio showing 59 submitted videos and $2,808.56 lifetime earnings](portfolio-preview-account-example.png)
+
+*Live portfolio example captured December 2, 2026. Account totals and video metadata are a dated snapshot.*
 
 **Version:** 0.4.0 (2026-12-02)
 **Purpose:** One offline-capable HTML dashboard to carry between devices; optional self-hosted secure HTTP-to-FTPS and video-vision AI bridge.  
@@ -101,7 +105,9 @@ Only use this interface with a bridge you own. Because it is a single-user bridg
 | `bridge/compose.yaml` + `bridge/Dockerfile` | Docker deployment on a Mac, x86 server, or Raspberry Pi 5. |
 | `bridge/.env.example` | Environment configuration; does **not** contain real credentials. |
 | `tests/*` | Mock FTPS, metadata, CSV, browser interaction tests. |
-| `dashboard-preview-*.png` | Real screenshots of the rendered browser dashboard. |
+| `dashboard-preview-*.png` | Prototype screenshots of the rendered browser dashboard. |
+| `portfolio-preview-account-desktop.png` | Desktop portfolio screenshot with real account totals and the first 20 submitted videos. |
+| `portfolio-preview-account-example.png` | Dated mobile portfolio screenshot with real account totals and submitted videos. |
 
 ## What works immediately without a server
 
