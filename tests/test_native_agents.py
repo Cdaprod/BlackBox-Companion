@@ -15,12 +15,16 @@ from bridge.native_agents import NativeAgents, Discovery, Frames, VirtualClip, i
 def native(tmp_path,monkeypatch):
     r=Runtime(Inventory(tmp_path/'catalog.sqlite3'));n=NativeAgents(r);r.native=n
     monkeypatch.setenv('OLLAMA_MODEL','vision:local')
-    def model(endpoint,body=None):
+    monkeypatch.setenv('PHOTOS_VISION_PROFILE','container')
+    monkeypatch.delenv('OLLAMA_QUERY_URL',raising=False)
+    monkeypatch.delenv('VECTOR_INDEX',raising=False)
+    def model(endpoint,body=None,**kwargs):
         if endpoint=='/api/tags':return {'models':[{'name':'vision:local','digest':'vision1'},{'name':'all-minilm:22m','digest':'text1'}]}
         if endpoint=='/api/chat':return {'message':{'content':json.dumps({'description':'A tool moves across a workbench','frames':[{'description':'A tool on a workbench'}]*3,'keywords':['tool'],'uncertainty':'Motion between samples unobserved'})}}
         if endpoint=='/api/embed':return {'embeddings':[[1.,0.]]*(len(body['input']) if isinstance(body['input'],list) else 1)}
         raise AssertionError(endpoint)
     monkeypatch.setattr(r,'ollama',model)
+    monkeypatch.setattr(n,'embed_service',model)
     return n
 
 def reference(rev='r1'):
@@ -66,7 +70,7 @@ def test_atomic_claim_real_frame_contract_and_persistent_knowledge(native):
         clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=2,end=7,name='select'))
         assert not clip['media_written'] and not clip['production_approved']
         native.discover(agent,reference('r2'))
-        assert native.search('workshop equipment')['matches']==[]
+        assert all(m['observation']['coverage']=='metadata_only' for m in native.search('workshop equipment')['matches'])
         assert len(native.r.observations.list(asset))==4
         with pytest.raises(ValueError):native.clip(VirtualClip(asset_id=asset,revision='r1',start=2,end=7,name='stale'))
     asyncio.run(run())
@@ -111,3 +115,24 @@ def test_cancel_does_not_admit_another_transient_batch(native):
         assert native.r.observations.list(asset)==[]
         assert not native.inflight
     asyncio.run(run())
+
+
+def test_hybrid_lexical_search_works_when_models_are_offline(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    def unavailable(*args,**kwargs):raise OSError('Offline')
+    monkeypatch.setattr(native,'embed_service',unavailable)
+    result=native.search('clip')
+    assert result['matches'][0]['asset_id']==asset
+    assert result['degraded_reason'] and result['space'] is None
+    assert native.search('clip',level='L3')['matches']==[]
+    assert native.search('clip',provider='another')['matches']==[]
+
+
+def test_query_cache_is_model_scoped_and_reuses_embedding(native):
+    calls=[]
+    def embed(text):calls.append(text);return [1.,0.]
+    r=native.retrieval
+    assert not r.query_vector('digest1','Breakfast',embed)[1]
+    assert r.query_vector('digest1',' breakfast ',embed)[1]
+    assert not r.query_vector('digest2','breakfast',embed)[1]
+    assert len(calls)==2

@@ -13,8 +13,10 @@ from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 try:
     from .media_intelligence import Observation, analysis_identity
+    from .retrieval import Retrieval
 except ImportError:
     from media_intelligence import Observation, analysis_identity
+    from retrieval import Retrieval
 
 VERSION='photos-chronological-v1'
 SAMPLING={'fractions':[.14,.50,.84],'max_edge':768,'max_frames':3,'representation':'fast'}
@@ -69,6 +71,7 @@ CREATE TABLE IF NOT EXISTS native_jobs(key TEXT PRIMARY KEY,agent_id TEXT,payloa
 CREATE TABLE IF NOT EXISTS media_nodes(id TEXT PRIMARY KEY,asset_id TEXT,analysis_key TEXT,parent_id TEXT,level TEXT,start REAL,end REAL,payload TEXT);
 CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,dimensions INTEGER,vector TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
+        self.retrieval=Retrieval(runtime)
 
     def pair(self,name):
         token=secrets.token_urlsafe(48);agent=uuid.uuid4().hex
@@ -97,6 +100,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     (asset_id,source,locator,a.filename,a.revision,None))
                 db.execute('INSERT OR REPLACE INTO native_assets VALUES(?,?,?,?)',(asset_id,agent,a.local_identifier,a.model_dump_json()))
                 result.append({'asset_id':asset_id,'local_identifier':a.local_identifier,'revision':a.revision})
+        for record in result:self.retrieval.upsert_metadata(self.r.get(record['asset_id']))
         return {'assets':result,'coverage':'100 most recent accessible videos; incremental change history not yet implemented'}
 
     def vision(self,profile,endpoint,body=None):
@@ -109,7 +113,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if len(raw)>2_000_000:raise ValueError('Inference response exceeded policy limit')
         return json.loads(raw)
 
-    async def analyze(self,asset_id,profile='container'):
+    async def analyze(self,asset_id,profile='default'):
+        if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
         with self.r.db() as db:
@@ -222,9 +227,17 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
     def fail(self,key,state,message):
         with self.r.db() as db:db.execute('UPDATE media_analysis SET state=?,error=?,updated=? WHERE key=? AND state IN ("queued","sampling","running")',(state,message,time.time(),key))
 
-    def embedding_space(self):
+    def embed_service(self,endpoint,body=None,interactive=False):
+        url=os.getenv('OLLAMA_QUERY_URL',os.getenv('OLLAMA_URL','http://ollama:11434'))
+        from urllib.request import Request,urlopen
+        request=Request(url.rstrip('/')+endpoint,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json'})
+        with urlopen(request,timeout=(.05 if endpoint=='/api/tags' else .12) if interactive else 5) as response:raw=response.read(2_000_001)
+        if len(raw)>2_000_000:raise ValueError('Embedding response exceeds limit')
+        return json.loads(raw)
+
+    def embedding_space(self,interactive=False):
         model=os.getenv('OLLAMA_EMBED_MODEL','all-minilm:22m')
-        tags=self.r.ollama('/api/tags')
+        tags=self.embed_service('/api/tags',interactive=interactive)
         digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
         if not digest or 'cloud' in model.lower():raise ValueError('Local text embedding model unavailable')
         return model,digest
@@ -237,35 +250,53 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         return [v/norm for v in vector]
 
     def index(self,report,key):
-        model,digest=self.embedding_space()
         observations=report['observations']
-        response=self.r.ollama('/api/embed',{'model':model,'input':[o['value'] for o in observations],'truncate':False})
+        self.retrieval.upsert_observations(report,key)
+        model,digest=self.embedding_space()
+        response=self.embed_service('/api/embed',{'model':model,'input':[o['value'] for o in observations],'truncate':False,'keep_alive':-1,'options':{'num_thread':2}})
         vectors=response['embeddings']
         if len(vectors)!=len(observations):raise ValueError('Incomplete embedding result')
         normalized=[self.normalized(v) for v in vectors]
         dimensions=len(normalized[0])
         if any(len(v)!=dimensions for v in normalized):raise ValueError('Incompatible embedding dimensions')
         space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':dimensions,'normalization':'l2','version':1},sort_keys=True)
-        with self.r.db() as db:
-            for i,(o,v) in enumerate(zip(observations,normalized)):
-                db.execute('INSERT OR REPLACE INTO media_embeddings VALUES(?,?,?,?,?,?,?)',(key+':'+str(i),report['asset_id'],report['revision'],space,dimensions,json.dumps(v),json.dumps(o)))
+        self.retrieval.upsert_many(space,[{'id':key+':'+str(i),'asset_id':report['asset_id'],'revision':report['revision'],'level':o['level'],'provider':'apple_photos','payload':o,'vector':v} for i,(o,v) in enumerate(zip(observations,normalized))])
         return {'state':'indexed','space':json.loads(space),'observations':len(observations)}
 
-    def search(self,query,limit=20):
+    def search(self,query,limit=20,level=None,provider=None,asset_id=None):
         if not query.strip() or len(query)>1000:raise ValueError('Search requires 1–1000 characters')
-        model,digest=self.embedding_space()
-        vector=self.normalized(self.r.ollama('/api/embed',{'model':model,'input':query,'truncate':False})['embeddings'][0])
-        space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':len(vector),'normalization':'l2','version':1},sort_keys=True)
+        started=time.perf_counter();cache_hit=False;embedding_ms=None;space='';vector=[]
+        try:
+            model,digest=self.embedding_space(interactive=True)
+            def embed(text):return self.normalized(self.embed_service('/api/embed',{'model':model,'input':text,'truncate':False,'keep_alive':-1,'options':{'num_thread':2}},interactive=True)['embeddings'][0])
+            vector,cache_hit=self.retrieval.query_vector(model+':'+digest,query,embed)
+            embedding_ms=(time.perf_counter()-started)*1000
+            space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':len(vector),'normalization':'l2','version':1},sort_keys=True)
+        except Exception:pass # Lexical retrieval remains available if the local embedding service is down.
+        filters={k:v for k,v in {'level':level,'provider':provider,'asset_id':asset_id}.items() if v}
+        reply=self.retrieval.search(space,vector,query,max(1,min(limit,50)),filters)
+        return {'query':query,'space':json.loads(space) if space else None,**reply,'metrics':{'query_cache_hit':cache_hit,'embedding_ms':embedding_ms,'total_ms':(time.perf_counter()-started)*1000}}
+
+    def index_status(self):
         with self.r.db() as db:
-            count=db.execute('SELECT count(*) FROM media_embeddings WHERE space=?',(space,)).fetchone()[0]
-            if count>10000:raise ValueError('Exact search capacity exceeded; configure a scalable index')
-            rows=db.execute('SELECT e.asset_id,e.payload,e.vector FROM media_embeddings e JOIN media_assets a ON a.id=e.asset_id AND a.revision=e.revision WHERE e.space=?',(space,)).fetchall()
-        results=[]
-        for asset,payload,encoded in rows:
-            values=json.loads(encoded)
-            if len(values)!=len(vector):continue
-            results.append({'asset_id':asset,'score':sum(a*b for a,b in zip(vector,values)),'observation':json.loads(payload)})
-        return {'query':query,'space':json.loads(space),'matches':sorted(results,key=lambda r:r['score'],reverse=True)[:max(1,min(limit,50))],'ranking':'exact cosine similarity; scores are not confidence'}
+            discovered=db.execute('SELECT count(*) FROM media_assets').fetchone()[0]
+            analyzed=db.execute('SELECT count(DISTINCT m.asset_id) FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision WHERE m.state="completed"').fetchone()[0]
+            pending=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND synced=0').fetchone()[0]
+            vectors=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]
+            states=dict(db.execute('SELECT state,count(*) FROM media_analysis GROUP BY state').fetchall())
+        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'100 most recent videos','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented'}
+
+    async def reconcile_index(self):
+        last_warm=0
+        while True:
+            try:
+                await asyncio.to_thread(self.retrieval.reconcile)
+                if time.monotonic()-last_warm>30:
+                    model,_=await asyncio.to_thread(self.embedding_space)
+                    await asyncio.to_thread(self.embed_service,'/api/embed',{'model':model,'input':'index warmup','keep_alive':-1,'options':{'num_thread':2}})
+                    last_warm=time.monotonic()
+            except Exception:logging.getLogger(__name__).warning('Vector index reconciliation pending')
+            await asyncio.sleep(2)
 
     def clip(self,b):
         a=self.r.get(b.asset_id)
@@ -312,10 +343,12 @@ def install(app,native,require_auth):
         return {'state':'error'}
     @app.post('/api/assets/analysis/{key}/cancel')
     def cancel(req:Request,key:str):require_auth(req);native.fail(key,'cancelled','Operator cancelled');return native.r.job(key)
+    @app.get('/api/media/index/status')
+    def index_status(req:Request):require_auth(req);return native.index_status()
     @app.get('/api/media/search')
-    async def search(req:Request,query:str,limit:int=20):
+    async def search(req:Request,query:str,limit:int=20,level:str|None=None,provider:str|None=None,asset_id:str|None=None):
         require_auth(req)
-        try:return await asyncio.to_thread(native.search,query,limit)
+        try:return await asyncio.to_thread(native.search,query,limit,level,provider,asset_id)
         except ValueError:raise HTTPException(422,'Semantic index unavailable or invalid query')
     @app.post('/api/media/clips')
     def clip(req:Request,b:VirtualClip):

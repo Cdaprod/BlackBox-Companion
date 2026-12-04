@@ -162,10 +162,10 @@ def list_assets(query: str = '', offset: int = 0) -> dict:
     return {'assets':assets.catalog(query,max(0,offset))}
 
 @mcp.tool(annotations=read)
-async def search_segments(query: str, limit: int = 20) -> dict:
+async def search_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None, provider: str | None = None, asset_id: str | None = None) -> dict:
     """Local text-vector semantic search over persisted timestamped observations. No source media access."""
     import asyncio
-    return await asyncio.to_thread(native.search,query,limit)
+    return await asyncio.to_thread(native.search,query,limit,level,provider,asset_id)
 
 @mcp.tool(annotations=read)
 def get_media_analysis(key: str) -> dict:
@@ -173,7 +173,7 @@ def get_media_analysis(key: str) -> dict:
     return assets.job(key)
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
-async def analyze_video(asset_id: str, profile: Literal['container','host'] = 'container') -> dict:
+async def analyze_video(asset_id: str, profile: Literal['default','container','host'] = 'default') -> dict:
     """Queue source-side bounded sampling and local inference. Reuses completed analysis; never exports originals."""
     return await assets.analyze(asset_id,profile)
 
@@ -207,10 +207,14 @@ def install(app, require_auth):
     @asynccontextmanager
     async def lifespan(app):
         async with mcp.session_manager.run(), read_mcp.session_manager.run():
+            import asyncio
+            index_task=asyncio.create_task(native.reconcile_index())
             await portal.start()
             try:
                 yield
             finally:
+                index_task.cancel()
+                await asyncio.gather(index_task,return_exceptions=True)
                 await assets.close()
                 await portal.stop()
     app.router.lifespan_context = lifespan

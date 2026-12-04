@@ -95,7 +95,9 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
             db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?) ON CONFLICT(source,locator) DO UPDATE SET revision=excluded.revision,size=excluded.size',
                        (uuid.uuid4().hex, source, locator, path.name, revision, size))
             asset_id = db.execute('SELECT id FROM media_assets WHERE source=? AND locator=?',(source,locator)).fetchone()[0]
-        return self.get(asset_id)
+        asset=self.get(asset_id)
+        if hasattr(self,'native'):self.native.retrieval.upsert_metadata(asset)
+        return asset
 
     def get(self, asset_id):
         with self.db() as db:
@@ -162,10 +164,10 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         if len(raw)>2_000_000: raise ValueError('Inference response exceeded policy limit')
         return json.loads(raw)
 
-    async def analyze(self, asset_id, profile="container"):
+    async def analyze(self, asset_id, profile="default"):
         if self.get(asset_id)['source']=='apple_photos':
             return await self.native.analyze(asset_id,profile)
-        if profile!="container":raise ValueError("Host inference currently requires a native Photos source")
+        if profile not in ("default","container"):raise ValueError("Host inference currently requires a native Photos source")
         asset,_=self.resolve(asset_id)
         model=os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower(): raise ValueError('Local models only')
