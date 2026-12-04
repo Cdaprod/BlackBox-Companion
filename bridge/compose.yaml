@@ -14,6 +14,7 @@ services:
     environment:
       UPLOAD_SPOOL_DIR: /var/spool/blackbox
       INVENTORY_DB: /var/lib/blackbox/inventory.sqlite3
+      MEDIA_SOURCE_ROOTS: '${MEDIA_SOURCE_ROOTS:-{}}'
       PORTAL_PROFILE_DIR: /var/lib/blackbox-browser/chromium
       PORTAL_CONFIG: /var/lib/blackbox/portal-config.json
       PORTAL_BROWSER_ENABLED: "true"

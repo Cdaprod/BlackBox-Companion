@@ -13,11 +13,13 @@ from mcp.server.transport_security import TransportSecuritySettings
 try:
     from .inventory import Inventory, Snapshot
     from .local_metadata import LocalMetadata
+    from .assets import Runtime as AssetRuntime, install as install_assets
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
     from inventory import Inventory, Snapshot
     from local_metadata import LocalMetadata
+    from assets import Runtime as AssetRuntime, install as install_assets
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -36,6 +38,7 @@ class PortalConfig(BaseModel):
 store = Inventory()
 portal = PortalService(store)
 drafts = LocalMetadata(store)
+assets = AssetRuntime(store)
 mcp = FastMCP('BlackBox Companion', stateless_http=True, json_response=True, streamable_http_path='/',
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
         allowed_hosts=[x.strip() for x in os.getenv('MCP_ALLOWED_HOSTS', 'localhost:*,127.0.0.1:*').split(',')],
@@ -162,11 +165,13 @@ def install(app, require_auth):
             try:
                 yield
             finally:
+                await assets.close()
                 await portal.stop()
     app.router.lifespan_context = lifespan
     app.mount('/mcp-read', AuthenticatedMCP(read_mcp.streamable_http_app(), require_read_token))
     app.mount('/mcp', AuthenticatedMCP(mcp.streamable_http_app(), lambda req: require_auth(req, False)))
     # Resolve the bridge token lazily to preserve operator credential rotation.
+    install_assets(app, assets, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
 
     @app.get('/api/inventory')

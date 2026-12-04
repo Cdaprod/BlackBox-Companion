@@ -1,0 +1,278 @@
+"""Reference-only catalog. Original media is never ingested or staged here."""
+from contextlib import contextmanager
+import asyncio
+import hashlib
+import json
+import logging
+import math
+import mimetypes
+import os
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+from urllib.request import Request as URLRequest, urlopen
+from fastapi import HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+PROMPT_VERSION = 'reference-observations-v1'
+BUFFER = 65536
+
+class Register(BaseModel):
+    source: str = Field(min_length=1, max_length=100)
+    locator: str = Field(min_length=1, max_length=2000)
+
+class Selection(BaseModel):
+    name: str = Field(min_length=1, max_length=100)
+    asset_ids: list[str] = Field(max_length=1000)
+
+class Runtime:
+    def __init__(self, inventory):
+        self.inventory = inventory
+        self.tasks = set()
+        self.worker = asyncio.Semaphore(1)
+        self.streams = asyncio.Semaphore(2)
+        self.metrics = {'source_bytes_streamed': 0, 'cache_hits': 0, 'duplicates_prevented': 0}
+        with self.db() as db:
+            db.executescript('''CREATE TABLE IF NOT EXISTS media_assets(id TEXT PRIMARY KEY, source TEXT, locator TEXT, filename TEXT, revision TEXT, size INTEGER, UNIQUE(source,locator));
+CREATE TABLE IF NOT EXISTS media_analysis(key TEXT PRIMARY KEY, asset_id TEXT, revision TEXT, state TEXT, updated REAL, result TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);''')
+
+    @contextmanager
+    def db(self):
+        db=self.inventory.connect()
+        try:
+            with db: yield db
+        finally: db.close()
+
+    def sources(self):
+        # Source registration is operator configuration, never an arbitrary tool URL/path.
+        return json.loads(os.getenv('MEDIA_SOURCE_ROOTS', '{}'))
+
+    def source_status(self):
+        result=[]
+        for name,root in self.sources().items():
+            try:
+                path=Path(root)
+                available=path.is_dir() and os.access(path,os.R_OK|os.X_OK)
+            except OSError: available=False
+            result.append({'name':name,'provider':'filesystem','status':'available' if available else 'disconnected','capabilities':['read','seek','stream'],'originals_persisted':False})
+        return result
+
+    def path(self, source, locator):
+        if locator.endswith('.icloud') or 'Photos Library.photoslibrary' in locator:
+            raise ValueError('Apple-managed media requires a source-side availability check')
+        roots = self.sources()
+        if source not in roots: raise ValueError('Source is not configured')
+        root = Path(roots[source]).resolve(strict=True)
+        path = (root / locator).resolve(strict=True)
+        if not path.is_relative_to(root) or not path.is_file():
+            raise ValueError('Asset is outside its permitted source')
+        if path.suffix.lower() not in {'.mov','.mp4','.mkv','.webm','.m4v','.avi'}:
+            raise ValueError('Source must reference a supported video file')
+        return path
+
+    def revision(self, path):
+        s = path.stat()
+        return hashlib.sha256(f'{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}:{s.st_ctime_ns}'.encode()).hexdigest(), s.st_size
+
+    def register(self, source, locator):
+        path = self.path(source, locator)
+        revision, size = self.revision(path)
+        with self.db() as db:
+            db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?) ON CONFLICT(source,locator) DO UPDATE SET revision=excluded.revision,size=excluded.size',
+                       (uuid.uuid4().hex, source, locator, path.name, revision, size))
+            asset_id = db.execute('SELECT id FROM media_assets WHERE source=? AND locator=?',(source,locator)).fetchone()[0]
+        return self.get(asset_id)
+
+    def get(self, asset_id):
+        with self.db() as db:
+            r = db.execute('SELECT id,source,locator,filename,revision,size FROM media_assets WHERE id=?',(asset_id,)).fetchone()
+        if not r: raise ValueError('Asset not found')
+        return dict(zip(('asset_id','source','locator','filename','revision','size_bytes'),r))
+
+    def resolve(self, asset_id):
+        asset = self.get(asset_id)
+        path = self.path(asset['source'], asset['locator'])
+        revision, size = self.revision(path)
+        if revision != asset['revision']:
+            with self.db() as db: db.execute('UPDATE media_assets SET revision=?,size=? WHERE id=?',(revision,size,asset_id))
+            asset.update(revision=revision,size_bytes=size)
+        return asset, path
+
+    def catalog(self, query='', offset=0):
+        with self.db() as db:
+            # Persisted descriptions remain searchable even when a source disconnects.
+            rows=db.execute('SELECT id FROM media_assets WHERE filename LIKE ? OR id IN (SELECT asset_id FROM media_analysis WHERE state="completed" AND result LIKE ?) ORDER BY filename LIMIT 50 OFFSET ?',('%'+query+'%','%'+query+'%',offset)).fetchall()
+        return [self.get(r[0]) for r in rows]
+
+    async def pipe(self, args, limit, timeout=45):
+        proc = await asyncio.create_subprocess_exec(*args,stdout=asyncio.subprocess.PIPE,stderr=asyncio.subprocess.DEVNULL)
+        async def read():
+            data=bytearray()
+            while True:
+                chunk=await proc.stdout.read(min(BUFFER,limit+1-len(data)))
+                if not chunk: break
+                data.extend(chunk)
+                if len(data)>limit: raise ValueError('Decoder output exceeded policy limit')
+            await proc.wait()
+            if proc.returncode: raise ValueError('Source cannot be decoded without staging')
+            return bytes(data)
+        try: return await asyncio.wait_for(read(),timeout)
+        finally:
+            if proc.returncode is None: proc.kill()
+            await proc.wait()
+
+    def ollama(self, endpoint, body=None):
+        url=os.getenv('OLLAMA_URL','http://ollama:11434').rstrip('/')+endpoint
+        request=URLRequest(url,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json'})
+        with urlopen(request,timeout=300) as response:
+            raw=response.read(2_000_001)
+        if len(raw)>2_000_000: raise ValueError('Inference response exceeded policy limit')
+        return json.loads(raw)
+
+    async def analyze(self, asset_id):
+        asset,_=self.resolve(asset_id)
+        model=os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
+        if 'cloud' in model.lower(): raise ValueError('Local models only')
+        tags=await asyncio.to_thread(self.ollama,'/api/tags')
+        digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
+        if not digest: raise ValueError('Configured local model is not installed')
+        config={'segments':4,'frames_per_segment':2,'max_edge':768,'policy':'no-staging-v1'}
+        key=hashlib.sha256(json.dumps([asset_id,asset['revision'],digest,PROMPT_VERSION,config],sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
+            if row and (row[0]=='completed' or (row[0] in ('queued','running') and time.time()-row[1]<1800)):
+                self.metrics['cache_hits' if row[0]=='completed' else 'duplicates_prevented']+=1
+                return self.job(key)
+            if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","running") AND updated>?',(time.time()-1800,)).fetchone()[0]>=100:
+                raise ValueError('Analysis queue is full')
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state="queued",updated=excluded.updated,error=NULL',
+                       (key,asset_id,asset['revision'],'queued',time.time(),None,None))
+        task=asyncio.create_task(self.run(key,asset,digest,model,config))
+        self.tasks.add(task);task.add_done_callback(self.tasks.discard)
+        return {'key':key,'state':'queued'}
+
+    def job(self,key):
+        with self.db() as db: r=db.execute('SELECT asset_id,state,result,error FROM media_analysis WHERE key=?',(key,)).fetchone()
+        if not r: raise ValueError('Analysis not found')
+        return {'key':key,'asset_id':r[0],'state':r[1],'result':json.loads(r[2]) if r[2] else None,'error':r[3]}
+
+    async def run(self,key,asset,digest,model,config):
+        import base64
+        started=time.monotonic()
+        try:
+            async with self.worker:
+                with self.db() as db:
+                    db.execute('UPDATE media_analysis SET state="running",updated=? WHERE key=?',(time.time(),key))
+                current,path=self.resolve(asset['asset_id'])
+                if current['revision']!=asset['revision']: raise ValueError('Source changed before analysis')
+                probe=json.loads(await self.pipe(['ffprobe','-v','error','-show_entries','format=duration','-of','json',str(path)],65536))
+                duration=float(probe['format']['duration'])
+                if not math.isfinite(duration) or duration<=0: raise ValueError('Invalid media duration')
+                observations=[];frame_bytes=0;first_frame=None
+                # Equal temporal windows are explicitly observations, not claimed scene/action boundaries.
+                for i in range(config['segments']):
+                    start=duration*i/config['segments'];end=duration*(i+1)/config['segments']
+                    times=[start+(end-start)*f for f in (.25,.75)]
+                    images=[]
+                    for stamp in times:
+                        frame=await self.pipe(['ffmpeg','-nostdin','-v','error','-threads','1','-ss',str(stamp),'-i',str(path),'-frames:v','1','-vf',"scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease",'-an','-c:v','mjpeg','-f','image2pipe','pipe:1'],1_000_000)
+                        if not frame.startswith(b'\xff\xd8'): raise ValueError('No decodable video frame')
+                        if first_frame is None: first_frame=time.monotonic()-started
+                        frame_bytes+=len(frame);images.append(base64.b64encode(frame).decode())
+                    result=await asyncio.to_thread(self.ollama,'/api/chat',{'model':model,'stream':False,'format':'json','messages':[{'role':'user','images':images,'content':'Describe only visible subjects, setting and changes across these chronological frames. Do not infer unseen events, identities or locations. Return JSON with description (string), keywords (array of strings), uncertainty (string).'}],'options':{'temperature':0,'num_predict':400,'num_ctx':4096}})
+                    observation=json.loads(result['message']['content'])
+                    if not isinstance(observation.get('description'),str) or not isinstance(observation.get('keywords'),list): raise ValueError('Invalid observation response')
+                    observations.append({'start':start,'end':end,'frame_times':times,'observation':observation})
+                    del images
+                current,_=self.resolve(asset['asset_id'])
+                if current['revision']!=asset['revision']: raise ValueError('Source changed during analysis')
+                report={'asset_id':asset['asset_id'],'revision':asset['revision'],'model_digest':digest,'prompt_version':PROMPT_VERSION,'sampling':config,'observations':observations,'metrics':{'duration_seconds':time.monotonic()-started,'time_to_first_frame_seconds':first_frame,'encoded_frame_bytes':frame_bytes,'persistent_media_bytes':0,'source_bytes_read':None,'peak_process_memory_bytes':None},'limitations':['Decoder source-byte and peak-memory instrumentation pending; frame bytes are not total decoder memory.','Temporal windows are not scene detection.']}
+                with self.db() as db: db.execute('UPDATE media_analysis SET state="completed",result=?,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
+        except asyncio.CancelledError:
+            with self.db() as db: db.execute('UPDATE media_analysis SET state="interrupted",error="Worker stopped",updated=? WHERE key=?',(time.time(),key))
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception("Asset analysis failed: job=%s",key)
+            with self.db() as db: db.execute('UPDATE media_analysis SET state="error",error="Analysis failed. Check source availability, codec and local model service.",updated=? WHERE key=?',(time.time(),key))
+
+    async def close(self):
+        for task in tuple(self.tasks): task.cancel()
+        await asyncio.gather(*self.tasks,return_exceptions=True)
+
+
+def install(app, runtime, require_auth):
+    def checked(req): require_auth(req)
+    @app.get('/api/assets')
+    def assets(req:Request,query:str='',offset:int=0):
+        checked(req)
+        return {'assets':runtime.catalog(query,max(0,offset)),'sources':list(runtime.sources()),'search_mode':'metadata and observations'}
+    @app.get('/api/assets/sources')
+    def sources(req:Request):
+        checked(req)
+        return {'sources':runtime.source_status(),'apple_media':'Native host adapter required; cloud download disabled under strict no-staging policy'}
+    @app.post('/api/assets')
+    def register(req:Request,body:Register):
+        checked(req)
+        try:return runtime.register(body.source,body.locator)
+        except (ValueError,OSError): raise HTTPException(422,'Source reference is unavailable or outside configured roots')
+    @app.post('/api/assets/{asset_id}/analyze')
+    async def analyze(req:Request,asset_id:str):
+        checked(req)
+        try:return await runtime.analyze(asset_id)
+        except (ValueError,OSError): raise HTTPException(422,'Source or local analysis model unavailable')
+    @app.get('/api/assets/analysis/{key}')
+    def job(req:Request,key:str):
+        checked(req)
+        try:return runtime.job(key)
+        except ValueError: raise HTTPException(404,'Analysis not found')
+    @app.get('/api/assets/{asset_id}/playback')
+    def playback(req:Request,asset_id:str):
+        checked(req)
+        try:
+            asset,_=runtime.resolve(asset_id)
+            return {'asset_id':asset_id,'url':f'/api/assets/{asset_id}/stream','revision':asset['revision'],'capabilities':['read','seek','stream'],'requires_operator_session':True}
+        except (ValueError,OSError): raise HTTPException(409,'Source disconnected or unavailable')
+    @app.get('/api/assets/{asset_id}/stream')
+    async def stream(req:Request,asset_id:str):
+        checked(req)
+        try:asset,path=runtime.resolve(asset_id)
+        except (ValueError,OSError): raise HTTPException(409,'Source disconnected or unavailable')
+        size=asset['size_bytes'];start=0;end=size-1;partial=False
+        value=req.headers.get('range')
+        if value:
+            try:
+                if not value.startswith('bytes=') or ',' in value: raise ValueError()
+                a,b=value[6:].split('-')
+                if not a:
+                    count=int(b)
+                    if count<=0: raise ValueError()
+                    start=max(0,size-count)
+                else: start=int(a);end=min(int(b),size-1) if b else size-1
+                if start<0 or start>end or start>=size: raise ValueError()
+                partial=True
+            except ValueError: raise HTTPException(416,'Invalid byte range',headers={'Content-Range':f'bytes */{size}'})
+        async def chunks():
+            async with runtime.streams:
+                with path.open('rb') as source:
+                    source.seek(start);remaining=end-start+1
+                    while remaining:
+                        block=await asyncio.to_thread(source.read,min(BUFFER,remaining))
+                        if not block: break
+                        remaining-=len(block);runtime.metrics['source_bytes_streamed']+=len(block)
+                        yield block
+        headers={'Accept-Ranges':'bytes','Content-Length':str(end-start+1),'Cache-Control':'private, no-store','ETag':'"'+asset['revision']+'"'}
+        if partial: headers['Content-Range']=f'bytes {start}-{end}/{size}'
+        return StreamingResponse(chunks(),status_code=206 if partial else 200,headers=headers,media_type=mimetypes.guess_type(asset['filename'])[0] or 'application/octet-stream')
+    @app.post('/api/assets/batches')
+    def batch(req:Request,body:Selection):
+        checked(req)
+        try:
+            for asset_id in body.asset_ids: runtime.get(asset_id)
+        except ValueError: raise HTTPException(422,'Unknown asset')
+        entry={'id':uuid.uuid4().hex,**body.model_dump()}
+        with runtime.db() as db: db.execute('INSERT INTO media_selections VALUES(?,?)',(entry['id'],json.dumps(entry)))
+        return entry
