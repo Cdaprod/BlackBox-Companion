@@ -65,6 +65,10 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
                 available=path.is_dir() and os.access(path,os.R_OK|os.X_OK)
             except OSError: available=False
             result.append({'name':name,'provider':'filesystem','status':'available' if available else 'disconnected','capabilities':['read','seek','stream'],'originals_persisted':False})
+        if hasattr(self,'native'):
+            with self.db() as db:rows=db.execute('SELECT name,last_seen FROM media_agents WHERE revoked=0').fetchall()
+            for name,last_seen in rows:
+                result.append({'name':name,'provider':'apple_photos','status':'available' if time.time()-last_seen<45 else 'disconnected','capabilities':['discover','frame_sampling','native_playback'],'browser_streaming':'unverified','originals_persisted':False})
         return result
 
     def path(self, source, locator):
@@ -158,9 +162,10 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         if len(raw)>2_000_000: raise ValueError('Inference response exceeded policy limit')
         return json.loads(raw)
 
-    async def analyze(self, asset_id):
+    async def analyze(self, asset_id, profile="container"):
         if self.get(asset_id)['source']=='apple_photos':
-            return await self.native.analyze(asset_id)
+            return await self.native.analyze(asset_id,profile)
+        if profile!="container":raise ValueError("Host inference currently requires a native Photos source")
         asset,_=self.resolve(asset_id)
         model=os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower(): raise ValueError('Local models only')
@@ -253,16 +258,16 @@ def install(app, runtime, require_auth):
     @app.get('/api/assets/sources')
     def sources(req:Request):
         checked(req)
-        return {'sources':runtime.source_status(),'apple_media':'Native host adapter required; cloud download disabled under strict no-staging policy'}
+        return {'sources':runtime.source_status(),'apple_media':'Provider-managed representations allowed; original export disabled during analysis'}
     @app.post('/api/assets')
     def register(req:Request,body:Register):
         checked(req)
         try:return runtime.register(body.source,body.locator)
         except (ValueError,OSError): raise HTTPException(422,'Source reference is unavailable or outside configured roots')
     @app.post('/api/assets/{asset_id}/analyze')
-    async def analyze(req:Request,asset_id:str):
+    async def analyze(req:Request,asset_id:str,profile:str="container"):
         checked(req)
-        try:return await runtime.analyze(asset_id)
+        try:return await runtime.analyze(asset_id,profile)
         except (ValueError,OSError): raise HTTPException(422,'Source or local analysis model unavailable')
     @app.get('/api/assets/analysis/{key}')
     def job(req:Request,key:str):

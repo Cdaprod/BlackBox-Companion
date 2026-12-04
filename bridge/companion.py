@@ -173,9 +173,9 @@ def get_media_analysis(key: str) -> dict:
     return assets.job(key)
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
-async def analyze_video(asset_id: str) -> dict:
+async def analyze_video(asset_id: str, profile: Literal['container','host'] = 'container') -> dict:
     """Queue source-side bounded sampling and local inference. Reuses completed analysis; never exports originals."""
-    return await assets.analyze(asset_id)
+    return await assets.analyze(asset_id,profile)
 
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory, list_assets, search_segments, get_media_analysis, inspect_segment):

@@ -90,3 +90,24 @@ def test_embedding_spaces_are_not_interchangeable(native):
         with pytest.raises(ValueError):native.normalized(v)
     assert native.normalized([3,4])==[.6,.8]
     assert native.search('any')['matches']==[]
+
+
+def test_local_inference_profile_is_explicit(native):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    async def run():
+        with pytest.raises(ValueError):await native.analyze(asset,'https://arbitrary.invalid')
+    asyncio.run(run())
+
+
+def test_cancel_does_not_admit_another_transient_batch(native):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    async def run():
+        key=(await native.analyze(asset))['key'];native.claim(agent)
+        native.accept(agent,key,frames())
+        native.fail(key,'cancelled','Cancelled')
+        assert native.claim(agent)['job'] is None
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(key)['state']=='cancelled'
+        assert native.r.observations.list(asset)==[]
+        assert not native.inflight
+    asyncio.run(run())

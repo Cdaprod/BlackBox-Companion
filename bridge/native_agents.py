@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import math
 import os
 import secrets
@@ -60,6 +61,7 @@ class VirtualClip(Strict):
 class NativeAgents:
     def __init__(self,runtime):
         self.r=runtime
+        self.inflight=False
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS media_agents(id TEXT PRIMARY KEY,name TEXT,token_hash TEXT UNIQUE,last_seen REAL,revoked INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS native_assets(asset_id TEXT,agent_id TEXT,local_id TEXT,payload TEXT,PRIMARY KEY(asset_id,agent_id));
@@ -97,18 +99,29 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 result.append({'asset_id':asset_id,'local_identifier':a.local_identifier,'revision':a.revision})
         return {'assets':result,'coverage':'100 most recent accessible videos; incremental change history not yet implemented'}
 
-    async def analyze(self,asset_id):
+    def vision(self,profile,endpoint,body=None):
+        if profile=='container':return self.r.ollama(endpoint,body)
+        if profile!='host':raise ValueError('Unsupported local inference profile')
+        from urllib.request import Request, urlopen
+        url=os.getenv('NATIVE_OLLAMA_URL','http://host.docker.internal:11434').rstrip('/')+endpoint
+        request=Request(url,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json'})
+        with urlopen(request,timeout=300) as response:raw=response.read(2_000_001)
+        if len(raw)>2_000_000:raise ValueError('Inference response exceeded policy limit')
+        return json.loads(raw)
+
+    async def analyze(self,asset_id,profile='container'):
+        if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
         with self.r.db() as db:
             node=db.execute('SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1',(asset_id,)).fetchone()
         if not node:raise ValueError('No authorized Photos agent')
-        model=os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
+        model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower():raise ValueError('Local models only')
-        tags=await asyncio.to_thread(self.r.ollama,'/api/tags')
+        tags=await asyncio.to_thread(self.vision,profile,'/api/tags')
         digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
         if not digest:raise ValueError('Configured local model unavailable')
         key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,VERSION,SAMPLING)
-        payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':SAMPLING,'model':model,'digest':digest}
+        payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':SAMPLING,'model':model,'digest':digest,'profile':profile}
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
@@ -121,6 +134,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         return self.r.job(key)
 
     def claim(self,agent):
+        if self.inflight:return {"job":None}
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             # One transient batch across all agents. An offline node cannot fill RAM with queued JPEGs.
@@ -157,6 +171,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.execute('BEGIN IMMEDIATE')
             changed=db.execute('UPDATE media_analysis SET state="running",updated=? WHERE key=? AND state="sampling"',(time.time(),key)).rowcount
             if changed!=1:raise ValueError('Frame batch already accepted')
+        self.inflight=True
         task=asyncio.create_task(self.infer(key,p,body))
         self.r.tasks.add(task);task.add_done_callback(self.r.tasks.discard)
         return {'key':key,'state':'running'}
@@ -166,7 +181,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         try:
             async with self.r.worker:
                 stamps=[f.actual_seconds for f in body.frames]
-                response=await asyncio.to_thread(self.r.ollama,'/api/chat',{'model':p['model'],'stream':False,'format':'json','messages':[{'role':'user','images':[f.jpeg for f in body.frames], 'content':f'These frames are chronological at seconds {stamps}. Describe visible subjects, setting, actions and changes only. Never infer identity, exact location, releases or unseen events. Return JSON: description (string), keywords (array of strings), uncertainty (string), frames (array of three objects with description string, one per supplied frame).'}],'options':{'temperature':0,'num_predict':900,'num_ctx':4096}})
+                response=await asyncio.to_thread(self.vision,p.get('profile','container'),'/api/chat',{'model':p['model'],'think':False,'stream':False,'format':'json','messages':[{'role':'user','images':[f.jpeg for f in body.frames], 'content':f'These frames are chronological at seconds {stamps}. Describe visible subjects, setting, actions and changes only. Never infer identity, exact location, releases or unseen events. Return JSON: description (string), keywords (array of strings), uncertainty (string), frames (array of three objects with description string, one per supplied frame).'}],'options':{'temperature':0,'num_predict':900,'num_ctx':4096}})
                 value=json.loads(response['message']['content'])
                 if not isinstance(value.get('description'),str) or not value['description'] or len(value['description'])>4000:raise ValueError('Invalid model description')
                 if not isinstance(value.get('frames'),list) or len(value['frames'])!=3:raise ValueError('Invalid frame observations')
@@ -174,7 +189,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 semantic=[Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L0',start_seconds=stamps[0],end_seconds=stamps[-1],predicate='sampled_video_description',value=value['description'],epistemic_state='inferred',evidence_ids=evidence,coverage='sampled_frames',producer=p['model']+':'+p['digest'])]
                 for i,f in enumerate(body.frames):
                     semantic.append(Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L3',start_seconds=f.actual_seconds,end_seconds=f.actual_seconds,predicate='visible_frame_description',value=value['frames'][i]['description'],epistemic_state='inferred',evidence_ids=[evidence[i]],coverage='sampled_frames',producer=p['model']+':'+p['digest']))
-                report={'asset_id':p['asset_id'],'revision':p['revision'],'representation':'fast','model':p['model'],'model_digest':p['digest'],'sampling':SAMPLING,'observations':[o.model_dump() for o in semantic],'keywords':value.get('keywords',[]),'uncertainty':value.get('uncertainty','Not reported'),'metrics':{'inference_seconds':time.monotonic()-started,'sampling_seconds':body.sampling_seconds,'native_peak_memory_bytes':body.native_peak_memory_bytes,'jpeg_bytes':sum(len(base64.b64decode(f.jpeg)) for f in body.frames),'persistent_media_bytes':0,'source_bytes_transferred':None,'provider_cache_writes':None},'original_network_required_before':body.original_network_required_before,'original_network_required_after':body.original_network_required_after,'limitations':['Sparse frame coverage; L1 scene and L2 action boundaries are not established.','Apple provider caching and original materialization are unverified.','Model output requires semantic accuracy review.']}
+                report={'asset_id':p['asset_id'],'revision':p['revision'],'representation':'fast','model':p['model'],'model_digest':p['digest'],'inference_profile':p.get('profile','container'),'sampling':SAMPLING,'observations':[o.model_dump() for o in semantic],'keywords':value.get('keywords',[]),'uncertainty':value.get('uncertainty','Not reported'),'metrics':{'inference_seconds':time.monotonic()-started,'sampling_seconds':body.sampling_seconds,'native_peak_memory_bytes':body.native_peak_memory_bytes,'jpeg_bytes':sum(len(base64.b64decode(f.jpeg)) for f in body.frames),'persistent_media_bytes':0,'source_bytes_transferred':None,'provider_cache_writes':None},'original_network_required_before':body.original_network_required_before,'original_network_required_after':body.original_network_required_after,'limitations':['Sparse frame coverage; L1 scene and L2 action boundaries are not established.','Apple provider caching and original materialization are unverified.','Model output requires semantic accuracy review.']}
                 with self.r.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     state=db.execute('SELECT state FROM media_analysis WHERE key=?',(key,)).fetchone()[0]
@@ -197,10 +212,12 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         except asyncio.CancelledError:
             self.fail(key,'interrupted','Worker stopped; request analysis again');raise
         except Exception:
+            logging.getLogger(__name__).exception('Native analysis failed: key=%s',key)
             self.fail(key,'error','Local inference failed validation or source revision changed; previous observations preserved')
         finally:
             # Drop transient frame payloads; never include them in results or diagnostics.
             body.frames.clear()
+            self.inflight=False
 
     def fail(self,key,state,message):
         with self.r.db() as db:db.execute('UPDATE media_analysis SET state=?,error=?,updated=? WHERE key=? AND state IN ("queued","sampling","running")',(state,message,time.time(),key))

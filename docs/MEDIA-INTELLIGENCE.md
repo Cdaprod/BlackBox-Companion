@@ -123,3 +123,32 @@ An authenticated operator can POST `/api/media/agents/pair` with a name, receive
 Agent status: authenticated GET `/api/media/agents`. Revoke: authenticated DELETE `/api/media/agents/{agent_id}`. Cancel analysis: POST `/api/assets/analysis/{key}/cancel`. Revocation prevents subsequent agent requests and final result commits. Tokens never authorize inventory, noVNC, operator login or pairing. After backend restart, interrupted inference can be requested again; expired sampling leases can be reclaimed. Completed observations remain searchable when the source goes offline.
 
 The private ChatGPT read endpoint exposes catalog/segment/analysis reads, with no agent setup, frames, credentials or original media payloads. Analysis initiation is available only on the full private MCP/API. Existing installed ChatGPT tool catalogs may need refreshing before new read tools appear.
+
+
+### Local vision runtime profiles
+
+Photos analysis accepts an explicit `profile=container` (baseline) or `profile=host` on POST `/api/assets/{asset_id}/analyze`; full private MCP `analyze_video` accepts the same profile. The host profile uses the already installed native qwen3.5:9b, whose `/api/show` reports vision/completion/tools/thinking and MLX. It connects through the private Docker-to-host address, without publishing another listener or copying weights. `NATIVE_OLLAMA_URL` and `NATIVE_OLLAMA_MODEL` are administrator configuration, never arbitrary tool arguments. Text embeddings continue using the containerized local encoder. Different vision model digests produce different analysis identities; the result records the selected runtime profile.
+
+The native build currently uses ad-hoc signing; no valid code-signing identity is installed. Rebuilding changes its hash and macOS can require renewed Photos approval even when the old Full Access switch remains on. Do not bypass or modify TCC records. A stable properly provisioned signing identity is required to make upgrades preserve this authorization reliably. During commissioning, finish the native build before the operator grants access.
+
+The complete isolated regression suite now passes 50 tests. A real browser check through Caddy verified the trusted certificate chain, unauthenticated access denial, authorized portfolio requests returning 59 records, private agent authentication, and no viewport overflow at 320, 390 and 1440 pixels. Live Photos inference is still pending renewed macOS authorization; these checks do not substitute for it.
+
+## Live native commissioning results
+
+The rebuilt native app was authorized, connected with its scoped credential and registered 100 canonical video references. Both actual vision runtimes completed inference on the same short Photos recording. The three evidence hashes match the original successful probe, establishing that actual sampled JPEG content, rather than hashes alone or fixtures, reached inference.
+
+| Case | Original dimensions | Duration | Native sampling | Vision inference | JPEG payload |
+|---|---|---:|---:|---:|---:|
+| Short baseline, Docker Qwen3-VL 2B / CPU | 1920×1080 | 9.242 s | 0.531 s | 279.127 s | 128,406 bytes |
+| Same short clip, native Qwen3.5 9B / MLX | 1920×1080 | 9.242 s | 1.630 s | 33.689 s | 128,406 bytes |
+| Long recording, native 9B | 1920×1080 | 193.183 s | 5.182 s | 28.837 s | 123,120 bytes |
+| Landscape 4K, native 9B | 3840×2160 | 19.468 s | 2.452 s | 22.196 s | 201,446 bytes |
+| Portrait 4K, native 9B | 2160×3840 | 13.602 s | 2.262 s | 23.026 s | 163,611 bytes |
+
+The native process reported a 132,857,856-byte high-water RSS for these runs, including interactive playback. This is not total model/provider memory or a controlled proof against every file size. The pipeline writes no original or frame files; source-byte totals, provider writes and physical original materialization remain unmeasured. Original-resource network requirements remained true before/after the short test. The other tests retain their individual availability results in the private database; no blanket cloud-only claim is made.
+
+All five jobs completed and indexed their observations. Text vectors use all-minilm:22m, digest 1b226e2802dbb772b5fc32a58f103ca1804ef7501331012de126ab22f67475ef, 384 dimensions, text modality and L2 normalization. Five simultaneous requests for the same short analysis returned one active key. Authenticated read MCP search retrieved the actual recording and timestamped observations using a paraphrased activity query. The installed ChatGPT plugin still advertises its previous six-tool catalog; the server now exposes ten read tools. A plugin version refresh is therefore a separate remaining registration step.
+
+Basic subjects and activity matched native playback during qualitative review. Person counts, continuity, clothing descriptions and inferred context are not certified accurate. Both model results remain inferred with unmeasured confidence; no invented accuracy percentage, identity verification or rights clearance is attached. Three samples do not establish continuous-shot integrity or brief-event coverage. L1/L2, adaptive sampling, visual embeddings and production remain subsequent milestones.
+
+The live Caddy browser regression verified metadata browsing through all 100 references, natural-language semantic results, protected sessions, the original 59-item portfolio and responsive layouts. The isolated suite passes 51 tests, including cancellation preventing another transient batch while inference resources remain held. Signed Photos documents, original identifiers, frame bytes and personal screenshots are not committed as commissioning evidence.
