@@ -5,6 +5,7 @@ import io
 import json
 import os
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -42,20 +43,28 @@ def now():
 class Inventory:
     def __init__(self, path=None):
         self.path = Path(path or os.getenv('INVENTORY_DB', '.blackbox/inventory.sqlite3'))
+        self._schema_ready=False
+        self._schema_lock=threading.Lock()
 
     def connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        db = sqlite3.connect(self.path, timeout=30)
-        db.row_factory = sqlite3.Row
-        db.executescript('''
-        CREATE TABLE IF NOT EXISTS portal_details (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, payload TEXT NOT NULL, observed_at TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, collection TEXT NOT NULL,
-          payload TEXT NOT NULL, observed_at TEXT NOT NULL, synced_at TEXT NOT NULL, present INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS syncs (id INTEGER PRIMARY KEY, source TEXT, collection TEXT,
-          observed_at TEXT, synced_at TEXT, count INTEGER);
-        CREATE TABLE IF NOT EXISTS earnings (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT,
-          observed_at TEXT, source TEXT);
-        ''')
+        if not self._schema_ready:self.path.parent.mkdir(parents=True,exist_ok=True,mode=0o700)
+        db=sqlite3.connect(self.path,timeout=30)
+        db.row_factory=sqlite3.Row
+        if not self._schema_ready:
+            with self._schema_lock:
+                if not self._schema_ready:
+                    # Local authoritative database: readers must not wait behind indexing writes.
+                    db.execute('PRAGMA journal_mode=WAL')
+                    db.executescript('''
+                    CREATE TABLE IF NOT EXISTS portal_details (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, payload TEXT NOT NULL, observed_at TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS videos (id TEXT PRIMARY KEY, collection TEXT NOT NULL,
+                      payload TEXT NOT NULL, observed_at TEXT NOT NULL, synced_at TEXT NOT NULL, present INTEGER NOT NULL);
+                    CREATE TABLE IF NOT EXISTS syncs (id INTEGER PRIMARY KEY, source TEXT, collection TEXT,
+                      observed_at TEXT, synced_at TEXT, count INTEGER);
+                    CREATE TABLE IF NOT EXISTS earnings (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT,
+                      observed_at TEXT, source TEXT);
+                    ''')
+                    self._schema_ready=True
         return db
 
     def cached_details(self, asset_id, fingerprint, max_age=86400):

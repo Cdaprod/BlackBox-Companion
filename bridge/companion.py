@@ -16,6 +16,7 @@ try:
     from .local_metadata import LocalMetadata
     from .assets import Runtime as AssetRuntime, install as install_assets
     from .native_agents import NativeAgents, install as install_native
+    from .curation import install as install_curation
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
@@ -24,6 +25,7 @@ except ImportError:
     from local_metadata import LocalMetadata
     from assets import Runtime as AssetRuntime, install as install_assets
     from native_agents import NativeAgents, install as install_native
+    from curation import install as install_curation
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -177,9 +179,49 @@ async def analyze_video(asset_id: str, profile: Literal['default','container','h
     """Queue source-side bounded sampling and local inference. Reuses completed analysis; never exports originals."""
     return await assets.analyze(asset_id,profile)
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def propose_asset_context(asset_id: str, revision: str, facts: list[dict]) -> dict:
+    """Propose context for operator review. A model cannot mark it human-confirmed."""
+    return native.curation.propose(asset_id,revision,facts)
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def create_virtual_clip(asset_id: str, revision: str, start: float, end: float, name: str) -> dict:
+    """Create a reference-only selection. Does not render, upload, clear rights or submit media."""
+    try:
+        from .native_agents import VirtualClip
+    except ImportError:
+        from native_agents import VirtualClip
+    return native.clip(VirtualClip(asset_id=asset_id,revision=revision,start=start,end=end,name=name))
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
-for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory, list_assets, search_segments, get_media_analysis, inspect_segment):
+for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)
+
+
+@read_mcp.tool(name='list_assets',annotations=read)
+def read_assets(query: str = '', offset: int = 0) -> dict:
+    """Read only explicitly shared personal/commercial references. Private media stays operator-only."""
+    with assets.db() as db:
+        rows=db.execute("SELECT a.id FROM media_assets a JOIN asset_scopes s ON s.asset_id=a.id WHERE s.visibility IN ('personal','commercial_candidate') AND (a.filename LIKE ? OR a.id IN (SELECT asset_id FROM media_analysis WHERE state='completed' AND result LIKE ?)) ORDER BY a.filename LIMIT 50 OFFSET ?",('%'+query+'%','%'+query+'%',max(0,offset))).fetchall()
+    values=[assets.get(r[0]) for r in rows]
+    return {'assets':[{k:v for k,v in a.items() if k!='locator'} for a in values]}
+
+@read_mcp.tool(name='search_segments',annotations=read)
+async def read_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None) -> dict:
+    """Search indexed knowledge explicitly shared with personal ChatGPT. Private assets are excluded."""
+    import asyncio
+    return await asyncio.to_thread(native.search,query,limit,level,None,None,'personal_mcp')
+
+@read_mcp.tool(name='get_media_analysis',annotations=read)
+def read_analysis(key: str) -> dict:
+    result=assets.job(key)
+    if not native.retrieval.can_access(result['asset_id'],'personal_mcp'):raise ValueError('Asset is private')
+    return result
+
+@read_mcp.tool(name='inspect_segment',annotations=read)
+def read_segment(asset_id: str, start: float = 0, end: float | None = None, analysis_key: str | None = None) -> dict:
+    if not native.retrieval.can_access(asset_id,'personal_mcp'):raise ValueError('Asset is private')
+    return inspect_segment(asset_id,start,end,analysis_key)
 
 
 def require_read_token(req):
@@ -209,10 +251,13 @@ def install(app, require_auth):
         async with mcp.session_manager.run(), read_mcp.session_manager.run():
             import asyncio
             index_task=asyncio.create_task(native.reconcile_index())
+            context_task=asyncio.create_task(native.curation.run())
             await portal.start()
             try:
                 yield
             finally:
+                context_task.cancel()
+                await asyncio.gather(context_task,return_exceptions=True)
                 index_task.cancel()
                 await asyncio.gather(index_task,return_exceptions=True)
                 await assets.close()
@@ -223,6 +268,7 @@ def install(app, require_auth):
     # Resolve the bridge token lazily to preserve operator credential rotation.
     install_assets(app, assets, require_auth)
     install_native(app, native, require_auth)
+    install_curation(app, native.curation, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
 
     @app.get('/api/destination/resources/discover')

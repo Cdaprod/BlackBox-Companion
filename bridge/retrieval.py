@@ -1,6 +1,8 @@
 """Persistent hybrid retrieval. Search never resolves source media or invokes vision."""
 from array import array
-from collections import OrderedDict
+from collections import OrderedDict,deque
+from contextlib import contextmanager
+from dataclasses import dataclass
 from concurrent.futures import Future
 import hashlib
 import heapq
@@ -17,6 +19,50 @@ from urllib.error import HTTPError
 
 
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
+
+@dataclass(frozen=True)
+class ResourcePolicy:
+    query_threads:int=2
+    analysis_concurrency:int=1
+    stream_concurrency:int=2
+    vector_batch_limit:int=128
+    foreground_vector_batch_limit:int=32
+    background_cooldown_seconds:float=.1
+    background_max_wait_seconds:float=2.
+
+    @classmethod
+    def from_env(cls):
+        values={
+            'query_threads':int(os.getenv('MEDIA_QUERY_THREADS','2')),
+            'analysis_concurrency':int(os.getenv('MEDIA_ANALYSIS_CONCURRENCY','1')),
+            'vector_batch_limit':int(os.getenv('MEDIA_VECTOR_BATCH_LIMIT','128'))}
+        if not 1<=values['query_threads']<=4 or not 1<=values['analysis_concurrency']<=2 or not 1<=values['vector_batch_limit']<=128:raise ValueError('Resource policy exceeds supported bounds')
+        return cls(**values)
+
+class ResourceGovernor:
+    """Cooperative batch scheduling with a starvation bound; never a foreground global lock."""
+    def __init__(self,policy=None,clock=None):
+        self.policy=policy or ResourcePolicy.from_env();self.clock=clock or time.monotonic
+        self.lock=threading.Lock();self.active=0;self.last_query=0.;self.last_background=self.clock();self.latencies=deque(maxlen=256)
+    @contextmanager
+    def interactive(self):
+        started=time.perf_counter()
+        with self.lock:self.active+=1
+        try:yield
+        finally:
+            with self.lock:
+                self.active-=1;self.last_query=self.clock();self.latencies.append((time.perf_counter()-started)*1000)
+    def background_allowed(self):
+        with self.lock:
+            now=self.clock()
+            return now-self.last_background>=self.policy.background_max_wait_seconds or (self.active==0 and now-self.last_query>self.policy.background_cooldown_seconds)
+    def background_started(self):
+        with self.lock:self.last_background=self.clock()
+    def batch_limit(self):
+        with self.lock:return min(self.policy.vector_batch_limit,self.policy.foreground_vector_batch_limit) if self.active else self.policy.vector_batch_limit
+    def status(self):
+        with self.lock:values=sorted(self.latencies);active=self.active
+        return {'active_queries':active,'background_yielding':not self.background_allowed(),'query_threads':self.policy.query_threads,'analysis_concurrency':self.policy.analysis_concurrency,'native_sampling_concurrency':1,'max_frames_per_video_batch':3,'vector_batch_limit':self.policy.vector_batch_limit,'background_max_wait_seconds':self.policy.background_max_wait_seconds,'preemption':'between bounded batches','enforcement':{'query_threads':'Ollama request option','analysis_concurrency':'worker semaphore','native_sampling':'atomic lease and in-flight gate','frame_limit':'validated ingress contract','vector_batch':'bounded upsert chunks','query_encoder_memory':'Docker Compose 1 GiB limit','qdrant_memory':'Docker Compose 1 GiB limit','native_model_memory':'not controlled by this governor'},'latency':{'samples':len(values),'p50_ms':values[len(values)//2] if values else None,'p95_ms':values[min(len(values)-1,int(len(values)*.95))] if values else None}}
 
 class VectorIndex(Protocol):
     def upsert(self,space:str,record:dict)->None:...
@@ -38,7 +84,11 @@ class SQLiteVectorIndex:
                 db.execute('DELETE FROM retrieval_fts WHERE rowid IN (SELECT rowid FROM retrieval_records WHERE id=? AND space=?)',(identity,space));db.execute('DELETE FROM retrieval_records WHERE id=? AND space=?',(identity,space))
     def search(self,space,vector,limit,filters):
         query='SELECT r.id,r.vector FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.space=? AND r.vector IS NOT NULL';args=[space]
-        for field,value in filters.items():query+=' AND r.'+field+'=?';args.append(value)
+        for field,value in filters.items():
+            if field=='scope':
+                values=value if isinstance(value,list) else [value]
+                query+=' AND r.asset_id IN (SELECT asset_id FROM asset_scopes WHERE visibility IN ('+','.join('?' for _ in values)+'))';args.extend(values)
+            else:query+=' AND r.'+field+'=?';args.append(value)
         best=[];count=0
         with self.r.db() as db:
             for identity,blob in db.execute(query,args):
@@ -54,8 +104,8 @@ class SQLiteVectorIndex:
 
 class QdrantVectorIndex:
     """Optional internal HNSW service; SQLite remains authoritative and rebuildable."""
-    def __init__(self,url,key='',prefix='companion_'):
-        self.url=url.rstrip('/');self.key=key;self.prefix=prefix;self.ready=set();self.rebuilt=set();self.lock=threading.Lock()
+    def __init__(self,url,key='',prefix='companion_',batch_limit=128):
+        self.upsert_requests=0;self.upserted_points=0;self.batch_limit=batch_limit;self.url=url.rstrip('/');self.key=key;self.prefix=prefix;self.ready=set();self.rebuilt=set();self.lock=threading.Lock()
     def request(self,method,path,body=None,timeout=5):
         headers={'Content-Type':'application/json'}
         if self.key:headers['api-key']=self.key
@@ -73,40 +123,49 @@ class QdrantVectorIndex:
                 if error.code!=404:raise
                 self.request('PUT','/collections/'+name,{'vectors':{'size':json.loads(space)['dimensions'],'distance':'Cosine','on_disk':True},'hnsw_config':{'m':16,'ef_construct':100,'on_disk':True},'optimizers_config':{'max_optimization_threads':1}})
                 self.rebuilt.add(space)
-                for field in ('asset_id','revision','level','provider'):
-                    self.request('PUT','/collections/'+name+'/index?wait=true',{'field_name':field,'field_schema':'keyword'})
+            for field in ('asset_id','revision','level','provider','scope'):
+                self.request('PUT','/collections/'+name+'/index?wait=true',{'field_name':field,'field_schema':'keyword'})
             self.ready.add(name)
         return name
     def upsert(self,space,record):return self.upsert_many(space,[record])
     def upsert_many(self,space,records):
         name=self.ensure(space)
-        for offset in range(0,len(records),128):
-            points=[{'id':str(uuid.uuid5(uuid.NAMESPACE_URL,r['id'])),'vector':r['vector'],'payload':{k:r[k] for k in ('id','asset_id','revision','level','provider')}} for r in records[offset:offset+128]]
+        for offset in range(0,len(records),self.batch_limit):
+            points=[{'id':str(uuid.uuid5(uuid.NAMESPACE_URL,r['id'])),'vector':r['vector'],'payload':{k:r[k] for k in ('id','asset_id','revision','level','provider','scope')}} for r in records[offset:offset+self.batch_limit]]
             self.request('PUT','/collections/'+name+'/points?wait=true',{'points':points})
+            self.upsert_requests+=1;self.upserted_points+=len(points)
     def delete(self,space,ids):
         name=self.ensure(space)
         self.request('POST','/collections/'+name+'/points/delete?wait=true',{'points':[str(uuid.uuid5(uuid.NAMESPACE_URL,i)) for i in ids]})
     def search(self,space,vector,limit,filters):
         name=self.collection(space)
         if name not in self.ready:raise ValueError('Vector index is warming')
-        condition=[{'key':k,'match':{'value':v}} for k,v in filters.items()]
-        reply=self.request('POST','/collections/'+name+'/points/query',{'query':vector,'limit':limit,'with_payload':True,'filter':{'must':condition},'params':{'hnsw_ef':128}},timeout=.08)
+        condition=[{'key':k,'match':({'any':v} if isinstance(v,list) else {'value':v})} for k,v in filters.items()]
+        reply=self.request('POST','/collections/'+name+'/points/query',{'query':vector,'limit':limit,'with_payload':True,'filter':{'must':condition},'params':{'hnsw_ef':128}},timeout=.15)
         return [{'id':p['payload']['id'],'semantic_score':p['score']} for p in reply['result']['points']]
 
 class Retrieval:
     def __init__(self,runtime):
-        self.r=runtime;self.cache=OrderedDict();self.flights={};self.cache_lock=threading.Lock();self.sync_lock=threading.Lock()
-        self.backend=QdrantVectorIndex(os.environ['QDRANT_URL'],os.getenv('QDRANT_API_KEY','')) if os.getenv('VECTOR_INDEX')=='qdrant' else SQLiteVectorIndex(runtime)
+        self.r=runtime;self.governor=ResourceGovernor();self.cache=OrderedDict();self.flights={};self.cache_lock=threading.Lock();self.sync_lock=threading.Lock();self.status_snapshot={'pending_index_records':None,'updated_at':None}
+        self.backend=QdrantVectorIndex(os.environ['QDRANT_URL'],os.getenv('QDRANT_API_KEY',''),batch_limit=self.governor.policy.vector_batch_limit) if os.getenv('VECTOR_INDEX')=='qdrant' else SQLiteVectorIndex(runtime)
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS retrieval_records(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,level TEXT,provider TEXT,payload TEXT,vector BLOB,synced INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS retrieval_metadata(key TEXT PRIMARY KEY,value TEXT);
 CREATE TABLE IF NOT EXISTS retrieval_deletions(space TEXT,id TEXT,PRIMARY KEY(space,id));
 CREATE INDEX IF NOT EXISTS retrieval_space ON retrieval_records(space);
-CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,tokenize='unicode61');''')
-            if not db.execute('SELECT 1 FROM retrieval_metadata WHERE key="fts_rowid_v2"').fetchone():
-                db.execute('DELETE FROM retrieval_fts')
-                db.execute("INSERT INTO retrieval_fts(rowid,id,text) SELECT rowid,id,json_extract(payload,'$.value') FROM retrieval_records")
-                db.execute('INSERT INTO retrieval_metadata VALUES("fts_rowid_v2","1")')
+CREATE INDEX IF NOT EXISTS retrieval_asset_revision ON retrieval_records(asset_id,revision);
+CREATE INDEX IF NOT EXISTS retrieval_pending ON retrieval_records(synced) WHERE vector IS NOT NULL;
+CREATE INDEX IF NOT EXISTS retrieval_vector_space ON retrieval_records(space) WHERE vector IS NOT NULL;
+CREATE TABLE IF NOT EXISTS context_nodes(node_id TEXT PRIMARY KEY,active INTEGER);
+CREATE TABLE IF NOT EXISTS asset_scopes(asset_id TEXT PRIMARY KEY,visibility TEXT NOT NULL,updated REAL);
+CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,provider,level,asset_id,scope,tokenize='unicode61');''')
+            if not db.execute('SELECT 1 FROM retrieval_metadata WHERE key="fts_fields_v3"').fetchone():
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('DROP TABLE retrieval_fts')
+                db.execute("CREATE VIRTUAL TABLE retrieval_fts USING fts5(id UNINDEXED,text,provider,level,asset_id,scope,tokenize='unicode61')")
+                db.execute("INSERT INTO retrieval_fts(rowid,id,text,provider,level,asset_id,scope) SELECT r.rowid,r.id,json_extract(r.payload,'$.value'),r.provider,r.level,r.asset_id,coalesce(s.visibility,'private') FROM retrieval_records r LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id")
+                db.execute("INSERT INTO retrieval_fts(retrieval_fts,rank) VALUES('rank','bm25(0,1,0,0,0,0)')")
+                db.execute('INSERT INTO retrieval_metadata VALUES("fts_fields_v3","1")')
             # Recover existing observations without model calls or source access.
             migrated=db.execute('SELECT 1 FROM retrieval_metadata WHERE key="legacy_migrated"').fetchone()
             rows=[] if migrated else db.execute('SELECT id,asset_id,revision,space,vector,payload FROM media_embeddings WHERE id NOT IN (SELECT id FROM retrieval_records)').fetchall()
@@ -115,9 +174,12 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,to
                 self._write(db,identity,asset,revision,space,observation.get('level','L0'),'apple_photos',observation,json.loads(vector))
             db.execute('INSERT OR IGNORE INTO retrieval_metadata VALUES("legacy_migrated","1")')
             for asset,revision,filename,provider in db.execute('SELECT id,revision,filename,source FROM media_assets').fetchall():
+                self._invalidate(db,asset,revision)
                 self._write(db,'asset:'+asset,asset,revision,'','L0',provider,{'value':filename,'level':'L0','start_seconds':0,'end_seconds':0,'coverage':'metadata_only'},None)
 
     def _write(self,db,identity,asset,revision,space,level,provider,payload,vector):
+        active=db.execute('SELECT active FROM context_nodes WHERE node_id=?',(identity,)).fetchone()
+        if active and not active[0]:return
         encoded=canonical(payload);blob=array('f',vector).tobytes() if vector is not None else None
         existing=db.execute('SELECT revision,space,payload,vector FROM retrieval_records WHERE id=?',(identity,)).fetchone()
         if existing and tuple(existing)==(revision,space,encoded,blob):return
@@ -126,10 +188,48 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,to
             db.execute('DELETE FROM retrieval_fts WHERE rowid=?',(rowid,))
         db.execute('INSERT INTO retrieval_records VALUES(?,?,?,?,?,?,?,?,0) ON CONFLICT(id) DO UPDATE SET asset_id=excluded.asset_id,revision=excluded.revision,space=excluded.space,level=excluded.level,provider=excluded.provider,payload=excluded.payload,vector=excluded.vector,synced=0',(identity,asset,revision,space,level,provider,encoded,blob))
         rowid=db.execute('SELECT rowid FROM retrieval_records WHERE id=?',(identity,)).fetchone()[0]
-        db.execute('INSERT INTO retrieval_fts(rowid,id,text) VALUES(?,?,?)',(rowid,identity,payload['value']))
+        scope=db.execute('SELECT visibility FROM asset_scopes WHERE asset_id=?',(asset,)).fetchone()
+        db.execute('INSERT INTO retrieval_fts(rowid,id,text,provider,level,asset_id,scope) VALUES(?,?,?,?,?,?,?)',(rowid,identity,payload['value'],provider,level,asset,scope[0] if scope else 'private'))
+
+    def scope(self,asset_id):
+        with self.r.db() as db:row=db.execute('SELECT visibility FROM asset_scopes WHERE asset_id=?',(asset_id,)).fetchone()
+        value=row[0] if row else 'private'
+        return {'visibility':value,'commercial_candidate':value=='commercial_candidate','rights_clearance':'unknown','publishing_allowed':False}
+
+    def can_access(self,asset_id,audience='operator'):
+        return audience=='operator' or self.scope(asset_id)['visibility'] in ('personal','commercial_candidate')
+
+    def _deactivate(self,db,identity):
+        row=db.execute('SELECT rowid,space FROM retrieval_records WHERE id=?',(identity,)).fetchone()
+        if not row:return
+        if row[1]:db.execute('INSERT OR IGNORE INTO retrieval_deletions VALUES(?,?)',(row[1],identity))
+        db.execute('DELETE FROM retrieval_fts WHERE rowid=?',(row[0],))
+        db.execute('DELETE FROM retrieval_records WHERE id=?',(identity,))
+
+    def set_scope(self,asset_id,value):
+        if value not in ('private','personal','commercial_candidate'):raise ValueError('Unknown privacy boundary')
+        self.r.get(asset_id)
+        with self.r.db() as db:
+            prior=db.execute('SELECT visibility FROM asset_scopes WHERE asset_id=?',(asset_id,)).fetchone()
+            if (prior[0] if prior else 'private')==value:return self.scope(asset_id)
+            db.execute('INSERT OR REPLACE INTO asset_scopes VALUES(?,?,?)',(asset_id,value,time.time()))
+            rows=db.execute('SELECT rowid,id,payload,provider,level FROM retrieval_records WHERE asset_id=?',(asset_id,)).fetchall()
+            for rowid,identity,payload,provider,level in rows:
+                db.execute('DELETE FROM retrieval_fts WHERE rowid=?',(rowid,))
+                db.execute('INSERT INTO retrieval_fts(rowid,id,text,provider,level,asset_id,scope) VALUES(?,?,?,?,?,?,?)',(rowid,identity,json.loads(payload)['value'],provider,level,asset_id,value))
+            db.execute('UPDATE retrieval_records SET synced=0 WHERE asset_id=? AND vector IS NOT NULL',(asset_id,))
+        return self.scope(asset_id)
+
+    def _invalidate(self,db,asset,revision):
+        stale=db.execute('SELECT rowid,id,space FROM retrieval_records WHERE asset_id=? AND revision!=?',(asset,revision)).fetchall()
+        for rowid,identity,space in stale:
+            if space:db.execute('INSERT OR IGNORE INTO retrieval_deletions VALUES(?,?)',(space,identity))
+            db.execute('DELETE FROM retrieval_fts WHERE rowid=?',(rowid,));db.execute('DELETE FROM retrieval_records WHERE id=?',(identity,))
 
     def upsert_metadata(self,asset):
-        with self.r.db() as db:self._write(db,'asset:'+asset['asset_id'],asset['asset_id'],asset['revision'],'','L0',asset['source'],{'value':asset['filename'],'level':'L0','start_seconds':0,'end_seconds':0,'coverage':'metadata_only'},None)
+        with self.r.db() as db:
+            self._invalidate(db,asset['asset_id'],asset['revision'])
+            self._write(db,'asset:'+asset['asset_id'],asset['asset_id'],asset['revision'],'','L0',asset['source'],{'value':asset['filename'],'level':'L0','start_seconds':0,'end_seconds':0,'coverage':'metadata_only'},None)
 
     def upsert_observations(self,report,key):
         with self.r.db() as db:
@@ -145,7 +245,10 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,to
         self.reconcile()
 
     def reconcile(self):
+        if not self.governor.background_allowed():return
         if not self.sync_lock.acquire(blocking=False):return
+        self.governor.background_started()
+        limit=self.governor.batch_limit()
         try:
             if isinstance(self.backend,QdrantVectorIndex):
                 with self.r.db() as db:spaces=[r[0] for r in db.execute('SELECT DISTINCT space FROM retrieval_records WHERE vector IS NOT NULL LIMIT 32')]
@@ -153,25 +256,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,to
                 for space in tuple(self.backend.rebuilt):
                     with self.r.db() as db:db.execute('UPDATE retrieval_records SET synced=0 WHERE space=?',(space,))
                     self.backend.rebuilt.discard(space)
-            with self.r.db() as db:
-                stale=db.execute('SELECT r.id,r.space FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id WHERE r.revision!=a.revision LIMIT 128').fetchall()
-                for identity,space in stale:
-                    if space:db.execute('INSERT OR IGNORE INTO retrieval_deletions VALUES(?,?)',(space,identity))
-                    db.execute('DELETE FROM retrieval_fts WHERE rowid IN (SELECT rowid FROM retrieval_records WHERE id=?)',(identity,));db.execute('DELETE FROM retrieval_records WHERE id=?',(identity,))
             with self.r.db() as db:deletions=db.execute('SELECT space,id FROM retrieval_deletions LIMIT 128').fetchall()
             for space,identity in deletions:
                 self.backend.delete(space,[identity])
                 with self.r.db() as db:db.execute('DELETE FROM retrieval_deletions WHERE space=? AND id=?',(space,identity))
-            with self.r.db() as db:rows=db.execute('SELECT id,asset_id,revision,space,level,provider,vector FROM retrieval_records WHERE synced=0 AND vector IS NOT NULL LIMIT 128').fetchall()
+            with self.r.db() as db:rows=db.execute("SELECT r.id,r.asset_id,r.revision,r.space,r.level,r.provider,r.vector,coalesce(s.visibility,'private') FROM retrieval_records r LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id WHERE r.synced=0 AND r.vector IS NOT NULL LIMIT ?",(limit,)).fetchall()
             groups={}
-            for i,a,rev,space,level,provider,blob in rows:
+            for i,a,rev,space,level,provider,blob,scope in rows:
                 vector=array('f');vector.frombytes(blob)
-                groups.setdefault(space,[]).append({'id':i,'asset_id':a,'revision':rev,'level':level,'provider':provider,'vector':list(vector)})
+                groups.setdefault(space,[]).append({'id':i,'asset_id':a,'revision':rev,'level':level,'provider':provider,'scope':scope,'vector':list(vector)})
             for space,records in groups.items():
                 self.backend.upsert_many(space,records)
                 with self.r.db() as db:
                     for r in records:db.execute('UPDATE retrieval_records SET synced=1 WHERE id=? AND revision=? AND space=? AND vector=?',(r['id'],r['revision'],space,array('f',r['vector']).tobytes()))
-        finally:self.sync_lock.release()
+        finally:
+            self.sync_lock.release()
+            with self.r.db() as db:pending=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND synced=0').fetchone()[0]
+            self.status_snapshot={'pending_index_records':pending,'updated_at':time.time()}
 
     def delete(self,space,ids):
         # Remove authority first. Stale remote hits are always filtered against SQLite.
@@ -208,34 +309,45 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,to
         seen=row[0] if row else None
         return {'state':'agent_online' if seen and time.time()-seen<45 else 'disconnected','observed_at':seen,'browser_playback':'unverified'}
 
-    def search(self,space,vector,query,limit=20,filters=None):
-        started=time.perf_counter();filters=filters or {}
-        if any(k not in ('asset_id','level','provider') for k in filters):raise ValueError('Unsupported retrieval filter')
+    def search(self,space,vector,query,limit=20,filters=None,audience="operator"):
+        started=time.perf_counter();filters=filters or {};connection_wait_ms=0
+        if any(k not in ('asset_id','level','provider','scope') for k in filters):raise ValueError('Unsupported retrieval filter')
+        if audience=='personal_mcp':filters['scope']=['personal','commercial_candidate']
         semantic=[];unavailable=None
         try:
             if vector:semantic=self.backend.search(space,vector,min(200,max(20,limit*4)),filters)
             else:unavailable='Query embeddings unavailable; lexical results only'
         except Exception:unavailable='Vector backend unavailable; lexical results only'
+        vector_done=time.perf_counter()
         words=re.findall(r'\w+',query,flags=re.UNICODE)[:16]
         lexical=[]
         if words:
-            expression=' OR '.join('"'+w+'"' for w in words)
+            expression='text:('+' OR '.join('"'+w+'"' for w in words)+')'
+            opening=time.perf_counter()
             with self.r.db() as db:
-                sql='SELECT f.id FROM retrieval_fts f JOIN retrieval_records r ON r.id=f.id JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE retrieval_fts MATCH ?'
-                args=[expression]
-                for field,value in filters.items():sql+=' AND r.'+field+'=?';args.append(value)
-                lexical=[{'id':row[0]} for row in db.execute(sql+' ORDER BY f.rank LIMIT 100',args)]
+                connection_wait_ms+=(time.perf_counter()-opening)*1000
+                for field,value in filters.items():
+                    values=value if isinstance(value,list) else [value]
+                    expression+=' AND '+field+':('+' OR '.join('"'+str(v).replace('"','""')+'"' for v in values)+')'
+                sql="SELECT f.id FROM (SELECT rowid,id FROM retrieval_fts WHERE retrieval_fts MATCH ? ORDER BY rank LIMIT 100) f JOIN retrieval_records r ON r.rowid=f.rowid JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision"
+                lexical=[{'id':row[0]} for row in db.execute(sql,[expression])]
+        lexical_done=time.perf_counter()
         ranked={}
         for label,items in (('semantic',semantic),('lexical',lexical)):
             for rank,item in enumerate(items):
                 entry=ranked.setdefault(item['id'],{'rrf':0,'signals':{}});entry['rrf']+=1/(60+rank+1)
                 entry['signals'][label]=item.get('semantic_score',{'rank':rank+1})
+        fusion_done=time.perf_counter()
         matches=[]
+        opening=time.perf_counter()
         with self.r.db() as db:
+            connection_wait_ms+=(time.perf_counter()-opening)*1000
             for identity,ranks in sorted(ranked.items(),key=lambda x:x[1]['rrf'],reverse=True)[:200]:
-                row=db.execute('SELECT r.asset_id,r.payload,a.filename,a.source FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.id=?',(identity,)).fetchone()
+                row=db.execute("SELECT r.asset_id,r.payload,a.filename,a.source,r.revision,coalesce(s.visibility,'private'),(SELECT json_extract(payload,'$.duration') FROM native_assets WHERE asset_id=r.asset_id LIMIT 1) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id=? AND coalesce(c.active,1)=1",(identity,)).fetchone()
                 if not row:continue
-                matches.append({'node_id':identity,'asset_id':row[0],'observation':json.loads(row[1]),'filename':row[2],'provider':row[3],'score':ranks['rrf'],'signals':ranks['signals'],'availability':self.availability(db,row[0],row[3])})
+                if audience=='personal_mcp' and row[5] not in ('personal','commercial_candidate'):continue
+                matches.append({'node_id':identity,'asset_id':row[0],'observation':json.loads(row[1]),'filename':row[2],'provider':row[3],'revision':row[4],'visibility':row[5],'duration':row[6],'score':ranks['rrf'],'signals':ranks['signals'],'availability':self.availability(db,row[0],row[3])})
                 if len(matches)>=limit:break
-            pending=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND synced=0').fetchone()[0]
-        return {'matches':matches,'ranking':'reciprocal rank fusion of cosine and FTS5 BM25; not confidence','backend':type(self.backend).__name__,'pending_index_records':pending,'degraded_reason':unavailable,'retrieval_ms':(time.perf_counter()-started)*1000}
+            hydration_done=time.perf_counter()
+            pending=self.status_snapshot['pending_index_records']
+        return {'matches':matches,'ranking':'reciprocal rank fusion of cosine and FTS5 BM25; not confidence','backend':type(self.backend).__name__,'pending_index_records':pending,'degraded_reason':unavailable,'retrieval_ms':(time.perf_counter()-started)*1000,'timings':{'vector_ms':(vector_done-started)*1000,'lexical_ms':(lexical_done-vector_done)*1000,'fusion_ms':(fusion_done-lexical_done)*1000,'hydration_ms':(hydration_done-fusion_done)*1000,'cached_status_ms':(time.perf_counter()-hydration_done)*1000,'connection_wait_ms':connection_wait_ms},'candidates':{'semantic':len(semantic),'lexical':len(lexical),'fused':len(ranked),'returned':len(matches)}}

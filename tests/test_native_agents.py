@@ -136,3 +136,80 @@ def test_query_cache_is_model_scoped_and_reuses_embedding(native):
     assert r.query_vector('digest1',' breakfast ',embed)[1]
     assert not r.query_vector('digest2','breakfast',embed)[1]
     assert len(calls)==2
+
+
+def test_operator_context_reindexes_without_vision_and_respects_privacy(native,monkeypatch):
+    from bridge.curation import Context
+    agent=native.pair('Mac')['agent_id'];a=native.discover(agent,reference())['assets'][0];asset=a['asset_id']
+    assert not native.retrieval.can_access(asset,'personal_mcp')
+    original=native.r.ollama;calls=[]
+    def measured(endpoint,body=None):calls.append(endpoint);return original(endpoint,body)
+    monkeypatch.setattr(native.r,'ollama',measured)
+    body=Context(revision='r1',confirmed=True,visibility='personal',facts=[{'kind':'subjects','value':'Three people'},{'kind':'location','value':'Cafe'}])
+    result=native.curation.confirm(asset,body)
+    assert native.curation.confirm(asset,body)['context_id']==result['context_id']
+    async def run():
+        task=asyncio.create_task(native.curation.run())
+        try:
+            for _ in range(30):
+                if native.curation.get(result['context_id'])['state']=='indexed':break
+                await asyncio.sleep(.02)
+            assert native.curation.get(result['context_id'])['state']=='indexed'
+        finally:
+            task.cancel();await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(run())
+    assert '/api/chat' not in calls and '/api/embed' in calls
+    assert native.search('cafe',audience='personal_mcp')['matches']
+    assert all(o['epistemic_state']=='operator_confirmed' for o in native.r.observations.list(asset))
+    native.retrieval.set_scope(asset,'private')
+    assert native.search('cafe',audience='personal_mcp')['matches']==[]
+    assert native.search('cafe')['matches']
+    assert not native.retrieval.scope(asset)['publishing_allowed']
+
+
+def test_context_corrections_supersede_old_fields_and_can_revert(native):
+    from bridge.curation import Context
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    def correct(value):return native.curation.confirm(asset,Context(revision='r1',confirmed=True,facts=[{'kind':'activity','value':value}]))
+    a=correct('Walking');b=correct('Running');c=correct('Walking')
+    assert len({a['context_id'],b['context_id'],c['context_id']})==3
+    assert correct('Walking')['context_id']==c['context_id']
+    active=native.curation.list(asset)['contexts']
+    assert len(active)==1 and active[0]['report']['observations'][0]['value']=='activity: Walking'
+    # A late background job cannot resurrect a superseded fact into retrieval.
+    native.retrieval.upsert_observations(a['report'],a['context_id'])
+    with native.r.db() as db:assert not db.execute('SELECT 1 FROM retrieval_records WHERE id=?',(a['context_id']+':0',)).fetchone()
+
+
+def test_model_proposal_is_never_an_operator_attestation(native):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    proposal=native.curation.propose(asset,'r1',[{'kind':'activity','value':'Walking'}])
+    assert proposal['operator_confirmation_required'] and not native.r.observations.list(asset)
+
+
+def test_governor_admits_bounded_background_work_during_continuous_search():
+    from bridge.retrieval import ResourceGovernor,ResourcePolicy
+    clock=[10.]
+    governor=ResourceGovernor(ResourcePolicy(background_max_wait_seconds=2),clock=lambda:clock[0])
+    governor.background_started()
+    with governor.interactive():
+        assert not governor.background_allowed()
+        clock[0]+=2.01
+        assert governor.background_allowed()
+        assert governor.batch_limit()<=32
+        governor.background_started()
+        assert not governor.background_allowed()
+
+
+def test_context_removal_keeps_history_and_allows_explicit_restore(native):
+    from bridge.curation import Context
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    body=Context(revision='r1',confirmed=True,facts=[{'kind':'location','value':'Cafe: upstairs'}])
+    first=native.curation.confirm(asset,body)
+    assert first['report']['facts'][0]['value']=='Cafe: upstairs'
+    assert native.curation.remove(asset,'r1','location')['history_preserved']
+    assert native.curation.list(asset)['contexts']==[]
+    assert native.curation.get(first['context_id'])['report']['facts'][0]['value']=='Cafe: upstairs'
+    restored=native.curation.confirm(asset,body)
+    assert restored['context_id']!=first['context_id']
+    assert native.curation.list(asset)['contexts'][0]['report']['facts'][0]['value']=='Cafe: upstairs'

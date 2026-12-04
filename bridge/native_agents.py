@@ -10,15 +10,18 @@ import secrets
 import time
 import uuid
 from fastapi import HTTPException, Request
+from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 try:
     from .media_intelligence import Observation, analysis_identity
     from .retrieval import Retrieval
+    from .curation import Curation
 except ImportError:
     from media_intelligence import Observation, analysis_identity
     from retrieval import Retrieval
+    from curation import Curation
 
-VERSION='photos-chronological-v1'
+VERSION='photos-chronological-v2'
 SAMPLING={'fractions':[.14,.50,.84],'max_edge':768,'max_frames':3,'representation':'fast'}
 
 class Strict(BaseModel):
@@ -60,6 +63,15 @@ class VirtualClip(Strict):
     end:float=Field(gt=0)
     name:str=Field(min_length=1,max_length=100)
 
+class VisionFrame(Strict):
+    description:str=Field(min_length=1,max_length=800)
+
+class VisionResult(Strict):
+    description:str=Field(min_length=1,max_length=2000)
+    keywords:list[str]=Field(max_length=20)
+    uncertainty:str=Field(max_length=600)
+    frames:list[VisionFrame]=Field(min_length=1,max_length=3)
+
 class NativeAgents:
     def __init__(self,runtime):
         self.r=runtime
@@ -72,6 +84,7 @@ CREATE TABLE IF NOT EXISTS media_nodes(id TEXT PRIMARY KEY,asset_id TEXT,analysi
 CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,dimensions INTEGER,vector TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         self.retrieval=Retrieval(runtime)
+        self.curation=Curation(runtime,self)
 
     def pair(self,name):
         token=secrets.token_urlsafe(48);agent=uuid.uuid4().hex
@@ -186,10 +199,19 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         try:
             async with self.r.worker:
                 stamps=[f.actual_seconds for f in body.frames]
-                response=await asyncio.to_thread(self.vision,p.get('profile','container'),'/api/chat',{'model':p['model'],'think':False,'stream':False,'format':'json','messages':[{'role':'user','images':[f.jpeg for f in body.frames], 'content':f'These frames are chronological at seconds {stamps}. Describe visible subjects, setting, actions and changes only. Never infer identity, exact location, releases or unseen events. Return JSON: description (string), keywords (array of strings), uncertainty (string), frames (array of three objects with description string, one per supplied frame).'}],'options':{'temperature':0,'num_predict':900,'num_ctx':4096}})
-                value=json.loads(response['message']['content'])
-                if not isinstance(value.get('description'),str) or not value['description'] or len(value['description'])>4000:raise ValueError('Invalid model description')
-                if not isinstance(value.get('frames'),list) or len(value['frames'])!=3:raise ValueError('Invalid frame observations')
+                schema=VisionResult.model_json_schema()
+                schema['properties']['frames']['minItems']=len(body.frames)
+                schema['properties']['frames']['maxItems']=len(body.frames)
+                prompt=f'These frames are chronological at seconds {stamps}. Describe visible subjects, setting and actions only. Do not claim identity, exact location, releases or unseen events. Keep the overall description under 45 words and each frame description under 18 words. Give at most 10 relevant keywords and a brief written uncertainty explanation, never a numeric confidence score. Return only the requested JSON object.'
+                for attempt in range(2):
+                    try:
+                        response=await asyncio.to_thread(self.vision,p.get('profile','container'),'/api/chat',{'model':p['model'],'think':False,'stream':False,'format':schema if attempt==0 else 'json','messages':[{'role':'user','images':[f.jpeg for f in body.frames],'content':prompt}],'options':{'temperature':0,'num_predict':700,'num_ctx':4096}})
+                        value=VisionResult.model_validate_json(response['message']['content']).model_dump()
+                        if len(value['frames'])!=len(body.frames):raise ValueError('Incomplete frame observations')
+                        break
+                    except (ValueError,KeyError,TypeError) as error:
+                        if attempt:raise
+                        with self.r.db() as db:db.execute('UPDATE media_analysis SET updated=?,error="Retrying structured response" WHERE key=?',(time.time(),key))
                 evidence=['sha256:'+hashlib.sha256(base64.b64decode(f.jpeg)).hexdigest() for f in body.frames]
                 semantic=[Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L0',start_seconds=stamps[0],end_seconds=stamps[-1],predicate='sampled_video_description',value=value['description'],epistemic_state='inferred',evidence_ids=evidence,coverage='sampled_frames',producer=p['model']+':'+p['digest'])]
                 for i,f in enumerate(body.frames):
@@ -253,29 +275,43 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         observations=report['observations']
         self.retrieval.upsert_observations(report,key)
         model,digest=self.embedding_space()
-        response=self.embed_service('/api/embed',{'model':model,'input':[o['value'] for o in observations],'truncate':False,'keep_alive':-1,'options':{'num_thread':2}})
+        response=self.r.ollama('/api/embed',{'model':model,'input':[o['value'] for o in observations],'truncate':False,'keep_alive':-1,'options':{'num_thread':self.retrieval.governor.policy.query_threads}})
         vectors=response['embeddings']
         if len(vectors)!=len(observations):raise ValueError('Incomplete embedding result')
         normalized=[self.normalized(v) for v in vectors]
         dimensions=len(normalized[0])
         if any(len(v)!=dimensions for v in normalized):raise ValueError('Incompatible embedding dimensions')
         space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':dimensions,'normalization':'l2','version':1},sort_keys=True)
-        self.retrieval.upsert_many(space,[{'id':key+':'+str(i),'asset_id':report['asset_id'],'revision':report['revision'],'level':o['level'],'provider':'apple_photos','payload':o,'vector':v} for i,(o,v) in enumerate(zip(observations,normalized))])
+        provider=self.r.get(report['asset_id'])['source']
+        self.retrieval.upsert_many(space,[{'id':key+':'+str(i),'asset_id':report['asset_id'],'revision':report['revision'],'level':o['level'],'provider':provider,'payload':o,'vector':v} for i,(o,v) in enumerate(zip(observations,normalized))])
         return {'state':'indexed','space':json.loads(space),'observations':len(observations)}
 
-    def search(self,query,limit=20,level=None,provider=None,asset_id=None):
+    def search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator",_enqueued_at=None):
+        with self.retrieval.governor.interactive():
+            queue_ms=(time.perf_counter()-_enqueued_at)*1000 if _enqueued_at is not None else 0
+            result=self._search(query,limit,level,provider,asset_id,audience)
+            result['metrics']['application_queue_ms']=queue_ms
+            return result
+
+    def _search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator"):
         if not query.strip() or len(query)>1000:raise ValueError('Search requires 1–1000 characters')
-        started=time.perf_counter();cache_hit=False;embedding_ms=None;space='';vector=[]
+        started=time.perf_counter();cache_hit=False;embedding_ms=None;encoding_ms=0.;lookup_ms=None;space='';vector=[]
         try:
             model,digest=self.embedding_space(interactive=True)
-            def embed(text):return self.normalized(self.embed_service('/api/embed',{'model':model,'input':text,'truncate':False,'keep_alive':-1,'options':{'num_thread':2}},interactive=True)['embeddings'][0])
+            lookup_ms=(time.perf_counter()-started)*1000
+            def embed(text):
+                nonlocal encoding_ms
+                began=time.perf_counter()
+                value=self.normalized(self.embed_service('/api/embed',{'model':model,'input':text,'truncate':False,'keep_alive':-1,'options':{'num_thread':self.retrieval.governor.policy.query_threads}},interactive=True)['embeddings'][0])
+                encoding_ms=(time.perf_counter()-began)*1000
+                return value
             vector,cache_hit=self.retrieval.query_vector(model+':'+digest,query,embed)
             embedding_ms=(time.perf_counter()-started)*1000
             space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':len(vector),'normalization':'l2','version':1},sort_keys=True)
         except Exception:pass # Lexical retrieval remains available if the local embedding service is down.
         filters={k:v for k,v in {'level':level,'provider':provider,'asset_id':asset_id}.items() if v}
-        reply=self.retrieval.search(space,vector,query,max(1,min(limit,50)),filters)
-        return {'query':query,'space':json.loads(space) if space else None,**reply,'metrics':{'query_cache_hit':cache_hit,'embedding_ms':embedding_ms,'total_ms':(time.perf_counter()-started)*1000}}
+        reply=self.retrieval.search(space,vector,query,max(1,min(limit,50)),filters,audience)
+        return {'query':query,'space':json.loads(space) if space else None,**reply,'metrics':{'query_cache_hit':cache_hit,'embedding_ms':encoding_ms if space else None,'query_stage_ms':embedding_ms,'model_lookup_ms':lookup_ms,'total_ms':(time.perf_counter()-started)*1000}}
 
     def index_status(self):
         with self.r.db() as db:
@@ -284,7 +320,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             pending=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND synced=0').fetchone()[0]
             vectors=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]
             states=dict(db.execute('SELECT state,count(*) FROM media_analysis GROUP BY state').fetchall())
-        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'100 most recent videos','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented'}
+        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'100 most recent videos','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
 
     async def reconcile_index(self):
         last_warm=0
@@ -293,7 +329,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 await asyncio.to_thread(self.retrieval.reconcile)
                 if time.monotonic()-last_warm>30:
                     model,_=await asyncio.to_thread(self.embedding_space)
-                    await asyncio.to_thread(self.embed_service,'/api/embed',{'model':model,'input':'index warmup','keep_alive':-1,'options':{'num_thread':2}})
+                    await asyncio.to_thread(self.embed_service,'/api/embed',{'model':model,'input':'index warmup','keep_alive':-1,'options':{'num_thread':self.retrieval.governor.policy.query_threads}})
                     last_warm=time.monotonic()
             except Exception:logging.getLogger(__name__).warning('Vector index reconciliation pending')
             await asyncio.sleep(2)
@@ -304,7 +340,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if a['revision']!=b.revision or not row or b.end<=b.start or b.end>json.loads(row[0])['duration']:raise ValueError('Invalid virtual clip interval or revision')
         payload=b.model_dump();key=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
         with self.r.db() as db:db.execute('INSERT OR IGNORE INTO virtual_clips VALUES(?,?)',(key,json.dumps(payload)))
-        return {'clip_id':key,**payload,'media_written':False,'production_approved':False}
+        return {'clip_id':key,**payload,'media_written':False,'production_approved':False,'privacy':self.retrieval.scope(b.asset_id),'eligible_for_publication':False}
 
 
 def install(app,native,require_auth):
@@ -348,8 +384,18 @@ def install(app,native,require_auth):
     @app.get('/api/media/search')
     async def search(req:Request,query:str,limit:int=20,level:str|None=None,provider:str|None=None,asset_id:str|None=None):
         require_auth(req)
-        try:return await asyncio.to_thread(native.search,query,limit,level,provider,asset_id)
+        try:
+            queued=time.perf_counter()
+            result=await asyncio.to_thread(native.search,query,limit,level,provider,asset_id,_enqueued_at=queued)
+            started=time.perf_counter();body=json.dumps(result,allow_nan=False,separators=(',',':')).encode()
+            serialization_ms=(time.perf_counter()-started)*1000
+            return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store','Server-Timing':f'serialization;dur={serialization_ms:.3f}'})
         except ValueError:raise HTTPException(422,'Semantic index unavailable or invalid query')
+    @app.get('/api/media/clips')
+    def clips(req:Request):
+        require_auth(req)
+        with native.r.db() as db:rows=db.execute('SELECT id,payload FROM virtual_clips LIMIT 200').fetchall()
+        return {'clips':[{'clip_id':row[0],**json.loads(row[1])} for row in rows]}
     @app.post('/api/media/clips')
     def clip(req:Request,b:VirtualClip):
         require_auth(req)

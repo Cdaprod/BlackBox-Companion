@@ -42,6 +42,15 @@ UPLOAD_DIR = Path(os.getenv('UPLOAD_SPOOL_DIR', tempfile.gettempdir())) / 'black
 CORS_ORIGINS = [x.strip() for x in os.getenv('CORS_ORIGINS', 'null').split(',') if x.strip()]
 
 app = FastAPI(title='Portable BlackBox companion bridge', docs_url=None, redoc_url=None, openapi_url=None)
+
+@app.middleware('http')
+async def private_response_headers(request: Request, call_next):
+    response=await call_next(request)
+    if request.url.path.startswith(('/api/','/mcp')):
+        response.headers['Cache-Control']='private, no-store'
+        response.headers['Vary']='Cookie, Authorization'
+    return response
+
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=['GET', 'POST', 'PUT'], allow_headers=['Authorization', 'Content-Type'])
 executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ftps')
 lock = threading.Lock()

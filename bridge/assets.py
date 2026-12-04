@@ -18,8 +18,10 @@ from pydantic import BaseModel, Field
 
 try:
     from .media_intelligence import Observation, ObservationStore, analysis_identity
+    from .retrieval import ResourcePolicy
 except ImportError:
     from media_intelligence import Observation, ObservationStore, analysis_identity
+    from retrieval import ResourcePolicy
 
 PROMPT_VERSION = 'reference-observations-v2'
 BUFFER = 65536
@@ -37,8 +39,9 @@ class Runtime:
         self.inventory = inventory
         self.observations = ObservationStore(inventory)
         self.tasks = set()
-        self.worker = asyncio.Semaphore(1)
-        self.streams = asyncio.Semaphore(2)
+        self.policy=ResourcePolicy.from_env()
+        self.worker = asyncio.Semaphore(self.policy.analysis_concurrency)
+        self.streams = asyncio.Semaphore(self.policy.stream_concurrency)
         self.metrics = {'source_bytes_streamed': 0, 'cache_hits': 0, 'duplicates_prevented': 0}
         with self.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS media_assets(id TEXT PRIMARY KEY, source TEXT, locator TEXT, filename TEXT, revision TEXT, size INTEGER, UNIQUE(source,locator));
@@ -107,6 +110,7 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         with self.db() as db:
             representations=db.execute('SELECT payload FROM media_representations WHERE asset_id=?',(asset_id,)).fetchall()
         asset['representations']=[json.loads(row[0]) for row in representations]
+        if hasattr(self,'native'):asset['privacy']=self.native.retrieval.scope(asset_id)
         return asset
 
     def record_representation(self, asset_id, kind, revision, status, capabilities, evidence):
@@ -131,6 +135,7 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         if revision != asset['revision']:
             with self.db() as db: db.execute('UPDATE media_assets SET revision=?,size=? WHERE id=?',(revision,size,asset_id))
             asset.update(revision=revision,size_bytes=size)
+            if hasattr(self,'native'):self.native.retrieval.upsert_metadata(asset)
         return asset, path
 
     def catalog(self, query='', offset=0):
