@@ -78,3 +78,42 @@ def test_real_ffmpeg_frame_pipe_is_bounded(runtime,tmp_path):
         with pytest.raises(ValueError): await runtime.pipe(['ffmpeg','-nostdin','-v','error','-i',str(clip),'-frames:v','1','-f','image2pipe','-c:v','mjpeg','pipe:1'],64)
     asyncio.run(read())
     assert sorted(p.name for p in (tmp_path/'media').iterdir())==['clip.mp4','generated.mp4']
+
+def test_representation_availability_is_operation_specific(runtime):
+    from bridge.apple_representations import choose_representation
+    a=runtime.register('local','clip.mp4')
+    fast=runtime.record_representation(a['asset_id'],'fast','preview-rev','verified',['play','sample_frames'],{'delivery_requested':'fastFormat','width':640})
+    runtime.record_representation(a['asset_id'],'original','original-rev','disconnected',[],{})
+    reps=runtime.get(a['asset_id'])['representations']
+    assert choose_representation(reps,'analyze')['revision']=='preview-rev'
+    assert choose_representation(reps,'preview')['kind']=='fast'
+    with pytest.raises(ValueError):choose_representation(reps,'publish')
+    with pytest.raises(ValueError):runtime.record_representation(a['asset_id'],'medium','r','verified',['play'],{'url':'secret'})
+
+
+def test_experimental_icloud_range_no_original_fallback(monkeypatch):
+    from bridge.apple_representations import ExperimentalICloudResolver
+    class Asset:
+        id='test-cloud-id'
+        versions={'thumb':{'url':'https://media.icloud-content.com/reduced?token=private','width':640,'height':360},'original':{'url':'https://media.icloud-content.com/original'}}
+    class Response:
+        status_code=206
+        headers={'Content-Range':'bytes 0-0/1234'}
+        closed=False
+        def __enter__(self):return self
+        def __exit__(self,*args):self.closed=True
+        def iter_content(self,chunk_size):yield b'x'
+    class Session:
+        response=Response()
+        def get(self,url,**kwargs):
+            assert '/reduced' in url and kwargs['stream'] and not kwargs['allow_redirects']
+            assert kwargs['headers']['Range']=='bytes=0-0'
+            return self.response
+    with pytest.raises(ValueError):ExperimentalICloudResolver(Session())
+    monkeypatch.setenv('EXPERIMENTAL_ICLOUD_WEB','true')
+    session=Session();resolver=ExperimentalICloudResolver(session)
+    assert resolver.resolve_preview(Asset())['range_probe_bytes']==1 and session.response.closed
+    session.response.status_code=200
+    with pytest.raises(ValueError):resolver.resolve_preview(Asset())
+    assert session.response.closed
+    with pytest.raises(ValueError):resolver.resolve_preview(Asset(),'medium')

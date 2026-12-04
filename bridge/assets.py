@@ -37,6 +37,7 @@ class Runtime:
         with self.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS media_assets(id TEXT PRIMARY KEY, source TEXT, locator TEXT, filename TEXT, revision TEXT, size INTEGER, UNIQUE(source,locator));
 CREATE TABLE IF NOT EXISTS media_analysis(key TEXT PRIMARY KEY, asset_id TEXT, revision TEXT, state TEXT, updated REAL, result TEXT, error TEXT);
+CREATE TABLE IF NOT EXISTS media_representations(asset_id TEXT, kind TEXT, payload TEXT, PRIMARY KEY(asset_id,kind));
 CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);''')
 
     @contextmanager
@@ -90,7 +91,26 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         with self.db() as db:
             r = db.execute('SELECT id,source,locator,filename,revision,size FROM media_assets WHERE id=?',(asset_id,)).fetchone()
         if not r: raise ValueError('Asset not found')
-        return dict(zip(('asset_id','source','locator','filename','revision','size_bytes'),r))
+        asset=dict(zip(('asset_id','source','locator','filename','revision','size_bytes'),r))
+        with self.db() as db:
+            representations=db.execute('SELECT payload FROM media_representations WHERE asset_id=?',(asset_id,)).fetchall()
+        asset['representations']=[json.loads(row[0]) for row in representations]
+        return asset
+
+    def record_representation(self, asset_id, kind, revision, status, capabilities, evidence):
+        self.get(asset_id)
+        if kind not in ('thumbnail','fast','medium','original'):
+            raise ValueError('Unsupported representation')
+        if status not in ('unknown','metadata_only','verified','disconnected','expired'):
+            raise ValueError('Unsupported representation state')
+        # No playback URLs, credentials or pixels in persisted representation records.
+        entry={'kind':kind,'revision':revision,'status':status,'capabilities':capabilities,
+               'evidence':evidence,'observed_at':time.time()}
+        if any(key in evidence for key in ('url','cookies','authorization','frames')):
+            raise ValueError('Representation evidence must not contain credentials or media')
+        with self.db() as db:
+            db.execute('INSERT OR REPLACE INTO media_representations VALUES(?,?,?)',(asset_id,kind,json.dumps(entry)))
+        return entry
 
     def resolve(self, asset_id):
         asset = self.get(asset_id)
