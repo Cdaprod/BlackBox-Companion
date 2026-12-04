@@ -11,12 +11,14 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from mcp.server.transport_security import TransportSecuritySettings
 try:
+    from .blackbox_destination import get_policy, get_categories as destination_categories, validate_technical
     from .inventory import Inventory, Snapshot
     from .local_metadata import LocalMetadata
     from .assets import Runtime as AssetRuntime, install as install_assets
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
+    from blackbox_destination import get_policy, get_categories as destination_categories, validate_technical
     from inventory import Inventory, Snapshot
     from local_metadata import LocalMetadata
     from assets import Runtime as AssetRuntime, install as install_assets
@@ -131,6 +133,25 @@ def export_video_metadata(draft_ids: list[str], format: Literal['csv','xml'] = '
     return {'format':format,'content':drafts.export(draft_ids,format),'blackbox_import_schema_verified':False}
 
 
+@mcp.tool(annotations=read)
+def get_destination_policy() -> dict:
+    """Read versioned BlackBox policy evidence, historical templates and unresolved requirements."""
+    return get_policy()
+
+
+@mcp.tool(annotations=read)
+def get_categories(version: str = 'current') -> dict:
+    """Read a verified taxonomy version, or explicitly report that current IDs are unverified."""
+    return destination_categories(version)
+
+
+@mcp.tool(annotations=read)
+def inspect_segment(asset_id: str, start: float = 0, end: float | None = None, analysis_key: str | None = None) -> dict:
+    """Read persisted timestamped observations. Never decodes or transports original video."""
+    assets.get(asset_id)
+    return {'asset_id':asset_id,'observations':assets.observations.list(asset_id,analysis_key,start,end)}
+
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)
@@ -173,6 +194,29 @@ def install(app, require_auth):
     # Resolve the bridge token lazily to preserve operator credential rotation.
     install_assets(app, assets, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
+
+    @app.get('/api/destination/resources/discover')
+    async def destination_resources(req:Request):
+        require_auth(req)
+        try:return await portal.discover_resources()
+        except Exception:raise HTTPException(409,'Contributor resources could not be read from the authenticated portal')
+
+    @app.get('/api/destination/policy')
+    def destination_policy(req:Request):
+        require_auth(req)
+        return get_policy()
+
+    @app.get('/api/destination/categories')
+    def categories(req:Request,version:str='current'):
+        require_auth(req)
+        try:return destination_categories(version)
+        except ValueError:raise HTTPException(422,'Unknown taxonomy version')
+
+    @app.get('/api/assets/{asset_id}/observations')
+    def observations(req:Request,asset_id:str,start:float=0,end:float|None=None,analysis_key:str|None=None):
+        require_auth(req)
+        try:return inspect_segment(asset_id,start,end,analysis_key)
+        except ValueError:raise HTTPException(422,'Unknown asset or invalid evidence interval')
 
     @app.get('/api/inventory')
     async def inventory(req: Request, collection: Literal['submitted', 'workspace'] | None = None,

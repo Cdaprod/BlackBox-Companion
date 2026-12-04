@@ -183,6 +183,30 @@ class PortalService:
             'status': response.status, 'method': response.request.method})
         self.network_diagnostics = self.network_diagnostics[-30:]
 
+    async def discover_resources(self):
+        """Read contributor-resource links in a separate tab; never changes portal data."""
+        async with self.lock:
+            await self.ensure_browser()
+            if not self.last_authenticated:
+                raise ValueError('An authenticated BlackBox session is required')
+            page=await self.context.new_page()
+            try:
+                await page.goto(PORTAL+'/my-blackbox/workspace',wait_until='domcontentloaded')
+                await page.get_by_text('WORKSPACE',exact=False).first.wait_for(timeout=20000)
+                links=await page.locator('a[href]').evaluate_all('(els)=>els.map(e=>({title:e.innerText.trim(),url:e.href}))')
+                resources=[]
+                for link in links:
+                    if not (re.search(r'guide|faq|release|terms|template|forms',link['title'],re.I) or re.search(r'\.(?:pdf|xlsx?|csv)(?:$|\?)',link['url'],re.I)):continue
+                    parsed=urlparse(link['url'])
+                    # Query/fragment may contain account credentials or expiring signatures.
+                    resources.append({'title':link['title'][:300],
+                        'url':parsed._replace(query='',fragment='').geturl(),
+                        'verification':'link_observed_not_document_verified',
+                        'requires_private_resolution':bool(parsed.query or parsed.fragment)})
+                return {'observed_at':datetime.now(timezone.utc).isoformat(),'source':PORTAL+'/my-blackbox/workspace','resources':resources}
+            finally:
+                await page.close()
+
     async def is_authenticated(self):
         if not remote_url(self.page.url):
             return False

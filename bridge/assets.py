@@ -16,7 +16,12 @@ from fastapi import HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-PROMPT_VERSION = 'reference-observations-v1'
+try:
+    from .media_intelligence import Observation, ObservationStore, analysis_identity
+except ImportError:
+    from media_intelligence import Observation, ObservationStore, analysis_identity
+
+PROMPT_VERSION = 'reference-observations-v2'
 BUFFER = 65536
 
 class Register(BaseModel):
@@ -30,6 +35,7 @@ class Selection(BaseModel):
 class Runtime:
     def __init__(self, inventory):
         self.inventory = inventory
+        self.observations = ObservationStore(inventory)
         self.tasks = set()
         self.worker = asyncio.Semaphore(1)
         self.streams = asyncio.Semaphore(2)
@@ -160,7 +166,7 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
         if not digest: raise ValueError('Configured local model is not installed')
         config={'segments':4,'frames_per_segment':2,'max_edge':768,'policy':'no-staging-v1'}
-        key=hashlib.sha256(json.dumps([asset_id,asset['revision'],digest,PROMPT_VERSION,config],sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        key=analysis_identity(asset_id,asset['revision'],'original',asset['revision'],digest,PROMPT_VERSION,config)
         with self.db() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
@@ -197,21 +203,33 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
                 for i in range(config['segments']):
                     start=duration*i/config['segments'];end=duration*(i+1)/config['segments']
                     times=[start+(end-start)*f for f in (.25,.75)]
-                    images=[]
+                    images=[];evidence=[]
                     for stamp in times:
                         frame=await self.pipe(['ffmpeg','-nostdin','-v','error','-threads','1','-ss',str(stamp),'-i',str(path),'-frames:v','1','-vf',"scale='min(768,iw)':'min(768,ih)':force_original_aspect_ratio=decrease",'-an','-c:v','mjpeg','-f','image2pipe','pipe:1'],1_000_000)
                         if not frame.startswith(b'\xff\xd8'): raise ValueError('No decodable video frame')
                         if first_frame is None: first_frame=time.monotonic()-started
+                        evidence.append('sha256:'+hashlib.sha256(frame).hexdigest())
                         frame_bytes+=len(frame);images.append(base64.b64encode(frame).decode())
                     result=await asyncio.to_thread(self.ollama,'/api/chat',{'model':model,'stream':False,'format':'json','messages':[{'role':'user','images':images,'content':'Describe only visible subjects, setting and changes across these chronological frames. Do not infer unseen events, identities or locations. Return JSON with description (string), keywords (array of strings), uncertainty (string).'}],'options':{'temperature':0,'num_predict':400,'num_ctx':4096}})
                     observation=json.loads(result['message']['content'])
                     if not isinstance(observation.get('description'),str) or not isinstance(observation.get('keywords'),list): raise ValueError('Invalid observation response')
-                    observations.append({'start':start,'end':end,'frame_times':times,'observation':observation})
+                    observations.append({'start':start,'end':end,'frame_times':times,'evidence_ids':evidence,'observation':observation})
                     del images
                 current,_=self.resolve(asset['asset_id'])
                 if current['revision']!=asset['revision']: raise ValueError('Source changed during analysis')
                 report={'asset_id':asset['asset_id'],'revision':asset['revision'],'model_digest':digest,'prompt_version':PROMPT_VERSION,'sampling':config,'observations':observations,'metrics':{'duration_seconds':time.monotonic()-started,'time_to_first_frame_seconds':first_frame,'encoded_frame_bytes':frame_bytes,'persistent_media_bytes':0,'source_bytes_read':None,'peak_process_memory_bytes':None},'limitations':['Decoder source-byte and peak-memory instrumentation pending; frame bytes are not total decoder memory.','Temporal windows are not scene detection.']}
-                with self.db() as db: db.execute('UPDATE media_analysis SET state="completed",result=?,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
+                semantic=[Observation(asset_id=asset['asset_id'],content_revision=asset['revision'],analysis_key=key,
+                    representation='original',representation_revision=asset['revision'],level='L2',
+                    start_seconds=o['start'],end_seconds=o['end'],predicate='sampled_interval_description',
+                    value=o['observation']['description'],epistemic_state='inferred',evidence_ids=o['evidence_ids'],
+                    coverage='sampled_frames',producer=model+':'+digest) for o in observations]
+                with self.db() as db:
+                    for observation in semantic:
+                        encoded=json.dumps(observation.model_dump(),sort_keys=True,separators=(',',':'),allow_nan=False)
+                        observation_id=hashlib.sha256(encoded.encode()).hexdigest()
+                        db.execute('INSERT OR IGNORE INTO semantic_observations VALUES(?,?,?,?,?,?)',
+                            (observation_id,observation.asset_id,key,observation.start_seconds,observation.end_seconds,encoded))
+                    db.execute('UPDATE media_analysis SET state="completed",result=?,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
         except asyncio.CancelledError:
             with self.db() as db: db.execute('UPDATE media_analysis SET state="interrupted",error="Worker stopped",updated=? WHERE key=?',(time.time(),key))
             raise

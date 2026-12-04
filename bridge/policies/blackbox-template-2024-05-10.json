@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "id": "blackbox-template-2024-05-10",
+  "verification": "historical_user_repository_artifact",
+  "current_portal_compatibility": "requires_verification",
+  "source": {
+    "url": "https://github.com/Cdaprod/stock-video-metadata/blob/main/BlackBox%20Metadata%20Template%20MAY%2010%202024.xlsx",
+    "git_blob_sha1": "7b269a336fcdb746f3abcc72dfe2080623e512d7",
+    "sha256": "7c7fc0af121c024de028c6043ec029f984ca27ee182bb74899e3091aa47fce01",
+    "observed_at": "2026-12-04T17:45:11.214166+00:00"
+  },
+  "headers": [
+    "#Keep this line: File Name",
+    "Description (min 15, max 200 characters, must be least 5 words)",
+    "Keywords (min 8, max 49, separated by comma, and no repetition)",
+    "Category (use dropdown menu)",
+    "Batch name (Batch name is not applicable for curator)",
+    "Editorial (use dropdown menu)",
+    "Editorial Text",
+    "Editorial City",
+    "Editorial State",
+    "Editorial Country (use dropdown menu)",
+    "Editorial Date",
+    "Title (Optional)",
+    "Shooting Country (Optional)",
+    "Shooting Date (Optional)",
+    "File Name"
+  ],
+  "categories": [
+    {
+      "label": "Animals",
+      "portal_id": null
+    },
+    {
+      "label": "Objects & Graphics",
+      "portal_id": null
+    },
+    {
+      "label": "Arts & Entertainment",
+      "portal_id": null
+    },
+    {
+      "label": "Beauty & Health",
+      "portal_id": null
+    },
+    {
+      "label": "Business",
+      "portal_id": null
+    },
+    {
+      "label": "Food",
+      "portal_id": null
+    },
+    {
+      "label": "Drink",
+      "portal_id": null
+    },
+    {
+      "label": "Industry",
+      "portal_id": null
+    },
+    {
+      "label": "Location & Buildings",
+      "portal_id": null
+    },
+    {
+      "label": "Medical",
+      "portal_id": null
+    },
+    {
+      "label": "Nature",
+      "portal_id": null
+    },
+    {
+      "label": "Objects & Equipment",
+      "portal_id": null
+    },
+    {
+      "label": "People",
+      "portal_id": null
+    },
+    {
+      "label": "Religion",
+      "portal_id": null
+    },
+    {
+      "label": "Science",
+      "portal_id": null
+    },
+    {
+      "label": "Sport & Fitness",
+      "portal_id": null
+    },
+    {
+      "label": "Technology",
+      "portal_id": null
+    },
+    {
+      "label": "Time Lapse",
+      "portal_id": null
+    },
+    {
+      "label": "Transportation",
+      "portal_id": null
+    },
+    {
+      "label": "Travel",
+      "portal_id": null
+    }
+  ],
+  "constraints": [
+    {
+      "field": "description",
+      "min_characters": 15,
+      "max_characters": 200,
+      "min_words": 5,
+      "evidence": "template!B1"
+    },
+    {
+      "field": "keywords",
+      "min_count": 8,
+      "max_count": 49,
+      "separator": ",",
+      "unique": true,
+      "evidence": "template!C1"
+    },
+    {
+      "field": "title",
+      "max_characters": 100,
+      "evidence": "template!L2 example instruction",
+      "confidence": "example_only"
+    }
+  ],
+  "named_ranges": {
+    "categories": "dataDropdown!$F$2",
+    "categories1": "dataDropdown!$F$2:$F$21",
+    "CategoryList": "[1]DropdownData!$J$2",
+    "countries": "dataDropdown!$A$2",
+    "countries1": "dataDropdown!$A$2:$A$193",
+    "editorial": "dataDropdown!$K$2:$K$3"
+  },
+  "validations": [
+    {
+      "type": "list",
+      "range": "D2",
+      "formula1": "categories1"
+    },
+    {
+      "type": "list",
+      "range": "F2",
+      "formula1": "editorial"
+    }
+  ],
+  "issues": [
+    "Populated example rows: not established as a pristine blank official template.",
+    "Additional File Name header in O1 alongside required filename in A1; export mapping needs verification.",
+    "Example category Infrastructure is absent from categories1.",
+    "countries1 ends at A193 although country entries extend through A212.",
+    "CategoryList references an external workbook.",
+    "Category/editorial validations cover row 2 only.",
+    "Category labels do not establish current portal category IDs."
+  ]
+}
