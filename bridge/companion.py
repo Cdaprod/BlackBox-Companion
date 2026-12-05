@@ -242,6 +242,11 @@ def get_clip_refinement(refinement_id: str) -> dict:
     """Read inspection progress and provisional evidence; not stock or rights clearance."""
     return native.perception.quality.refinement(refinement_id)
 
+@mcp.tool(annotations=read)
+def get_production_opportunities() -> dict:
+    """Read operator-owned preparation drafts and blockers; no rendering/publication authority."""
+    return native.production.opportunities()
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)

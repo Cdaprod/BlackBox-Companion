@@ -36,7 +36,41 @@ class Production:
     def __init__(self,runtime):
         self.r=runtime
         with self.r.db() as db:db.executescript('''CREATE TABLE IF NOT EXISTS edit_recipes(id TEXT PRIMARY KEY,current_revision TEXT);
+CREATE TABLE IF NOT EXISTS production_opportunities(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,profile TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,parent_id TEXT,payload TEXT,created REAL);''')
+
+    def propose_refinement(self,refinement_id):
+        refinement=self.r.native.perception.quality.refinement(refinement_id)
+        if refinement['state']!='completed':raise ValueError('Complete interval inspection first')
+        suggestion=refinement.get('refined_suggestion_id')
+        if not suggestion:return []
+        with self.r.db() as db:row=db.execute('SELECT payload FROM interval_suggestions WHERE id=?',(suggestion,)).fetchone()
+        if not row:raise ValueError('Refined selection unavailable')
+        selection=json.loads(row[0]);asset=self.r.get(selection['asset_id'])
+        if asset['revision']!=selection['revision']:raise ValueError('Refined source changed')
+        profiles=['personal']
+        if asset.get('privacy',{}).get('visibility')=='commercial_candidate':profiles.append('blackbox_stock')
+        proposals=[]
+        for profile in profiles:
+            key=digest({'refinement':refinement_id,'profile':profile,'version':1})
+            recipe=self.create(Recipe(clip_id=selection['clip_id'],name='Inspected interval · '+profile,remove_audio=profile=='blackbox_stock'))
+            proposal={'profile':profile,'selection_id':selection['clip_id'],'refinement_id':refinement_id,'recipe_id':recipe['recipe_id'],'recipe_revision':recipe['revision_id'],'quality_summary':refinement['summary'],'metadata':{'title':asset['filename'].rsplit('.',1)[0]+' · selected interval','description':'Draft source interval %.2f–%.2f seconds.'%(selection['start'],selection['end']),'publication_keywords':[],'state':'draft_requires_operator_review','basis':'source filename and measured interval; no caption generated'},'blockers':['Original-quality inspection required','Continuous-shot integrity and camera stability unverified','Rights clearance unknown','Destination policy review required'] if profile=='blackbox_stock' else ['Review interval and creative intent','Multi-source composition and captions not yet prepared','Rendering requires separate approval'],'submission_ready':False,'render_authorized':False,'media_written':False}
+            with self.r.db() as db:db.execute('INSERT OR IGNORE INTO production_opportunities VALUES(?,?,?,?,?)',(key,asset['asset_id'],asset['revision'],profile,json.dumps(proposal)))
+            proposals.append(key)
+        return proposals
+    def propose_next(self):
+        with self.r.db() as db:
+            row=db.execute("SELECT q.id FROM quality_refinements q JOIN media_assets a ON a.id=q.asset_id AND a.revision=q.revision WHERE q.state='completed' AND json_extract(q.payload,'$.refined_suggestion_id') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM production_opportunities p WHERE json_extract(p.payload,'$.refinement_id')=q.id) ORDER BY q.updated LIMIT 1").fetchone()
+        if not row:return False
+        self.propose_refinement(row[0]);return True
+    def opportunities(self):
+        with self.r.db() as db:rows=db.execute('SELECT id,asset_id,revision,profile,payload FROM production_opportunities ORDER BY rowid DESC LIMIT 100').fetchall()
+        result=[]
+        for key,asset_id,revision,profile,payload in rows:
+            asset=self.r.get(asset_id)
+            if profile=='blackbox_stock' and asset.get('privacy',{}).get('visibility')!='commercial_candidate':continue
+            result.append({'opportunity_id':key,'asset_id':asset_id,'source_revision':revision,'source_stale':asset['revision']!=revision,'privacy':asset.get('privacy'),**json.loads(payload)})
+        return {'opportunities':result}
 
     def create(self,body):
         with self.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(body.clip_id,)).fetchone()
@@ -76,6 +110,15 @@ CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,p
         return {'recipe_id':row[0],'revision_id':revision,'parent_revision_id':row[1],**payload,'source_stale':stale,'privacy':asset.get('privacy'),'state':'stale' if stale else 'planned','media_written':False,'render_authorized':False,'publishing_allowed':False,'readiness':{'source_revision':'failed' if stale else 'passed','original_access':'unknown','technical_output':'review_required','rights_clearance':'unknown','destination_policy':'review_required','render_execution':'not_implemented'},'preview':{'type':'declarative_plan','duration_seconds':(payload['content']['interval']['end']-payload['content']['interval']['start'])/1_000_000,'visual_preview':'not_rendered'}}
 
 def install(app,production,require_auth):
+    @app.get('/api/media/production-opportunities')
+    def opportunities(req:Request):
+        require_auth(req)
+        return production.opportunities()
+    @app.post('/api/media/production-opportunities/from-refinement/{key}')
+    def propose(req:Request,key:str):
+        require_auth(req)
+        try:return {'opportunity_ids':production.propose_refinement(key)}
+        except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/recipes')
     def create(req:Request,body:Recipe):
         require_auth(req)

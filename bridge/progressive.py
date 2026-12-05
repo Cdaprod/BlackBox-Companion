@@ -127,6 +127,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             enrich_policy=policy
         if await self.n.perception.quality.advance():
             self.n.retrieval.governor.background_started();return
+        if self.n.production.propose_next():return
         if enabled and not await self.refresh_configuration():return
         if await self.enrich(enrich_policy):
             self.n.retrieval.governor.background_started();return

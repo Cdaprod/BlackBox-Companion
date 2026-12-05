@@ -647,3 +647,27 @@ def test_refinement_api_requires_operator_and_stale_plan_stops(native):
     asyncio.run(quality.advance())
     assert quality.refinement(plan['id'])['state']=='stale'
     with native.r.db() as db:assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+
+
+def test_opportunity_projection_reuses_recipe_and_enforces_commercial_scope(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Reviewed interval'))
+    refinement={'state':'completed','refined_suggestion_id':'suggestion','summary':{'samples':21,'camera_stability':'unknown'}}
+    monkeypatch.setattr(native.perception.quality,'refinement',lambda key:refinement)
+    with native.r.db() as db:db.execute('INSERT INTO interval_suggestions VALUES(?,?,?,?,?)',('suggestion',asset,'r1',clip['clip_id'],json.dumps({'clip_id':clip['clip_id'],'asset_id':asset,'revision':'r1','start':1,'end':7})))
+    production=native.production;first=production.propose_refinement('quality-result')
+    assert production.propose_refinement('quality-result')==first
+    assert len(production.opportunities()['opportunities'])==1
+    native.retrieval.set_scope(asset,'commercial_candidate')
+    assert len(production.propose_refinement('quality-result'))==2
+    opportunities=production.opportunities()['opportunities'];assert len(opportunities)==2
+    stock=next(x for x in opportunities if x['profile']=='blackbox_stock')
+    recipe=production.get(stock['recipe_revision'])
+    assert recipe['content']['operations']==[{'operation':'remove_audio'}]
+    assert stock['metadata']['publication_keywords']==[] and stock['submission_ready'] is False
+    assert stock['render_authorized'] is False and stock['media_written'] is False
+    native.retrieval.set_scope(asset,'private')
+    assert all(x['profile']=='personal' for x in production.opportunities()['opportunities'])
+    native.discover(agent,reference('r2'))
+    assert production.opportunities()['opportunities'][0]['source_stale']
+    with pytest.raises(ValueError):production.propose_refinement('quality-result')

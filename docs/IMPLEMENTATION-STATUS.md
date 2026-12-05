@@ -6,7 +6,7 @@ Complete Intelligent Media Production as defined in RELEASE-ACCEPTANCE.md. Work 
 
 ## Reconciled baseline
 
-Accepted baseline: 1f8c3f7 (native interval playback), following 63bc434 (perception/indexing). Current verified increment adds automatic inferred concept candidates to completed direct perception and selective, separately configurable deeper enrichment. Latest regression suite: 75 passed. No Swift rebuild was required.
+Accepted baseline: 1f8c3f7 (native interval playback), following 63bc434 (perception/indexing). Current verified increment adds automatic inferred concept candidates to completed direct perception and selective, separately configurable deeper enrichment. Latest regression suite: 80 passed. No Swift rebuild was required.
 
 ## Active task
 
@@ -30,7 +30,7 @@ Encoder fixture warm image timings: CPU ~2.6 s, MPS ~710 ms. MPS queries varied 
 
 ## Exact next execution step
 
-Next: use the refined selections to produce reviewable destination-specific metadata and personal composition plans through the existing production contracts. Retain the current architecture; final original-quality/rights validation, approved rendering and downloads remain outstanding.
+Next: extend the commissioned single-interval preparation draft into a reviewable multi-source personal composition using the existing source-pinned selections and recipe contracts. Improve actual production metadata without promoting inferred concepts to approved publication keywords. Final original-quality/rights validation, approved rendering and downloads remain outstanding.
 
 ## Latest actual runtime evidence
 
@@ -112,3 +112,11 @@ Live Photos commissioning: seven windows yielded 21 samples with maximum gap 0.3
 The existing interval cards expose closer inspection and its measured summary; operator API and private MCP expose the same plan/progress contracts. Read-only shared MCP does not gain access. Verification: full suite 79 passed; after the final bounds filter, four targeted temporal/auth/revision/resume tests passed, including out-of-selection sampling tolerance. JavaScript syntax and trusted HTTPS browser checks passed with no page errors. Original-quality continuity, technical compliance and rights remain unverified.
 
 Latest runtime snapshot: 65,738 registered references, 127 perceptually indexed assets; the current metadata reconciliation pass was 62,700 / 65,743 and not complete. Do not substitute the earlier claimed discovery-complete status for this measured snapshot. Perception/concept indexing remains enabled, Qwen automatic enrichment disabled, screen-media deferral unchanged. Next: actionable production opportunities and metadata/composition plans, then explicit approved rendering and derivative registration per RELEASE-ACCEPTANCE.md.
+
+## Preparation opportunities projected from refined intervals
+
+The existing scheduler now projects completed refinements into persistent preparation opportunities and immutable edit recipes, reusing the same SQLite runtime. It reconciles one missing projection at a time; no additional worker, inference or media access is needed. Each draft references its inspected selection, quality summary and recipe revision. The existing interval cards show its source-based metadata draft and blockers, and the same data is available through operator API/private MCP.
+
+Personal drafts are allowed for operator-owned private footage. Stock drafts are generated only for explicitly commercial-candidate sources, propose audio removal and retain original-quality, continuity/stability, rights and destination-policy blockers. Commercial drafts are excluded immediately if the current scope becomes private/personal. Neither profile receives render authorization or submission-ready status; publication keywords remain empty. These filename/interval metadata drafts are not claimed as generated semantic titles or complete production metadata.
+
+The actual refined Photos interval automatically acquired a personal preparation opportunity and pinned recipe revision through the running scheduler. Trusted HTTPS browser verification confirmed its draft card is visible alongside working search, selections and recipe controls, with no JavaScript errors and no overflow at 320/390/1440 pixels. Regression suite: 80 passed, including deterministic recipe reuse, commercial-scope changes, source staleness, temporal resumption and API authorization. Personal multi-source assembly/captions and rendered deliverables remain unimplemented; no release-complete claim is made.
