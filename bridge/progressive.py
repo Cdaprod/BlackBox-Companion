@@ -11,11 +11,12 @@ class IndexingPolicy(BaseModel):
     model_config=ConfigDict(extra='forbid')
     enabled:bool=False
     include_screen_media:bool=False
+    include_images:bool=False # Still images are opt-in for automatic perception.
     semantic_enrichment:bool=False
     concept_tags:bool=True
     enrichment_interval_seconds:int=Field(default=60,ge=0,le=3600)
     mode:Literal['perception','understanding']='perception'
-    # Optional explicit selection; an empty list means all authorized discovered videos.
+    # Explicit selection may opt into still images; otherwise videos are the default.
     asset_ids:list[str]=Field(default_factory=list,max_length=1000)
 
 class RetryIndexing(BaseModel):
@@ -42,12 +43,20 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
 
     def status(self):
         with self.r.db() as db:
-            policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+            policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0]).model_dump()
             states=dict(db.execute('SELECT state,count(*) FROM indexing_progress p JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision GROUP BY state'))
             display_states=dict(db.execute("SELECT CASE WHEN p.state='indexed' THEN 'completed' WHEN p.state='queued' AND m.state IN ('sampling','running') THEN 'processing' WHEN p.state='queued' AND m.state='error' THEN 'failed' ELSE p.state END,count(*) FROM indexing_progress p JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision LEFT JOIN media_analysis m ON m.key=p.job_key GROUP BY 1"))
             enrichment_display=dict(db.execute("SELECT CASE WHEN s.state='queued' AND m.state IN ('sampling','running') THEN 'processing' WHEN s.state='queued' AND m.state='error' THEN 'failed' ELSE s.state END,count(*) FROM semantic_enrichment s JOIN media_assets a ON a.id=s.asset_id AND a.revision=s.revision LEFT JOIN media_analysis m ON m.key=s.job_key GROUP BY 1"))
             enrichment=dict(db.execute('SELECT state,count(*) FROM semantic_enrichment s JOIN media_assets a ON a.id=s.asset_id AND a.revision=s.revision GROUP BY state'))
-        return {'display_states':display_states,'semantic_enrichment':{'display_states':enrichment_display,'states':enrichment,'admission_interval_seconds':policy.get('enrichment_interval_seconds',60),'eligibility':'completed perception plus a production selection or explicit asset priority'},'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':2,'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
+            # Count distinct current references in the actual background policy, not the entire Photos catalog.
+            query="""SELECT COUNT(DISTINCT a.id) FROM media_assets a JOIN native_assets n ON n.asset_id=a.id JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 WHERE json_extract(n.payload,'$.revision')=a.revision AND json_type(n.payload,'$.capture_kind') IS NOT NULL"""
+            args=[]
+            if not policy.get('include_screen_media',False):query+=" AND json_extract(n.payload,'$.capture_kind') NOT IN ('screenshot','screen_recording')"
+            if policy.get('mode')=='understanding' or (not policy.get('include_images',False) and not policy.get('asset_ids')):query+=" AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'"
+            if policy.get('asset_ids'):
+                query+=' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')';args.extend(policy['asset_ids'])
+            eligible=db.execute(query,args).fetchone()[0]
+        return {'eligible_asset_count':eligible,'display_states':display_states,'semantic_enrichment':{'display_states':enrichment_display,'states':enrichment,'admission_interval_seconds':policy.get('enrichment_interval_seconds',60),'eligibility':'completed perception plus a production selection or explicit asset priority'},'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':2,'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
 
     async def refresh_configuration(self):
         if time.monotonic()-self.checked_at<60:return not self.configuration_error
@@ -87,7 +96,8 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             query="""SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
 JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 AND agent.last_seen>?
 LEFT JOIN semantic_enrichment s ON s.asset_id=a.id AND s.revision=a.revision
-WHERE coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
+WHERE json_extract(n.payload,'$.revision')=a.revision
+AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
 AND json_type(n.payload,'$.capture_kind') IS NOT NULL
 AND EXISTS(SELECT 1 FROM media_analysis m WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state='completed' AND json_extract(m.result,'$.purpose')='direct_perception')
 AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_attempt<=?))"""
@@ -136,14 +146,15 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             query='''SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
 JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 AND agent.last_seen>?
 LEFT JOIN indexing_progress p ON p.asset_id=a.id AND p.revision=a.revision
-WHERE json_type(n.payload,'$.capture_kind') IS NOT NULL
+WHERE json_extract(n.payload,'$.revision')=a.revision
+AND json_type(n.payload,'$.capture_kind') IS NOT NULL
 AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_attempt<=?))'''
             args=[time.time()-45,time.time()]
             if not policy.include_screen_media:query+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')"
-            if policy.mode=='understanding':query+=" AND COALESCE(json_extract(n.payload,'$.media_type'),'video')='video'"
+            if policy.mode=='understanding' or (not policy.include_images and not policy.asset_ids):query+=" AND COALESCE(json_extract(n.payload,'$.media_type'),'video')='video'"
             if policy.asset_ids:
                 query+=' AND a.id IN ('+','.join('?' for _ in policy.asset_ids)+')';args.extend(policy.asset_ids)
-            row=db.execute(query+" ORDER BY CASE json_extract(n.payload,'$.capture_kind') WHEN 'camera' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END,COALESCE(p.updated,0),a.filename LIMIT 1",args).fetchone()
+            row=db.execute(query+" ORDER BY CASE json_extract(n.payload,'$.capture_kind') WHEN 'camera' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END,COALESCE(p.updated,0),a.filename DESC LIMIT 1",args).fetchone()
             if not row:return
             asset,revision=row
             db.execute('INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated',(asset,revision,time.time()+60,time.time()))

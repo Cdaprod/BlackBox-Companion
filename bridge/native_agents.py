@@ -63,9 +63,13 @@ class Discovery(Strict):
     scanned_count:int|None=Field(default=None,ge=0,le=100)
     total:int|None=Field(default=None,ge=0,le=10_000_000)
     complete:bool=False
+    baseline_scan_id:str|None=Field(default=None,min_length=1,max_length=64)
+    removed_local_identifiers:list[str]=Field(default_factory=list,max_length=100)
 
     @model_validator(mode='after')
     def valid_page(self):
+        if self.baseline_scan_id is not None and self.scan_id is not None:raise ValueError('Delta cannot replace full scan progress')
+        if self.removed_local_identifiers and (not self.baseline_scan_id or any(not x or len(x)>500 for x in self.removed_local_identifiers)):raise ValueError('Invalid delta removal')
         if self.scan_id is not None:
             if self.total is None or self.scanned_count is None:raise ValueError('Discovery progress requires total and scanned count')
             if len(self.assets)>self.scanned_count or self.offset+self.scanned_count>self.total:raise ValueError('Invalid discovery page')
@@ -152,6 +156,16 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         result=[]
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            if body.baseline_scan_id:
+                baseline=db.execute('SELECT scan_id,complete FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
+                if not baseline or baseline[0]!=body.baseline_scan_id or not baseline[1]:raise ValueError('Discovery baseline unavailable; recovery snapshot required')
+                # Detach only this agent's removed source references. Keep catalog,
+                # evidence, recipes and rights history; never delete Photos content.
+                for local in body.removed_local_identifiers:
+                    db.execute("""UPDATE media_analysis SET state='cancelled',error='Photos source no longer available',updated=?
+                        WHERE state IN ('queued','sampling','running') AND key IN
+                        (SELECT key FROM native_jobs WHERE agent_id=? AND json_extract(payload,'$.local_identifier')=?)""",(time.time(),agent,local))
+                    db.execute('DELETE FROM native_assets WHERE agent_id=? AND local_id=?',(agent,local))
             if body.scan_id:
                 prior=db.execute('SELECT scan_id,processed FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
                 expected=prior[1] if prior and prior[0]==body.scan_id else 0
@@ -169,7 +183,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 processed=max(expected,body.offset+body.scanned_count)
                 db.execute('INSERT OR REPLACE INTO native_discovery VALUES(?,?,?,?,?,?)',(agent,body.scan_id,processed,body.total,int(body.complete or processed==body.total),time.time()))
         for record in result:self.retrieval.upsert_metadata(self.r.get(record['asset_id']))
-        return {'assets':result,'coverage':'authorized Photos metadata snapshot' if body.scan_id else 'legacy recent-video discovery','next_offset':body.offset+(body.scanned_count or len(body.assets))}
+        return {'assets':result,'coverage':'authorized Photos changes' if body.baseline_scan_id else 'authorized Photos metadata snapshot' if body.scan_id else 'legacy recent-video discovery','next_offset':body.offset+(body.scanned_count or len(body.assets))}
 
     def inspect_page(self,agent,body):
         """Read only this agent's own current-revision sampling results; never operator context."""
@@ -189,9 +203,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     metadata=json.loads(metadata[0])
                     policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
                     deferred=metadata.get('capture_kind') in ('screenshot','screen_recording') and not policy.get('include_screen_media',False)
-                    item['perception_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'eligible'
-                    item['understanding_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'deep reasoning off; visual concepts remain available' if policy.get('mode','perception')=='perception' and not policy.get('semantic_enrichment',False) else 'awaiting production opportunity'
-                    if metadata.get('media_type')=='image':item['understanding_state']='visual indexing only'
+                    explicit=policy.get('asset_ids',[])
+                    image=metadata.get('media_type')=='image'
+                    outside=bool(explicit and source[0] not in explicit)
+                    image_deferred=image and (policy.get('mode')=='understanding' or not (policy.get('include_images',False) or source[0] in explicit))
+                    item['perception_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'outside selected scope' if outside else 'still image deferred' if image_deferred else 'eligible'
+                    item['understanding_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'outside selected scope' if outside else 'deep reasoning off' if policy.get('mode','perception')=='perception' and not policy.get('semantic_enrichment',False) else 'awaiting production opportunity'
+                    if image:item['understanding_state']='visual indexing only' if not image_deferred else 'still image deferred'
                     for purpose,field in [('perception','perception_state'),('understanding','understanding_state')]:
                         row=db.execute("""SELECT m.state,m.error FROM media_analysis m JOIN native_jobs j ON j.key=m.key
                             WHERE j.agent_id=? AND m.asset_id=? AND m.revision=?
@@ -226,6 +244,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 results.append(item)
         return {'assets':results,'coverage':'current revision; own-agent sampled analysis only'}
 
+    def discovery_status(self,agent):
+        with self.r.db() as db:
+            row=db.execute('SELECT scan_id,processed,total,complete FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
+        return {**(dict(row) if row else {}),'eligible_asset_count':self.indexer.status()['eligible_asset_count']}
+
     def vision(self,profile,endpoint,body=None):
         if profile=='container':return self.r.ollama(endpoint,body)
         if profile!='host':raise ValueError('Unsupported local inference profile')
@@ -241,7 +264,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
         with self.r.db() as db:
-            node=db.execute('SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1',(asset_id,)).fetchone()
+            node=db.execute('SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1',(asset_id,a['revision'])).fetchone()
         if not node:raise ValueError('No authorized Photos agent')
         if json.loads(node[2]).get('media_type','video')!='video' and purpose!='perception':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
@@ -501,6 +524,9 @@ def install(app,native,require_auth):
         agent=native.authenticate(req)
         try:return native.discover(agent,b)
         except ValueError as error:raise HTTPException(422,str(error))
+    @app.post('/api/media/agent/discovery/status')
+    def discovery_status(req:Request):
+        return native.discovery_status(native.authenticate(req))
     @app.post('/api/media/agent/inspect')
     def inspect(req:Request,b:InspectPage):
         agent=native.authenticate(req)

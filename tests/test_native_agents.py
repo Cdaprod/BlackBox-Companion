@@ -457,7 +457,7 @@ def test_scheduler_defers_screen_media_but_keeps_unknown_eligible(native,monkeyp
     calls=[]
     async def enqueue(asset_id,**kwargs):calls.append(asset_id);return {'key':'test-key','state':'queued'}
     monkeypatch.setattr(native,'analyze',enqueue)
-    native.indexer.configure(IndexingPolicy(enabled=True))
+    native.indexer.configure(IndexingPolicy(enabled=True,include_images=True))
     asyncio.run(native.indexer.step())
     assert calls==[unknown]
     assert native.indexer.status()['policy']['include_screen_media'] is False
@@ -702,3 +702,55 @@ def test_storyboard_is_operator_only_and_revision_pinned(native):
         assert response.json()['continuous_video'] is False
         native.discover(agent,reference('r2'))
         assert client.get(path,headers={'x-owner':'yes'}).status_code==409
+
+
+def test_default_scheduler_video_only_and_context_states(native,monkeypatch):
+    from bridge.progressive import IndexingPolicy
+    from bridge.native_agents import InspectPage
+    import time
+    agent=native.pair('Mac')['agent_id']
+    base=dict(revision='r1',width=100,height=100,capture_kind='unknown')
+    records=native.discover(agent,Discovery(assets=[
+        dict(base,local_identifier='still',filename='still.jpg',media_type='image',duration=0),
+        dict(base,local_identifier='video',filename='video.mov',duration=10),
+        dict(base,local_identifier='screen',filename='screen.mov',duration=10,capture_kind='screen_recording'),
+    ]))['assets']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    monkeypatch.setattr(native.perception,'call',lambda path:{'model':'visual','revision':'v1','dimensions':256})
+    calls=[]
+    async def enqueue(asset_id,**kwargs):calls.append(asset_id);return {'key':'test-key','state':'queued'}
+    monkeypatch.setattr(native,'analyze',enqueue)
+    native.indexer.configure(IndexingPolicy(enabled=True))
+    asyncio.run(native.indexer.step())
+    assert calls==[records[1]['asset_id']]
+    assert native.indexer.status()['eligible_asset_count']==1
+    rows=native.inspect_page(agent,InspectPage(assets=[
+        dict(local_identifier=local,revision='r1') for local in ('still','video','screen')
+    ]))['assets']
+    assert [r['perception_state'] for r in rows]==['still image deferred','eligible','deferred screen media']
+    assert rows[1]['understanding_state']=='deep reasoning off'
+    assert 'description' not in rows[1]
+
+
+def test_delta_preserves_baseline_and_historical_catalog(native):
+    agent=native.pair('Mac')['agent_id']
+    other=native.pair('Other')['agent_id']
+    base=reference()
+    item=base.assets[0]
+    result=native.discover(agent,Discovery(assets=[item],scan_id='baseline',offset=0,scanned_count=1,total=1,complete=True))
+    asset=result['assets'][0]['asset_id']
+    native.discover(other,base)
+    before=native.discovery_status(agent)
+    update=reference('r2').assets[0]
+    with pytest.raises(ValueError):
+        native.discover(agent,Discovery(assets=[update],baseline_scan_id='wrong'))
+    native.discover(agent,Discovery(assets=[update],baseline_scan_id='baseline'))
+    assert native.r.get(asset)['revision']=='r2'
+    assert {k:v for k,v in native.discovery_status(agent).items() if k!='eligible_asset_count'}=={k:v for k,v in before.items() if k!='eligible_asset_count'}
+    removed=Discovery(assets=[],baseline_scan_id='baseline',removed_local_identifiers=['local1'])
+    native.discover(agent,removed);native.discover(agent,removed)
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM native_assets WHERE asset_id=? AND agent_id=?',(asset,agent)).fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM native_assets WHERE asset_id=? AND agent_id=?',(asset,other)).fetchone()[0]==1
+    assert native.r.get(asset)['revision']=='r2'
+    assert {k:v for k,v in native.discovery_status(agent).items() if k!='eligible_asset_count'}=={k:v for k,v in before.items() if k!='eligible_asset_count'}

@@ -16,6 +16,7 @@ import Darwin
     @Published private(set) var contexts: [String:LibraryContext] = [:]
     @Published private(set) var pageOffset = 0
     @Published private(set) var libraryCount = 0
+    @Published private(set) var eligibleAssetCount: Int?
     @Published private(set) var contextStatus = "Semantic context not loaded"
     @Published private(set) var photosAuthorized = false
     @Published private(set) var browsingImages = false
@@ -32,6 +33,8 @@ import Darwin
     private var client: CompanionClient?
     private var poller: Task<Void,Never>?
     private var discoveryTask: Task<Void,Never>?
+    private var contextRefreshTask: Task<Void,Never>?
+    private var contextLoading = false
     @Published var agentStatus = "Agent not paired"
     private var identities: [String:[String:Any]] = [:]
     private let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BlackBoxCompanion")
@@ -50,6 +53,13 @@ import Darwin
                     try? await Task.sleep(nanoseconds:900_000_000_000)
                 }
             }
+            contextRefreshTask=Task { [weak self] in
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds:30_000_000_000)
+                    guard !Task.isCancelled, let self else {return}
+                    if !self.contextLoading && self.photosAuthorized && NSApp.isActive {self.refreshContext()}
+                }
+            }
             poller=Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else {return}
@@ -66,26 +76,91 @@ import Darwin
     func discoverLibrary(_ client:CompanionClient) async {
         // A stable identifier manifest and a small acknowledged cursor survive app/backend restarts.
         // Only references are stored; never thumbnails, frames, previews or originals.
-        struct Manifest:Codable {let scan:String;let identifiers:[String]}
+        struct Manifest:Codable {let scan:String;let identifiers:[String];let baselineToken:Data?}
         struct Cursor:Codable {let scan:String;let offset:Int;var completedAt:Date?=nil}
         let manifestURL=support.appendingPathComponent("discovery-manifest.json")
         let cursorURL=support.appendingPathComponent("discovery-cursor.json")
+        let tokenURL=support.appendingPathComponent("discovery-change-token.json")
+        struct Checkpoint:Codable {let scan:String;let token:Data}
+        let authorization=PHPhotoLibrary.authorizationStatus(for:.readWrite)
+        guard authorization == .authorized || authorization == .limited else {return}
         var offset=0
         do {
             try FileManager.default.createDirectory(at:support,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let stored=(try? Data(contentsOf:manifestURL)).flatMap {try? JSONDecoder().decode(Manifest.self,from:$0)}
             let cursor=(try? Data(contentsOf:cursorURL)).flatMap {try? JSONDecoder().decode(Cursor.self,from:$0)}
-            if let stored,let cursor,cursor.scan==stored.scan,cursor.offset==stored.identifiers.count,let completed=cursor.completedAt,Date().timeIntervalSince(completed)<86400 {
-                agentStatus="Catalog available · last reconciliation \(completed.formatted()) · next recovery pass within 24 hours"
-                return
+            let saved=(try? Data(contentsOf:tokenURL)).flatMap {try? JSONDecoder().decode(Checkpoint.self,from:$0)}
+            if let stored,let cursor,cursor.scan==stored.scan,cursor.offset==stored.identifiers.count,
+               let baseline=stored.baselineToken {
+                let remote=try await client.post("api/media/agent/discovery/status")
+                eligibleAssetCount=remote["eligible_asset_count"] as? Int
+                if remote["scan_id"] as? String == stored.scan, remote["complete"] as? Int == 1 {
+                    let data=saved?.scan == stored.scan ? (saved?.token ?? baseline) : baseline
+                    if let token=try? NSKeyedUnarchiver.unarchivedObject(ofClass:PHPersistentChangeToken.self,from:data) {
+                        // Fetch persistent history off the UI actor. Acknowledge all pages
+                        // before advancing the token, so an interrupted delta is replayable.
+                        let delta: (ids:[String],removed:[String],token:Data?)
+                        do {
+                            delta=try await Task.detached(priority:.utility) {
+                                var changed=Set<String>(),removed=Set<String>()
+                                var last:PHPersistentChangeToken?
+                                for change in try PHPhotoLibrary.shared().fetchPersistentChanges(since:token) {
+                                    let details=try change.changeDetails(for:.asset)
+                                    let upserts=details.insertedLocalIdentifiers.union(details.updatedLocalIdentifiers)
+                                    changed.formUnion(upserts);removed.subtract(upserts)
+                                    removed.formUnion(details.deletedLocalIdentifiers);changed.subtract(details.deletedLocalIdentifiers)
+                                    last=change.changeToken
+                                }
+                                return (changed.sorted(),removed.sorted(),try last.map {try NSKeyedArchiver.archivedData(withRootObject:$0,requiringSecureCoding:true)})
+                            }.value
+                        } catch PHPhotosError.persistentChangeTokenExpired {
+                            try? FileManager.default.removeItem(at:tokenURL)
+                            // The next tick creates a recovery baseline.
+                            try FileManager.default.removeItem(at:cursorURL)
+                            agentStatus="Photos change history unavailable · recovery baseline needed"
+                            return
+                        } catch PHPhotosError.persistentChangeDetailsUnavailable {
+                            try? FileManager.default.removeItem(at:tokenURL)
+                            try FileManager.default.removeItem(at:cursorURL)
+                            agentStatus="Photos change history unavailable · recovery baseline needed"
+                            return
+                        }
+                        let count=delta.ids.count+delta.removed.count
+                        if count>0 {agentStatus="Photos changes · \(count) references"}
+                        for start in stride(from:0,to:delta.ids.count,by:100) {
+                            try Task.checkCancellation()
+                            let ids=Array(delta.ids[start..<min(start+100,delta.ids.count)])
+                            let records=AssetDiscovery.page(localIdentifiers:ids)
+                            _=try await client.post("api/media/agent/discover",["assets":records,"baseline_scan_id":stored.scan])
+                            try await Task.sleep(nanoseconds:100_000_000)
+                        }
+                        for start in stride(from:0,to:delta.removed.count,by:100) {
+                            try Task.checkCancellation()
+                            _=try await client.post("api/media/agent/discover",["assets":[],"baseline_scan_id":stored.scan,"removed_local_identifiers":Array(delta.removed[start..<min(start+100,delta.removed.count)])])
+                        }
+                        if let advanced=delta.token {
+                            try JSONEncoder().encode(Checkpoint(scan:stored.scan,token:advanced)).write(to:tokenURL,options:[.atomic,.completeFileProtection])
+                        }
+                        agentStatus=count==0 ? "Catalog current · no Photos changes · saved analysis retained" : "Catalog updated · \(count) changed references · saved analysis retained"
+                        if count>0 {
+                            if let current=try? await client.post("api/media/agent/discovery/status") {eligibleAssetCount=current["eligible_asset_count"] as? Int}
+                            if !contextLoading {refreshContext()}
+                        }
+                        return
+                    }
+                }
             }
             let manifest:Manifest
-            if let stored,let cursor,cursor.scan==stored.scan,cursor.offset>=0,cursor.offset<stored.identifiers.count {
+            if let stored,let cursor,cursor.scan==stored.scan,cursor.offset>=0,cursor.offset<stored.identifiers.count,stored.baselineToken != nil {
                 manifest=stored;offset=cursor.offset
             } else {
+                // One baseline is required for migration or expired history. Capture
+                // the token before fetching the snapshot so intervening edits replay.
+                let baseline=try NSKeyedArchiver.archivedData(withRootObject:PHPhotoLibrary.shared().currentChangeToken,requiringSecureCoding:true)
                 let fetched=AssetDiscovery.snapshot()
-                manifest=Manifest(scan:UUID().uuidString,identifiers:(0..<fetched.count).map {fetched.object(at:$0).localIdentifier})
+                manifest=Manifest(scan:UUID().uuidString,identifiers:(0..<fetched.count).map {fetched.object(at:$0).localIdentifier},baselineToken:baseline)
                 try JSONEncoder().encode(manifest).write(to:manifestURL,options:[.atomic,.completeFileProtection])
+                try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:0)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
             }
             let total=manifest.identifiers.count
 
@@ -113,11 +188,13 @@ import Darwin
                 guard reply?["next_offset"] as? Int == offset+count else {throw CompanionClient.ClientError.configuration}
                 offset+=count
                 try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:offset,completedAt:offset==total ? Date() : nil)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
-                agentStatus="Metadata reconciliation · \(offset) / \(total) references · saved catalog available"
+                agentStatus="Metadata baseline · \(offset) / \(total) references · saved catalog available"
                 // Cooperative yield between bounded metadata pages.
                 try await Task.sleep(nanoseconds:100_000_000)
             } while offset<total
             agentStatus="Photos catalog reconciled · \(offset) references · originals remain at source"
+            if let current=try? await client.post("api/media/agent/discovery/status") {eligibleAssetCount=current["eligible_asset_count"] as? Int}
+            if !contextLoading {refreshContext()}
         } catch {agentStatus="Discovery paused at \(offset) references; saved catalog retained. Automatic snapshot retry in 15 minutes."}
     }
     func execute(_ job:[String:Any],client:CompanionClient) async {
@@ -213,6 +290,7 @@ import Darwin
 
     func refreshLibrary(images: Bool? = nil, oldest: Bool? = nil) {
         contextTask?.cancel()
+        contextLoading = false
         contextGeneration = UUID()
         select("")
         contexts = [:]; filenames = [:]; identities = [:]
@@ -239,6 +317,7 @@ import Darwin
         guard auth == .authorized || auth == .limited else { refreshLibrary(); return }
         guard let library else { return }
         contextTask?.cancel()
+        contextLoading = false
         contextGeneration = UUID()
         select("")
         contexts = [:]; identities = [:]
@@ -254,13 +333,16 @@ import Darwin
 
     func refreshContext() {
         contextTask?.cancel()
+        contextLoading = false
         let generation = UUID()
         contextGeneration = generation
         guard photosAuthorized, !videos.isEmpty else { contextStatus = "No assets to inspect"; return }
         guard let client else { contextStatus = "Agent not paired · local metadata available"; return }
         let references = videos.map { ["local_identifier": $0.localIdentifier, "revision": AssetDiscovery.revision($0)] }
-        contextStatus = "Loading existing analysis for this page…"
+        if contexts.isEmpty {contextStatus = "Loading existing analysis for this page…"}
+        contextLoading = true
         contextTask = Task { [weak self] in
+            defer {if let self,self.contextGeneration == generation {self.contextLoading=false}}
             do {
                 let result = try await client.post("api/media/agent/inspect", ["assets": references])
                 guard let self, !Task.isCancelled, self.contextGeneration == generation else { return }
@@ -277,8 +359,7 @@ import Darwin
                 self.contextStatus = "Current-revision analysis · sampled evidence only"
             } catch {
                 guard let self, !Task.isCancelled, self.contextGeneration == generation else { return }
-                self.contexts = [:]
-                self.contextStatus = "Companion context unavailable · local metadata remains available"
+                self.contextStatus = "Context refresh unavailable · showing last loaded results"
             }
         }
     }
@@ -480,6 +561,9 @@ struct LibraryBrowser: View {
                     Text("Companion Library Agent").font(.title2.bold())
                     Text(probe.status).font(.caption).foregroundStyle(.secondary)
                     Text(probe.agentStatus).font(.caption)
+                    if let eligible=probe.eligibleAssetCount {
+                        Text("Automatic analysis scope · \(eligible.formatted()) eligible references (includes completed work)").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Spacer()
                 Button("Allow Photos access", action: probe.authorize)

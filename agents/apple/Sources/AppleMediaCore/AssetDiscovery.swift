@@ -27,6 +27,7 @@ public enum AssetDiscovery {
     private static func records(_ assets:[PHAsset]) -> [[String:Any]] {
         let mapping=PHPhotoLibrary.shared().cloudIdentifierMappings(forLocalIdentifiers:assets.map(\.localIdentifier))
         return assets.compactMap {asset in
+            guard asset.mediaType == .image || asset.mediaType == .video else {return nil}
             guard asset.pixelWidth>0,asset.pixelHeight>0,asset.pixelWidth<=32768,asset.pixelHeight<=32768,asset.duration.isFinite,asset.duration<=86400,
                   asset.mediaType == .image || asset.duration>0 else {return nil}
             var record:[String:Any]=["local_identifier":asset.localIdentifier,"revision":revision(asset),
