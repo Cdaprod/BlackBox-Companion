@@ -213,3 +213,123 @@ def test_context_removal_keeps_history_and_allows_explicit_restore(native):
     restored=native.curation.confirm(asset,body)
     assert restored['context_id']!=first['context_id']
     assert native.curation.list(asset)['contexts'][0]['report']['facts'][0]['value']=='Cafe: upstairs'
+
+
+def test_discovery_pages_replay_resume_and_include_image_metadata(native):
+    agent=native.pair('Mac')['agent_id']
+    def page(offset,count,total,complete=False):
+        assets=[dict(local_identifier=f'local-{i}',cloud_identifier=f'cloud-{i}',revision='r1',filename=f'asset-{i}',duration=10,width=1920,height=1080) for i in range(offset,offset+count)]
+        return Discovery(assets=assets,scan_id='snapshot1',offset=offset,scanned_count=count,total=total,complete=complete)
+    first=page(0,100,201)
+    native.discover(agent,first);native.discover(agent,first)
+    assert native.index_status()['discovered_assets']==100
+    # New runtime resumes persisted acknowledgement, with no media reads or inference.
+    resumed=NativeAgents(native.r);native.r.native=resumed
+    assert resumed.discover(agent,page(100,100,201))['next_offset']==200
+    image=dict(local_identifier='image',cloud_identifier='image',revision='r1',filename='portrait.jpg',media_type='image',duration=0,width=2160,height=3840)
+    last=resumed.discover(agent,Discovery(assets=[image],scan_id='snapshot1',offset=200,scanned_count=1,total=201,complete=True))
+    status=resumed.index_status()
+    assert status['discovered_assets']==201 and status['discovery'][0]['complete']
+    geometry=native.r.get(last['assets'][0]['asset_id'])['geometry']
+    assert geometry['orientation']=='portrait' and (geometry['aspect_numerator'],geometry['aspect_denominator'])==(9,16)
+    async def run():
+        with pytest.raises(ValueError,match='Image discovered'):await resumed.analyze(last['assets'][0]['asset_id'])
+    asyncio.run(run())
+    with pytest.raises(ValueError):resumed.discover(agent,page(300,1,301,True))
+
+
+def test_progressive_indexing_is_opt_in_resumes_and_preserves_results(native):
+    from bridge.progressive import IndexingPolicy,ProgressiveIndexing
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    import time
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    async def run():
+        await native.indexer.step()
+        assert native.indexer.status()['states']=={}
+        native.indexer.configure(IndexingPolicy(enabled=True,asset_ids=[asset]))
+        await native.indexer.step()
+        claim=native.claim(agent);assert claim['job']
+        key=claim['job']['key'];native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        # A replacement scheduler uses persisted job/analysis state, without new vision work.
+        resumed=ProgressiveIndexing(native)
+        await resumed.step()
+        assert resumed.status()['states']=={'indexed':1}
+        with native.r.db() as db:assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==1
+        resumed.configure(IndexingPolicy(enabled=False))
+        native.discover(agent,reference('r2'));await resumed.step()
+        assert resumed.status()['states']=={} # old revision is stale, not silently rebased
+        with native.r.db() as db:assert db.execute('SELECT state FROM indexing_progress').fetchone()[0]=='stale'
+    asyncio.run(run())
+
+
+def test_progressive_retries_are_bounded(native,monkeypatch):
+    from bridge.progressive import IndexingPolicy
+    import time
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    calls=[]
+    async def unavailable(*args):calls.append(args);raise OSError('Model offline')
+    monkeypatch.setattr(native,'analyze',unavailable)
+    native.indexer.configure(IndexingPolicy(enabled=True))
+    async def run():
+        for _ in range(5):
+            await native.indexer.step()
+            with native.r.db() as db:db.execute('UPDATE indexing_progress SET next_attempt=0')
+        assert len(calls)==3
+        assert native.indexer.status()['states']=={'failed':1}
+    asyncio.run(run())
+
+
+def test_recipe_revisions_pin_selection_and_require_explicit_framing(native):
+    from bridge.production import Recipe,Output
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1.25,end=7.5,name='select'))
+    body=Recipe(clip_id=clip['clip_id'],name='Stock select')
+    first=native.production.create(body)
+    assert native.production.create(body)['revision_id']==first['revision_id']
+    assert first['content']['interval']=={'start':1250000,'end':7500000,'rate':1000000}
+    assert first['preview']['duration_seconds']==6.25 and not first['render_authorized']
+    with pytest.raises(ValueError,match='aspect'):native.production.create(body.model_copy(update={'output':Output(width=1080,height=1920)}))
+    with pytest.raises(ValueError):Output(width=1080,height=1920,fit='crop')
+    changed=body.model_copy(update={'recipe_id':first['recipe_id'],'expected_revision':first['revision_id'],'remove_audio':True,'output':Output(width=1080,height=1920,fit='crop',crop_confirmed=True)})
+    second=native.production.create(changed)
+    assert second['parent_revision_id']==first['revision_id']
+    assert second['content']['operations']==[{'operation':'remove_audio'}]
+    assert not native.production.get(first['revision_id'])['content']['operations']
+    with pytest.raises(ValueError,match='changed'):native.production.create(changed)
+    native.discover(agent,reference('r2'))
+    assert native.production.get(first['revision_id'])['source_stale']
+    with pytest.raises(ValueError,match='stale'):native.production.create(body)
+
+
+def test_indexing_and_recipe_endpoints_require_operator(native):
+    from bridge.progressive import install as install_indexing
+    from bridge.production import install as install_production
+    app=FastAPI()
+    def operator(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_indexing(app,native.indexer,operator)
+    install_production(app,native.production,operator)
+    with TestClient(app) as client:
+        assert client.post('/api/media/index/policy',json={'enabled':True}).status_code==401
+        assert client.get('/api/media/recipes').status_code==401
+        assert client.post('/api/media/recipes',json={'clip_id':'test','name':'test'}).status_code==401
+        assert client.get('/api/media/recipes/missing').status_code==401
+        assert client.get('/api/media/recipes',headers={'x-owner':'yes'}).json()=={'recipes':[]}
+
+
+def test_orientation_filters_use_indexed_source_geometry(native):
+    agent=native.pair('Mac')['agent_id']
+    landscape=reference().assets[0].model_dump()
+    portrait={**landscape,'local_identifier':'portrait','cloud_identifier':'portrait','width':2160,'height':3840}
+    records=native.discover(agent,Discovery(assets=[landscape,portrait]))['assets']
+    land_id,portrait_id=[r['asset_id'] for r in records]
+    assert {r['asset_id'] for r in native.search('clip',orientation='portrait')['matches']}=={portrait_id}
+    assert {r['asset_id'] for r in native.search('clip',orientation='landscape')['matches']}=={land_id}
+    assert native.search('clip',orientation='square')['matches']==[]
+    native.retrieval.set_scope(portrait_id,'personal')
+    assert native.search('clip',orientation='portrait',audience='personal_mcp')['matches']
+    native.retrieval.set_scope(portrait_id,'private')
+    assert native.search('clip',orientation='portrait',audience='personal_mcp')['matches']==[]
+    with pytest.raises(ValueError):native.search('clip',orientation='rotate-anything')

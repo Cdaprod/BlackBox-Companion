@@ -11,15 +11,19 @@ import time
 import uuid
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 try:
     from .media_intelligence import Observation, analysis_identity
     from .retrieval import Retrieval
     from .curation import Curation
+    from .progressive import ProgressiveIndexing
+    from .production import Production
 except ImportError:
     from media_intelligence import Observation, analysis_identity
     from retrieval import Retrieval
     from curation import Curation
+    from progressive import ProgressiveIndexing
+    from production import Production
 
 VERSION='photos-chronological-v2'
 SAMPLING={'fractions':[.14,.50,.84],'max_edge':768,'max_frames':3,'representation':'fast'}
@@ -35,12 +39,32 @@ class NativeAsset(Strict):
     cloud_identifier:str|None=Field(default=None,max_length=1000)
     revision:str=Field(min_length=1,max_length=200)
     filename:str=Field(min_length=1,max_length=300)
-    duration:float=Field(gt=0,le=86400)
+    media_type:str=Field(default='video',pattern='^(video|image)$')
+    duration:float=Field(ge=0,le=86400)
     width:int=Field(gt=0,le=32768)
     height:int=Field(gt=0,le=32768)
 
+    @model_validator(mode='after')
+    def valid_duration(self):
+        if self.media_type=='video' and self.duration<=0:raise ValueError('Video duration must be positive')
+        if self.media_type=='image' and self.duration!=0:raise ValueError('Image duration must be zero')
+        return self
+
 class Discovery(Strict):
     assets:list[NativeAsset]=Field(max_length=100)
+    scan_id:str|None=Field(default=None,min_length=1,max_length=64)
+    offset:int=Field(default=0,ge=0)
+    scanned_count:int|None=Field(default=None,ge=0,le=100)
+    total:int|None=Field(default=None,ge=0,le=10_000_000)
+    complete:bool=False
+
+    @model_validator(mode='after')
+    def valid_page(self):
+        if self.scan_id is not None:
+            if self.total is None or self.scanned_count is None:raise ValueError('Discovery progress requires total and scanned count')
+            if len(self.assets)>self.scanned_count or self.offset+self.scanned_count>self.total:raise ValueError('Invalid discovery page')
+            if self.complete and self.offset+self.scanned_count!=self.total:raise ValueError('Incomplete discovery snapshot')
+        return self
 
 class Frame(Strict):
     requested_seconds:float=Field(ge=0)
@@ -73,6 +97,7 @@ class VisionResult(Strict):
     frames:list[VisionFrame]=Field(min_length=1,max_length=3)
 
 class NativeAgents:
+    analysis_version=VERSION
     def __init__(self,runtime):
         self.r=runtime
         self.inflight=False
@@ -83,8 +108,11 @@ CREATE TABLE IF NOT EXISTS native_jobs(key TEXT PRIMARY KEY,agent_id TEXT,payloa
 CREATE TABLE IF NOT EXISTS media_nodes(id TEXT PRIMARY KEY,asset_id TEXT,analysis_key TEXT,parent_id TEXT,level TEXT,start REAL,end REAL,payload TEXT);
 CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,dimensions INTEGER,vector TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
+            db.execute('CREATE TABLE IF NOT EXISTS native_discovery(agent_id TEXT PRIMARY KEY,scan_id TEXT,processed INTEGER,total INTEGER,complete INTEGER,updated REAL)')
         self.retrieval=Retrieval(runtime)
         self.curation=Curation(runtime,self)
+        self.indexer=ProgressiveIndexing(self)
+        self.production=Production(runtime)
 
     def pair(self,name):
         token=secrets.token_urlsafe(48);agent=uuid.uuid4().hex
@@ -104,6 +132,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
     def discover(self,agent,body):
         result=[]
         with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if body.scan_id:
+                prior=db.execute('SELECT scan_id,processed FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
+                expected=prior[1] if prior and prior[0]==body.scan_id else 0
+                if body.offset>expected or (body.offset!=0 and (not prior or prior[0]!=body.scan_id)):raise ValueError('Discovery page is out of sequence; restart snapshot')
             for a in body.assets:
                 # Identity scoped to this Companion installation, not a globally exposed identifier.
                 identity=('cloud:'+a.cloud_identifier) if a.cloud_identifier else ('node:'+agent+':'+a.local_identifier)
@@ -113,8 +146,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     (asset_id,source,locator,a.filename,a.revision,None))
                 db.execute('INSERT OR REPLACE INTO native_assets VALUES(?,?,?,?)',(asset_id,agent,a.local_identifier,a.model_dump_json()))
                 result.append({'asset_id':asset_id,'local_identifier':a.local_identifier,'revision':a.revision})
+            if body.scan_id:
+                processed=max(expected,body.offset+body.scanned_count)
+                db.execute('INSERT OR REPLACE INTO native_discovery VALUES(?,?,?,?,?,?)',(agent,body.scan_id,processed,body.total,int(body.complete or processed==body.total),time.time()))
         for record in result:self.retrieval.upsert_metadata(self.r.get(record['asset_id']))
-        return {'assets':result,'coverage':'100 most recent accessible videos; incremental change history not yet implemented'}
+        return {'assets':result,'coverage':'authorized Photos metadata snapshot' if body.scan_id else 'legacy recent-video discovery','next_offset':body.offset+(body.scanned_count or len(body.assets))}
 
     def vision(self,profile,endpoint,body=None):
         if profile=='container':return self.r.ollama(endpoint,body)
@@ -133,6 +169,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         with self.r.db() as db:
             node=db.execute('SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1',(asset_id,)).fetchone()
         if not node:raise ValueError('No authorized Photos agent')
+        if json.loads(node[2]).get('media_type','video')!='video':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower():raise ValueError('Local models only')
         tags=await asyncio.to_thread(self.vision,profile,'/api/tags')
@@ -286,14 +323,15 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         self.retrieval.upsert_many(space,[{'id':key+':'+str(i),'asset_id':report['asset_id'],'revision':report['revision'],'level':o['level'],'provider':provider,'payload':o,'vector':v} for i,(o,v) in enumerate(zip(observations,normalized))])
         return {'state':'indexed','space':json.loads(space),'observations':len(observations)}
 
-    def search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator",_enqueued_at=None):
+    def search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator",_enqueued_at=None,orientation=None):
         with self.retrieval.governor.interactive():
             queue_ms=(time.perf_counter()-_enqueued_at)*1000 if _enqueued_at is not None else 0
-            result=self._search(query,limit,level,provider,asset_id,audience)
+            result=self._search(query,limit,level,provider,asset_id,audience,orientation)
             result['metrics']['application_queue_ms']=queue_ms
             return result
 
-    def _search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator"):
+    def _search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator",orientation=None):
+        if orientation not in (None,"landscape","portrait","square"):raise ValueError("Invalid orientation")
         if not query.strip() or len(query)>1000:raise ValueError('Search requires 1–1000 characters')
         started=time.perf_counter();cache_hit=False;embedding_ms=None;encoding_ms=0.;lookup_ms=None;space='';vector=[]
         try:
@@ -309,7 +347,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             embedding_ms=(time.perf_counter()-started)*1000
             space=json.dumps({'model':model,'digest':digest,'modality':'text','dimensions':len(vector),'normalization':'l2','version':1},sort_keys=True)
         except Exception:pass # Lexical retrieval remains available if the local embedding service is down.
-        filters={k:v for k,v in {'level':level,'provider':provider,'asset_id':asset_id}.items() if v}
+        filters={k:v for k,v in {'level':level,'provider':provider,'asset_id':asset_id,'orientation':orientation}.items() if v}
         reply=self.retrieval.search(space,vector,query,max(1,min(limit,50)),filters,audience)
         return {'query':query,'space':json.loads(space) if space else None,**reply,'metrics':{'query_cache_hit':cache_hit,'embedding_ms':encoding_ms if space else None,'query_stage_ms':embedding_ms,'model_lookup_ms':lookup_ms,'total_ms':(time.perf_counter()-started)*1000}}
 
@@ -320,7 +358,10 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             pending=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND synced=0').fetchone()[0]
             vectors=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]
             states=dict(db.execute('SELECT state,count(*) FROM media_analysis GROUP BY state').fetchall())
-        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'100 most recent videos','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
+            scans=[dict(row) for row in db.execute('SELECT agent_id,processed,total,complete,updated FROM native_discovery')]
+            metadata_indexed=db.execute("SELECT count(*) FROM retrieval_records WHERE id LIKE 'asset:%'").fetchone()[0]
+            images=db.execute("SELECT count(DISTINCT asset_id) FROM native_assets WHERE json_extract(payload,'$.media_type')='image'").fetchone()[0]
+        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'authorized library snapshots in 100-reference pages' if scans else 'legacy 100 recent videos; native upgrade required','discovery':scans,'capabilities':{'metadata_indexed':metadata_indexed,'semantically_indexed':analyzed,'perceptually_indexed':0,'temporally_indexed':0,'production_analyzed':0},'discovered_images':images,'progressive':self.indexer.status(),'image_analysis':'not_implemented','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
 
     async def reconcile_index(self):
         last_warm=0
@@ -357,7 +398,10 @@ def install(app,native,require_auth):
         with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
         return {'revoked':True}
     @app.post('/api/media/agent/discover')
-    def discover(req:Request,b:Discovery):return native.discover(native.authenticate(req),b)
+    def discover(req:Request,b:Discovery):
+        agent=native.authenticate(req)
+        try:return native.discover(agent,b)
+        except ValueError as error:raise HTTPException(422,str(error))
     @app.post('/api/media/agent/claim')
     def claim(req:Request):return native.claim(native.authenticate(req))
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)
@@ -382,11 +426,11 @@ def install(app,native,require_auth):
     @app.get('/api/media/index/status')
     def index_status(req:Request):require_auth(req);return native.index_status()
     @app.get('/api/media/search')
-    async def search(req:Request,query:str,limit:int=20,level:str|None=None,provider:str|None=None,asset_id:str|None=None):
+    async def search(req:Request,query:str,limit:int=20,level:str|None=None,provider:str|None=None,asset_id:str|None=None,orientation:str|None=None):
         require_auth(req)
         try:
             queued=time.perf_counter()
-            result=await asyncio.to_thread(native.search,query,limit,level,provider,asset_id,_enqueued_at=queued)
+            result=await asyncio.to_thread(native.search,query,limit,level,provider,asset_id,_enqueued_at=queued,orientation=orientation)
             started=time.perf_counter();body=json.dumps(result,allow_nan=False,separators=(',',':')).encode()
             serialization_ms=(time.perf_counter()-started)*1000
             return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store','Server-Timing':f'serialization;dur={serialization_ms:.3f}'})

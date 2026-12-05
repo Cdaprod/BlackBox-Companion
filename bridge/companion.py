@@ -17,6 +17,8 @@ try:
     from .assets import Runtime as AssetRuntime, install as install_assets
     from .native_agents import NativeAgents, install as install_native
     from .curation import install as install_curation
+    from .progressive import install as install_progressive
+    from .production import install as install_production
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
@@ -26,6 +28,8 @@ except ImportError:
     from assets import Runtime as AssetRuntime, install as install_assets
     from native_agents import NativeAgents, install as install_native
     from curation import install as install_curation
+    from progressive import install as install_progressive
+    from production import install as install_production
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -164,10 +168,10 @@ def list_assets(query: str = '', offset: int = 0) -> dict:
     return {'assets':assets.catalog(query,max(0,offset))}
 
 @mcp.tool(annotations=read)
-async def search_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None, provider: str | None = None, asset_id: str | None = None) -> dict:
+async def search_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None, provider: str | None = None, asset_id: str | None = None, orientation: Literal['landscape','portrait','square'] | None = None) -> dict:
     """Local text-vector semantic search over persisted timestamped observations. No source media access."""
     import asyncio
-    return await asyncio.to_thread(native.search,query,limit,level,provider,asset_id)
+    return await asyncio.to_thread(native.search,query,limit,level,provider,asset_id,orientation=orientation)
 
 @mcp.tool(annotations=read)
 def get_media_analysis(key: str) -> dict:
@@ -193,6 +197,20 @@ def create_virtual_clip(asset_id: str, revision: str, start: float, end: float, 
         from native_agents import VirtualClip
     return native.clip(VirtualClip(asset_id=asset_id,revision=revision,start=start,end=end,name=name))
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def create_edit_recipe(selection_id: str, name: str, remove_audio: bool = False) -> dict:
+    """Save an immutable edit plan preserving source framing. Does not render or authorize publishing."""
+    try:
+        from .production import Recipe
+    except ImportError:
+        from production import Recipe
+    return native.production.create(Recipe(clip_id=selection_id,name=name,remove_audio=remove_audio))
+
+@mcp.tool(annotations=read)
+def get_edit_recipe(revision_id: str) -> dict:
+    """Inspect a pinned recipe revision, proposed duration, source staleness and readiness."""
+    return native.production.get(revision_id)
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)
@@ -207,10 +225,10 @@ def read_assets(query: str = '', offset: int = 0) -> dict:
     return {'assets':[{k:v for k,v in a.items() if k!='locator'} for a in values]}
 
 @read_mcp.tool(name='search_segments',annotations=read)
-async def read_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None) -> dict:
+async def read_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None, orientation: Literal['landscape','portrait','square'] | None = None) -> dict:
     """Search indexed knowledge explicitly shared with personal ChatGPT. Private assets are excluded."""
     import asyncio
-    return await asyncio.to_thread(native.search,query,limit,level,None,None,'personal_mcp')
+    return await asyncio.to_thread(native.search,query,limit,level,None,None,'personal_mcp',orientation=orientation)
 
 @read_mcp.tool(name='get_media_analysis',annotations=read)
 def read_analysis(key: str) -> dict:
@@ -252,10 +270,13 @@ def install(app, require_auth):
             import asyncio
             index_task=asyncio.create_task(native.reconcile_index())
             context_task=asyncio.create_task(native.curation.run())
+            progressive_task=asyncio.create_task(native.indexer.run())
             await portal.start()
             try:
                 yield
             finally:
+                progressive_task.cancel()
+                await asyncio.gather(progressive_task,return_exceptions=True)
                 context_task.cancel()
                 await asyncio.gather(context_task,return_exceptions=True)
                 index_task.cancel()
@@ -269,6 +290,8 @@ def install(app, require_auth):
     install_assets(app, assets, require_auth)
     install_native(app, native, require_auth)
     install_curation(app, native.curation, require_auth)
+    install_progressive(app, native.indexer, require_auth)
+    install_production(app, native.production, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
 
     @app.get('/api/destination/resources/discover')

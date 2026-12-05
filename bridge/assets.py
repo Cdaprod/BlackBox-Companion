@@ -110,7 +110,13 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         with self.db() as db:
             representations=db.execute('SELECT payload FROM media_representations WHERE asset_id=?',(asset_id,)).fetchall()
         asset['representations']=[json.loads(row[0]) for row in representations]
-        if hasattr(self,'native'):asset['privacy']=self.native.retrieval.scope(asset_id)
+        if hasattr(self,'native'):
+            asset['privacy']=self.native.retrieval.scope(asset_id)
+            with self.db() as db:row=db.execute('SELECT payload FROM native_assets WHERE asset_id=? LIMIT 1',(asset_id,)).fetchone()
+            if row:
+                metadata=json.loads(row[0]);width=metadata['width'];height=metadata['height'];divisor=math.gcd(width,height)
+                asset['media_type']=metadata.get('media_type','video')
+                asset['geometry']={'width':width,'height':height,'aspect_numerator':width//divisor,'aspect_denominator':height//divisor,'orientation':'landscape' if width>height else 'portrait' if height>width else 'square','basis':'PhotoKit reported pixel dimensions; original stream geometry not verified'}
         return asset
 
     def record_representation(self, asset_id, kind, revision, status, capabilities, evidence):

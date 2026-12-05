@@ -16,6 +16,7 @@ import Darwin
     private var requests: [PHImageRequestID] = []
     private var client: CompanionClient?
     private var poller: Task<Void,Never>?
+    private var discoveryTask: Task<Void,Never>?
     @Published var agentStatus = "Agent not paired"
     private var identities: [String:[String:Any]] = [:]
     private let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BlackBoxCompanion")
@@ -26,20 +27,14 @@ import Darwin
     }
     func startAgent() async {
         guard let client, poller == nil else {return}
-        do {
-            var records:[[String:Any]]=[]
-            let mapping=PHPhotoLibrary.shared().cloudIdentifierMappings(forLocalIdentifiers:videos.map(\.localIdentifier))
-            for a in videos where a.duration>0 && a.duration.isFinite {
-                let cloud=(try? mapping[a.localIdentifier]?.get())?.stringValue
-                let revision="photos-observation-v1:\(a.modificationDate?.timeIntervalSince1970 ?? 0):\(a.duration):\(a.pixelWidth):\(a.pixelHeight)"
-                var record:[String:Any]=["local_identifier":a.localIdentifier,"revision":revision,"filename":"\(a.creationDate?.ISO8601Format() ?? "Photos") · \(PHAssetResource.assetResources(for:a).first?.originalFilename ?? "video")","duration":a.duration,"width":a.pixelWidth,"height":a.pixelHeight]
-                if let cloud {record["cloud_identifier"]=cloud};records.append(record)
+        // Discovery has its own lifecycle; playback and job polling remain responsive.
+            discoveryTask=Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else {return}
+                    await self.discoverLibrary(client)
+                    try? await Task.sleep(nanoseconds:900_000_000_000)
+                }
             }
-            let reply=try await client.post("api/media/agent/discover",["assets":records])
-            for record in reply["assets"] as? [[String:Any]] ?? [] {
-                if let id=record["local_identifier"] as? String {identities[id]=record}
-            }
-            agentStatus="Connected to Companion · \(identities.count) video references"
             poller=Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else {return}
@@ -52,16 +47,71 @@ import Darwin
                     try? await Task.sleep(nanoseconds:10_000_000_000)
                 }
             }
-        } catch {agentStatus="Agent connection failed; no footage was exported"}
+    }
+    func discoverLibrary(_ client:CompanionClient) async {
+        // A stable identifier manifest and a small acknowledged cursor survive app/backend restarts.
+        // Only references are stored; never thumbnails, frames, previews or originals.
+        struct Manifest:Codable {let scan:String;let identifiers:[String]}
+        struct Cursor:Codable {let scan:String;let offset:Int}
+        let manifestURL=support.appendingPathComponent("discovery-manifest.json")
+        let cursorURL=support.appendingPathComponent("discovery-cursor.json")
+        var offset=0
+        do {
+            try FileManager.default.createDirectory(at:support,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+            let stored=(try? Data(contentsOf:manifestURL)).flatMap {try? JSONDecoder().decode(Manifest.self,from:$0)}
+            let cursor=(try? Data(contentsOf:cursorURL)).flatMap {try? JSONDecoder().decode(Cursor.self,from:$0)}
+            let manifest:Manifest
+            if let stored,let cursor,cursor.scan==stored.scan,cursor.offset>=0,cursor.offset<stored.identifiers.count {
+                manifest=stored;offset=cursor.offset
+            } else {
+                let fetched=AssetDiscovery.snapshot()
+                manifest=Manifest(scan:UUID().uuidString,identifiers:(0..<fetched.count).map {fetched.object(at:$0).localIdentifier})
+                try JSONEncoder().encode(manifest).write(to:manifestURL,options:[.atomic,.completeFileProtection])
+            }
+            let total=manifest.identifiers.count
+
+            repeat {
+                try Task.checkCancellation()
+                let count=min(100,total-offset)
+                let records=AssetDiscovery.page(localIdentifiers:Array(manifest.identifiers[offset..<offset+count]))
+                let payload:[String:Any]=["assets":records,"scan_id":manifest.scan,"offset":offset,"scanned_count":count,"total":total,"complete":offset+count==total]
+                // Retry the same page after transient failures. Replays are idempotent on the server.
+                var reply:[String:Any]?=nil
+                for attempt in 0..<3 {
+                    do {reply=try await client.post("api/media/agent/discover",payload);break}
+                    catch {
+                        if case CompanionClient.ClientError.response(422)=error {
+                            // Backend metadata may have been restored independently; replay from a known page.
+                            try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:0)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
+                            throw error
+                        }
+                        if attempt==2 {throw error};try await Task.sleep(nanoseconds:2_000_000_000)
+                    }
+                }
+                for record in reply?["assets"] as? [[String:Any]] ?? [] {
+                    if let local=record["local_identifier"] as? String,videos.contains(where:{$0.localIdentifier==local}) {identities[local]=record}
+                }
+                guard reply?["next_offset"] as? Int == offset+count else {throw CompanionClient.ClientError.configuration}
+                offset+=count
+                try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:offset)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
+                agentStatus="Photos discovery · \(offset) / \(total) references · metadata only"
+                // Cooperative yield between bounded metadata pages.
+                try await Task.sleep(nanoseconds:100_000_000)
+            } while offset<total
+            agentStatus="Photos catalog reconciled · \(offset) references · originals remain at source"
+        } catch {agentStatus="Discovery paused at \(offset) references; saved catalog retained. Automatic snapshot retry in 15 minutes."}
     }
     func execute(_ job:[String:Any],client:CompanionClient) async {
         guard let key=job["key"] as? String,let local=job["local_identifier"] as? String,let revision=job["revision"] as? String,
-              let asset=videos.first(where:{$0.localIdentifier==local}) else {return}
+              let asset=AssetDiscovery.asset(localIdentifier:local),asset.mediaType == .video else {
+            if let key=job["key"] as? String {_=try? await client.post("api/media/agent/jobs/"+key+"/fail")}
+            return
+        }
         busy=true;defer {busy=false}
         agentStatus="Sampling Photos frames for Companion"
         let began=ContinuousClock.now
         do {
-            guard identities[local]?["revision"] as? String == revision else {throw MediaAccess.AccessError.noFrame}
+            guard AssetDiscovery.revision(asset) == revision else {throw MediaAccess.AccessError.noFrame}
             let before=await MediaAccess.resourceAvailability(asset)
             let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false)
             guard let item else {throw MediaAccess.AccessError.noFrame}
@@ -79,6 +129,7 @@ import Darwin
                 let data=try await MediaAccess.jpeg(image)
                 frames.append(["requested_seconds":requested,"actual_seconds":actual,"jpeg":data.base64EncodedString()])
             }
+            guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
             let after=await MediaAccess.resourceAvailability(asset)
             var usage=rusage();getrusage(RUSAGE_SELF,&usage)
             let elapsed=began.duration(to:ContinuousClock.now)
@@ -122,7 +173,7 @@ import Darwin
                 let fetched = PHAsset.fetchAssets(with: .video, options: options)
                 self.videos = (0..<fetched.count).map { fetched.object(at: $0) }
                 self.selected = self.videos.first?.localIdentifier ?? ""
-                self.status = "Select one of the 100 most recent videos, then run the preview probe."
+                self.status = "The picker shows 100 recent videos for diagnostics. Companion catalogs all authorized image and video references in bounded pages."
                 await self.startAgent()
             }
         }

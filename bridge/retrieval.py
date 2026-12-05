@@ -85,7 +85,9 @@ class SQLiteVectorIndex:
     def search(self,space,vector,limit,filters):
         query='SELECT r.id,r.vector FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.space=? AND r.vector IS NOT NULL';args=[space]
         for field,value in filters.items():
-            if field=='scope':
+            if field=='orientation':
+                query+=' AND r.asset_id IN (SELECT asset_id FROM asset_geometry WHERE orientation=?)';args.append(value)
+            elif field=='scope':
                 values=value if isinstance(value,list) else [value]
                 query+=' AND r.asset_id IN (SELECT asset_id FROM asset_scopes WHERE visibility IN ('+','.join('?' for _ in values)+'))';args.extend(values)
             else:query+=' AND r.'+field+'=?';args.append(value)
@@ -123,7 +125,7 @@ class QdrantVectorIndex:
                 if error.code!=404:raise
                 self.request('PUT','/collections/'+name,{'vectors':{'size':json.loads(space)['dimensions'],'distance':'Cosine','on_disk':True},'hnsw_config':{'m':16,'ef_construct':100,'on_disk':True},'optimizers_config':{'max_optimization_threads':1}})
                 self.rebuilt.add(space)
-            for field in ('asset_id','revision','level','provider','scope'):
+            for field in ('asset_id','revision','level','provider','scope','orientation'):
                 self.request('PUT','/collections/'+name+'/index?wait=true',{'field_name':field,'field_schema':'keyword'})
             self.ready.add(name)
         return name
@@ -131,7 +133,7 @@ class QdrantVectorIndex:
     def upsert_many(self,space,records):
         name=self.ensure(space)
         for offset in range(0,len(records),self.batch_limit):
-            points=[{'id':str(uuid.uuid5(uuid.NAMESPACE_URL,r['id'])),'vector':r['vector'],'payload':{k:r[k] for k in ('id','asset_id','revision','level','provider','scope')}} for r in records[offset:offset+self.batch_limit]]
+            points=[{'id':str(uuid.uuid5(uuid.NAMESPACE_URL,r['id'])),'vector':r['vector'],'payload':{**{k:r[k] for k in ('id','asset_id','revision','level','provider','scope')},'orientation':r.get('orientation','unknown')}} for r in records[offset:offset+self.batch_limit]]
             self.request('PUT','/collections/'+name+'/points?wait=true',{'points':points})
             self.upsert_requests+=1;self.upserted_points+=len(points)
     def delete(self,space,ids):
@@ -158,7 +160,14 @@ CREATE INDEX IF NOT EXISTS retrieval_pending ON retrieval_records(synced) WHERE 
 CREATE INDEX IF NOT EXISTS retrieval_vector_space ON retrieval_records(space) WHERE vector IS NOT NULL;
 CREATE TABLE IF NOT EXISTS context_nodes(node_id TEXT PRIMARY KEY,active INTEGER);
 CREATE TABLE IF NOT EXISTS asset_scopes(asset_id TEXT PRIMARY KEY,visibility TEXT NOT NULL,updated REAL);
+CREATE TABLE IF NOT EXISTS asset_geometry(asset_id TEXT PRIMARY KEY,width INTEGER,height INTEGER,orientation TEXT);
+CREATE INDEX IF NOT EXISTS geometry_orientation ON asset_geometry(orientation,asset_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,provider,level,asset_id,scope,tokenize='unicode61');''')
+            if not db.execute('SELECT 1 FROM retrieval_metadata WHERE key="geometry_v1"').fetchone():
+                db.execute("INSERT OR REPLACE INTO asset_geometry SELECT DISTINCT n.asset_id,json_extract(n.payload,'$.width'),json_extract(n.payload,'$.height'),CASE WHEN json_extract(n.payload,'$.width')>json_extract(n.payload,'$.height') THEN 'landscape' WHEN json_extract(n.payload,'$.width')<json_extract(n.payload,'$.height') THEN 'portrait' ELSE 'square' END FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=json_extract(n.payload,'$.revision')")
+                db.execute('UPDATE retrieval_records SET synced=0 WHERE asset_id IN (SELECT asset_id FROM asset_geometry) AND vector IS NOT NULL')
+                db.execute('INSERT INTO retrieval_metadata VALUES("geometry_v1","1")')
+                db.commit()
             if not db.execute('SELECT 1 FROM retrieval_metadata WHERE key="fts_fields_v3"').fetchone():
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('DROP TABLE retrieval_fts')
@@ -229,6 +238,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
     def upsert_metadata(self,asset):
         with self.r.db() as db:
             self._invalidate(db,asset['asset_id'],asset['revision'])
+            geometry=asset.get('geometry')
+            if geometry:
+                values=(geometry['width'],geometry['height'],geometry['orientation'])
+                old=db.execute('SELECT width,height,orientation FROM asset_geometry WHERE asset_id=?',(asset['asset_id'],)).fetchone()
+                if not old or tuple(old)!=values:
+                    db.execute('INSERT OR REPLACE INTO asset_geometry VALUES(?,?,?,?)',(asset['asset_id'],*values))
+                    db.execute('UPDATE retrieval_records SET synced=0 WHERE asset_id=? AND vector IS NOT NULL',(asset['asset_id'],))
             self._write(db,'asset:'+asset['asset_id'],asset['asset_id'],asset['revision'],'','L0',asset['source'],{'value':asset['filename'],'level':'L0','start_seconds':0,'end_seconds':0,'coverage':'metadata_only'},None)
 
     def upsert_observations(self,report,key):
@@ -260,11 +276,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
             for space,identity in deletions:
                 self.backend.delete(space,[identity])
                 with self.r.db() as db:db.execute('DELETE FROM retrieval_deletions WHERE space=? AND id=?',(space,identity))
-            with self.r.db() as db:rows=db.execute("SELECT r.id,r.asset_id,r.revision,r.space,r.level,r.provider,r.vector,coalesce(s.visibility,'private') FROM retrieval_records r LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id WHERE r.synced=0 AND r.vector IS NOT NULL LIMIT ?",(limit,)).fetchall()
+            with self.r.db() as db:rows=db.execute("SELECT r.id,r.asset_id,r.revision,r.space,r.level,r.provider,r.vector,coalesce(s.visibility,'private'),coalesce(g.orientation,'unknown') FROM retrieval_records r LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN asset_geometry g ON g.asset_id=r.asset_id WHERE r.synced=0 AND r.vector IS NOT NULL LIMIT ?",(limit,)).fetchall()
             groups={}
-            for i,a,rev,space,level,provider,blob,scope in rows:
+            for i,a,rev,space,level,provider,blob,scope,orientation in rows:
                 vector=array('f');vector.frombytes(blob)
-                groups.setdefault(space,[]).append({'id':i,'asset_id':a,'revision':rev,'level':level,'provider':provider,'scope':scope,'vector':list(vector)})
+                groups.setdefault(space,[]).append({'id':i,'asset_id':a,'revision':rev,'level':level,'provider':provider,'scope':scope,'orientation':orientation,'vector':list(vector)})
             for space,records in groups.items():
                 self.backend.upsert_many(space,records)
                 with self.r.db() as db:
@@ -311,7 +327,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
 
     def search(self,space,vector,query,limit=20,filters=None,audience="operator"):
         started=time.perf_counter();filters=filters or {};connection_wait_ms=0
-        if any(k not in ('asset_id','level','provider','scope') for k in filters):raise ValueError('Unsupported retrieval filter')
+        if any(k not in ('asset_id','level','provider','scope','orientation') for k in filters):raise ValueError('Unsupported retrieval filter')
         if audience=='personal_mcp':filters['scope']=['personal','commercial_candidate']
         semantic=[];unavailable=None
         try:
@@ -327,10 +343,13 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
             with self.r.db() as db:
                 connection_wait_ms+=(time.perf_counter()-opening)*1000
                 for field,value in filters.items():
+                    if field=='orientation':continue
                     values=value if isinstance(value,list) else [value]
                     expression+=' AND '+field+':('+' OR '.join('"'+str(v).replace('"','""')+'"' for v in values)+')'
-                sql="SELECT f.id FROM (SELECT rowid,id FROM retrieval_fts WHERE retrieval_fts MATCH ? ORDER BY rank LIMIT 100) f JOIN retrieval_records r ON r.rowid=f.rowid JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision"
-                lexical=[{'id':row[0]} for row in db.execute(sql,[expression])]
+                orientation_sql=' AND asset_id IN (SELECT asset_id FROM asset_geometry WHERE orientation=?)' if filters.get('orientation') else ''
+                args=[expression]+([filters['orientation']] if filters.get('orientation') else [])
+                sql="SELECT f.id FROM (SELECT rowid,id FROM retrieval_fts WHERE retrieval_fts MATCH ?"+orientation_sql+" ORDER BY rank LIMIT 100) f JOIN retrieval_records r ON r.rowid=f.rowid JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision"
+                lexical=[{'id':row[0]} for row in db.execute(sql,args)]
         lexical_done=time.perf_counter()
         ranked={}
         for label,items in (('semantic',semantic),('lexical',lexical)):
@@ -343,10 +362,11 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
         with self.r.db() as db:
             connection_wait_ms+=(time.perf_counter()-opening)*1000
             for identity,ranks in sorted(ranked.items(),key=lambda x:x[1]['rrf'],reverse=True)[:200]:
-                row=db.execute("SELECT r.asset_id,r.payload,a.filename,a.source,r.revision,coalesce(s.visibility,'private'),(SELECT json_extract(payload,'$.duration') FROM native_assets WHERE asset_id=r.asset_id LIMIT 1) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id=? AND coalesce(c.active,1)=1",(identity,)).fetchone()
+                row=db.execute("SELECT r.asset_id,r.payload,a.filename,a.source,r.revision,coalesce(s.visibility,'private'),(SELECT json_extract(payload,'$.duration') FROM native_assets WHERE asset_id=r.asset_id LIMIT 1),g.width,g.height,g.orientation FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN context_nodes c ON c.node_id=r.id LEFT JOIN asset_geometry g ON g.asset_id=r.asset_id WHERE r.id=? AND coalesce(c.active,1)=1",(identity,)).fetchone()
                 if not row:continue
                 if audience=='personal_mcp' and row[5] not in ('personal','commercial_candidate'):continue
-                matches.append({'node_id':identity,'asset_id':row[0],'observation':json.loads(row[1]),'filename':row[2],'provider':row[3],'revision':row[4],'visibility':row[5],'duration':row[6],'score':ranks['rrf'],'signals':ranks['signals'],'availability':self.availability(db,row[0],row[3])})
+                if filters.get('orientation') and row[9]!=filters['orientation']:continue
+                matches.append({'geometry':{'width':row[7],'height':row[8],'orientation':row[9]},'node_id':identity,'asset_id':row[0],'observation':json.loads(row[1]),'filename':row[2],'provider':row[3],'revision':row[4],'visibility':row[5],'duration':row[6],'score':ranks['rrf'],'signals':ranks['signals'],'availability':self.availability(db,row[0],row[3])})
                 if len(matches)>=limit:break
             hydration_done=time.perf_counter()
             pending=self.status_snapshot['pending_index_records']
