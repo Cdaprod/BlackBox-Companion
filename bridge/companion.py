@@ -19,6 +19,7 @@ try:
     from .curation import install as install_curation
     from .progressive import install as install_progressive
     from .production import install as install_production
+    from .perception import install as install_perception
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
@@ -30,6 +31,7 @@ except ImportError:
     from curation import install as install_curation
     from progressive import install as install_progressive
     from production import install as install_production
+    from perception import install as install_perception
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -292,6 +294,7 @@ def install(app, require_auth):
     install_curation(app, native.curation, require_auth)
     install_progressive(app, native.indexer, require_auth)
     install_production(app, native.production, require_auth)
+    install_perception(app, native.perception, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
 
     @app.get('/api/destination/resources/discover')

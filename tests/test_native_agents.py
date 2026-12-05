@@ -333,3 +333,31 @@ def test_orientation_filters_use_indexed_source_geometry(native):
     native.retrieval.set_scope(portrait_id,'private')
     assert native.search('clip',orientation='portrait',audience='personal_mcp')['matches']==[]
     with pytest.raises(ValueError):native.search('clip',orientation='rotate-anything')
+
+
+def test_direct_perception_indexes_frames_without_qwen(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    space={'model':'visual-local','revision':'pinned1','runtime':'fixture','dimensions':2,'normalization':'l2','modality':'shared_text_visual'}
+    calls=[]
+    def encoder(path,body=None):
+        calls.append(path)
+        if path=='/space':return space
+        return {'space':space,'vectors':[[1.,0.]]*(len(body['frames']) if path=='/images' else 1)}
+    monkeypatch.setattr(native.perception,'call',encoder)
+    def no_vision(*args):raise AssertionError('Qwen must not run')
+    monkeypatch.setattr(native,'vision',no_vision)
+    async def run():
+        job=await native.analyze(asset,purpose='perception');key=job['key']
+        native.claim(agent);native.accept(agent,key,frames());await asyncio.gather(*native.r.tasks)
+        result=native.r.job(key)
+        assert result['state']=='completed' and result['result']['qwen_invoked'] is False
+        assert (await native.analyze(asset,purpose='perception'))['key']==key
+        assert native.r.observations.list(asset)==[]
+        assert native.perception.search('tool')['matches'][0]['asset_id']==asset
+        assert native.perception.search('tool',audience='personal_mcp')['matches']==[]
+        assert native.index_status()['capabilities']['perceptually_indexed']==1
+        with native.r.db() as db:
+            payloads=[json.loads(row[0]) for row in db.execute('SELECT payload FROM retrieval_records WHERE vector IS NOT NULL')]
+        assert len(payloads)==3 and all('jpeg' not in json.dumps(p) for p in payloads)
+    asyncio.run(run())
+    assert calls.count('/images')==1

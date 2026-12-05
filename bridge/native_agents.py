@@ -18,12 +18,14 @@ try:
     from .curation import Curation
     from .progressive import ProgressiveIndexing
     from .production import Production
+    from .perception import Perception
 except ImportError:
     from media_intelligence import Observation, analysis_identity
     from retrieval import Retrieval
     from curation import Curation
     from progressive import ProgressiveIndexing
     from production import Production
+    from perception import Perception
 
 VERSION='photos-chronological-v2'
 SAMPLING={'fractions':[.14,.50,.84],'max_edge':768,'max_frames':3,'representation':'fast'}
@@ -113,6 +115,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         self.curation=Curation(runtime,self)
         self.indexer=ProgressiveIndexing(self)
         self.production=Production(runtime)
+        self.perception=Perception(self)
 
     def pair(self,name):
         token=secrets.token_urlsafe(48);agent=uuid.uuid4().hex
@@ -162,7 +165,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if len(raw)>2_000_000:raise ValueError('Inference response exceeded policy limit')
         return json.loads(raw)
 
-    async def analyze(self,asset_id,profile='default'):
+    async def analyze(self,asset_id,profile='default',purpose='understanding'):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
@@ -172,11 +175,16 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if json.loads(node[2]).get('media_type','video')!='video':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower():raise ValueError('Local models only')
-        tags=await asyncio.to_thread(self.vision,profile,'/api/tags')
-        digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
-        if not digest:raise ValueError('Configured local model unavailable')
-        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,VERSION,SAMPLING)
-        payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':SAMPLING,'model':model,'digest':digest,'profile':profile}
+        if purpose=='perception':
+            space=await asyncio.to_thread(self.perception.call,'/space')
+            model=space['model'];digest=hashlib.sha256(json.dumps(space,sort_keys=True).encode()).hexdigest()
+        else:
+            tags=await asyncio.to_thread(self.vision,profile,'/api/tags')
+            digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
+            if not digest:raise ValueError('Configured local model unavailable')
+        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,'direct-frames-v1' if purpose=='perception' else VERSION,SAMPLING)
+        payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':SAMPLING,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
+        if purpose=='perception':payload['space']=space
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
@@ -235,6 +243,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         started=time.monotonic()
         try:
             async with self.r.worker:
+                if p.get('purpose')=='perception':
+                    await self.perception.encode(key,p,body)
+                    return
                 stamps=[f.actual_seconds for f in body.frames]
                 schema=VisionResult.model_json_schema()
                 schema['properties']['frames']['minItems']=len(body.frames)
@@ -354,14 +365,15 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
     def index_status(self):
         with self.r.db() as db:
             discovered=db.execute('SELECT count(*) FROM media_assets').fetchone()[0]
-            analyzed=db.execute('SELECT count(DISTINCT m.asset_id) FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision WHERE m.state="completed"').fetchone()[0]
+            analyzed=db.execute("SELECT count(DISTINCT m.asset_id) FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision WHERE m.state='completed' AND coalesce(json_extract(m.result,'$.purpose'),'')!='direct_perception'").fetchone()[0]
             pending=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND synced=0').fetchone()[0]
             vectors=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]
             states=dict(db.execute('SELECT state,count(*) FROM media_analysis GROUP BY state').fetchall())
             scans=[dict(row) for row in db.execute('SELECT agent_id,processed,total,complete,updated FROM native_discovery')]
             metadata_indexed=db.execute("SELECT count(*) FROM retrieval_records WHERE id LIKE 'asset:%'").fetchone()[0]
+            perceived=db.execute("SELECT count(DISTINCT r.asset_id) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual'").fetchone()[0]
             images=db.execute("SELECT count(DISTINCT asset_id) FROM native_assets WHERE json_extract(payload,'$.media_type')='image'").fetchone()[0]
-        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'authorized library snapshots in 100-reference pages' if scans else 'legacy 100 recent videos; native upgrade required','discovery':scans,'capabilities':{'metadata_indexed':metadata_indexed,'semantically_indexed':analyzed,'perceptually_indexed':0,'temporally_indexed':0,'production_analyzed':0},'discovered_images':images,'progressive':self.indexer.status(),'image_analysis':'not_implemented','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
+        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'authorized library snapshots in 100-reference pages' if scans else 'legacy 100 recent videos; native upgrade required','discovery':scans,'capabilities':{'metadata_indexed':metadata_indexed,'semantically_indexed':analyzed,'perceptually_indexed':perceived,'temporally_indexed':0,'production_analyzed':0},'discovered_images':images,'progressive':self.indexer.status(),'image_analysis':'not_implemented','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
 
     async def reconcile_index(self):
         last_warm=0
