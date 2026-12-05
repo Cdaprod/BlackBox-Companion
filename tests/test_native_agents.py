@@ -1004,3 +1004,42 @@ def test_render_plan_endpoint_is_read_only_and_rejects_revoked_sources(native):
             assert db.execute('SELECT count(*) FROM composition_revisions').fetchone()[0]==1
             db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
         assert client.get(path,headers=headers).status_code==409
+
+
+def test_render_preparation_request_lifecycle(native):
+    from bridge.production import Composition, install as install_production
+    agent=native.pair('Mac')['agent_id'];selections=[]
+    for i in range(2):
+        body=reference();body.assets[0].local_identifier='request'+str(i);body.assets[0].cloud_identifier='request'+str(i)
+        asset=native.discover(agent,body)['assets'][0]['asset_id']
+        selections.append(native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=4,name='Request interval'))['clip_id'])
+    composition=native.production.compose(Composition(name='Prepare',selection_ids=selections))
+    revision=composition['revision_id']
+    app=FastAPI()
+    def owner(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_production(app,native.production,owner)
+    path='/api/media/compositions/'+revision+'/render-request'
+    with TestClient(app) as client:
+        headers={'x-owner':'yes'}
+        assert client.get(path).status_code==401
+        assert client.get(path,headers=headers).json()['state']=='not_prepared'
+        plan=native.production.render_plan(revision)
+        body={'plan_id':plan['plan_id'],'profile':'personal-h264-30-v1','caption_delivery':'none','confirmed':True}
+        assert client.post(path,json=body).status_code==401
+        assert client.post(path,headers=headers,json={**body,'confirmed':False}).status_code==409
+        assert client.post(path,headers=headers,json={**body,'plan_id':'0'*64}).status_code==409
+        result=client.post(path,headers=headers,json=body).json()
+        assert result['state']=='awaiting_media_preflight' and not result['render_authorized']
+        assert client.post(path,headers=headers,json=body).json()==result
+        assert client.get(path,headers=headers).json()==result
+        assert client.delete(path,headers=headers,params={'request_id':'wrong'}).status_code==409
+        assert client.delete(path,params={'request_id':result['request_id']}).status_code==401
+        assert client.delete(path,headers=headers,params={'request_id':result['request_id']}).json()['state']=='cancelled'
+        assert client.get(path,headers=headers).json()['state']=='cancelled'
+        assert client.post(path,headers=headers,json=body).json()==result
+        native.production.compose(Composition(name=composition['name'],selection_ids=list(reversed(selections)),composition_id=composition['composition_id'],expected_revision=revision))
+        assert client.get(path,headers=headers).json()['state']=='superseded'
+        assert client.post(path,headers=headers,json=body).status_code==409
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM render_requests').fetchone()[0]==1

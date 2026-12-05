@@ -450,20 +450,51 @@ async function loadCompositionDrafts(){
    }catch(e){status.textContent=e.message;save.disabled=composition.source_stale}
   });save.className='btn primary';save.disabled=composition.source_stale;
   const limits=document.createElement('p');limits.textContent='Personal edit draft · no automatic transcription · source-by-source review only · rendering requires separate approval.';
+  let checkedPlan=null;
+  const requestPath='/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/render-request';
+  const requestStatus=document.createElement('p');requestStatus.setAttribute('role','status');
+  const confirmation=document.createElement('input');confirmation.type='checkbox';confirmation.disabled=true;
+  const confirmationLabel=document.createElement('label');confirmationLabel.append(confirmation,document.createTextNode(' I reviewed this saved plan and want to prepare a personal output (not authorize execution).'));
+  const profileNote=document.createElement('p');profileNote.className='small-text';profileNote.textContent='Initial profile: H.264 MP4, 30 fps, contained framing, up to 1920 × 1080 in either orientation and 120 seconds. Preserve audio as AAC or remove it according to the saved plan. Captions remain a separate WebVTT file.';
+  const prepareRequest=button('Record preparation request',async()=>{
+   if(!checkedPlan||!confirmation.checked)return;
+   prepareRequest.disabled=true;confirmation.disabled=true;cancelRequest.disabled=true;preflight.disabled=true;
+   try{
+    const data=await requestBridge(requestPath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:checkedPlan.plan_id,profile:'personal-h264-30-v1',caption_delivery:checkedPlan.plan.captions.length?'sidecar_vtt':'none',confirmed:true})});
+    showRequest(data);confirmation.checked=false;
+   }catch(e){requestStatus.textContent=e.message}
+   finally{confirmation.disabled=composition.source_stale;preflight.disabled=composition.source_stale;prepareRequest.disabled=!confirmation.checked||composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled'}
+  });prepareRequest.disabled=true;
+  let activeRequest=null;
+  const cancelRequest=button('Cancel preparation request',async()=>{
+   if(!activeRequest)return;
+   cancelRequest.disabled=true;prepareRequest.disabled=true;confirmation.disabled=true;preflight.disabled=true;
+   try{showRequest(await requestBridge(requestPath+'?request_id='+encodeURIComponent(activeRequest.request_id),{method:'DELETE'}))}
+   catch(e){requestStatus.textContent=e.message}
+   finally{confirmation.disabled=!checkedPlan||composition.source_stale;prepareRequest.disabled=!checkedPlan||!confirmation.checked||composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';preflight.disabled=composition.source_stale}
+  });cancelRequest.disabled=true;
+  function showRequest(data){
+   activeRequest=data.request_id?data:null;
+   requestStatus.textContent=data.state==='not_prepared'?'No preparation request recorded.':data.state.replaceAll('_',' ')+' · '+data.request_id.slice(0,12)+' · no execution authorized'+(data.detail?' · '+data.detail:'');
+   cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';
+  }
+  confirmation.onchange=()=>{prepareRequest.disabled=!checkedPlan||!confirmation.checked||composition.source_stale};
   const preflight=button('Check saved render plan',async()=>{
-   preflight.disabled=true;
+   preflight.disabled=true;checkedPlan=null;confirmation.checked=false;confirmation.disabled=true;prepareRequest.disabled=true;cancelRequest.disabled=true;
    try{
     const data=await requestBridge('/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/render-plan');
+    checkedPlan=data;confirmation.disabled=false;
     status.textContent='Saved metadata preflight passed · '+data.plan.segments.length+' sources · '+seconds(data.plan.duration)+'s · rendering is not authorized.';
     planDetails.textContent=data.blockers.map(x=>x.replaceAll('_',' ')).join(' · ');
     planDownload.disabled=false;planDownload.onclick=()=>saveFile('render-plan-'+data.plan_id.slice(0,12)+'.json','application/json',JSON.stringify(data,null,2))
    }catch(e){status.textContent=e.message;planDetails.textContent='';planDownload.disabled=true;planDownload.onclick=null}
-   finally{preflight.disabled=composition.source_stale}
+   finally{preflight.disabled=composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled'}
   });preflight.disabled=composition.source_stale;
   const planDetails=document.createElement('p');planDetails.className='small-text';
   const planDownload=button('Export checked plan JSON',()=>{});planDownload.disabled=true;
   const planNote=document.createElement('p');planNote.className='small-text';planNote.textContent='Checks the saved revision only. No source media is accessed, exported or rendered.';
-  const planPanel=document.createElement('details');const planSummary=document.createElement('summary');planSummary.textContent='Render preparation';planPanel.append(planSummary,planNote,preflight,planDownload,planDetails);
+  const planPanel=document.createElement('details');const planSummary=document.createElement('summary');planSummary.textContent='Render preparation';planPanel.append(planSummary,planNote,preflight,planDownload,planDetails,profileNote,confirmationLabel,prepareRequest,cancelRequest,requestStatus);
+  let requestLoaded=false;planPanel.addEventListener('toggle',async()=>{if(!planPanel.open||requestLoaded)return;requestLoaded=true;preflight.disabled=true;try{showRequest(await requestBridge(requestPath))}catch(e){requestLoaded=false;requestStatus.textContent=e.message}finally{preflight.disabled=composition.source_stale}});
   panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,planPanel,limits,status);target.append(panel)
  }
 }
