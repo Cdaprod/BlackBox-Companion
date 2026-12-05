@@ -86,11 +86,20 @@ def install(app,perception,require_auth):
         with perception.r.db() as db:
             if not db.execute("SELECT 1 FROM native_assets n JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0 WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=?",(asset_id,revision)).fetchone():raise ValueError('Authorized source unavailable')
         return asset
+    @app.get('/api/media/card-context')
+    def card_context(req:WebRequest,asset_ids:str):
+        require_auth(req)
+        ids=asset_ids.split(',')
+        if len(ids)>16 or any(len(x)!=64 or any(c not in '0123456789abcdef' for c in x) for x in ids):raise HTTPException(422,'Invalid bounded asset list')
+        try:assets=perception.enrich_cards([perception.r.get(x) for x in dict.fromkeys(ids)])
+        except ValueError:raise HTTPException(404,'Asset unavailable')
+        from fastapi.responses import JSONResponse
+        return JSONResponse({'assets':[{k:a[k] for k in ('asset_id','revision','context','perception_state')} for a in assets]},headers={'Cache-Control':'no-store'})
     @app.get('/api/assets/{asset_id}/preview-frames')
     def frames(req:WebRequest,asset_id:str,revision:str):
         require_auth(req)
         try:
-            asset=preview_asset(asset_id,revision)
+            asset=perception.enrich_cards([preview_asset(asset_id,revision)])[0]
             values=perception.previews.get(asset_id,revision,0,86400)
             from fastapi.responses import JSONResponse
             return JSONResponse({'asset':asset,'frames':[{'seconds':f['seconds'],'jpeg':base64.b64encode(f['jpeg']).decode()} for f in values],'kind':'sampled_preview','continuous_video':False},headers={'Cache-Control':'no-store'})

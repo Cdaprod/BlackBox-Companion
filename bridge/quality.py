@@ -1,5 +1,5 @@
 """Measured preview-frame evidence and provisional source interval suggestions."""
-import base64,hashlib,io,json,time,uuid,math
+import base64,hashlib,io,json,time,uuid,math,re
 from PIL import Image,ImageFilter,ImageStat,ImageChops
 from fastapi import Request,HTTPException
 
@@ -49,6 +49,26 @@ def proposed_interval(evidence,duration):
     if not groups:return None
     best=max(groups,key=lambda g:(g[-1]['actual_seconds']-g[0]['actual_seconds'],sum(p['edge_variance'] for p in g)/len(g)))
     return max(0,best[0]['actual_seconds']),min(duration,best[-1]['actual_seconds'])
+
+def rank_review_candidates(items,matched_assets=None):
+    ranked=[]
+    for item in items:
+        if item['stale']:continue
+        context=item.get('context',{});concepts=context.get('concept_candidates',[])
+        if not context.get('description') and not concepts:continue
+        if matched_assets is not None and item['asset_id'] not in matched_assets:continue
+        score=(3 if context.get('description') else 0)+min(len(concepts),3)*.3+min(item.get('sample_count',3),21)/21
+        if matched_assets is not None:score+=10/(1+matched_assets[item['asset_id']])
+        item={**item,'review_rank':round(score,4),'recommendation_basis':['Asset-level semantic context; not a verified interval caption','Temporal preview evidence; continuity and rights unverified']+(['Matches current search'] if matched_assets is not None else ['Content-diverse review feed']),'context_scope':'sampled asset context'}
+        ranked.append(item)
+    selected=[];assets=set();topics={}
+    for item in sorted(ranked,key=lambda x:(-x['review_rank'],x['asset_id'],x['start'])):
+        topic=next(iter(item['context'].get('concept_candidates',[])),'described footage')
+        if item['asset_id'] in assets or (matched_assets is None and topics.get(topic,0)>=3):continue
+        item['review_topic']=topic
+        selected.append(item);assets.add(item['asset_id']);topics[topic]=topics.get(topic,0)+1
+        if len(selected)==12:break
+    return selected
 
 class Quality:
     def __init__(self,runtime):
@@ -171,22 +191,43 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
             state='ready' if ready else 'error'
             db.execute('UPDATE source_previews SET state=?,updated=? WHERE id=?',(state,time.time(),key))
         return {'state':state}
-    def suggestions(self):
+    def suggestions(self,curated=False,query=''):
         with self.r.db() as db:
-            rows=db.execute("""SELECT s.id,s.payload,a.revision,a.filename FROM interval_suggestions s JOIN media_assets a ON a.id=s.asset_id ORDER BY EXISTS(SELECT 1 FROM production_opportunities p WHERE json_extract(p.payload,'$.selection_id')=s.clip_id) DESC,s.rowid DESC LIMIT 100""").fetchall()
-        items=[{'suggestion_id':row[0],'filename':row[3],**json.loads(row[1]),'stale':json.loads(row[1])['revision']!=row[2]} for row in rows]
+            rows=db.execute("""SELECT s.id,s.payload,a.revision,a.filename,coalesce(json_array_length(q.payload,'$.evidence'),0) FROM interval_suggestions s JOIN media_assets a ON a.id=s.asset_id LEFT JOIN quality_reports q ON q.id=json_extract(s.payload,'$.quality_report_id') ORDER BY s.asset_id,s.id LIMIT 1000""").fetchall()
+        items=[{'suggestion_id':row[0],'filename':row[3],'sample_count':row[4],**json.loads(row[1]),'stale':json.loads(row[1])['revision']!=row[2]} for row in rows]
         ids=list({x['asset_id'] for x in items})
         contexts={}
         if ids:
             with self.r.db() as db:
-                records=db.execute('SELECT r.asset_id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.asset_id IN ('+','.join('?' for _ in ids)+') AND (r.level="L0" OR r.id LIKE "concepts:%") ORDER BY r.rowid DESC LIMIT 500',ids).fetchall()
+                records=db.execute('SELECT r.asset_id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.asset_id IN ('+','.join('?' for _ in ids)+') AND (r.level="L0" OR r.id LIKE "concepts:%") ORDER BY r.rowid DESC LIMIT 4000',ids).fetchall()
             for asset,payload in records:
                 value=json.loads(payload);context=contexts.setdefault(asset,{'description':None,'concept_candidates':[]})
                 if value.get('level')=='L0' and value.get('coverage')!='metadata_only' and not context['description']:context['description']=value.get('value')
                 for candidate in value.get('candidates',[])[:3]:
                     if candidate['label'] not in context['concept_candidates']:context['concept_candidates'].append(candidate['label'])
         for item in items:item['context']=contexts.get(item['asset_id'],{'description':None,'concept_candidates':[]})
-        return {'suggestions':items}
+        if curated:
+            matches=None
+            if query:
+                named=[item for item in items if query.casefold() in item['filename'].casefold()]
+                if named:
+                    matches={item['asset_id']:0 for item in named}
+                else:
+                    response=self.r.native.search(query)
+                    matches={}
+                    for i,m in enumerate(response['matches']):matches.setdefault(m['asset_id'],i)
+                    # Dense top-K always has neighbors. Require actual context support
+                    # before turning a neighbor into a query-focused review suggestion.
+                    stop={'the','and','with','that','this','show','find','video','videos','footage','clip','clips','some','where','what','about','from','have','are','for','was'}
+                    terms={t.rstrip('s') for t in re.findall(r'[a-z0-9]+',query.lower()) if len(t)>2 and t not in stop}
+                    supported=[]
+                    for item in items:
+                        context=item['context'];text=(context.get('description') or '')+' '+' '.join(context.get('concept_candidates',[]))
+                        words={t.rstrip('s') for t in re.findall(r'[a-z0-9]+',text.lower())}
+                        if terms & words:supported.append(item)
+                    items=supported
+            items=rank_review_candidates(items,matches)
+        return {'suggestions':items,'selection_mode':'content_review' if curated else 'technical_intervals','query':query}
 
 def install(app,quality,require_auth):
     @app.post('/api/assets/{asset_id}/assess-intervals')
@@ -239,4 +280,6 @@ def install(app,quality,require_auth):
         if not row:raise HTTPException(404,'Preview not found')
         return {'state':row[0] if time.time()-row[1]<60 else 'expired','surface':'native_apple_agent'}
     @app.get('/api/media/interval-suggestions')
-    def suggestions(req:Request):require_auth(req);return quality.suggestions()
+    def suggestions(req:Request,query:str=''):
+        require_auth(req)
+        return quality.suggestions(curated=True,query=query[:500])

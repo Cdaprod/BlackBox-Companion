@@ -837,3 +837,47 @@ def test_asset_preview_api_is_private_and_revision_checked(native):
         native.discover(agent,reference('r2'))
         assert client.get(path,headers={'x-owner':'yes'}).status_code==409
         assert client.post(path,headers={'x-owner':'yes'}).status_code==409
+
+
+def test_content_review_ranking_excludes_bare_intervals_and_deduplicates_assets():
+    from bridge.quality import rank_review_candidates
+    def item(asset,description=None,concepts=None,samples=3):
+        return {'asset_id':asset,'start':1,'stale':False,'sample_count':samples,'context':{'description':description,'concept_candidates':concepts or []}}
+    bare=item('bare');old=item('old','Known subject',samples=21);recent=item('recent',concepts=['machinery'])
+    ranked=rank_review_candidates([recent,bare,old,dict(old,start=2)])
+    assert [r['asset_id'] for r in ranked]==['old','recent']
+    assert [r['asset_id'] for r in rank_review_candidates([old,recent],{'recent':0})]==['recent']
+    assert rank_review_candidates([dict(old,stale=True)])==[]
+
+
+def test_visible_card_context_reads_new_evidence_without_media(native,monkeypatch):
+    from bridge.perception import install as install_perception
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda *args:(_ for _ in ()).throw(AssertionError('Context refresh must not read media or encode')))
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_perception(app,native.perception,auth)
+    path='/api/media/card-context?asset_ids='+asset
+    with TestClient(app) as client:
+        assert client.get(path).status_code==401
+        assert client.get(path,headers={'x-owner':'yes'}).json()['assets'][0]['context']['concept_candidates']==[]
+        with native.r.db() as db:native.retrieval._write(db,'concepts:test',asset,'r1','','L3','apple_photos',{'value':'Candidate concepts: machinery','level':'L3','start_seconds':2,'end_seconds':2,'candidates':[{'label':'machinery'}]},None)
+        updated=client.get(path,headers={'x-owner':'yes'}).json()['assets'][0]
+        assert updated['revision']=='r1' and updated['context']['concept_candidates']==['machinery']
+
+
+def test_query_review_does_not_promote_unrelated_dense_neighbors(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];first=native.discover(agent,reference())['assets'][0]['asset_id']
+    second_body=reference();second_body.assets[0].local_identifier='pump';second_body.assets[0].cloud_identifier='pump';second_body.assets[0].filename='AirPump.MOV'
+    second=native.discover(agent,second_body)['assets'][0]['asset_id']
+    for asset,text in [(first,'People eating pancakes at breakfast'),(second,'An outdoor air pump')]:
+        clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Review'))
+        with native.r.db() as db:
+            db.execute('INSERT INTO interval_suggestions VALUES(?,?,?,?,?)',(asset,asset,'r1',clip['clip_id'],json.dumps({'asset_id':asset,'revision':'r1','start':1,'end':7,'clip_id':clip['clip_id']})))
+            native.retrieval._write(db,'description:'+asset,asset,'r1','','L0','apple_photos',{'value':text,'level':'L0','start_seconds':1,'end_seconds':7,'coverage':'sampled_frames'},None)
+    monkeypatch.setattr(native,'search',lambda query:{'matches':[{'asset_id':first},{'asset_id':second}]})
+    quality=native.perception.quality
+    assert [s['asset_id'] for s in quality.suggestions(curated=True,query='pancakes')['suggestions']]==[first]
+    assert [s['asset_id'] for s in quality.suggestions(curated=True,query='AirPump.MOV')['suggestions']]==[second]
+    assert quality.suggestions(curated=True,query='astronauts')['suggestions']==[]

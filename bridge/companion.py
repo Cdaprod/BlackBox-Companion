@@ -223,9 +223,9 @@ async def assess_video_intervals(asset_id: str, start: float = 0, end: float | N
     return await native.analyze(asset_id,purpose='quality',quality_start=start,quality_end=end)
 
 @mcp.tool(annotations=read)
-def get_interval_suggestions() -> dict:
+def get_interval_suggestions(query: str = '') -> dict:
     """Read operator-owned provisional intervals and their quality/rights blockers."""
-    return native.perception.quality.suggestions()
+    return native.perception.quality.suggestions(curated=True,query=query[:500])
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 def preview_virtual_clip(clip_id: str) -> dict:
