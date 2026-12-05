@@ -122,6 +122,20 @@ import Darwin
             if let key=job["key"] as? String {_=try? await client.post("api/media/agent/jobs/"+key+"/fail")}
             return
         }
+        if job["purpose"] as? String == "preview" {
+            do {
+                guard AssetDiscovery.revision(asset)==revision,let start=job["start"] as? Double,let end=job["end"] as? Double,start>=0,end>start,end<=asset.duration else {throw MediaAccess.AccessError.noFrame}
+                let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false)
+                guard let item,let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
+                item.forwardPlaybackEndTime=CMTime(seconds:end,preferredTimescale:600)
+                self.player?.pause();self.selected=local;self.player=AVPlayer(playerItem:item)
+                await self.player?.seek(to:CMTime(seconds:start,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero)
+                self.player?.play()
+                _=try await client.post("api/media/agent/previews/"+key,["ready":true])
+                self.agentStatus="Playing selected interval · \(start)–\(end) seconds"
+            } catch {_=try? await client.post("api/media/agent/previews/"+key,["ready":false]);self.agentStatus="Selected interval preview unavailable"}
+            return
+        }
         busy=true;defer {busy=false}
         agentStatus="Sampling Photos frames for Companion"
         let began=ContinuousClock.now
@@ -146,7 +160,7 @@ import Darwin
             generator.requestedTimeToleranceBefore=CMTime(seconds:0.15,preferredTimescale:600)
             generator.requestedTimeToleranceAfter=CMTime(seconds:0.15,preferredTimescale:600)
             var frames:[[String:Any]]=[]
-            for fraction in [0.14,0.50,0.84] {
+            for fraction in (job["sampling"] as? [String:Any])?["fractions"] as? [Double] ?? [0.14,0.50,0.84] {
                 try Task.checkCancellation()
                 let requested=asset.duration*fraction
                 let image:CGImage;let actual:Double
@@ -448,7 +462,7 @@ private func durationLabel(_ duration: Double) -> String {
 
 struct LibraryBrowser: View {
     @ObservedObject var probe: Probe
-    private var selectedAsset: PHAsset? { probe.videos.first { $0.localIdentifier == probe.selected } }
+    private var selectedAsset: PHAsset? { probe.videos.first { $0.localIdentifier == probe.selected } ?? AssetDiscovery.asset(localIdentifier:probe.selected) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

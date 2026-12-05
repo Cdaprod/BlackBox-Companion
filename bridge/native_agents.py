@@ -98,6 +98,9 @@ class VirtualClip(Strict):
     end:float=Field(gt=0)
     name:str=Field(min_length=1,max_length=100)
 
+class PreviewResult(Strict):
+    ready:bool
+
 class VisionFrame(Strict):
     description:str=Field(min_length=1,max_length=800)
 
@@ -214,7 +217,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if len(raw)>2_000_000:raise ValueError('Inference response exceeded policy limit')
         return json.loads(raw)
 
-    async def analyze(self,asset_id,profile='default',purpose='understanding'):
+    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
@@ -224,7 +227,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if json.loads(node[2]).get('media_type','video')!='video' and purpose!='perception':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower():raise ValueError('Local models only')
-        if purpose=='perception':
+        if purpose=='quality':
+            model='deterministic-preview-signals';digest=hashlib.sha256(b'preview-frame-signals-v1').hexdigest()
+        elif purpose=='perception':
             space=await asyncio.to_thread(self.perception.call,'/space')
             model=space['model'];digest=hashlib.sha256(json.dumps(space,sort_keys=True).encode()).hexdigest()
         else:
@@ -232,7 +237,12 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
             if not digest:raise ValueError('Configured local model unavailable')
         sampling={**SAMPLING,'fractions':[0],'max_frames':1,'network_access':False} if json.loads(node[2]).get('media_type')=='image' else SAMPLING
-        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
+        if purpose=='quality':
+            duration=json.loads(node[2])['duration']
+            end=min(duration,quality_start+20) if quality_end is None else quality_end
+            if not math.isfinite(quality_start) or not math.isfinite(end) or quality_start<0 or end<=quality_start or end>duration or end-quality_start>20:raise ValueError('Quality windows must be within source duration and at most 20 seconds')
+            sampling={**SAMPLING,'fractions':[(quality_start+(end-quality_start)*f)/duration for f in SAMPLING['fractions']],'window_start':quality_start,'window_end':end}
+        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,'preview-frame-signals-v1' if purpose=='quality' else 'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
         payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':sampling,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
         if purpose=='perception':payload['space']=space
         with self.r.db() as db:
@@ -247,6 +257,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         return self.r.job(key)
 
     def claim(self,agent):
+        preview=self.perception.quality.claim_preview(agent)
+        if preview:return {'job':preview}
         if self.inflight:return {"job":None}
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -293,6 +305,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         started=time.monotonic()
         try:
             async with self.r.worker:
+                if p.get('purpose')=='quality':
+                    await asyncio.to_thread(self.perception.quality.complete,key,p,body)
+                    return
                 if p.get('purpose')=='perception':
                     await self.perception.encode(key,p,body)
                     return
@@ -415,7 +430,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
     def index_status(self):
         with self.r.db() as db:
             discovered=db.execute('SELECT count(*) FROM media_assets').fetchone()[0]
-            analyzed=db.execute("SELECT count(DISTINCT m.asset_id) FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision WHERE m.state='completed' AND coalesce(json_extract(m.result,'$.purpose'),'')!='direct_perception'").fetchone()[0]
+            analyzed=db.execute("SELECT count(DISTINCT m.asset_id) FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision WHERE m.state='completed' AND coalesce(json_extract(m.result,'$.purpose'),'')NOT IN ('direct_perception','quality')").fetchone()[0]
             pending=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND synced=0').fetchone()[0]
             vectors=db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]
             states=dict(db.execute('SELECT state,count(*) FROM media_analysis GROUP BY state').fetchall())
@@ -469,6 +484,11 @@ def install(app,native,require_auth):
         agent=native.authenticate(req)
         body=json.dumps(native.inspect_page(agent,b),allow_nan=False,separators=(',',':'))
         return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store'})
+    @app.post('/api/media/agent/previews/{key}')
+    def preview_result(req:Request,key:str,body:PreviewResult):
+        agent=native.authenticate(req)
+        try:return native.perception.quality.finish_preview(agent,key,body.ready)
+        except ValueError:raise HTTPException(409,'Preview expired or source changed')
     @app.post('/api/media/agent/claim')
     def claim(req:Request):return native.claim(native.authenticate(req))
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)

@@ -20,6 +20,7 @@ try:
     from .progressive import install as install_progressive
     from .production import install as install_production
     from .perception import install as install_perception
+    from .quality import install as install_quality
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
@@ -32,6 +33,7 @@ except ImportError:
     from progressive import install as install_progressive
     from production import install as install_production
     from perception import install as install_perception
+    from quality import install as install_quality
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -213,6 +215,21 @@ def get_edit_recipe(revision_id: str) -> dict:
     """Inspect a pinned recipe revision, proposed duration, source staleness and readiness."""
     return native.production.get(revision_id)
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+async def assess_video_intervals(asset_id: str, start: float = 0, end: float | None = None) -> dict:
+    """Measure a bounded preview window and propose reviewable source selections; no models or rendering."""
+    return await native.analyze(asset_id,purpose='quality',quality_start=start,quality_end=end)
+
+@mcp.tool(annotations=read)
+def get_interval_suggestions() -> dict:
+    """Read operator-owned provisional intervals and their quality/rights blockers."""
+    return native.perception.quality.suggestions()
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def preview_virtual_clip(clip_id: str) -> dict:
+    """Request source-side native playback of pinned in/out points; does not render or publish."""
+    return native.perception.quality.preview(clip_id)
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)
@@ -295,6 +312,7 @@ def install(app, require_auth):
     install_progressive(app, native.indexer, require_auth)
     install_production(app, native.production, require_auth)
     install_perception(app, native.perception, require_auth)
+    install_quality(app, native.perception.quality, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
 
     @app.get('/api/destination/resources/discover')

@@ -459,3 +459,55 @@ def test_scheduler_defers_screen_media_but_keeps_unknown_eligible(native,monkeyp
     asyncio.run(native.indexer.step())
     assert calls==[unknown]
     assert native.indexer.status()['policy']['include_screen_media'] is False
+
+
+def test_preview_quality_policy_preserves_actual_time_and_unknowns(native):
+    from bridge.quality import measure_frames,proposed_interval
+    evidence=measure_frames(frames().frames)
+    assert [p['actual_seconds'] for p in evidence]==[1.4,5,8.4]
+    assert all(p['edge_variance']==0 for p in evidence) # Solid frames are not sharpness evidence.
+    assert proposed_interval(evidence,10) is None
+    good=[{'actual_seconds':t,'edge_variance':30,'dark_clipping_fraction':0,'bright_clipping_fraction':0,'histogram_change':0} for t in [1.25,4.5,7.75]]
+    assert proposed_interval(good,10)==(1.25,7.75)
+    good[1]['histogram_change']=.8
+    assert proposed_interval(good,10) is None
+
+
+def test_quality_jobs_do_not_call_models_and_preview_is_revision_pinned(native,monkeypatch):
+    import time
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    def no_model(*args,**kwargs):raise AssertionError('Quality must not invoke a model')
+    monkeypatch.setattr(native,'vision',no_model)
+    monkeypatch.setattr(native.perception,'call',no_model)
+    async def run():
+        job=await native.analyze(asset,purpose='quality');key=job['key']
+        assert native.claim(agent)['job']['purpose']=='quality'
+        native.accept(agent,key,frames());await asyncio.gather(*native.r.tasks)
+        report=native.r.job(key)['result']
+        assert report['qwen_invoked'] is False and 'continuous_shot_integrity' in report['unknown']
+        assert (await native.analyze(asset,purpose='quality'))['key']==key
+        clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1.25,end=7.75,name='Review'))
+        preview=native.perception.quality.preview(clip['clip_id'])
+        assert native.claim('other')['job'] is None
+        claimed=native.claim(agent)['job']
+        assert claimed['purpose']=='preview' and claimed['start']==1.25 and claimed['end']==7.75
+        assert native.perception.quality.finish_preview(agent,preview['preview_id'],True)['state']=='ready'
+        native.discover(agent,reference('r2'))
+        with pytest.raises(ValueError):native.perception.quality.preview(clip['clip_id'])
+    asyncio.run(run())
+
+
+def test_quality_window_keeps_absolute_source_timestamps(native):
+    agent=native.pair('Mac')['agent_id'];body=reference();body.assets[0].duration=100
+    asset=native.discover(agent,body)['assets'][0]['asset_id']
+    async def run():
+        with pytest.raises(ValueError):await native.analyze(asset,purpose='quality',quality_start=30,quality_end=80)
+        job=await native.analyze(asset,purpose='quality',quality_start=30,quality_end=50)
+        claimed=native.claim(agent)['job'];assert claimed['sampling']['window_start']==30
+        batch=frames()
+        for frame,t in zip(batch.frames,[32.8,40,46.8]):frame.requested_seconds=t;frame.actual_seconds=t
+        native.accept(agent,job['key'],batch);await asyncio.gather(*native.r.tasks)
+        result=native.r.job(job['key'])['result']
+        assert [p['actual_seconds'] for p in result['evidence']]==[32.8,40,46.8]
+    asyncio.run(run())

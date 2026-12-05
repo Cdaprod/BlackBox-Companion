@@ -3,8 +3,13 @@ import base64,hashlib,json,os,time
 from urllib.request import Request,urlopen
 from fastapi import HTTPException,Request as WebRequest
 
+try:
+    from .quality import Quality,measure_frames
+except ImportError:
+    from quality import Quality,measure_frames
+
 class Perception:
-    def __init__(self,native):self.n=native;self.r=native.r
+    def __init__(self,native):self.n=native;self.r=native.r;self.quality=Quality(self.r)
     def call(self,path,body=None):
         url=os.getenv('PERCEPTION_URL','').rstrip('/');token=os.getenv('PERCEPTION_TOKEN','')
         if not url or len(token)<32:raise ValueError('Direct encoder is not configured')
@@ -17,6 +22,7 @@ class Perception:
         began=time.perf_counter()
         result=await asyncio.to_thread(self.call,'/images',{'frames':[f.jpeg for f in body.frames]})
         if result['space']!=p['space'] or len(result['vectors'])!=len(body.frames):raise ValueError('Encoder space or coverage changed')
+        evidence=await asyncio.to_thread(measure_frames,body.frames)
         space=json.dumps(result['space'],sort_keys=True);records=[]
         for i,(frame,vector) in enumerate(zip(body.frames,result['vectors'])):
             vector=self.n.normalized(vector)
@@ -29,7 +35,8 @@ class Perception:
             valid=db.execute('SELECT 1 FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision JOIN native_jobs j ON j.key=m.key JOIN media_agents agent ON agent.id=j.agent_id AND agent.revoked=0 WHERE m.key=? AND m.state="running"',(key,)).fetchone()
             if not valid:raise ValueError('Job no longer authorized')
             for record in records:self.n.retrieval._write(db,record['id'],record['asset_id'],record['revision'],space,'L3','apple_photos',record['payload'],record['vector'])
-            report={'asset_id':p['asset_id'],'revision':p['revision'],'purpose':'direct_perception','space':result['space'],'frame_timestamps':[f.actual_seconds for f in body.frames],'metrics':{'encoding_and_transport_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0},'qwen_invoked':False,'retrieval':'durable_vector_outbox','coverage':'sampled representations; no continuous temporal claims'}
+            quality_report=self.quality.persist(db,key,p,evidence)
+            report={'quality':quality_report,'asset_id':p['asset_id'],'revision':p['revision'],'purpose':'direct_perception','space':result['space'],'frame_timestamps':[f.actual_seconds for f in body.frames],'metrics':{'encoding_and_transport_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0},'qwen_invoked':False,'retrieval':'durable_vector_outbox','coverage':'sampled representations; no continuous temporal claims'}
             db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
         return report
     def search(self,query,audience='operator',orientation=None):
