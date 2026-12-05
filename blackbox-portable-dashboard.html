@@ -450,7 +450,21 @@ async function loadCompositionDrafts(){
    }catch(e){status.textContent=e.message;save.disabled=composition.source_stale}
   });save.className='btn primary';save.disabled=composition.source_stale;
   const limits=document.createElement('p');limits.textContent='Personal edit draft · no automatic transcription · source-by-source review only · rendering requires separate approval.';
-  panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,limits,status);target.append(panel)
+  const preflight=button('Check saved render plan',async()=>{
+   preflight.disabled=true;
+   try{
+    const data=await requestBridge('/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/render-plan');
+    status.textContent='Saved metadata preflight passed · '+data.plan.segments.length+' sources · '+seconds(data.plan.duration)+'s · rendering is not authorized.';
+    planDetails.textContent=data.blockers.map(x=>x.replaceAll('_',' ')).join(' · ');
+    planDownload.disabled=false;planDownload.onclick=()=>saveFile('render-plan-'+data.plan_id.slice(0,12)+'.json','application/json',JSON.stringify(data,null,2))
+   }catch(e){status.textContent=e.message;planDetails.textContent='';planDownload.disabled=true;planDownload.onclick=null}
+   finally{preflight.disabled=composition.source_stale}
+  });preflight.disabled=composition.source_stale;
+  const planDetails=document.createElement('p');planDetails.className='small-text';
+  const planDownload=button('Export checked plan JSON',()=>{});planDownload.disabled=true;
+  const planNote=document.createElement('p');planNote.className='small-text';planNote.textContent='Checks the saved revision only. No source media is accessed, exported or rendered.';
+  const planPanel=document.createElement('details');const planSummary=document.createElement('summary');planSummary.textContent='Render preparation';planPanel.append(planSummary,planNote,preflight,planDownload,planDetails);
+  panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,planPanel,limits,status);target.append(panel)
  }
 }
 let intervalGeneration=0;

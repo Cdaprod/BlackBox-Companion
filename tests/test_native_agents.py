@@ -975,3 +975,32 @@ def test_composition_inline_trims_captions_and_saved_export(native):
         production.compose(Composition(name='Stale trim',selection_ids=ordered,source_trims=same))
     with TestClient(app) as client:
         assert client.get(path,headers={'x-owner':'yes'}).status_code==409
+
+
+def test_render_plan_endpoint_is_read_only_and_rejects_revoked_sources(native):
+    from bridge.production import Composition, install as install_production
+    agent=native.pair('Mac')['agent_id'];selections=[]
+    for i in range(2):
+        body=reference();body.assets[0].local_identifier='plan'+str(i);body.assets[0].cloud_identifier='plan'+str(i)
+        asset=native.discover(agent,body)['assets'][0]['asset_id']
+        selections.append(native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=4,name='Plan interval'))['clip_id'])
+    composition=native.production.compose(Composition(name='Preflight',selection_ids=selections))
+    app=FastAPI()
+    def owner(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_production(app,native.production,owner)
+    path='/api/media/compositions/'+composition['revision_id']+'/render-plan'
+    with TestClient(app) as client:
+        assert client.get(path).status_code==401
+        headers={'x-owner':'yes'}
+        response=client.get(path,headers=headers)
+        assert response.status_code==200
+        assert response.headers['cache-control']=='private, no-store'
+        plan=response.json()
+        assert plan['plan']['duration']==6000000
+        assert not plan['render_authorized'] and not plan['media_written']
+        assert client.get(path,headers=headers).json()==plan
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM composition_revisions').fetchone()[0]==1
+            db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+        assert client.get(path,headers=headers).status_code==409

@@ -6,6 +6,10 @@ from decimal import Decimal
 from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
+try:
+    from .render_plan import build_render_plan
+except ImportError:
+    from render_plan import build_render_plan
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 
 class Output(BaseModel):
@@ -284,6 +288,36 @@ CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,p
         payload=json.loads(row[2]);assets={x['source']['asset_id']:self.r.get(x['source']['asset_id']) for x in payload['content']['timeline']};stale=any(assets[x['source']['asset_id']]['revision']!=x['source']['revision'] for x in payload['content']['timeline'])
         return {'composition_id':row[0],'revision_id':revision,'parent_revision':row[1],**payload,'source_names':{key:a['filename'] for key,a in assets.items()},'source_stale':stale,'render_authorized':False,'media_written':False,'playback':'source-by-source review only; not continuous composition playback'}
 
+    def render_plan(self,revision):
+        # One SQLite read snapshot. No source access, jobs, or database writes.
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            row=db.execute('SELECT composition_id,payload FROM composition_revisions WHERE id=?',(revision,)).fetchone()
+            if not row:raise ValueError('Composition unavailable')
+            composition={'composition_id':row[0],'revision_id':revision,**json.loads(row[1])}
+            content=composition['content']
+            Output.model_validate(content['output'])
+            validate_captions([Caption.model_validate(cue) for cue in content.get('captions',[])],content['duration'])
+            recipes={};selections={};sources={}
+            for item in content['timeline']:
+                asset=item['source']['asset_id']
+                if asset not in sources:
+                    source=db.execute('SELECT source,revision FROM media_assets WHERE id=?',(asset,)).fetchone()
+                    if not source:raise ValueError('Composition source unavailable')
+                    refs=db.execute("SELECT n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0",(asset,)).fetchall()
+                    sources[asset]={'provider':source[0],'revision':source[1],'references':[json.loads(ref[0]) for ref in refs]}
+                key=item['recipe_revision']
+                if key not in recipes:
+                    recipe=db.execute('SELECT payload FROM recipe_revisions WHERE id=?',(key,)).fetchone()
+                    if not recipe:raise ValueError('Component recipe unavailable')
+                    recipes[key]=json.loads(recipe[0])
+                key=item['selection_id']
+                if key not in selections:
+                    selection=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(key,)).fetchone()
+                    if not selection:raise ValueError('Saved selection unavailable')
+                    selections[key]=json.loads(selection[0])
+            return build_render_plan(composition,recipes,selections,sources)
+
     def create(self,body):
         with self.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(body.clip_id,)).fetchone()
         if not row:raise ValueError('Virtual selection not found')
@@ -341,6 +375,13 @@ def install(app,production,require_auth):
         require_auth(req)
         try:return production.composition(revision)
         except ValueError as error:raise HTTPException(404,str(error))
+    @app.get('/api/media/compositions/{revision}/render-plan')
+    def render_plan(req:Request,revision:str):
+        require_auth(req)
+        try:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(production.render_plan(revision),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
     @app.get('/api/media/compositions/{revision}/captions')
     def captions(req:Request,revision:str,format:Literal['srt','vtt']='vtt'):
         require_auth(req)
