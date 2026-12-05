@@ -671,3 +671,34 @@ def test_opportunity_projection_reuses_recipe_and_enforces_commercial_scope(nati
     native.discover(agent,reference('r2'))
     assert production.opportunities()['opportunities'][0]['source_stale']
     with pytest.raises(ValueError):production.propose_refinement('quality-result')
+
+
+def test_storyboard_cache_is_bounded_and_expires(monkeypatch):
+    from bridge.preview_cache import PreviewCache
+    import bridge.preview_cache as module
+    cache=PreviewCache();cache.limit=2_000_000
+    batch=frames().frames;cache.put('asset','r1',batch)
+    assert len(cache.get('asset','r1',0,10))==3
+    assert cache.get('asset','r2',0,10)==[]
+    assert cache.get('asset','r1',2,6)[0]['seconds']==5
+    now=module.time.monotonic();monkeypatch.setattr(module.time,'monotonic',lambda:now+121)
+    assert cache.get('asset','r1',0,10)==[] and not cache.items
+
+
+def test_storyboard_is_operator_only_and_revision_pinned(native):
+    from bridge.quality import install as quality_install
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=9,name='Review'))
+    native.perception.previews.put(asset,'r1',frames().frames)
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    quality_install(app,native.perception.quality,auth)
+    path='/api/media/clips/'+clip['clip_id']+'/storyboard'
+    with TestClient(app) as client:
+        assert client.get(path).status_code==401
+        response=client.get(path,headers={'x-owner':'yes'})
+        assert len(response.json()['frames'])==3 and response.headers['cache-control']=='no-store'
+        assert response.json()['continuous_video'] is False
+        native.discover(agent,reference('r2'))
+        assert client.get(path,headers={'x-owner':'yes'}).status_code==409

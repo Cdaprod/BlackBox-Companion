@@ -9,7 +9,7 @@ cp "$agent_root/build/debug/CompanionPhotosProbe" "$app_path/Contents/MacOS/Comp
 python3 - "$app_path/Contents/Info.plist" <<'PY'
 import plistlib,sys
 from pathlib import Path
-Path(sys.argv[1]).write_bytes(plistlib.dumps({'CFBundleExecutable':'CompanionPhotosProbe','CFBundleIdentifier':'dev.cdaprod.companion.photosprobe','CFBundleName':'Companion Photos Probe','CFBundlePackageType':'APPL','CFBundleVersion':'5','NSPhotoLibraryUsageDescription':'Companion catalogs authorized photo and video references and samples provider-managed video previews without exporting originals.','NSPrincipalClass':'NSApplication','LSMinimumSystemVersion':'15.0'}))
+Path(sys.argv[1]).write_bytes(plistlib.dumps({'CFBundleExecutable':'CompanionPhotosProbe','CFBundleIdentifier':'dev.cdaprod.companion.photosprobe','CFBundleName':'Companion Photos Probe','CFBundlePackageType':'APPL','CFBundleVersion':'6','NSPhotoLibraryUsageDescription':'Companion catalogs authorized photo and video references and samples provider-managed video previews without exporting originals.','NSPrincipalClass':'NSApplication','LSMinimumSystemVersion':'15.0'}))
 PY
 /usr/libexec/PlistBuddy -c "Print :NSPhotoLibraryUsageDescription" "$app_path/Contents/Info.plist" >/dev/null
 /usr/bin/xattr -dr com.apple.FinderInfo "$app_path" 2>/dev/null || true

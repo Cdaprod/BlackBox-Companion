@@ -67,7 +67,7 @@ import Darwin
         // A stable identifier manifest and a small acknowledged cursor survive app/backend restarts.
         // Only references are stored; never thumbnails, frames, previews or originals.
         struct Manifest:Codable {let scan:String;let identifiers:[String]}
-        struct Cursor:Codable {let scan:String;let offset:Int}
+        struct Cursor:Codable {let scan:String;let offset:Int;var completedAt:Date?=nil}
         let manifestURL=support.appendingPathComponent("discovery-manifest.json")
         let cursorURL=support.appendingPathComponent("discovery-cursor.json")
         var offset=0
@@ -75,6 +75,10 @@ import Darwin
             try FileManager.default.createDirectory(at:support,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let stored=(try? Data(contentsOf:manifestURL)).flatMap {try? JSONDecoder().decode(Manifest.self,from:$0)}
             let cursor=(try? Data(contentsOf:cursorURL)).flatMap {try? JSONDecoder().decode(Cursor.self,from:$0)}
+            if let stored,let cursor,cursor.scan==stored.scan,cursor.offset==stored.identifiers.count,let completed=cursor.completedAt,Date().timeIntervalSince(completed)<86400 {
+                agentStatus="Catalog available · last reconciliation \(completed.formatted()) · next recovery pass within 24 hours"
+                return
+            }
             let manifest:Manifest
             if let stored,let cursor,cursor.scan==stored.scan,cursor.offset>=0,cursor.offset<stored.identifiers.count {
                 manifest=stored;offset=cursor.offset
@@ -108,8 +112,8 @@ import Darwin
                 }
                 guard reply?["next_offset"] as? Int == offset+count else {throw CompanionClient.ClientError.configuration}
                 offset+=count
-                try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:offset)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
-                agentStatus="Photos discovery · \(offset) / \(total) references · metadata only"
+                try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:offset,completedAt:offset==total ? Date() : nil)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
+                agentStatus="Metadata reconciliation · \(offset) / \(total) references · saved catalog available"
                 // Cooperative yield between bounded metadata pages.
                 try await Task.sleep(nanoseconds:100_000_000)
             } while offset<total
@@ -128,7 +132,7 @@ import Darwin
                 let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false)
                 guard let item,let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
                 item.forwardPlaybackEndTime=CMTime(seconds:end,preferredTimescale:600)
-                self.player?.pause();self.selected=local;self.player=AVPlayer(playerItem:item)
+                self.previewGeneration=UUID();self.player?.pause();self.selected=local;self.player=AVPlayer(playerItem:item)
                 await self.player?.seek(to:CMTime(seconds:start,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero)
                 self.player?.play()
                 _=try await client.post("api/media/agent/previews/"+key,["ready":true])
@@ -427,6 +431,7 @@ struct LibraryThumbnail: View {
         .frame(width: 84, height: 54)
         .clipShape(RoundedRectangle(cornerRadius: 6))
         .onAppear { load() }
+        .onChange(of: asset.localIdentifier + AssetDiscovery.revision(asset)) { _,_ in load() }
         .onDisappear {
             generation = UUID()
             if let request { Self.manager.cancelImageRequest(request) }
@@ -436,6 +441,10 @@ struct LibraryThumbnail: View {
     }
 
     private func load() {
+        if let request { Self.manager.cancelImageRequest(request) }
+        image=nil;request=nil
+        let identity=asset.localIdentifier
+        let revision=AssetDiscovery.revision(asset)
         let ticket = UUID()
         generation = ticket
         let options = PHImageRequestOptions()
@@ -445,7 +454,7 @@ struct LibraryThumbnail: View {
         request = Self.manager.requestImage(for: asset, targetSize: CGSize(width: 168, height: 108),
                                              contentMode: .aspectFit, options: options) { result, _ in
             Task { @MainActor in
-                guard generation == ticket, let result else { return }
+                guard generation == ticket, asset.localIdentifier == identity, AssetDiscovery.revision(asset) == revision, let result else { return }
                 image = result
             }
         }
@@ -547,7 +556,7 @@ struct LibraryBrowser: View {
                             if let player = probe.player {
                                 NativePlayer(player: player).frame(height: 230)
                             } else {
-                                LibraryThumbnail(asset: asset)
+                                LibraryThumbnail(asset: asset).id(asset.localIdentifier + AssetDiscovery.revision(asset))
                             }
                             if asset.mediaType == .video {
                                 HStack {

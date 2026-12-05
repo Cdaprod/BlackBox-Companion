@@ -190,7 +190,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
                     deferred=metadata.get('capture_kind') in ('screenshot','screen_recording') and not policy.get('include_screen_media',False)
                     item['perception_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'eligible'
-                    item['understanding_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'not enabled' if policy.get('mode','perception')=='perception' and not policy.get('semantic_enrichment',False) else 'awaiting production opportunity'
+                    item['understanding_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'deep reasoning off; visual concepts remain available' if policy.get('mode','perception')=='perception' and not policy.get('semantic_enrichment',False) else 'awaiting production opportunity'
                     if metadata.get('media_type')=='image':item['understanding_state']='visual indexing only'
                     for purpose,field in [('perception','perception_state'),('understanding','understanding_state')]:
                         row=db.execute("""SELECT m.state,m.error FROM media_analysis m JOIN native_jobs j ON j.key=m.key
@@ -236,7 +236,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if len(raw)>2_000_000:raise ValueError('Inference response exceeded policy limit')
         return json.loads(raw)
 
-    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None):
+    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
@@ -261,6 +261,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             end=min(duration,quality_start+20) if quality_end is None else quality_end
             if not math.isfinite(quality_start) or not math.isfinite(end) or quality_start<0 or end<=quality_start or end>duration or end-quality_start>20:raise ValueError('Quality windows must be within source duration and at most 20 seconds')
             sampling={**SAMPLING,'fractions':[(quality_start+(end-quality_start)*f)/duration for f in SAMPLING['fractions']],'window_start':quality_start,'window_end':end}
+        if preview_refresh:sampling={**sampling,'browser_preview_epoch':int(time.time()/120)}
         key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,self.perception.quality.version if purpose=='quality' else 'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
         payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':sampling,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
         if purpose=='perception':payload['space']=space

@@ -5,11 +5,13 @@ from fastapi import HTTPException,Request as WebRequest
 
 try:
     from .quality import Quality,measure_frames
+    from .preview_cache import PreviewCache
 except ImportError:
     from quality import Quality,measure_frames
+    from preview_cache import PreviewCache
 
 class Perception:
-    def __init__(self,native):self.n=native;self.r=native.r;self.quality=Quality(self.r)
+    def __init__(self,native):self.n=native;self.r=native.r;self.quality=Quality(self.r);self.previews=PreviewCache()
     def call(self,path,body=None):
         url=os.getenv('PERCEPTION_URL','').rstrip('/');token=os.getenv('PERCEPTION_TOKEN','')
         if not url or len(token)<32:raise ValueError('Direct encoder is not configured')
@@ -38,6 +40,7 @@ class Perception:
             quality_report=self.quality.persist(db,key,p,evidence)
             report={'quality':quality_report,'asset_id':p['asset_id'],'revision':p['revision'],'purpose':'direct_perception','space':result['space'],'frame_timestamps':[f.actual_seconds for f in body.frames],'metrics':{'encoding_and_transport_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0},'qwen_invoked':False,'retrieval':'durable_vector_outbox','coverage':'sampled representations; no continuous temporal claims'}
             db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
+        self.previews.put(p['asset_id'],p['revision'],body.frames)
         with self.r.db() as db:policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
         if policy.get('concept_tags',True):
             try:

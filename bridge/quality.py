@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
             report=self.persist(db,key,p,evidence)
             report.update(purpose='quality',qwen_invoked=False,metrics={'quality_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0})
             db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
+        self.r.native.perception.previews.put(p['asset_id'],p['revision'],body.frames)
         return report
     def refine(self,clip_id):
         with self.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip_id,)).fetchone()
@@ -173,7 +174,19 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
     def suggestions(self):
         with self.r.db() as db:
             rows=db.execute('SELECT s.id,s.payload,a.revision,a.filename FROM interval_suggestions s JOIN media_assets a ON a.id=s.asset_id ORDER BY s.rowid DESC LIMIT 100').fetchall()
-        return {'suggestions':[{'suggestion_id':row[0],'filename':row[3],**json.loads(row[1]),'stale':json.loads(row[1])['revision']!=row[2]} for row in rows]}
+        items=[{'suggestion_id':row[0],'filename':row[3],**json.loads(row[1]),'stale':json.loads(row[1])['revision']!=row[2]} for row in rows]
+        ids=list({x['asset_id'] for x in items})
+        contexts={}
+        if ids:
+            with self.r.db() as db:
+                records=db.execute('SELECT r.asset_id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.asset_id IN ('+','.join('?' for _ in ids)+') AND (r.level="L0" OR r.id LIKE "concepts:%") ORDER BY r.rowid DESC LIMIT 500',ids).fetchall()
+            for asset,payload in records:
+                value=json.loads(payload);context=contexts.setdefault(asset,{'description':None,'concept_candidates':[]})
+                if value.get('level')=='L0' and not context['description']:context['description']=value.get('value')
+                for candidate in value.get('candidates',[])[:3]:
+                    if candidate['label'] not in context['concept_candidates']:context['concept_candidates'].append(candidate['label'])
+        for item in items:item['context']=contexts.get(item['asset_id'],{'description':None,'concept_candidates':[]})
+        return {'suggestions':items}
 
 def install(app,quality,require_auth):
     @app.post('/api/assets/{asset_id}/assess-intervals')
@@ -181,6 +194,29 @@ def install(app,quality,require_auth):
         require_auth(req)
         try:return await quality.r.native.analyze(asset_id,purpose='quality',quality_start=start,quality_end=end)
         except (ValueError,OSError):raise HTTPException(422,'Source unavailable for interval assessment')
+    @app.get('/api/media/clips/{clip_id}/storyboard')
+    def storyboard(req:Request,clip_id:str):
+        require_auth(req)
+        try:
+            with quality.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip_id,)).fetchone()
+            if not row:raise ValueError('Selection unavailable')
+            clip=json.loads(row[0]);asset=quality.r.get(clip['asset_id'])
+            if asset['revision']!=clip['revision']:raise ValueError('Source changed')
+            with quality.r.db() as db:
+                if not db.execute('SELECT 1 FROM native_assets n JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0 WHERE n.asset_id=?',(clip['asset_id'],)).fetchone():raise ValueError('Source authorization unavailable')
+            frames=quality.r.native.perception.previews.get(clip['asset_id'],clip['revision'],clip['start'],clip['end'])
+            from fastapi.responses import JSONResponse
+            return JSONResponse({'frames':[{'seconds':f['seconds'],'jpeg':base64.b64encode(f['jpeg']).decode()} for f in frames],'kind':'sampled_storyboard','continuous_video':False},headers={'Cache-Control':'no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.post('/api/media/clips/{clip_id}/storyboard')
+    async def acquire_storyboard(req:Request,clip_id:str):
+        require_auth(req)
+        with quality.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip_id,)).fetchone()
+        if not row:raise HTTPException(404,'Selection unavailable')
+        clip=json.loads(row[0])
+        if quality.r.get(clip['asset_id'])['revision']!=clip['revision']:raise HTTPException(409,'Source changed')
+        try:return await quality.r.native.analyze(clip['asset_id'],purpose='quality',quality_start=clip['start'],quality_end=clip['end'],preview_refresh=True)
+        except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/clips/{clip_id}/refine')
     def refine(req:Request,clip_id:str):
         require_auth(req)
