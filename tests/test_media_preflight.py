@@ -65,3 +65,25 @@ class MediaPreflightTests(unittest.TestCase):
         request, plan, sources, governor, now = fixture()
         plan['plan_id'] = 'different'
         with self.assertRaises(ValueError): assess_execution(request, plan, sources, governor, now)
+
+    def test_duration_uses_plan_rounding_and_longest_interval(self):
+        request, plan, sources, governor, now = fixture()
+        plan['plan']['segments'].append({'source': {'asset_id': 'b', 'revision': 'r1'}, 'source_interval': {'end': 5_000_001}})
+        sources['b']['references'][0]['duration'] = 5.0000005
+        # The half-microsecond tie rounds to 5_000_000 in the plan.
+        # A different, offline reference could pass metadata validation.
+        sources['b']['references'].append({'agent_id': 'offline', 'revision': 'r1', 'duration': 10, 'last_seen': 55})
+        report = assess_execution(request, plan, sources, governor, now)
+        self.assertEqual(report['sources'][1]['required_end_us'], 5_000_001)
+        self.assertEqual(report['common_connected_agent_count'], 0)
+        self.assertIn('no_common_connected_source_agent', report['blockers'])
+        sources['b']['references'][0]['duration'] = 5.000001
+        self.assertEqual(assess_execution(request, plan, sources, governor, now)['common_connected_agent_count'], 1)
+
+    def test_image_and_future_heartbeat_are_not_connected_video_evidence(self):
+        request, plan, sources, governor, now = fixture()
+        sources['b']['references'][0]['media_type'] = 'image'
+        sources['b']['references'].append({'agent_id': 'secret-agent', 'revision': 'r1', 'duration': 10, 'last_seen': 101})
+        result = assess_execution(request, plan, sources, governor, now)
+        self.assertEqual(result['common_connected_agent_count'], 0)
+        self.assertFalse(result['render_authorized'])

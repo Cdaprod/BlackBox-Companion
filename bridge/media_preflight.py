@@ -1,6 +1,11 @@
 """Read-only execution readiness from existing registry evidence, never admission."""
 from math import isfinite
 
+try:
+    from .render_plan import ticks
+except ImportError:
+    from render_plan import ticks
+
 
 def assess_execution(request, plan, sources, governor, now, bridge_free_bytes=None):
     if request['state'] != 'awaiting_media_preflight' or request['spec']['plan_id'] != plan['plan_id']:
@@ -17,7 +22,7 @@ def assess_execution(request, plan, sources, governor, now, bridge_free_bytes=No
         entry = sources.get(asset, {})
         agents = {ref['agent_id'] for ref in entry.get('references', [])
                   if ref['revision'] == revision and ref.get('media_type', 'video') == 'video'
-                  and ref['duration'] * 1_000_000 + 0.5 >= end
+                  and ticks(ref['duration']) >= end
                   and 0 <= now - ref['last_seen'] < 45}
         common = agents if common is None else common & agents
         fast = next((r for r in entry.get('representations', []) if r.get('kind') == 'fast'
