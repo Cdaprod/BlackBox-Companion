@@ -68,6 +68,13 @@ class Discovery(Strict):
             if self.complete and self.offset+self.scanned_count!=self.total:raise ValueError('Incomplete discovery snapshot')
         return self
 
+class InspectReference(Strict):
+    local_identifier:str=Field(min_length=1,max_length=500)
+    revision:str=Field(min_length=1,max_length=200)
+
+class InspectPage(Strict):
+    assets:list[InspectReference]=Field(max_length=50)
+
 class Frame(Strict):
     requested_seconds:float=Field(ge=0)
     actual_seconds:float=Field(ge=0)
@@ -110,6 +117,7 @@ CREATE TABLE IF NOT EXISTS native_jobs(key TEXT PRIMARY KEY,agent_id TEXT,payloa
 CREATE TABLE IF NOT EXISTS media_nodes(id TEXT PRIMARY KEY,asset_id TEXT,analysis_key TEXT,parent_id TEXT,level TEXT,start REAL,end REAL,payload TEXT);
 CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,dimensions INTEGER,vector TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
+            db.execute('CREATE INDEX IF NOT EXISTS native_assets_agent_local ON native_assets(agent_id,local_id)')
             db.execute('CREATE TABLE IF NOT EXISTS native_discovery(agent_id TEXT PRIMARY KEY,scan_id TEXT,processed INTEGER,total INTEGER,complete INTEGER,updated REAL)')
         self.retrieval=Retrieval(runtime)
         self.curation=Curation(runtime,self)
@@ -121,7 +129,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         token=secrets.token_urlsafe(48);agent=uuid.uuid4().hex
         with self.r.db() as db:
             db.execute('INSERT INTO media_agents VALUES(?,?,?,?,0)',(agent,name,hashlib.sha256(token.encode()).hexdigest(),0))
-        return {'agent_id':agent,'token':token,'scope':['photos:discover','photos:claim','photos:frames'],'token_shown_once':True}
+        return {'agent_id':agent,'token':token,'scope':['photos:discover','photos:claim','photos:frames','photos:inspect-own-analysis'],'token_shown_once':True}
 
     def authenticate(self,req):
         token=req.headers.get('authorization','').removeprefix('Bearer ')
@@ -154,6 +162,45 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute('INSERT OR REPLACE INTO native_discovery VALUES(?,?,?,?,?,?)',(agent,body.scan_id,processed,body.total,int(body.complete or processed==body.total),time.time()))
         for record in result:self.retrieval.upsert_metadata(self.r.get(record['asset_id']))
         return {'assets':result,'coverage':'authorized Photos metadata snapshot' if body.scan_id else 'legacy recent-video discovery','next_offset':body.offset+(body.scanned_count or len(body.assets))}
+
+    def inspect_page(self,agent,body):
+        """Read only this agent's own current-revision sampling results; never operator context."""
+        results=[]
+        with self.r.db() as db:
+            for ref in body.assets:
+                item={'local_identifier':ref.local_identifier,'revision':ref.revision,
+                      'perception_state':'not requested','understanding_state':'not requested'}
+                source=db.execute("""SELECT n.asset_id FROM native_assets n
+                    JOIN media_assets a ON a.id=n.asset_id AND a.source='apple_photos'
+                    WHERE n.agent_id=? AND n.local_id=? AND a.revision=?
+                    AND json_extract(n.payload,'$.revision')=? LIMIT 1""",
+                    (agent,ref.local_identifier,ref.revision,ref.revision)).fetchone()
+                if source:
+                    item['asset_id']=source[0]
+                    for purpose,field in [('perception','perception_state'),('understanding','understanding_state')]:
+                        row=db.execute("""SELECT m.state FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                            WHERE j.agent_id=? AND m.asset_id=? AND m.revision=?
+                            AND json_extract(j.payload,'$.local_identifier')=?
+                            AND coalesce(json_extract(j.payload,'$.purpose'),'understanding')=?
+                            ORDER BY m.updated DESC LIMIT 1""",
+                            (agent,source[0],ref.revision,ref.local_identifier,purpose)).fetchone()
+                        if row:item[field]=row[0]
+                    completed=db.execute("""SELECT m.result FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                        WHERE j.agent_id=? AND m.asset_id=? AND m.revision=? AND m.state='completed'
+                        AND json_extract(j.payload,'$.local_identifier')=?
+                        AND coalesce(json_extract(j.payload,'$.purpose'),'understanding')='understanding'
+                        ORDER BY m.updated DESC LIMIT 1""",
+                        (agent,source[0],ref.revision,ref.local_identifier)).fetchone()
+                    if completed and completed[0]:
+                        report=json.loads(completed[0])
+                        description=next((o.get('value') for o in report.get('observations',[])
+                            if o.get('level')=='L0' and o.get('predicate')=='sampled_video_description'
+                            and o.get('epistemic_state')=='inferred' and o.get('content_revision')==ref.revision),None)
+                        if isinstance(description,str):
+                            item['description']=description[:2000]
+                            item['keywords']=[k[:100] for k in report.get('keywords',[])[:20] if isinstance(k,str)]
+                results.append(item)
+        return {'assets':results,'coverage':'current revision; own-agent sampled analysis only'}
 
     def vision(self,profile,endpoint,body=None):
         if profile=='container':return self.r.ollama(endpoint,body)
@@ -415,6 +462,11 @@ def install(app,native,require_auth):
         agent=native.authenticate(req)
         try:return native.discover(agent,b)
         except ValueError as error:raise HTTPException(422,str(error))
+    @app.post('/api/media/agent/inspect')
+    def inspect(req:Request,b:InspectPage):
+        agent=native.authenticate(req)
+        body=json.dumps(native.inspect_page(agent,b),allow_nan=False,separators=(',',':'))
+        return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store'})
     @app.post('/api/media/agent/claim')
     def claim(req:Request):return native.claim(native.authenticate(req))
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)

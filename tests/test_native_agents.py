@@ -379,3 +379,45 @@ def test_image_perception_uses_one_local_representation(native,monkeypatch):
         assert native.r.job(job['key'])['state']=='completed'
         assert native.perception.search('a photograph')['matches'][0]['asset_id']==asset
     asyncio.run(run())
+
+
+def test_native_library_page_context_is_agent_and_revision_scoped(native):
+    app=FastAPI()
+    def deny_operator(req):
+        raise HTTPException(401)
+    install(app,native,deny_operator)
+    owner=native.pair('Mac')
+    other=native.pair('Other Mac')
+    asset=native.discover(owner['agent_id'],reference())['assets'][0]['asset_id']
+    async def run():
+        key=(await native.analyze(asset))['key']
+        assert native.claim(owner['agent_id'])['job']['key']==key
+        native.accept(owner['agent_id'],key,frames())
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(key)['state']=='completed'
+    asyncio.run(run())
+    # Even another agent with the same cloud asset may not read the first agent's analysis.
+    native.discover(other['agent_id'],reference())
+    request={'assets':[{'local_identifier':'local1','revision':'r1'}]}
+    owner_auth={'Authorization':'Bearer '+owner['token']}
+    other_auth={'Authorization':'Bearer '+other['token']}
+    with TestClient(app) as c:
+        path='/api/media/agent/inspect'
+        assert c.post(path,json=request).status_code==401
+        response=c.post(path,json=request,headers=owner_auth)
+        assert response.status_code==200
+        assert response.headers['cache-control']=='private, no-store'
+        row=response.json()['assets'][0]
+        assert row['asset_id']==asset
+        assert row['understanding_state']=='completed'
+        assert row['description']=='A tool moves across a workbench'
+        assert 'observations' not in row and 'vector' not in row
+        other_row=c.post(path,json=request,headers=other_auth).json()['assets'][0]
+        assert 'description' not in other_row and other_row['understanding_state']=='not requested'
+        assert c.post(path,json={'assets':request['assets']*51},headers=owner_auth).status_code==422
+        native.discover(owner['agent_id'],reference('r2'))
+        stale=c.post(path,json=request,headers=owner_auth).json()['assets'][0]
+        assert 'asset_id' not in stale and 'description' not in stale
+        with native.r.db() as db:
+            db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner['agent_id'],))
+        assert c.post(path,json=request,headers=owner_auth).status_code==401

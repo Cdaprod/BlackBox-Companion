@@ -1,5 +1,6 @@
 // Native proof of concept. No video exports or application-owned image files.
 import SwiftUI
+import AppKit
 import Photos
 import AVFoundation
 import AppleMediaCore
@@ -8,7 +9,21 @@ import Darwin
 
 @MainActor final class Probe: ObservableObject {
     @Published var status = "Ready. Grant Photos access to inspect video representations."
-    @Published var videos: [PHAsset] = []
+    // Only one visible page is materialized; PhotoKit retains the metadata-only fetch result.
+    static let pageSize = 50
+    @Published private(set) var videos: [PHAsset] = []
+    @Published private(set) var filenames: [String:String] = [:]
+    @Published private(set) var contexts: [String:LibraryContext] = [:]
+    @Published private(set) var pageOffset = 0
+    @Published private(set) var libraryCount = 0
+    @Published private(set) var contextStatus = "Semantic context not loaded"
+    @Published private(set) var photosAuthorized = false
+    @Published private(set) var browsingImages = false
+    @Published private(set) var oldestFirst = false
+    private var library: PHFetchResult<PHAsset>?
+    private var contextTask: Task<Void,Never>?
+    private var contextGeneration = UUID()
+    private var previewGeneration = UUID()
     @Published var selected: String = ""
     @Published var report = ""
     @Published var busy = false
@@ -158,16 +173,104 @@ import Darwin
             agentStatus="Sampling failed; saved knowledge remains available"
         }
     }
+    func select(_ id: String) {
+        guard selected != id else { return }
+        previewGeneration = UUID()
+        player?.pause(); player = nil
+        selected = id
+    }
+
     func preview() {
-        guard let asset=videos.first(where:{$0.localIdentifier==selected}) else {return}
+        guard photosAuthorized, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
+        let generation = UUID()
+        previewGeneration = generation
         Task {
             let (item,_)=await self.item(asset,network:true,original:false)
+            guard self.previewGeneration == generation, self.selected == asset.localIdentifier else { return }
             self.player?.pause();self.player = item.map {AVPlayer(playerItem:$0)}
+            if self.player == nil { self.status = "Fast-format preview unavailable." }
             self.player?.play()
         }
     }
+
+    func refreshLibrary(images: Bool? = nil, oldest: Bool? = nil) {
+        contextTask?.cancel()
+        contextGeneration = UUID()
+        select("")
+        contexts = [:]; filenames = [:]; identities = [:]
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        photosAuthorized = auth == .authorized || auth == .limited
+        guard photosAuthorized else {
+            library = nil; videos = []; libraryCount = 0; pageOffset = 0
+            contextStatus = "Photos authorization required"
+            status = "Photos access not granted. No library data read."
+            return
+        }
+        if let images { browsingImages = images }
+        if let oldest { oldestFirst = oldest }
+        let options = PHFetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: oldestFirst)]
+        library = PHAsset.fetchAssets(with: browsingImages ? .image : .video, options: options)
+        libraryCount = library?.count ?? 0
+        loadPage(0)
+        status = "Browse authorized Photos references. Thumbnails are local-only; video preview may use Apple-managed network access."
+    }
+
+    func loadPage(_ offset: Int) {
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard auth == .authorized || auth == .limited else { refreshLibrary(); return }
+        guard let library else { return }
+        contextTask?.cancel()
+        contextGeneration = UUID()
+        select("")
+        contexts = [:]; identities = [:]
+        let last = max(0, (library.count - 1) / Self.pageSize * Self.pageSize)
+        pageOffset = max(0, min(offset, last))
+        videos = (pageOffset..<min(pageOffset + Self.pageSize, library.count)).map { library.object(at: $0) }
+        filenames = Dictionary(uniqueKeysWithValues: videos.map { asset in
+            (asset.localIdentifier, PHAssetResource.assetResources(for: asset).first?.originalFilename ?? "Photos asset")
+        })
+        select(videos.first?.localIdentifier ?? "")
+        refreshContext()
+    }
+
+    func refreshContext() {
+        contextTask?.cancel()
+        let generation = UUID()
+        contextGeneration = generation
+        guard photosAuthorized, !videos.isEmpty else { contextStatus = "No assets to inspect"; return }
+        guard let client else { contextStatus = "Agent not paired · local metadata available"; return }
+        let references = videos.map { ["local_identifier": $0.localIdentifier, "revision": AssetDiscovery.revision($0)] }
+        contextStatus = "Loading existing analysis for this page…"
+        contextTask = Task { [weak self] in
+            do {
+                let result = try await client.post("api/media/agent/inspect", ["assets": references])
+                guard let self, !Task.isCancelled, self.contextGeneration == generation else { return }
+                let rows = result["assets"] as? [[String:Any]] ?? []
+                var values: [String:LibraryContext] = [:]
+                for row in rows {
+                    guard let local = row["local_identifier"] as? String,
+                          let asset = self.videos.first(where: { $0.localIdentifier == local }),
+                          row["revision"] as? String == AssetDiscovery.revision(asset) else { continue }
+                    values[local] = LibraryContext(row)
+                    if row["asset_id"] is String { self.identities[local] = row }
+                }
+                self.contexts = values
+                self.contextStatus = "Current-revision analysis · sampled evidence only"
+            } catch {
+                guard let self, !Task.isCancelled, self.contextGeneration == generation else { return }
+                self.contexts = [:]
+                self.contextStatus = "Companion context unavailable · local metadata remains available"
+            }
+        }
+    }
     func analyzeSelected() {
-        guard let identity=identities[selected],let asset=identity["asset_id"] as? String else {return}
+        guard let current = videos.first(where: { $0.localIdentifier == selected }),
+              let identity=identities[selected], identity["revision"] as? String == AssetDiscovery.revision(current),
+              let asset=identity["asset_id"] as? String else {
+            agentStatus = "Reference not yet registered at its current revision; refresh context after discovery."
+            return
+        }
         // Analysis is initiated through the operator-authenticated dashboard, never with an agent token.
         agentStatus="Open Companion → Assets → Analyze · asset \(asset.prefix(12))"
     }
@@ -176,15 +279,10 @@ import Darwin
         PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
             Task { @MainActor in
                 guard status == .authorized || status == .limited else {
-                    self.status = "Photos access was not granted. No library data was read."; return
+                    self.refreshLibrary()
+                    return
                 }
-                let options = PHFetchOptions()
-                options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
-                options.fetchLimit = 100
-                let fetched = PHAsset.fetchAssets(with: .video, options: options)
-                self.videos = (0..<fetched.count).map { fetched.object(at: $0) }
-                self.selected = self.videos.first?.localIdentifier ?? ""
-                self.status = "The picker shows 100 recent videos for diagnostics. Companion catalogs all authorized image and video references in bounded pages."
+                self.refreshLibrary()
                 await self.startAgent()
             }
         }
@@ -194,7 +292,7 @@ import Darwin
     }
 
     func run() {
-        guard !busy, let asset = videos.first(where: {$0.localIdentifier == selected}) else {return}
+        guard photosAuthorized, !busy, let asset = videos.first(where: {$0.localIdentifier == selected}), asset.mediaType == .video else {return}
         busy = true
         Task {
             var usageBefore = rusage(); getrusage(RUSAGE_SELF, &usageBefore)
@@ -280,29 +378,206 @@ import Darwin
     }
 }
 
+// Context is intentionally read-only and limited to existing source-agent analysis.
+struct LibraryContext {
+    let discovered: Bool
+    let perception: String
+    let understanding: String
+    let description: String?
+    let keywords: [String]
+    init(_ value: [String:Any]) {
+        discovered = value["asset_id"] is String
+        perception = value["perception_state"] as? String ?? "not requested"
+        understanding = value["understanding_state"] as? String ?? "not requested"
+        description = value["description"] as? String
+        keywords = value["keywords"] as? [String] ?? []
+    }
+}
+
+struct LibraryThumbnail: View {
+    let asset: PHAsset
+    @State private var image: NSImage?
+    @State private var request: PHImageRequestID?
+    @State private var generation = UUID()
+    private static let manager = PHCachingImageManager()
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6).fill(.quaternary)
+            if let image {
+                Image(nsImage: image).resizable().aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: asset.mediaType == .video ? "film" : "photo").foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 84, height: 54)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .onAppear { load() }
+        .onDisappear {
+            generation = UUID()
+            if let request { Self.manager.cancelImageRequest(request) }
+            request = nil
+            image = nil
+        }
+    }
+
+    private func load() {
+        let ticket = UUID()
+        generation = ticket
+        let options = PHImageRequestOptions()
+        options.isNetworkAccessAllowed = false
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+        request = Self.manager.requestImage(for: asset, targetSize: CGSize(width: 168, height: 108),
+                                             contentMode: .aspectFit, options: options) { result, _ in
+            Task { @MainActor in
+                guard generation == ticket, let result else { return }
+                image = result
+            }
+        }
+    }
+}
+
+private func durationLabel(_ duration: Double) -> String {
+    guard duration.isFinite, duration >= 0 else { return "—" }
+    let seconds = Int(duration.rounded(.down))
+    return seconds >= 3600
+        ? String(format: "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        : String(format: "%d:%02d", seconds / 60, seconds % 60)
+}
+
+struct LibraryBrowser: View {
+    @ObservedObject var probe: Probe
+    private var selectedAsset: PHAsset? { probe.videos.first { $0.localIdentifier == probe.selected } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Companion Library Agent").font(.title2.bold())
+                    Text(probe.status).font(.caption).foregroundStyle(.secondary)
+                    Text(probe.agentStatus).font(.caption)
+                }
+                Spacer()
+                Button("Allow Photos access", action: probe.authorize)
+                Button("Refresh library") { probe.refreshLibrary() }
+            }
+            HStack {
+                Picker("Media", selection: Binding(get: { probe.browsingImages }, set: { probe.refreshLibrary(images: $0) })) {
+                    Text("Videos").tag(false)
+                    Text("Images").tag(true)
+                }.pickerStyle(.segmented).frame(maxWidth: 180)
+                Picker("Capture date", selection: Binding(get: { probe.oldestFirst }, set: { probe.refreshLibrary(oldest: $0) })) {
+                    Text("Newest first").tag(false)
+                    Text("Oldest first").tag(true)
+                }.frame(maxWidth: 245)
+                Spacer()
+                Text("\(probe.libraryCount.formatted()) authorized \(probe.browsingImages ? "images" : "videos")")
+                    .font(.subheadline.monospacedDigit())
+                Button("Refresh context", action: probe.refreshContext).disabled(!probe.photosAuthorized)
+            }
+            Text(probe.contextStatus).font(.caption).foregroundStyle(.secondary)
+            Divider()
+            HSplitView {
+                VStack(alignment: .leading, spacing: 8) {
+                    if probe.videos.isEmpty {
+                        ContentUnavailableView("No media on this page", systemImage: "photo.on.rectangle",
+                                               description: Text("Grant Photos access or refresh the library."))
+                    } else {
+                        List(probe.videos, id: \.localIdentifier) { asset in
+                            Button {
+                                probe.select(asset.localIdentifier)
+                            } label: {
+                                HStack(alignment: .top, spacing: 10) {
+                                    LibraryThumbnail(asset: asset)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(probe.filenames[asset.localIdentifier] ?? "Photos asset").fontWeight(.medium).lineLimit(1)
+                                            Spacer()
+                                            if asset.mediaType == .video {
+                                                Text(durationLabel(asset.duration)).monospacedDigit()
+                                            }
+                                        }
+                                        Text("\(asset.creationDate?.formatted(date: .abbreviated, time: .shortened) ?? "Unknown capture date") · \(asset.pixelWidth) × \(asset.pixelHeight)")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                        if let context = probe.contexts[asset.localIdentifier] {
+                                            Text(context.description ?? (context.discovered ? "Visual: \(context.perception) · Understanding: \(context.understanding)" : "Awaiting current-revision discovery"))
+                                                .font(.caption).lineLimit(2).foregroundStyle(.secondary)
+                                        } else {
+                                            Text("Semantic context not loaded").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }.padding(6).frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(probe.selected == asset.localIdentifier ? Color.accentColor.opacity(0.15) : Color.clear)
+                                    .contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }.listStyle(.inset)
+                    }
+                    HStack {
+                        Button("Previous") { probe.loadPage(probe.pageOffset - Probe.pageSize) }
+                            .disabled(probe.pageOffset == 0)
+                        Spacer()
+                        Text(probe.libraryCount == 0 ? "0 assets" : "\(probe.pageOffset + 1)–\(min(probe.pageOffset + Probe.pageSize, probe.libraryCount)) of \(probe.libraryCount)")
+                            .font(.caption.monospacedDigit())
+                        Spacer()
+                        Button("Next") { probe.loadPage(probe.pageOffset + Probe.pageSize) }
+                            .disabled(probe.pageOffset + Probe.pageSize >= probe.libraryCount)
+                    }
+                }.frame(minWidth: 370)
+                ScrollView {
+                    if let asset = selectedAsset {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(probe.filenames[asset.localIdentifier] ?? "Photos asset").font(.headline).textSelection(.enabled)
+                            Text(asset.creationDate?.formatted() ?? "Unknown capture date").foregroundStyle(.secondary)
+                            Text("\(asset.pixelWidth) × \(asset.pixelHeight)" + (asset.mediaType == .video ? " · \(durationLabel(asset.duration))" : ""))
+                            if let player = probe.player {
+                                NativePlayer(player: player).frame(height: 230)
+                            } else {
+                                LibraryThumbnail(asset: asset)
+                            }
+                            if asset.mediaType == .video {
+                                HStack {
+                                    Button("Play preview", action: probe.preview)
+                                    Button("Probe fast preview", action: probe.run).disabled(probe.busy)
+                                }
+                            }
+                            Divider()
+                            Text("Semantic context").font(.headline)
+                            if let context = probe.contexts[asset.localIdentifier] {
+                                Text(context.description ?? "No generated description for this revision.")
+                                    .textSelection(.enabled)
+                                if !context.keywords.isEmpty {
+                                    Text(context.keywords.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
+                                }
+                                LabeledContent("Catalog", value: context.discovered ? "Registered" : "Pending")
+                                LabeledContent("Visual indexing", value: context.perception)
+                                LabeledContent("Semantic understanding", value: context.understanding)
+                            } else {
+                                Text("Not loaded. Refresh context after discovery or indexing.").foregroundStyle(.secondary)
+                            }
+                            Text("Generated descriptions are inferred from sampled representations, not full-video verification.")
+                                .font(.caption).foregroundStyle(.secondary)
+                            Button("Locate analysis in Companion", action: probe.analyzeSelected)
+                            if !probe.report.isEmpty {
+                                Divider()
+                                Text("Last diagnostic report").font(.headline)
+                                Text(probe.report).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+                            }
+                        }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                    } else {
+                        Text("Select a library asset.").foregroundStyle(.secondary).padding()
+                    }
+                }.frame(minWidth: 300)
+            }
+        }.padding(16).frame(minWidth: 850, minHeight: 600)
+    }
+}
+
 @main struct PhotosProbeApp: App {
     @StateObject private var probe = Probe()
     var body: some Scene {
-        WindowGroup("Companion — Photos Preview Probe") {
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Apple Photos representation probe").font(.title2)
-                Text("Reads video metadata and requests a provider-managed fast preview. Apple may cache media. Companion exports no video or image files.")
-                Text(probe.status)
-                Text(probe.agentStatus).font(.caption)
-                HStack {
-                    Button("Allow Photos access", action: probe.authorize)
-                    Picker("Video", selection: $probe.selected) {
-                        ForEach(probe.videos, id: \.localIdentifier) { asset in
-                            Text("\(asset.creationDate?.formatted() ?? "Video") · \(Int(asset.duration))s · \(asset.pixelWidth)×\(asset.pixelHeight)").tag(asset.localIdentifier)
-                        }
-                    }
-                    Button("Play preview", action: probe.preview)
-                    Button("Analyze in Companion",action:probe.analyzeSelected)
-                    Button("Probe fast preview", action: probe.run).disabled(probe.busy || probe.selected.isEmpty)
-                }
-                if let player = probe.player { NativePlayer(player: player).frame(height: 200) }
-                ScrollView { Text(probe.report).font(.system(.caption, design: .monospaced)).textSelection(.enabled).frame(maxWidth:.infinity, alignment:.leading) }
-            }.padding(24).frame(minWidth: 850, minHeight: 650)
+        WindowGroup("Companion — Library Agent") {
+            LibraryBrowser(probe: probe)
         }
     }
 }
