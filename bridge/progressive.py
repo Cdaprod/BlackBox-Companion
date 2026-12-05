@@ -113,7 +113,6 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
     async def step(self):
         # Progress records are independent from discovery checkpoints and immutable observations.
         with self.r.db() as db:enabled=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])['enabled']
-        if enabled and not await self.refresh_configuration():return
         with self.r.db() as db:
             rows=db.execute('SELECT p.asset_id,p.revision,m.state,m.error FROM indexing_progress p JOIN media_analysis m ON m.key=p.job_key WHERE p.state="queued"').fetchall()
             for asset,revision,state,error in rows:
@@ -126,6 +125,9 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]>=2:return
             if not self.n.retrieval.governor.background_allowed():return
             enrich_policy=policy
+        if await self.n.perception.quality.advance():
+            self.n.retrieval.governor.background_started();return
+        if enabled and not await self.refresh_configuration():return
         if await self.enrich(enrich_policy):
             self.n.retrieval.governor.background_started();return
         with self.r.db() as db:

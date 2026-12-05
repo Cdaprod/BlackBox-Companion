@@ -10,11 +10,11 @@ Accepted baseline: 1f8c3f7 (native interval playback), following 63bc434 (percep
 
 ## Active task
 
-Automatic existing-vector concept classification is deployed and commissioned. Normal bounded perception indexing is enabled; screen media stays deferred and explicit unknown media remains eligible. Automatic Qwen enrichment is disabled; detailed reasoning remains available for selected production work.
+Selective temporal refinement is deployed and commissioned on a saved Photos interval. Existing-vector concept tagging and normal bounded perception indexing continue independently; screen media stays deferred and explicit unknown media remains eligible. Automatic Qwen enrichment remains disabled.
 
 ## Ordered remaining work
 
-1. Refine useful intervals with denser temporal continuity/stability evidence; retain provisional versus original-quality distinctions.
+1. Advance refined, evidence-backed selections into persistent stock/personal production opportunities, with privacy and original-quality blockers retained.
 2. Generate actionable BlackBox and personal opportunities, with reviewable metadata and compositions.
 3. Complete preview, editable versions and timed captions in the existing workspace.
 4. Implement approved configured-storage rendering, validation, derivative registration and downloads.
@@ -30,7 +30,7 @@ Encoder fixture warm image timings: CPU ~2.6 s, MPS ~710 ms. MPS queries varied 
 
 ## Exact next execution step
 
-Next: resume denser temporal evidence and useful-interval refinement using the existing native job pathway. Keep automatic perception/concept tagging running independently of discovery. Do not introduce captioning models or optimize experimental visual retrieval.
+Next: use the refined selections to produce reviewable destination-specific metadata and personal composition plans through the existing production contracts. Retain the current architecture; final original-quality/rights validation, approved rendering and downloads remain outstanding.
 
 ## Latest actual runtime evidence
 
@@ -100,3 +100,15 @@ Normal background policy is enabled in perception mode, concept tagging enabled,
 Verification: 75 tests passed, including the automatic completion hook, vocabulary cache reuse, compatible spaces and private retrieval exclusion. Trusted HTTPS browser checks passed search, virtual selection/edit plan and 320/390/1440 layouts with no JavaScript errors. No native rebuild, new model or new service. The release remains incomplete; original-quality commercial validation and both approved production demonstrations are outstanding.
 
 Bounded alternative review, deferred without installation: Microsoft Florence-2-base model card (https://huggingface.co/microsoft/Florence-2-base), Moondream Photon primary announcement (https://moondream.ai/blog/photon-1-2-0-update), and MLX-VLM repository (https://github.com/Neywa-Labs/mlx-vlm). Vendor capabilities are not Companion hardware benchmarks. Existing-vector classification was selected for this milestone; further model experiments are out of scope.
+
+## Selective temporal refinement — commissioned
+
+The existing scheduler now advances durable refinement plans for saved, source-pinned selections of at most 20 seconds. Each work unit samples three transient frames inside a window of at most one second. Admissions are spaced and share the existing two-job queue cap, native lease, resource governor and worker; background indexing proceeds between units. Plans resume from completed job keys, reuse deterministic results, retain retry diagnostics and stop on stale revisions. No new scheduler, model, service or native rebuild was introduced.
+
+Preview measurements now retain mean luminance, compact histogram bins, sharpness proxy, clipping and a bounded translation/residual motion proxy. Texture-free frames, duplicate times and wide sample gaps preserve unknown motion. Translation search limits are exposed; intentional motion and camera stability are never inferred as passing. Aggregated evidence compares adjacent histograms, reports the maximum actual sample gap and consistency ranges, and excludes samples outside the original selection before proposing a new immutable selection. Original selection boundaries remain unchanged.
+
+Live Photos commissioning: seven windows yielded 21 samples with maximum gap 0.3667 seconds. Edge variance ranged 416.07–2100.81; mean-luminance range was 0.1471. Fourteen within-window motion proxies were available, including search-boundary hits; camera stability remains unknown. The refined interval is 1.3667–7.5667 seconds, within the parent 1.2667–7.7333 interval. Native preview acknowledged ready with the refined in/out points. This acknowledgement is not a new frame-by-frame playback observation. No models, derivative files or submission authorization were involved.
+
+The existing interval cards expose closer inspection and its measured summary; operator API and private MCP expose the same plan/progress contracts. Read-only shared MCP does not gain access. Verification: full suite 79 passed; after the final bounds filter, four targeted temporal/auth/revision/resume tests passed, including out-of-selection sampling tolerance. JavaScript syntax and trusted HTTPS browser checks passed with no page errors. Original-quality continuity, technical compliance and rights remain unverified.
+
+Latest runtime snapshot: 65,738 registered references, 127 perceptually indexed assets; the current metadata reconciliation pass was 62,700 / 65,743 and not complete. Do not substitute the earlier claimed discovery-complete status for this measured snapshot. Perception/concept indexing remains enabled, Qwen automatic enrichment disabled, screen-media deferral unchanged. Next: actionable production opportunities and metadata/composition plans, then explicit approved rendering and derivative registration per RELEASE-ACCEPTANCE.md.

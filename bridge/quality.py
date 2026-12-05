@@ -1,12 +1,25 @@
 """Measured preview-frame evidence and provisional source interval suggestions."""
-import base64,hashlib,io,json,time,uuid
-from PIL import Image,ImageFilter,ImageStat
+import base64,hashlib,io,json,time,uuid,math
+from PIL import Image,ImageFilter,ImageStat,ImageChops
 from fastapi import Request,HTTPException
 
-VERSION='preview-frame-signals-v1'
+VERSION='preview-frame-signals-v2'
+
+def motion_cue(previous,current,seconds):
+    # A bounded translation cue, not optical-flow tracking or a camera-shake verdict.
+    if seconds<=0 or seconds>.6:return {'state':'unknown','reason':'sample_gap','gap_seconds':seconds}
+    a=previous.resize((64,48));b=current.resize((64,48))
+    if ImageStat.Stat(a).stddev[0]<5:return {'state':'unknown','reason':'insufficient_texture','gap_seconds':seconds}
+    scores=[]
+    for dy in range(-3,4):
+        for dx in range(-3,4):
+            delta=ImageChops.difference(a.crop((4,4,60,44)),b.crop((4+dx,4+dy,60+dx,44+dy)))
+            scores.append((ImageStat.Stat(delta).mean[0]/255,dx*dx+dy*dy,dx,dy))
+    error,_,dx,dy=min(scores)
+    return {'state':'measured_proxy','gap_seconds':seconds,'translation_x_fraction':dx/64,'translation_y_fraction':dy/48,'residual_luma':error,'search_boundary':abs(dx)==3 or abs(dy)==3,'camera_stability':'unknown','intentional_motion':'unknown'}
 
 def measure_frames(frames):
-    evidence=[];previous=None
+    evidence=[];previous=None;previous_image=None;previous_time=None
     for frame in frames:
         raw=base64.b64decode(frame.jpeg,validate=True)
         with Image.open(io.BytesIO(raw)) as image:
@@ -18,8 +31,8 @@ def measure_frames(frames):
             edge_variance=ImageStat.Stat(edges).var[0]
             bins=[sum(histogram[i:i+8])/pixels for i in range(0,256,8)]
             change=sum(abs(a-b) for a,b in zip(previous,bins))/2 if previous is not None else None
-            evidence.append({'actual_seconds':frame.actual_seconds,'requested_seconds':frame.requested_seconds,'jpeg_sha256':hashlib.sha256(raw).hexdigest(),'delivered_width':image.width,'delivered_height':image.height,'measurement_width':gray.width,'measurement_height':gray.height,'edge_variance':edge_variance,'dark_clipping_fraction':sum(histogram[:5])/pixels,'bright_clipping_fraction':sum(histogram[251:])/pixels,'histogram_change':change})
-            previous=bins
+            evidence.append({'actual_seconds':frame.actual_seconds,'requested_seconds':frame.requested_seconds,'jpeg_sha256':hashlib.sha256(raw).hexdigest(),'delivered_width':image.width,'delivered_height':image.height,'measurement_width':gray.width,'measurement_height':gray.height,'edge_variance':edge_variance,'dark_clipping_fraction':sum(histogram[:5])/pixels,'bright_clipping_fraction':sum(histogram[251:])/pixels,'histogram_change':change,'histogram_bins':bins,'mean_luma':ImageStat.Stat(gray).mean[0]/255,'motion':motion_cue(previous_image,gray,frame.actual_seconds-previous_time) if previous_time is not None else None})
+            previous=bins;previous_image=gray.copy();previous_time=frame.actual_seconds
     return evidence
 
 def proposed_interval(evidence,duration):
@@ -39,8 +52,9 @@ def proposed_interval(evidence,duration):
 
 class Quality:
     def __init__(self,runtime):
-        self.r=runtime
+        self.r=runtime;self.version=VERSION
         with self.r.db() as db:db.executescript('''CREATE TABLE IF NOT EXISTS quality_reports(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,payload TEXT);
+CREATE TABLE IF NOT EXISTS quality_refinements(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,state TEXT,payload TEXT,updated REAL);
 CREATE TABLE IF NOT EXISTS source_previews(id TEXT PRIMARY KEY,agent_id TEXT,asset_id TEXT,revision TEXT,payload TEXT,state TEXT,updated REAL);
 CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,clip_id TEXT,payload TEXT);''')
     def persist(self,db,key,p,evidence):
@@ -55,6 +69,7 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
             suggestion={**clip,'clip_id':clip_id,'quality_report_id':key,'state':'review_required','continuity':'unknown','technical_validation':'original_required','rights_clearance':'unknown','submission_ready':False,'media_written':False,'evidence_timestamps':[point['actual_seconds'] for point in evidence]}
             db.execute('INSERT OR REPLACE INTO interval_suggestions VALUES(?,?,?,?,?)',(suggestion_id,p['asset_id'],p['revision'],clip_id,json.dumps(suggestion)))
             report['suggestion_id']=suggestion_id
+            db.execute('UPDATE quality_reports SET payload=? WHERE id=?',(json.dumps(report),key))
         return report
     def complete(self,key,p,body):
         began=time.perf_counter();evidence=measure_frames(body.frames)
@@ -66,6 +81,69 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
             report.update(purpose='quality',qwen_invoked=False,metrics={'quality_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0})
             db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
         return report
+    def refine(self,clip_id):
+        with self.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip_id,)).fetchone()
+        if not row:raise ValueError('Selection not found')
+        clip=json.loads(row[0]);asset=self.r.get(clip['asset_id'])
+        if asset['revision']!=clip['revision']:raise ValueError('Selection source changed')
+        span=clip['end']-clip['start']
+        if span<=0 or span>20:raise ValueError('Select at most 20 seconds for dense inspection')
+        count=math.ceil(span);width=span/count
+        payload={'clip_id':clip_id,'start':clip['start'],'end':clip['end'],'windows':[[clip['start']+i*width,clip['start']+(i+1)*width] for i in range(count)],'jobs':[],'next_window':0,'attempts':0,'next_attempt':0,'version':VERSION,'review_required':True}
+        key=hashlib.sha256((clip_id+':dense:'+VERSION).encode()).hexdigest()
+        with self.r.db() as db:
+            db.execute('''UPDATE quality_refinements SET state="queued",payload=json_set(payload,'$.attempts',0,'$.next_attempt',0),updated=? WHERE id=? AND state IN ("failed","stopped")''',(time.time(),key))
+            db.execute('INSERT OR IGNORE INTO quality_refinements VALUES(?,?,?,?,?,?)',(key,clip['asset_id'],clip['revision'],'queued',json.dumps(payload),time.time()))
+        return self.refinement(key)
+    def refinement(self,key):
+        with self.r.db() as db:row=db.execute('SELECT asset_id,revision,state,payload FROM quality_refinements WHERE id=?',(key,)).fetchone()
+        if not row:raise ValueError('Inspection not found')
+        return {'id':key,'asset_id':row[0],'revision':row[1],'state':row[2],**json.loads(row[3])}
+    async def advance(self):
+        # Called by the existing scheduler: at most one three-frame unit per admission.
+        with self.r.db() as db:
+            db.execute('UPDATE quality_refinements SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=quality_refinements.asset_id AND a.revision=quality_refinements.revision)')
+            row=db.execute('SELECT id,asset_id,revision,payload FROM quality_refinements WHERE state IN ("queued","processing","retry_pending") AND updated<? ORDER BY updated LIMIT 1',(time.time()-4,)).fetchone()
+        if not row:return False
+        key,asset,revision,raw=row;p=json.loads(raw)
+        if p.get('next_attempt',0)>time.time():return False
+        if p.get('active_job'):
+            job=self.r.job(p['active_job'])
+            if job['state'] not in ('completed','error','cancelled'):return False
+            if job['state']=='completed':
+                p['jobs'].append(p.pop('active_job'));p['next_window']+=1;p['attempts']=0
+            elif job['state']=='cancelled':
+                p.pop('active_job')
+                self.save_refinement(key,'stopped',p);return True
+            else:
+                p.pop('active_job');p['attempts']+=1;p['next_attempt']=time.time()+60
+                p['error']='Source sampling failed; retry the inspection after checking the native agent'
+                self.save_refinement(key,'failed' if p['attempts']>=3 else 'retry_pending',p);return True
+        if p['next_window']==len(p['windows']):
+            with self.r.db() as db:
+                if not db.execute('SELECT 1 FROM media_assets WHERE id=? AND revision=?',(asset,revision)).fetchone():
+                    db.execute('UPDATE quality_refinements SET state="stale" WHERE id=?',(key,));return True
+                reports=[json.loads(db.execute('SELECT payload FROM quality_reports WHERE id=?',(job,)).fetchone()[0]) for job in p['jobs']]
+                points=sorted({point['actual_seconds']:point for report in reports for point in report['evidence'] if p['start']<=point['actual_seconds']<=p['end']}.values(),key=lambda point:point['actual_seconds'])
+                if not points:
+                    p['error']='No sampled frames fell inside the pinned interval';self.save_refinement(key,'failed',p);return True
+                for a,b in zip(points,points[1:]):
+                    if a.get('histogram_bins') and b.get('histogram_bins'):b['histogram_change']=sum(abs(x-y) for x,y in zip(a['histogram_bins'],b['histogram_bins']))/2
+                p['summary']={'samples':len(points),'max_sample_gap_seconds':max((b['actual_seconds']-a['actual_seconds'] for a,b in zip(points,points[1:])),default=None),'sharpness_min':min(x['edge_variance'] for x in points),'sharpness_max':max(x['edge_variance'] for x in points),'luma_range':max(x['mean_luma'] for x in points)-min(x['mean_luma'] for x in points),'motion_pairs':sum((x.get('motion') or {}).get('state')=='measured_proxy' for x in points),'continuity':'unverified_between_samples','camera_stability':'unknown','original_quality_validated':False,'rights_clearance':'unknown'}
+                report=self.persist(db,key,{'asset_id':asset,'revision':revision,'duration':p['end'],'sampling':{'policy':'selective_one_second_windows','parent_clip_id':p['clip_id'],'window_start':p['start'],'window_end':p['end']}},points)
+                p['quality_report_id']=key;p['refined_suggestion_id']=report.get('suggestion_id')
+            self.save_refinement(key,'completed',p);return True
+        try:
+            start,end=p['windows'][p['next_window']]
+            job=await self.r.native.analyze(asset,purpose='quality',quality_start=start,quality_end=end)
+            p['active_job']=job['key'];p.pop('error',None)
+            self.save_refinement(key,'processing',p)
+        except (ValueError,OSError):
+            p['attempts']+=1;p['next_attempt']=time.time()+60;p['error']='Source unavailable for bounded quality sampling'
+            self.save_refinement(key,'failed' if p['attempts']>=3 else 'retry_pending',p)
+        return True
+    def save_refinement(self,key,state,payload):
+        with self.r.db() as db:db.execute('UPDATE quality_refinements SET state=?,payload=?,updated=? WHERE id=?',(state,json.dumps(payload),time.time(),key))
     def preview(self,clip_id):
         with self.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip_id,)).fetchone()
         if not row:raise ValueError('Selection not found')
@@ -103,6 +181,16 @@ def install(app,quality,require_auth):
         require_auth(req)
         try:return await quality.r.native.analyze(asset_id,purpose='quality',quality_start=start,quality_end=end)
         except (ValueError,OSError):raise HTTPException(422,'Source unavailable for interval assessment')
+    @app.post('/api/media/clips/{clip_id}/refine')
+    def refine(req:Request,clip_id:str):
+        require_auth(req)
+        try:return quality.refine(clip_id)
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.get('/api/media/quality-refinements/{key}')
+    def refinement(req:Request,key:str):
+        require_auth(req)
+        try:return quality.refinement(key)
+        except ValueError as error:raise HTTPException(404,str(error))
     @app.post('/api/media/clips/{clip_id}/preview')
     def preview(req:Request,clip_id:str):
         require_auth(req)

@@ -247,7 +247,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower():raise ValueError('Local models only')
         if purpose=='quality':
-            model='deterministic-preview-signals';digest=hashlib.sha256(b'preview-frame-signals-v1').hexdigest()
+            from_version=self.perception.quality.version;model='deterministic-preview-signals';digest=hashlib.sha256(from_version.encode()).hexdigest()
         elif purpose=='perception':
             space=await asyncio.to_thread(self.perception.call,'/space')
             model=space['model'];digest=hashlib.sha256(json.dumps(space,sort_keys=True).encode()).hexdigest()
@@ -261,7 +261,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             end=min(duration,quality_start+20) if quality_end is None else quality_end
             if not math.isfinite(quality_start) or not math.isfinite(end) or quality_start<0 or end<=quality_start or end>duration or end-quality_start>20:raise ValueError('Quality windows must be within source duration and at most 20 seconds')
             sampling={**SAMPLING,'fractions':[(quality_start+(end-quality_start)*f)/duration for f in SAMPLING['fractions']],'window_start':quality_start,'window_end':end}
-        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,'preview-frame-signals-v1' if purpose=='quality' else 'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
+        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,self.perception.quality.version if purpose=='quality' else 'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
         payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':sampling,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
         if purpose=='perception':payload['space']=space
         with self.r.db() as db:

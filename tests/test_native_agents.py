@@ -569,3 +569,81 @@ def test_zero_shot_candidates_reuse_vectors_and_preserve_privacy(native,monkeypa
     assert calls.count('/query')==len(VOCABULARY)
     assert native.search('candidate',audience='personal_mcp')['matches']==[]
     assert native.r.observations.list(asset)==[]
+
+
+def test_dense_refinement_resumes_bounded_batches_without_models(native,monkeypatch):
+    from bridge.quality import Quality
+    from PIL import ImageDraw
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Promising'))
+    def no_model(*args,**kwargs):raise AssertionError('No model for temporal refinement')
+    monkeypatch.setattr(native,'vision',no_model);monkeypatch.setattr(native.perception,'call',no_model)
+    async def run():
+        quality=native.perception.quality;plan=quality.refine(clip['clip_id'])
+        assert quality.refine(clip['clip_id'])['id']==plan['id']
+        assert len(plan['windows'])==6 and plan['next_window']==0
+        image=Image.new('RGB',(640,360),(180,180,180));draw=ImageDraw.Draw(image)
+        for x in range(0,640,16):draw.rectangle((x,0,x+7,359),fill=(80,80,80))
+        out=io.BytesIO();image.save(out,format='JPEG');jpeg=base64.b64encode(out.getvalue()).decode()
+        for i in range(6):
+            with native.r.db() as db:db.execute('UPDATE quality_refinements SET updated=0')
+            assert await quality.advance()
+            claim=native.claim(agent)['job'];assert len(claim['sampling']['fractions'])==3
+            assert claim['sampling']['window_end']-claim['sampling']['window_start']<=1
+            batch=frames()
+            for frame,fraction in zip(batch.frames,claim['sampling']['fractions']):
+                frame.requested_seconds=10*fraction;frame.actual_seconds=frame.requested_seconds;frame.jpeg=jpeg
+            if i==0:batch.frames[0].actual_seconds=.8
+            if i==5:batch.frames[-1].actual_seconds=7.2
+            native.accept(agent,claim['key'],batch);await asyncio.gather(*native.r.tasks)
+            # Reconstruct the quality facade as after restart; progress lives in SQLite.
+            if i==2:quality=Quality(native.r);native.perception.quality=quality
+        with native.r.db() as db:db.execute('UPDATE quality_refinements SET updated=0')
+        await quality.advance();result=quality.refinement(plan['id'])
+        assert result['state']=='completed' and result['summary']['samples']==16
+        assert result['summary']['motion_pairs']==10
+        assert result['summary']['max_sample_gap_seconds']<.4
+        assert result['summary']['original_quality_validated'] is False
+        assert result['refined_suggestion_id']
+        refined=next(x for x in quality.suggestions()['suggestions'] if x['suggestion_id']==result['refined_suggestion_id'])
+        assert 1<=refined['start']<refined['end']<=7
+        with native.r.db() as db:
+            saved=json.loads(db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip['clip_id'],)).fetchone()[0])
+        assert saved['start']==1 and saved['end']==7 # Immutable operator interval retained.
+        native.discover(agent,reference('r2'))
+        with pytest.raises(ValueError):quality.refine(clip['clip_id'])
+    asyncio.run(run())
+
+
+def test_motion_proxy_preserves_sampling_and_texture_uncertainty():
+    from bridge.quality import motion_cue
+    flat=Image.new('L',(64,48),100)
+    assert motion_cue(flat,flat,.3)['reason']=='insufficient_texture'
+    assert motion_cue(flat,flat,3)['reason']=='sample_gap'
+    assert motion_cue(flat,flat,0)['reason']=='sample_gap'
+
+
+def test_motion_proxy_measures_translation_without_claiming_stability():
+    from bridge.quality import motion_cue
+    from PIL import ImageChops
+    image=Image.new('L',(64,48));image.putdata([(x*17+y*23)%256 for y in range(48) for x in range(64)])
+    result=motion_cue(image,ImageChops.offset(image,2,1),.3)
+    assert result['translation_x_fraction']==2/64 and result['translation_y_fraction']==1/48
+    assert result['residual_luma']==0 and result['camera_stability']=='unknown'
+
+
+def test_refinement_api_requires_operator_and_stale_plan_stops(native):
+    from bridge.quality import install as install_quality
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Review'))
+    quality=native.perception.quality;plan=quality.refine(clip['clip_id'])
+    app=FastAPI()
+    def deny(req):raise HTTPException(401)
+    install_quality(app,quality,deny)
+    with TestClient(app) as client:
+        assert client.post('/api/media/clips/'+clip['clip_id']+'/refine').status_code==401
+        assert client.get('/api/media/quality-refinements/'+plan['id']).status_code==401
+    native.discover(agent,reference('r2'))
+    asyncio.run(quality.advance())
+    assert quality.refinement(plan['id'])['state']=='stale'
+    with native.r.db() as db:assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0

@@ -232,6 +232,16 @@ def preview_virtual_clip(clip_id: str) -> dict:
     """Request source-side native playback of pinned in/out points; does not render or publish."""
     return native.perception.quality.preview(clip_id)
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def refine_virtual_clip(clip_id: str) -> dict:
+    """Queue resumable, model-free preview inspection of a saved interval (at most 20 seconds)."""
+    return native.perception.quality.refine(clip_id)
+
+@mcp.tool(annotations=read)
+def get_clip_refinement(refinement_id: str) -> dict:
+    """Read inspection progress and provisional evidence; not stock or rights clearance."""
+    return native.perception.quality.refinement(refinement_id)
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)
