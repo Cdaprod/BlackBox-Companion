@@ -1043,3 +1043,42 @@ def test_render_preparation_request_lifecycle(native):
         assert client.post(path,headers=headers,json=body).status_code==409
         with native.r.db() as db:
             assert db.execute('SELECT count(*) FROM render_requests').fetchone()[0]==1
+
+
+def test_media_execution_evidence_is_read_only(native):
+    from bridge.production import Composition, install as install_production
+    import time
+    agent=native.pair('Mac')['agent_id'];selections=[]
+    for i in range(2):
+        body=reference();body.assets[0].local_identifier='evidence'+str(i);body.assets[0].cloud_identifier='evidence'+str(i)
+        asset=native.discover(agent,body)['assets'][0]['asset_id']
+        selections.append(native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=4,name='Evidence interval'))['clip_id'])
+        native.r.record_representation(asset,'fast','r1','verified',['frame_sampling'],{'original_network_required_after':False})
+    composition=native.production.compose(Composition(name='Evidence',selection_ids=selections))
+    revision=composition['revision_id']
+    app=FastAPI()
+    def owner(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_production(app,native.production,owner)
+    path='/api/media/compositions/'+revision
+    with TestClient(app) as client:
+        headers={'x-owner':'yes'}
+        assert client.get(path+'/media-preflight').status_code==401
+        assert client.get(path+'/media-preflight',headers=headers).status_code==409
+        plan=native.production.render_plan(revision)
+        body={'plan_id':plan['plan_id'],'profile':'personal-h264-30-v1','caption_delivery':'none','confirmed':True}
+        result=client.post(path+'/render-request',headers=headers,json=body).json()
+        with native.r.db() as db:
+            db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+            before=db.execute('SELECT count(*) FROM native_jobs').fetchone()[0]
+        response=client.get(path+'/media-preflight',headers=headers)
+        assert response.status_code==200 and response.headers['cache-control']=='private, no-store'
+        report=response.json()
+        assert report['state']=='blocked' and report['common_connected_agent_count']==1
+        assert not report['render_authorized'] and not report['media_written']
+        assert all(s['original_access']=='unverified' for s in report['sources'])
+        assert agent not in response.text
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM native_jobs').fetchone()[0]==before
+        client.delete(path+'/render-request',headers=headers,params={'request_id':result['request_id']})
+        assert client.get(path+'/media-preflight',headers=headers).status_code==409

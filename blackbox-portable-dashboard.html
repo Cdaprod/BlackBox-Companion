@@ -458,22 +458,24 @@ async function loadCompositionDrafts(){
   const profileNote=document.createElement('p');profileNote.className='small-text';profileNote.textContent='Initial profile: H.264 MP4, 30 fps, contained framing, up to 1920 × 1080 in either orientation and 120 seconds. Preserve audio as AAC or remove it according to the saved plan. Captions remain a separate WebVTT file.';
   const prepareRequest=button('Record preparation request',async()=>{
    if(!checkedPlan||!confirmation.checked)return;
-   prepareRequest.disabled=true;confirmation.disabled=true;cancelRequest.disabled=true;preflight.disabled=true;
+   prepareRequest.disabled=true;confirmation.disabled=true;cancelRequest.disabled=true;preflight.disabled=true;preflightGeneration++;mediaCheck.disabled=true;mediaReport.replaceChildren();
    try{
     const data=await requestBridge(requestPath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:checkedPlan.plan_id,profile:'personal-h264-30-v1',caption_delivery:checkedPlan.plan.captions.length?'sidecar_vtt':'none',confirmed:true})});
     showRequest(data);confirmation.checked=false;
    }catch(e){requestStatus.textContent=e.message}
-   finally{confirmation.disabled=composition.source_stale;preflight.disabled=composition.source_stale;prepareRequest.disabled=!confirmation.checked||composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled'}
+   finally{confirmation.disabled=composition.source_stale;preflight.disabled=composition.source_stale;prepareRequest.disabled=!confirmation.checked||composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';mediaCheck.disabled=activeRequest?.state!=='awaiting_media_preflight'}
   });prepareRequest.disabled=true;
   let activeRequest=null;
   const cancelRequest=button('Cancel preparation request',async()=>{
    if(!activeRequest)return;
-   cancelRequest.disabled=true;prepareRequest.disabled=true;confirmation.disabled=true;preflight.disabled=true;
+   cancelRequest.disabled=true;prepareRequest.disabled=true;confirmation.disabled=true;preflight.disabled=true;preflightGeneration++;mediaCheck.disabled=true;mediaReport.replaceChildren();
    try{showRequest(await requestBridge(requestPath+'?request_id='+encodeURIComponent(activeRequest.request_id),{method:'DELETE'}))}
    catch(e){requestStatus.textContent=e.message}
-   finally{confirmation.disabled=!checkedPlan||composition.source_stale;prepareRequest.disabled=!checkedPlan||!confirmation.checked||composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';preflight.disabled=composition.source_stale}
+   finally{confirmation.disabled=!checkedPlan||composition.source_stale;prepareRequest.disabled=!checkedPlan||!confirmation.checked||composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';preflight.disabled=composition.source_stale;mediaCheck.disabled=activeRequest?.state!=='awaiting_media_preflight'}
   });cancelRequest.disabled=true;
+  let preflightGeneration=0;
   function showRequest(data){
+   preflightGeneration++;mediaReport.replaceChildren();mediaCheck.disabled=data.state!=='awaiting_media_preflight';
    activeRequest=data.request_id?data:null;
    requestStatus.textContent=data.state==='not_prepared'?'No preparation request recorded.':data.state.replaceAll('_',' ')+' · '+data.request_id.slice(0,12)+' · no execution authorized'+(data.detail?' · '+data.detail:'');
    cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';
@@ -493,7 +495,27 @@ async function loadCompositionDrafts(){
   const planDetails=document.createElement('p');planDetails.className='small-text';
   const planDownload=button('Export checked plan JSON',()=>{});planDownload.disabled=true;
   const planNote=document.createElement('p');planNote.className='small-text';planNote.textContent='Checks the saved revision only. No source media is accessed, exported or rendered.';
-  const planPanel=document.createElement('details');const planSummary=document.createElement('summary');planSummary.textContent='Render preparation';planPanel.append(planSummary,planNote,preflight,planDownload,planDetails,profileNote,confirmationLabel,prepareRequest,cancelRequest,requestStatus);
+  const mediaReport=document.createElement('div');mediaReport.setAttribute('role','status');
+  const mediaCheck=button('Check execution evidence',async()=>{
+   const generation=++preflightGeneration;mediaCheck.disabled=true;mediaReport.textContent='Checking saved registry evidence…';
+   try{
+    const result=await requestBridge('/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/media-preflight');
+    if(generation!==preflightGeneration)return;
+    mediaReport.replaceChildren();
+    const line=text=>{const p=document.createElement('p');p.className='small-text';p.textContent=text;mediaReport.append(p)};
+    line('Execution blocked · '+result.common_connected_agent_count+' common recently connected source agents');
+    for(const source of result.sources){
+     const name=(composition.source_names[source.asset_id]||'Source').split(' · ').at(-1);
+     line(name+' · '+source.connected_agent_count+' connected references · '+source.resource_prefix_evidence.replaceAll('_',' ')+(source.evidence_age_seconds===null?'':' · '+source.evidence_age_seconds+'s old')+' · original and streams unverified')
+    }
+    line('Illustrative encoded payload: '+(result.estimate.scenario_encoded_payload_bytes/1000000).toFixed(1)+' MB · '+result.estimate.nominal_output_frames+' nominal frames. Not a reserved budget or maximum.');
+    line('Bridge free storage: '+(result.resources.bridge_free_bytes===null?'unknown':(result.resources.bridge_free_bytes/1000000000).toFixed(2)+' GB')+' · native storage and encoder unverified.');
+    line('Active queries: '+(result.resources.active_queries??'unknown')+' · indexing concurrency: '+(result.resources.analysis_concurrency??'unknown')+' · render admission unavailable.');
+    line(result.blockers.map(b=>b.replaceAll('_',' ')).join(' · '));
+   }catch(e){if(generation===preflightGeneration)mediaReport.textContent=e.message}
+   finally{if(generation===preflightGeneration)mediaCheck.disabled=activeRequest?.state!=='awaiting_media_preflight'}
+  });mediaCheck.disabled=true;
+  const planPanel=document.createElement('details');const planSummary=document.createElement('summary');planSummary.textContent='Render preparation';planPanel.append(planSummary,planNote,preflight,planDownload,planDetails,profileNote,confirmationLabel,prepareRequest,cancelRequest,requestStatus,mediaCheck,mediaReport);
   let requestLoaded=false;planPanel.addEventListener('toggle',async()=>{if(!planPanel.open||requestLoaded)return;requestLoaded=true;preflight.disabled=true;try{showRequest(await requestBridge(requestPath))}catch(e){requestLoaded=false;requestStatus.textContent=e.message}finally{preflight.disabled=composition.source_stale}});
   panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,planPanel,limits,status);target.append(panel)
  }

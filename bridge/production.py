@@ -2,6 +2,7 @@
 import hashlib
 import json
 import time
+import shutil
 from decimal import Decimal
 from typing import Literal
 from fastapi import HTTPException,Request
@@ -9,9 +10,11 @@ from html import escape
 try:
     from .render_plan import build_render_plan
     from .render_request import build_render_request
+    from .media_preflight import assess_execution
 except ImportError:
     from render_plan import build_render_plan
     from render_request import build_render_request
+    from media_preflight import assess_execution
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 
 class Output(BaseModel):
@@ -357,6 +360,33 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 result.update(state='source_or_plan_changed',detail=str(error))
             return result
 
+    def media_preflight(self,revision):
+        # No original reads, native jobs, or admission side effects.
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            row=db.execute('SELECT payload,cancelled FROM render_requests WHERE revision_id=?',(revision,)).fetchone()
+            if not row or row[1]:raise ValueError('Active preparation request required')
+            request=json.loads(row[0])
+            plan=self._render_plan(db,revision)
+            current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(plan['plan']['composition_id'],)).fetchone()
+            if not current or current[0]!=revision:raise ValueError('Composition changed; review its current revision')
+            spec=request['spec']
+            checked=build_render_request(plan,spec['plan_id'],spec['profile'],spec['caption_delivery'],request['preparation_confirmed'])
+            if checked!=request:raise ValueError('Preparation request no longer matches the saved specification')
+            sources={}
+            for item in plan['plan']['segments']:
+                asset=item['source']['asset_id']
+                if asset in sources:continue
+                refs=db.execute("SELECT n.agent_id,a.last_seen,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0",(asset,)).fetchall()
+                representations=db.execute("SELECT payload FROM media_representations WHERE asset_id=? AND kind='fast'",(asset,)).fetchall()
+                sources[asset]={'references':[{'agent_id':ref[0],'last_seen':ref[1],**{k:v for k,v in json.loads(ref[2]).items() if k in ('revision','duration','media_type')}} for ref in refs],
+                                'representations':[json.loads(rep[0]) for rep in representations]}
+            now=time.time()
+        try:bridge_free=shutil.disk_usage(self.r.inventory.path.parent).free
+        except OSError:bridge_free=None
+        governor=self.r.native.retrieval.governor.status()
+        return assess_execution(request,plan,sources,governor,now,bridge_free)
+
     def cancel_render_request(self,revision,request_id):
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -445,6 +475,13 @@ def install(app,production,require_auth):
     def cancel_render_request(req:Request,revision:str,request_id:str):
         require_auth(req)
         try:return production.cancel_render_request(revision,request_id)
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.get('/api/media/compositions/{revision}/media-preflight')
+    def media_preflight(req:Request,revision:str):
+        require_auth(req)
+        try:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(production.media_preflight(revision),headers={'Cache-Control':'private, no-store'})
         except ValueError as error:raise HTTPException(409,str(error))
     @app.get('/api/media/compositions/{revision}/captions')
     def captions(req:Request,revision:str,format:Literal['srt','vtt']='vtt'):
