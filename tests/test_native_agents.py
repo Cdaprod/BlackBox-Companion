@@ -881,3 +881,31 @@ def test_query_review_does_not_promote_unrelated_dense_neighbors(native,monkeypa
     assert [s['asset_id'] for s in quality.suggestions(curated=True,query='pancakes')['suggestions']]==[first]
     assert [s['asset_id'] for s in quality.suggestions(curated=True,query='AirPump.MOV')['suggestions']]==[second]
     assert quality.suggestions(curated=True,query='astronauts')['suggestions']==[]
+
+
+def test_relationships_and_compositions_are_nonexclusive_private_and_revision_pinned(native):
+    from bridge.production import Composition
+    agent=native.pair('Mac')['agent_id'];ids=[];clips=[]
+    for i in range(3):
+        body=reference();body.assets[0].local_identifier='related'+str(i);body.assets[0].cloud_identifier='related'+str(i)
+        asset=native.discover(agent,body)['assets'][0]['asset_id'];ids.append(asset)
+        clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Selected'));clips.append(clip['clip_id'])
+        with native.r.db() as db:
+            db.execute('INSERT INTO interval_suggestions VALUES(?,?,?,?,?)',(asset,asset,'r1',clip['clip_id'],json.dumps({'asset_id':asset,'revision':'r1','start':1,'end':7,'clip_id':clip['clip_id']})))
+            for stamp in [2,5]:
+                native.retrieval._write(db,'concepts:'+asset+str(stamp),asset,'r1','','L3','apple_photos',{'value':'Candidate concepts','level':'L3','start_seconds':stamp,'end_seconds':stamp,'candidates':[{'label':'machinery'},{'label':'fabrication'}]},None)
+    production=native.production;assert production.discover_related()
+    relationships=production.relationships()['relationships'];assert len(relationships)==3
+    assert all(x['continuous_footage'] is False and x['speech_evidence']=='unavailable' for x in relationships)
+    relationship=relationships[0];selections=[x['selection_id'] for x in relationship['sources']]
+    draft=production.compose(Composition(name='Personal combination',selection_ids=selections,relationship_id=relationship['relationship_id']))
+    assert draft['content']['duration']==12000000 and draft['content']['timeline'][1]['timeline_start']==6000000
+    assert draft['content']['relationship_evidence']['shared_concepts']==['fabrication','machinery']
+    assert draft['render_authorized'] is False and draft['media_written'] is False
+    revised=production.compose(Composition(name=draft['name'],selection_ids=list(reversed(selections)),composition_id=draft['composition_id'],expected_revision=draft['revision_id'],remove_audio=True))
+    assert revised['parent_revision']==draft['revision_id'] and revised['content']['audio']=='remove'
+    assert revised['content']['relationship_evidence']==draft['content']['relationship_evidence']
+    with pytest.raises(ValueError):production.compose(Composition(name='Lost update',selection_ids=selections,composition_id=draft['composition_id'],expected_revision=draft['revision_id']))
+    changed=reference('r2');changed.assets[0].local_identifier='related0';changed.assets[0].cloud_identifier='related0';native.discover(agent,changed)
+    assert all(all(x['asset_id']!=ids[0] for x in r['sources']) for r in production.relationships()['relationships'])
+    assert all(a['privacy']['visibility']=='private' for r in relationships for a in r['assets'])

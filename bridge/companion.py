@@ -247,6 +247,21 @@ def get_production_opportunities() -> dict:
     """Read operator-owned preparation drafts and blockers; no rendering/publication authority."""
     return native.production.opportunities()
 
+@mcp.tool(annotations=read)
+def get_related_recordings() -> dict:
+    """Read private, evidence-backed possible combinations; not event/chronology assertions."""
+    native.production.discover_related()
+    return native.production.relationships()
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def draft_personal_composition(name: str, selection_ids: list[str]) -> dict:
+    """Save a non-destructive multi-source personal plan. No render/publication authorization."""
+    try:
+        from .production import Composition
+    except ImportError:
+        from production import Composition
+    return native.production.compose(Composition(name=name,selection_ids=selection_ids))
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)

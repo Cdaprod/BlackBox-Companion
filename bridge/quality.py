@@ -59,7 +59,7 @@ def rank_review_candidates(items,matched_assets=None):
         if matched_assets is not None and item['asset_id'] not in matched_assets:continue
         score=(3 if context.get('description') else 0)+min(len(concepts),3)*.3+min(item.get('sample_count',3),21)/21
         if matched_assets is not None:score+=10/(1+matched_assets[item['asset_id']])
-        item={**item,'review_rank':round(score,4),'recommendation_basis':['Asset-level semantic context; not a verified interval caption','Temporal preview evidence; continuity and rights unverified']+(['Matches current search'] if matched_assets is not None else ['Content-diverse review feed']),'context_scope':'sampled asset context'}
+        item={**item,'review_rank':round(score,4),'recommendation_basis':['Asset-level semantic context; not a verified interval caption','Temporal preview evidence; quality between samples unverified']+(['Matches current search'] if matched_assets is not None else ['Content-diverse review feed']),'context_scope':'sampled asset context'}
         ranked.append(item)
     selected=[];assets=set();topics={}
     for item in sorted(ranked,key=lambda x:(-x['review_rank'],x['asset_id'],x['start'])):
