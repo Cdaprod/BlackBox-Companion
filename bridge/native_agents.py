@@ -42,6 +42,8 @@ class NativeAsset(Strict):
     revision:str=Field(min_length=1,max_length=200)
     filename:str=Field(min_length=1,max_length=300)
     media_type:str=Field(default='video',pattern='^(video|image)$')
+    capture_kind:str=Field(default='unknown',pattern='^(camera|screenshot|screen_recording|unknown)$')
+    classification_evidence:dict=Field(default_factory=dict)
     duration:float=Field(ge=0,le=86400)
     width:int=Field(gt=0,le=32768)
     height:int=Field(gt=0,le=32768)

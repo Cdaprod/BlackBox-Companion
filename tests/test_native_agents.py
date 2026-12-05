@@ -246,7 +246,7 @@ def test_progressive_indexing_is_opt_in_resumes_and_preserves_results(native):
     async def run():
         await native.indexer.step()
         assert native.indexer.status()['states']=={}
-        native.indexer.configure(IndexingPolicy(enabled=True,asset_ids=[asset]))
+        native.indexer.configure(IndexingPolicy(enabled=True,asset_ids=[asset],mode='understanding'))
         await native.indexer.step()
         claim=native.claim(agent);assert claim['job']
         key=claim['job']['key'];native.accept(agent,key,frames())
@@ -269,9 +269,9 @@ def test_progressive_retries_are_bounded(native,monkeypatch):
     agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
     with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
     calls=[]
-    async def unavailable(*args):calls.append(args);raise OSError('Model offline')
+    async def unavailable(*args,**kwargs):calls.append(args);raise OSError('Model offline')
     monkeypatch.setattr(native,'analyze',unavailable)
-    native.indexer.configure(IndexingPolicy(enabled=True))
+    native.indexer.configure(IndexingPolicy(enabled=True,mode='understanding'))
     async def run():
         for _ in range(5):
             await native.indexer.step()
@@ -421,3 +421,41 @@ def test_native_library_page_context_is_agent_and_revision_scoped(native):
         with native.r.db() as db:
             db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner['agent_id'],))
         assert c.post(path,json=request,headers=owner_auth).status_code==401
+
+
+def test_perception_scheduler_uses_encoder_and_includes_images(native,monkeypatch):
+    from bridge.progressive import IndexingPolicy
+    import time
+    agent=native.pair('Mac')['agent_id']
+    image=dict(local_identifier='scheduler-image',revision='img1',filename='photo.jpg',media_type='image',duration=0,width=100,height=100)
+    asset=native.discover(agent,Discovery(assets=[image]))['assets'][0]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    space={'model':'visual','revision':'v1','dimensions':256}
+    monkeypatch.setattr(native.perception,'call',lambda path:space)
+    calls=[]
+    async def enqueue(asset_id,**kwargs):calls.append((asset_id,kwargs));return {'key':'test-key','state':'queued'}
+    monkeypatch.setattr(native,'analyze',enqueue)
+    native.indexer.configure(IndexingPolicy(enabled=True,asset_ids=[asset]))
+    asyncio.run(native.indexer.step())
+    assert calls==[(asset,{'purpose':'perception'})]
+    assert native.indexer.status()['stage']=='direct_visual_indexing'
+
+
+def test_scheduler_defers_screen_media_but_keeps_unknown_eligible(native,monkeypatch):
+    from bridge.progressive import IndexingPolicy
+    import time
+    agent=native.pair('Mac')['agent_id']
+    assets=[]
+    for kind in ['screenshot','screen_recording','unknown']:
+        assets.append(dict(local_identifier=kind,revision='r1',filename=kind,media_type='image',duration=0,width=100,height=100,capture_kind=kind,classification_evidence={'provider':'fixture'}))
+    registered=native.discover(agent,Discovery(assets=assets))['assets']
+    unknown=registered[-1]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    monkeypatch.setattr(native.perception,'call',lambda path:{'model':'visual','revision':'v1','dimensions':256})
+    calls=[]
+    async def enqueue(asset_id,**kwargs):calls.append(asset_id);return {'key':'test-key','state':'queued'}
+    monkeypatch.setattr(native,'analyze',enqueue)
+    native.indexer.configure(IndexingPolicy(enabled=True))
+    asyncio.run(native.indexer.step())
+    assert calls==[unknown]
+    assert native.indexer.status()['policy']['include_screen_media'] is False

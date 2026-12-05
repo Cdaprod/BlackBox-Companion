@@ -33,6 +33,10 @@ public enum AssetDiscovery {
                 "media_type":asset.mediaType == .video ? "video" : "image",
                 "filename":"\(asset.creationDate?.ISO8601Format() ?? "Photos") · \(PHAssetResource.assetResources(for:asset).first?.originalFilename ?? "media")",
                 "duration":asset.mediaType == .video ? asset.duration : 0,"width":asset.pixelWidth,"height":asset.pixelHeight]
+            let screenshot=asset.mediaSubtypes.contains(.photoScreenshot)
+            let recording=asset.mediaSubtypes.contains(.videoScreenRecording)
+            record["capture_kind"]=screenshot ? "screenshot" : recording ? "screen_recording" : "unknown"
+            record["classification_evidence"]=["provider":"apple_photos","media_subtypes_raw":asset.mediaSubtypes.rawValue,"photo_screenshot":screenshot,"video_screen_recording":recording]
             if let cloud=(try? mapping[asset.localIdentifier]?.get())?.stringValue {record["cloud_identifier"]=cloud}
             return record
         }
