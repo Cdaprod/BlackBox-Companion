@@ -172,7 +172,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         with self.r.db() as db:
             node=db.execute('SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1',(asset_id,)).fetchone()
         if not node:raise ValueError('No authorized Photos agent')
-        if json.loads(node[2]).get('media_type','video')!='video':raise ValueError('Image discovered; visual image analysis is not yet supported')
+        if json.loads(node[2]).get('media_type','video')!='video' and purpose!='perception':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower():raise ValueError('Local models only')
         if purpose=='perception':
@@ -182,8 +182,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             tags=await asyncio.to_thread(self.vision,profile,'/api/tags')
             digest=next((m['digest'] for m in tags['models'] if m['name']==model),None)
             if not digest:raise ValueError('Configured local model unavailable')
-        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,'direct-frames-v1' if purpose=='perception' else VERSION,SAMPLING)
-        payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':SAMPLING,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
+        sampling={**SAMPLING,'fractions':[0],'max_frames':1,'network_access':False} if json.loads(node[2]).get('media_type')=='image' else SAMPLING
+        key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
+        payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':sampling,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
         if purpose=='perception':payload['space']=space
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -216,9 +217,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if not row or row[1]!='sampling' or row[2]<time.time():raise ValueError('Job is not actively leased')
         p=json.loads(row[0]);a=self.r.get(p['asset_id'])
         if body.revision!=p['revision'] or a['revision']!=p['revision']:raise ValueError('Photos asset revision changed')
-        if len(body.frames)!=3:raise ValueError('Complete chronological frame batch required')
+        if len(body.frames)!=len(p['sampling']['fractions']):raise ValueError('Complete chronological frame batch required')
         previous=-1
-        for f,fraction in zip(body.frames,SAMPLING['fractions']):
+        for f,fraction in zip(body.frames,p['sampling']['fractions']):
             if f.actual_seconds<previous or f.actual_seconds>p['duration']+.2 or abs(f.requested_seconds-p['duration']*fraction)>.1 or abs(f.actual_seconds-f.requested_seconds)>1:
                 raise ValueError('Invalid chronological coverage')
             previous=f.actual_seconds

@@ -263,7 +263,7 @@ async function loadAssets(append=false){
    for(const action of ['Preview','Analyze','Index visual frames']){
     const button=document.createElement('button');button.className='btn';button.textContent=action;
     if(action==='Preview'&&a.source==='apple_photos'){button.disabled=true;button.textContent='Preview on Mac';button.title='Open the Photos agent for native playback. Browser streaming is not yet verified.'}
-    if(action!=='Preview'&&a.media_type==='image'){button.disabled=true;button.textContent='Image metadata only'}
+    if(action==='Analyze'&&a.media_type==='image'){button.disabled=true;button.textContent='Image metadata only'}
     button.onclick=async()=>{try{
      if(action==='Preview'){const p=await requestBridge('/api/assets/'+a.asset_id+'/playback');$('assets-player').hidden=false;$('assets-player').src=p.url;await $('assets-player').play()}
      else{const j=await requestBridge('/api/assets/'+a.asset_id+(action==='Index visual frames'?'/perceive':'/analyze'),{method:'POST'});watchAssetJob(j.key)}

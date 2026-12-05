@@ -361,3 +361,21 @@ def test_direct_perception_indexes_frames_without_qwen(native,monkeypatch):
         assert len(payloads)==3 and all('jpeg' not in json.dumps(p) for p in payloads)
     asyncio.run(run())
     assert calls.count('/images')==1
+
+
+def test_image_perception_uses_one_local_representation(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id']
+    image=dict(local_identifier='still',cloud_identifier='still',revision='image1',filename='still.jpg',media_type='image',duration=0,width=1080,height=1920)
+    asset=native.discover(agent,Discovery(assets=[image]))['assets'][0]['asset_id']
+    space={'model':'visual-local','revision':'v1','runtime':'fixture','dimensions':2,'modality':'shared_text_visual'}
+    def encoder(path,body=None):return space if path=='/space' else {'space':space,'vectors':[[1.,0.]]}
+    monkeypatch.setattr(native.perception,'call',encoder)
+    async def run():
+        job=await native.analyze(asset,purpose='perception');claim=native.claim(agent)['job']
+        assert claim['sampling']['network_access'] is False and claim['sampling']['fractions']==[0]
+        batch=frames();batch.revision='image1';batch.frames=batch.frames[:1]
+        batch.frames[0].requested_seconds=0;batch.frames[0].actual_seconds=0
+        native.accept(agent,job['key'],batch);await asyncio.gather(*native.r.tasks)
+        assert native.r.job(job['key'])['state']=='completed'
+        assert native.perception.search('a photograph')['matches'][0]['asset_id']==asset
+    asyncio.run(run())

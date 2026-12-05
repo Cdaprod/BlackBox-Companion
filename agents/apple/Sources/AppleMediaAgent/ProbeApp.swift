@@ -103,7 +103,7 @@ import Darwin
     }
     func execute(_ job:[String:Any],client:CompanionClient) async {
         guard let key=job["key"] as? String,let local=job["local_identifier"] as? String,let revision=job["revision"] as? String,
-              let asset=AssetDiscovery.asset(localIdentifier:local),asset.mediaType == .video else {
+              let asset=AssetDiscovery.asset(localIdentifier:local) else {
             if let key=job["key"] as? String {_=try? await client.post("api/media/agent/jobs/"+key+"/fail")}
             return
         }
@@ -112,6 +112,17 @@ import Darwin
         let began=ContinuousClock.now
         do {
             guard AssetDiscovery.revision(asset) == revision else {throw MediaAccess.AccessError.noFrame}
+            if asset.mediaType == .image {
+                guard job["purpose"] as? String == "perception" else {throw MediaAccess.AccessError.noFrame}
+                let image=try await PhotoSampling.image(asset)
+                let bytes=try await MediaAccess.jpeg(image)
+                guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
+                var usage=rusage();getrusage(RUSAGE_SELF,&usage)
+                let elapsed=began.duration(to:ContinuousClock.now)
+                _=try await client.post("api/media/agent/jobs/"+key+"/frames",["revision":revision,"frames":[["requested_seconds":0,"actual_seconds":0,"jpeg":bytes.base64EncodedString()]],"sampling_seconds":Double(elapsed.components.seconds)+Double(elapsed.components.attoseconds)/1e18,"native_peak_memory_bytes":usage.ru_maxrss])
+                agentStatus="Local image representation indexed · no network retrieval or media exports"
+                return
+            }
             let before=await MediaAccess.resourceAvailability(asset)
             let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false)
             guard let item else {throw MediaAccess.AccessError.noFrame}
