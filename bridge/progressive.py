@@ -11,9 +11,15 @@ class IndexingPolicy(BaseModel):
     model_config=ConfigDict(extra='forbid')
     enabled:bool=False
     include_screen_media:bool=False
+    semantic_enrichment:bool=False
+    concept_tags:bool=True
+    enrichment_interval_seconds:int=Field(default=60,ge=0,le=3600)
     mode:Literal['perception','understanding']='perception'
     # Optional explicit selection; an empty list means all authorized discovered videos.
     asset_ids:list[str]=Field(default_factory=list,max_length=1000)
+
+class RetryIndexing(BaseModel):
+    asset_ids:list[str]=Field(min_length=1,max_length=1000)
 
 class ProgressiveIndexing:
     def __init__(self,native):
@@ -22,6 +28,8 @@ class ProgressiveIndexing:
             db.executescript('''CREATE TABLE IF NOT EXISTS indexing_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT);
 CREATE TABLE IF NOT EXISTS indexing_progress(asset_id TEXT,revision TEXT,state TEXT,attempts INTEGER,next_attempt REAL,job_key TEXT,error TEXT,updated REAL,PRIMARY KEY(asset_id,revision));
 CREATE INDEX IF NOT EXISTS indexing_pending ON indexing_progress(state,next_attempt);''')
+            db.executescript('''CREATE TABLE IF NOT EXISTS semantic_enrichment(asset_id TEXT,revision TEXT,state TEXT,attempts INTEGER DEFAULT 0,job_key TEXT,next_attempt REAL DEFAULT 0,PRIMARY KEY(asset_id,revision));
+CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=1),updated REAL);''')
             db.execute('CREATE TABLE IF NOT EXISTS indexing_configuration(id INTEGER PRIMARY KEY CHECK(id=1),signature TEXT)')
             db.execute('INSERT OR IGNORE INTO indexing_policy VALUES(1,?)',(IndexingPolicy().model_dump_json(),))
 
@@ -36,7 +44,10 @@ CREATE INDEX IF NOT EXISTS indexing_pending ON indexing_progress(state,next_atte
         with self.r.db() as db:
             policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
             states=dict(db.execute('SELECT state,count(*) FROM indexing_progress p JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision GROUP BY state'))
-        return {'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':2,'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
+            display_states=dict(db.execute("SELECT CASE WHEN p.state='indexed' THEN 'completed' WHEN p.state='queued' AND m.state IN ('sampling','running') THEN 'processing' WHEN p.state='queued' AND m.state='error' THEN 'failed' ELSE p.state END,count(*) FROM indexing_progress p JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision LEFT JOIN media_analysis m ON m.key=p.job_key GROUP BY 1"))
+            enrichment_display=dict(db.execute("SELECT CASE WHEN s.state='queued' AND m.state IN ('sampling','running') THEN 'processing' WHEN s.state='queued' AND m.state='error' THEN 'failed' ELSE s.state END,count(*) FROM semantic_enrichment s JOIN media_assets a ON a.id=s.asset_id AND a.revision=s.revision LEFT JOIN media_analysis m ON m.key=s.job_key GROUP BY 1"))
+            enrichment=dict(db.execute('SELECT state,count(*) FROM semantic_enrichment s JOIN media_assets a ON a.id=s.asset_id AND a.revision=s.revision GROUP BY state'))
+        return {'display_states':display_states,'semantic_enrichment':{'display_states':enrichment_display,'states':enrichment,'admission_interval_seconds':policy.get('enrichment_interval_seconds',60),'eligibility':'completed perception plus a production selection or explicit asset priority'},'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':2,'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
 
     async def refresh_configuration(self):
         if time.monotonic()-self.checked_at<60:return not self.configuration_error
@@ -63,6 +74,42 @@ CREATE INDEX IF NOT EXISTS indexing_pending ON indexing_progress(state,next_atte
             self.configuration_error='Configured local encoder unavailable; indexing will retry'
             return False
 
+    async def enrich(self,policy):
+        if not policy.semantic_enrichment or policy.mode!='perception':return False
+        with self.r.db() as db:
+            rows=db.execute('SELECT s.asset_id,s.revision,m.state FROM semantic_enrichment s JOIN media_analysis m ON m.key=s.job_key WHERE s.state="queued"').fetchall()
+            for asset,revision,state in rows:
+                if state in ('completed','error','cancelled'):
+                    db.execute('UPDATE semantic_enrichment SET state=CASE WHEN ?="completed" THEN "completed" WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=? WHERE asset_id=? AND revision=?',(state,state,time.time()+60,asset,revision))
+            db.execute('UPDATE semantic_enrichment SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=semantic_enrichment.asset_id AND a.revision=semantic_enrichment.revision)')
+            last=db.execute('SELECT updated FROM enrichment_admission WHERE id=1').fetchone()
+            if last and time.time()-last[0]<policy.enrichment_interval_seconds:return False
+            query="""SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 AND agent.last_seen>?
+LEFT JOIN semantic_enrichment s ON s.asset_id=a.id AND s.revision=a.revision
+WHERE coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
+AND json_type(n.payload,'$.capture_kind') IS NOT NULL
+AND EXISTS(SELECT 1 FROM media_analysis m WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state='completed' AND json_extract(m.result,'$.purpose')='direct_perception')
+AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_attempt<=?))"""
+            args=[time.time()-45,time.time()]
+            if not policy.include_screen_media:query+=" AND json_extract(n.payload,'$.capture_kind') NOT IN ('screenshot','screen_recording')"
+            if policy.asset_ids:
+                marks=','.join('?' for _ in policy.asset_ids)
+                query+=' AND a.id IN ('+marks+')';args.extend(policy.asset_ids)
+            else:
+                query+=" AND EXISTS(SELECT 1 FROM virtual_clips c WHERE json_extract(c.payload,'$.asset_id')=a.id AND json_extract(c.payload,'$.revision')=a.revision)"
+            row=db.execute(query+" ORDER BY CASE json_extract(n.payload,'$.capture_kind') WHEN 'camera' THEN 0 ELSE 1 END,a.filename LIMIT 1",args).fetchone()
+            if not row:return False
+            asset,revision=row
+            db.execute('INSERT INTO semantic_enrichment VALUES(?,?,"starting",1,NULL,0) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1',(asset,revision))
+            db.execute('INSERT OR REPLACE INTO enrichment_admission VALUES(1,?)',(time.time(),))
+        try:
+            job=await self.n.analyze(asset,purpose='understanding')
+            with self.r.db() as db:db.execute('UPDATE semantic_enrichment SET state=?,job_key=? WHERE asset_id=? AND revision=?',('completed' if job['state']=='completed' else 'queued',job['key'],asset,revision))
+        except Exception:
+            with self.r.db() as db:db.execute('UPDATE semantic_enrichment SET state=CASE WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=? WHERE asset_id=? AND revision=?',(time.time()+60,asset,revision))
+        return True
+
     async def step(self):
         # Progress records are independent from discovery checkpoints and immutable observations.
         with self.r.db() as db:enabled=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])['enabled']
@@ -78,6 +125,10 @@ CREATE INDEX IF NOT EXISTS indexing_pending ON indexing_progress(state,next_atte
             if not policy.enabled:return
             if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]>=2:return
             if not self.n.retrieval.governor.background_allowed():return
+            enrich_policy=policy
+        if await self.enrich(enrich_policy):
+            self.n.retrieval.governor.background_started();return
+        with self.r.db() as db:
             # Page durable references. A disconnected source does not delete indexed knowledge.
             query='''SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
 JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 AND agent.last_seen>?
@@ -102,7 +153,9 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             with self.r.db() as db:db.execute('UPDATE indexing_progress SET state=CASE WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,error="Source or local model unavailable",next_attempt=?,updated=? WHERE asset_id=? AND revision=?',(time.time()+60,time.time(),asset,revision))
 
     async def run(self):
-        with self.r.db() as db:db.execute('UPDATE indexing_progress SET state="retry_pending" WHERE state="starting"')
+        with self.r.db() as db:
+            db.execute('UPDATE indexing_progress SET state="retry_pending" WHERE state="starting"')
+            db.execute('UPDATE semantic_enrichment SET state="retry_pending" WHERE state="starting"')
         while True:
             try:await self.step()
             except asyncio.CancelledError:raise
@@ -110,6 +163,17 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             await asyncio.sleep(2)
 
 def install(app,indexer,require_auth):
+    @app.post('/api/media/index/retry')
+    def retry(req:Request,body:RetryIndexing):
+        require_auth(req)
+        try:
+            for asset in body.asset_ids:indexer.r.get(asset)
+        except ValueError:raise HTTPException(422,'Unknown asset')
+        marks=','.join('?' for _ in body.asset_ids)
+        with indexer.r.db() as db:
+            for table in ('indexing_progress','semantic_enrichment'):
+                db.execute('UPDATE '+table+' SET state="retry_pending",attempts=0,next_attempt=0 WHERE asset_id IN ('+marks+') AND state IN ("failed","retry_pending")',body.asset_ids)
+        return indexer.status()
     @app.post('/api/media/index/policy')
     def configure(req:Request,body:IndexingPolicy):
         require_auth(req)

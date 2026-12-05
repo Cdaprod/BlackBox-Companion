@@ -21,6 +21,7 @@ try:
     from .production import install as install_production
     from .perception import install as install_perception
     from .quality import install as install_quality
+    from .semantic_tags import install as install_semantic_tags
     from .portal import PortalService
     from .operator_auth import install as install_operator
 except ImportError:
@@ -34,6 +35,7 @@ except ImportError:
     from production import install as install_production
     from perception import install as install_perception
     from quality import install as install_quality
+    from semantic_tags import install as install_semantic_tags
     from portal import PortalService
     from operator_auth import install as install_operator
 
@@ -313,6 +315,7 @@ def install(app, require_auth):
     install_production(app, native.production, require_auth)
     install_perception(app, native.perception, require_auth)
     install_quality(app, native.perception.quality, require_auth)
+    install_semantic_tags(app, native.tags, require_auth)
     install_operator(app, lambda: require_auth.__globals__['TOKEN'])
 
     @app.get('/api/destination/resources/discover')

@@ -11,7 +11,7 @@ import time
 import uuid
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator, AliasChoices
 try:
     from .media_intelligence import Observation, analysis_identity
     from .retrieval import Retrieval
@@ -19,6 +19,7 @@ try:
     from .progressive import ProgressiveIndexing
     from .production import Production
     from .perception import Perception
+    from .semantic_tags import SemanticTags
 except ImportError:
     from media_intelligence import Observation, analysis_identity
     from retrieval import Retrieval
@@ -26,12 +27,13 @@ except ImportError:
     from progressive import ProgressiveIndexing
     from production import Production
     from perception import Perception
+    from semantic_tags import SemanticTags
 
-VERSION='photos-chronological-v2'
+VERSION='photos-chronological-v3'
 SAMPLING={'fractions':[.14,.50,.84],'max_edge':768,'max_frames':3,'representation':'fast'}
 
 class Strict(BaseModel):
-    model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+    model_config=ConfigDict(extra='forbid',allow_inf_nan=False,hide_input_in_errors=True)
 
 class Pair(Strict):
     name:str=Field(min_length=1,max_length=100)
@@ -107,8 +109,8 @@ class VisionFrame(Strict):
 class VisionResult(Strict):
     description:str=Field(min_length=1,max_length=2000)
     keywords:list[str]=Field(max_length=20)
-    uncertainty:str=Field(max_length=600)
-    frames:list[VisionFrame]=Field(min_length=1,max_length=3)
+    uncertainty:str=Field(default='Not reported',max_length=600,validation_alias=AliasChoices('uncertainty','uncertainty_explanation'))
+    frames:list[VisionFrame]=Field(default_factory=list,max_length=3)
 
 class NativeAgents:
     analysis_version=VERSION
@@ -129,6 +131,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         self.indexer=ProgressiveIndexing(self)
         self.production=Production(runtime)
         self.perception=Perception(self)
+        self.tags=SemanticTags(self)
 
     def pair(self,name):
         token=secrets.token_urlsafe(48);agent=uuid.uuid4().hex
@@ -182,14 +185,21 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     (agent,ref.local_identifier,ref.revision,ref.revision)).fetchone()
                 if source:
                     item['asset_id']=source[0]
+                    metadata=db.execute('SELECT payload FROM native_assets WHERE asset_id=? AND agent_id=?',(source[0],agent)).fetchone()
+                    metadata=json.loads(metadata[0])
+                    policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+                    deferred=metadata.get('capture_kind') in ('screenshot','screen_recording') and not policy.get('include_screen_media',False)
+                    item['perception_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'eligible'
+                    item['understanding_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'not enabled' if policy.get('mode','perception')=='perception' and not policy.get('semantic_enrichment',False) else 'awaiting production opportunity'
+                    if metadata.get('media_type')=='image':item['understanding_state']='visual indexing only'
                     for purpose,field in [('perception','perception_state'),('understanding','understanding_state')]:
-                        row=db.execute("""SELECT m.state FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                        row=db.execute("""SELECT m.state,m.error FROM media_analysis m JOIN native_jobs j ON j.key=m.key
                             WHERE j.agent_id=? AND m.asset_id=? AND m.revision=?
                             AND json_extract(j.payload,'$.local_identifier')=?
                             AND coalesce(json_extract(j.payload,'$.purpose'),'understanding')=?
                             ORDER BY m.updated DESC LIMIT 1""",
                             (agent,source[0],ref.revision,ref.local_identifier,purpose)).fetchone()
-                        if row:item[field]=row[0]
+                        if row:item[field]='processing' if row[0] in ('sampling','running') else ('unavailable' if 'Photos sampling unavailable' in (row[1] or '') else 'failed') if row[0]=='error' else row[0]
                     completed=db.execute("""SELECT m.result FROM media_analysis m JOIN native_jobs j ON j.key=m.key
                         WHERE j.agent_id=? AND m.asset_id=? AND m.revision=? AND m.state='completed'
                         AND json_extract(j.payload,'$.local_identifier')=?
@@ -204,6 +214,15 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         if isinstance(description,str):
                             item['description']=description[:2000]
                             item['keywords']=[k[:100] for k in report.get('keywords',[])[:20] if isinstance(k,str)]
+                    if not item.get('description'):
+                        tags=db.execute("SELECT r.payload FROM retrieval_records r JOIN native_jobs j ON j.key=substr(r.id,10,64) WHERE r.asset_id=? AND r.revision=? AND r.id LIKE 'concepts:%' AND j.agent_id=? ORDER BY r.rowid DESC LIMIT 3",(source[0],ref.revision,agent)).fetchall()
+                        candidates=[]
+                        for tag in tags:
+                            for entry in json.loads(tag[0]).get('candidates',[])[:3]:
+                                if entry['label'] not in candidates:candidates.append(entry['label'])
+                        if candidates:
+                            item['description']='Candidate visual concepts (unverified): '+', '.join(candidates[:6])
+                            item['keywords']=candidates[:6];item['semantic_source']='zero_shot_candidate_tags'
                 results.append(item)
         return {'assets':results,'coverage':'current revision; own-agent sampled analysis only'}
 
@@ -315,21 +334,22 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 schema=VisionResult.model_json_schema()
                 schema['properties']['frames']['minItems']=len(body.frames)
                 schema['properties']['frames']['maxItems']=len(body.frames)
-                prompt=f'These frames are chronological at seconds {stamps}. Describe visible subjects, setting and actions only. Do not claim identity, exact location, releases or unseen events. Keep the overall description under 45 words and each frame description under 18 words. Give at most 10 relevant keywords and a brief written uncertainty explanation, never a numeric confidence score. Return only the requested JSON object.'
+                template={'description':'Concise overall description','frames':[{'description':'Visible content at this timestamp'} for _ in body.frames],'keywords':['relevant term'],'uncertainty':'Unverified details'}
+                prompt=f'These frames are chronological at seconds {stamps}. Describe visible subjects, setting and actions only. Do not claim identity, exact location, releases or unseen events. Keep the overall description under 45 words and each frame description under 18 words. Give at most 10 relevant keywords and a brief written uncertainty explanation, never a numeric confidence score. Return only a JSON object with exactly these keys and types: {json.dumps(template)}. The frames array must contain exactly {len(body.frames)} entries in chronological image order. Use uncertainty, not uncertainty_explanation.'
                 for attempt in range(2):
                     try:
                         response=await asyncio.to_thread(self.vision,p.get('profile','container'),'/api/chat',{'model':p['model'],'think':False,'stream':False,'format':schema if attempt==0 else 'json','messages':[{'role':'user','images':[f.jpeg for f in body.frames],'content':prompt}],'options':{'temperature':0,'num_predict':700,'num_ctx':4096}})
                         value=VisionResult.model_validate_json(response['message']['content']).model_dump()
-                        if len(value['frames'])!=len(body.frames):raise ValueError('Incomplete frame observations')
+                        if value['frames'] and len(value['frames'])!=len(body.frames):raise ValueError('Ambiguous partial frame observations')
                         break
                     except (ValueError,KeyError,TypeError) as error:
                         if attempt:raise
                         with self.r.db() as db:db.execute('UPDATE media_analysis SET updated=?,error="Retrying structured response" WHERE key=?',(time.time(),key))
                 evidence=['sha256:'+hashlib.sha256(base64.b64decode(f.jpeg)).hexdigest() for f in body.frames]
                 semantic=[Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L0',start_seconds=stamps[0],end_seconds=stamps[-1],predicate='sampled_video_description',value=value['description'],epistemic_state='inferred',evidence_ids=evidence,coverage='sampled_frames',producer=p['model']+':'+p['digest'])]
-                for i,f in enumerate(body.frames):
-                    semantic.append(Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L3',start_seconds=f.actual_seconds,end_seconds=f.actual_seconds,predicate='visible_frame_description',value=value['frames'][i]['description'],epistemic_state='inferred',evidence_ids=[evidence[i]],coverage='sampled_frames',producer=p['model']+':'+p['digest']))
-                report={'asset_id':p['asset_id'],'revision':p['revision'],'representation':'fast','model':p['model'],'model_digest':p['digest'],'inference_profile':p.get('profile','container'),'sampling':SAMPLING,'observations':[o.model_dump() for o in semantic],'keywords':value.get('keywords',[]),'uncertainty':value.get('uncertainty','Not reported'),'metrics':{'inference_seconds':time.monotonic()-started,'sampling_seconds':body.sampling_seconds,'native_peak_memory_bytes':body.native_peak_memory_bytes,'jpeg_bytes':sum(len(base64.b64decode(f.jpeg)) for f in body.frames),'persistent_media_bytes':0,'source_bytes_transferred':None,'provider_cache_writes':None},'original_network_required_before':body.original_network_required_before,'original_network_required_after':body.original_network_required_after,'limitations':['Sparse frame coverage; L1 scene and L2 action boundaries are not established.','Apple provider caching and original materialization are unverified.','Model output requires semantic accuracy review.']}
+                for i,(f,frame_value) in enumerate(zip(body.frames,value['frames'])):
+                    semantic.append(Observation(asset_id=p['asset_id'],content_revision=p['revision'],analysis_key=key,representation='fast',representation_revision=p['revision'],level='L3',start_seconds=f.actual_seconds,end_seconds=f.actual_seconds,predicate='visible_frame_description',value=frame_value['description'],epistemic_state='inferred',evidence_ids=[evidence[i]],coverage='sampled_frames',producer=p['model']+':'+p['digest']))
+                report={'asset_id':p['asset_id'],'revision':p['revision'],'representation':'fast','model':p['model'],'model_digest':p['digest'],'inference_profile':p.get('profile','container'),'sampling':SAMPLING,'observations':[o.model_dump() for o in semantic],'frame_observation_count':len(value['frames']),'keywords':value.get('keywords',[]),'uncertainty':value.get('uncertainty','Not reported'),'metrics':{'inference_seconds':time.monotonic()-started,'sampling_seconds':body.sampling_seconds,'native_peak_memory_bytes':body.native_peak_memory_bytes,'jpeg_bytes':sum(len(base64.b64decode(f.jpeg)) for f in body.frames),'persistent_media_bytes':0,'source_bytes_transferred':None,'provider_cache_writes':None},'original_network_required_before':body.original_network_required_before,'original_network_required_after':body.original_network_required_after,'limitations':['Sparse frame coverage; L1 scene and L2 action boundaries are not established.','Apple provider caching and original materialization are unverified.','Model output requires semantic accuracy review.']}
                 with self.r.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     state=db.execute('SELECT state FROM media_analysis WHERE key=?',(key,)).fetchone()[0]
@@ -437,8 +457,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             scans=[dict(row) for row in db.execute('SELECT agent_id,processed,total,complete,updated FROM native_discovery')]
             metadata_indexed=db.execute("SELECT count(*) FROM retrieval_records WHERE id LIKE 'asset:%'").fetchone()[0]
             perceived=db.execute("SELECT count(DISTINCT r.asset_id) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual'").fetchone()[0]
+            concept_assets=db.execute("SELECT count(DISTINCT r.asset_id) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.id LIKE 'concepts:%'").fetchone()[0]
             images=db.execute("SELECT count(DISTINCT asset_id) FROM native_assets WHERE json_extract(payload,'$.media_type')='image'").fetchone()[0]
-        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'authorized library snapshots in 100-reference pages' if scans else 'legacy 100 recent videos; native upgrade required','discovery':scans,'capabilities':{'metadata_indexed':metadata_indexed,'semantically_indexed':analyzed,'perceptually_indexed':perceived,'temporally_indexed':0,'production_analyzed':0},'discovered_images':images,'progressive':self.indexer.status(),'image_analysis':'not_implemented','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
+        return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'authorized library snapshots in 100-reference pages' if scans else 'legacy 100 recent videos; native upgrade required','discovery':scans,'capabilities':{'metadata_indexed':metadata_indexed,'semantically_indexed':analyzed,'perceptually_indexed':perceived,'temporally_indexed':0,'production_analyzed':0},'concept_tagged_assets':concept_assets,'discovered_images':images,'progressive':self.indexer.status(),'image_analysis':'not_implemented','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
 
     async def reconcile_index(self):
         last_warm=0

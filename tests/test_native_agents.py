@@ -351,6 +351,8 @@ def test_direct_perception_indexes_frames_without_qwen(native,monkeypatch):
         native.claim(agent);native.accept(agent,key,frames());await asyncio.gather(*native.r.tasks)
         result=native.r.job(key)
         assert result['state']=='completed' and result['result']['qwen_invoked'] is False
+        assert result['result']['concept_tags']['state']=='candidate_tags_indexed'
+        assert result['result']['concept_tags']['vectors']==3
         assert (await native.analyze(asset,purpose='perception'))['key']==key
         assert native.r.observations.list(asset)==[]
         assert native.perception.search('tool')['matches'][0]['asset_id']==asset
@@ -413,7 +415,7 @@ def test_native_library_page_context_is_agent_and_revision_scoped(native):
         assert row['description']=='A tool moves across a workbench'
         assert 'observations' not in row and 'vector' not in row
         other_row=c.post(path,json=request,headers=other_auth).json()['assets'][0]
-        assert 'description' not in other_row and other_row['understanding_state']=='not requested'
+        assert 'description' not in other_row and other_row['understanding_state']=='paused'
         assert c.post(path,json={'assets':request['assets']*51},headers=owner_auth).status_code==422
         native.discover(owner['agent_id'],reference('r2'))
         stale=c.post(path,json=request,headers=owner_auth).json()['assets'][0]
@@ -511,3 +513,59 @@ def test_quality_window_keeps_absolute_source_timestamps(native):
         result=native.r.job(job['key'])['result']
         assert [p['actual_seconds'] for p in result['evidence']]==[32.8,40,46.8]
     asyncio.run(run())
+
+
+def test_enrichment_requires_perception_and_production_priority_and_is_rate_limited(native,monkeypatch):
+    from bridge.progressive import IndexingPolicy
+    import time
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True)
+    calls=[]
+    async def analyze(asset_id,**kwargs):calls.append(kwargs);return {'key':'semantic-key','state':'queued'}
+    monkeypatch.setattr(native,'analyze',analyze)
+    async def run():
+        assert not await native.indexer.enrich(policy)
+        with native.r.db() as db:db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('visual',asset,'r1','completed',time.time(),json.dumps({'purpose':'direct_perception'}),None))
+        assert not await native.indexer.enrich(policy)
+        native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Production select'))
+        assert await native.indexer.enrich(policy)
+        assert calls==[{'purpose':'understanding'}]
+        assert not await native.indexer.enrich(policy)
+    asyncio.run(run())
+
+
+def test_asset_level_semantics_do_not_fabricate_missing_frame_observations(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    original=native.r.ollama
+    def model(endpoint,body=None,**kwargs):
+        if endpoint=='/api/chat':return {'message':{'content':json.dumps({'description':'A tool on a workbench','keywords':['tool','workbench'],'uncertainty_explanation':'Actions between frames unverified'})}}
+        return original(endpoint,body,**kwargs)
+    monkeypatch.setattr(native.r,'ollama',model)
+    async def run():
+        job=await native.analyze(asset);native.claim(agent);native.accept(agent,job['key'],frames());await asyncio.gather(*native.r.tasks)
+        result=native.r.job(job['key'])
+        assert result['state']=='completed'
+        assert result['result']['frame_observation_count']==0
+        assert len(result['result']['observations'])==1 and result['result']['observations'][0]['level']=='L0'
+        assert result['result']['uncertainty']=='Actions between frames unverified'
+    asyncio.run(run())
+
+
+def test_zero_shot_candidates_reuse_vectors_and_preserve_privacy(native,monkeypatch):
+    from bridge.semantic_tags import VOCABULARY
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    space={'model':'visual','revision':'v1','runtime':'fixture','dimensions':2,'modality':'shared_text_visual'}
+    calls=[]
+    def encoder(path,body=None):
+        calls.append(path)
+        return space if path=='/space' else {'space':space,'vectors':[[1.,0.]]}
+    monkeypatch.setattr(native.perception,'call',encoder)
+    native.retrieval.upsert_many(json.dumps(space,sort_keys=True),[{'id':'visual-node','asset_id':asset,'revision':'r1','level':'L3','provider':'apple_photos','payload':{'value':'Visual evidence','level':'L3','start_seconds':2,'end_seconds':2,'coverage':'sampled_frames'},'vector':[1.,0.]}])
+    first=native.tags.classify(persist=True)
+    assert first['vectors_scored']==1 and first['media_accessed'] is False and first['qwen_invoked'] is False
+    assert calls.count('/query')==len(VOCABULARY)
+    assert native.tags.classify()['vocabulary_cache_hit']
+    assert calls.count('/query')==len(VOCABULARY)
+    assert native.search('candidate',audience='personal_mcp')['matches']==[]
+    assert native.r.observations.list(asset)==[]

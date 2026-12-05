@@ -6,20 +6,19 @@ Complete Intelligent Media Production as defined in RELEASE-ACCEPTANCE.md. Work 
 
 ## Reconciled baseline
 
-Base commit: 929edae. Current milestone: perception-only native frame indexing (see git log for its commit). Native Photos discovery, persistent catalog, text/Qdrant retrieval, privacy, virtual selections and immutable edit plans are implemented. The last bridge suite passed 64 tests. Actual local image/text encoding works with pinned EmbeddingGemma 2 through CPU and MPS; it is an isolated experiment, not yet a production index. Historical counts/measurements live in MEDIA-INTELLIGENCE.md and must not be treated as current runtime measurements.
+Accepted baseline: 1f8c3f7 (native interval playback), following 63bc434 (perception/indexing). Current verified increment adds automatic inferred concept candidates to completed direct perception and selective, separately configurable deeper enrichment. Latest regression suite: 75 passed. No Swift rebuild was required.
 
 ## Active task
 
-Connect the existing native video-frame job pathway to authenticated local direct encoding, durable vector records and explicit visual retrieval without Qwen narration. Use bounded three-frame commissioning before larger adaptive windows. Preserve existing search defaults.
+Automatic existing-vector concept classification is deployed and commissioned. Normal bounded perception indexing is enabled; screen media stays deferred and explicit unknown media remains eligible. Automatic Qwen enrichment is disabled; detailed reasoning remains available for selected production work.
 
 ## Ordered remaining work
 
-1. Complete actual Photos → direct vectors → visual query commissioning, including privacy/revision/reuse checks. Add still-image ingress and resumable indexing afterward.
-2. Add temporal structure and provisional quality evidence; persist useful continuous selections.
-3. Generate incremental opportunities for BlackBox and personal profiles from available evidence.
-4. Integrate actual suggestions, previews, metadata and versions into the workspace.
-5. Implement configured-storage rendering with approval, validation, derivative registration, indexing and downloads.
-6. Demonstrate both release workflows and operational acceptance.
+1. Refine useful intervals with denser temporal continuity/stability evidence; retain provisional versus original-quality distinctions.
+2. Generate actionable BlackBox and personal opportunities, with reviewable metadata and compositions.
+3. Complete preview, editable versions and timed captions in the existing workspace.
+4. Implement approved configured-storage rendering, validation, derivative registration and downloads.
+5. Demonstrate both release workflows and operational acceptance.
 
 ## Acceptance status
 
@@ -31,7 +30,7 @@ Encoder fixture warm image timings: CPU ~2.6 s, MPS ~710 ms. MPS queries varied 
 
 ## Exact next execution step
 
-Next: add source-side still-image sampling with network access disabled by default; persist and retrieve direct image embeddings. Then extend bounded video windows and quality evidence. Keep both existing text search and the experimental direct-frame search available.
+Next: resume denser temporal evidence and useful-interval refinement using the existing native job pathway. Keep automatic perception/concept tagging running independently of discovery. Do not introduce captioning models or optimize experimental visual retrieval.
 
 ## Latest actual runtime evidence
 
@@ -81,3 +80,23 @@ A browser verification failure was traced to Caddy retaining a stale truncated f
 Full private MCP now exposes bounded interval assessment, interval suggestions and native preview requests using the same runtime as the API. General read MCP does not acquire these operator playback/write capabilities. No further native build is required for these backend tool additions.
 
 Final verification for this increment: 72 regression tests passed after private MCP registration; trusted HTTPS browser checks passed with 59 submitted records, responsive 320/390/1440 layouts, working search/selection/edit-plan controls and no JavaScript errors. Quality, native source preview and exact interval bounds were commissioned on actual authorized footage. Native discovery remained active, with no source media changes or rendered deliverables. The release remains incomplete: denser continuity/stability evidence, destination-aware metadata/planning, compositions and approved rendering/downloads are still required.
+
+## Progressive semantic enrichment checkpoint
+
+Live audit found perceptual indexing paused and no automatic semantic handoff. The existing scheduler now admits selective semantic enrichment after completed visual perception when a current production selection exists or the operator explicitly prioritizes the asset. It shares the global two-job cap, worker, resource governor and durable retries; no parallel scheduler was added. Native context reports paused, eligible, deferred screen media, processing, completed, unavailable and failed states. Web indexing counts refresh independently of search/catalog contents.
+
+Live handoff on an actual eligible recording completed perception then Qwen understanding, producing a global description and five keywords in 8.28 seconds of inference. An initial model response omitted per-frame fields; the v3 contract now preserves validated global semantics without fabricating frame captions. The completed result had zero frame-level captions and retained that coverage explicitly. Tests: 74 passed at that checkpoint.
+
+Latest user steering: use existing visual vectors and a cached compatible vocabulary for basic semantic tags before considering another captioning model. Perceptual indexing is enabled; automatic Qwen enrichment is now paused for this bounded investigation. The one-minute admission interval is configurable (0–3600 seconds) rather than a hardware claim, with existing concurrency/governor limits still applied. Next step: benchmark zero-shot vocabulary scoring against the existing compatible visual-space records, record cache/encoding versus scoring time separately, and retain tags as inferred candidates rather than factual captions. No new models, native rebuild or service is needed for that experiment.
+
+## Automatic concept candidates — verified checkpoint
+
+The existing progressive perception completion path now classifies only its newly persisted visual nodes against 32 cached vocabulary vectors in the exact pinned shared text/visual space. No source reread or Qwen inference occurs. Candidates retain vocabulary/encoder version, source revision, timestamps, supporting vector IDs and uncalibrated cosine scores; they are inferred, review-required lexical records, separate from verified observations and publication metadata. Native context explicitly labels them unverified and retains existing Qwen descriptions where present.
+
+Measured initial experiment: 43 vectors × 32 concepts, cold vocabulary encoding/cache 1896.50 ms plus scoring/read 27.80 ms; warm total 30.51 ms. All three previously human-confirmed breakfast frames ranked breakfast/dining/food in the top three. This single positive example is not a relevance or recall benchmark. A subsequent live backfill persisted candidate records for 85 vectors in 282.35 ms without media access or Qwen. Newly completed native still-image jobs automatically indexed candidates in 11.72–14.72 ms with vocabulary cache hits and Qwen bypassed. Existing embeddings and approved observations were retained.
+
+Normal background policy is enabled in perception mode, concept tagging enabled, screen media excluded, no explicit asset restriction and automatic Qwen disabled. The existing two-job admission cap, one-worker processing, native lease, resource governor, revision reuse and durable retries remain in effect. Live metadata discovery continued independently (40,700 / 65,743 at the observation). Availability and count changes are live snapshots, not fixed library totals.
+
+Verification: 75 tests passed, including the automatic completion hook, vocabulary cache reuse, compatible spaces and private retrieval exclusion. Trusted HTTPS browser checks passed search, virtual selection/edit plan and 320/390/1440 layouts with no JavaScript errors. No native rebuild, new model or new service. The release remains incomplete; original-quality commercial validation and both approved production demonstrations are outstanding.
+
+Bounded alternative review, deferred without installation: Microsoft Florence-2-base model card (https://huggingface.co/microsoft/Florence-2-base), Moondream Photon primary announcement (https://moondream.ai/blog/photon-1-2-0-update), and MLX-VLM repository (https://github.com/Neywa-Labs/mlx-vlm). Vendor capabilities are not Companion hardware benchmarks. Existing-vector classification was selected for this milestone; further model experiments are out of scope.

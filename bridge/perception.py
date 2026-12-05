@@ -38,6 +38,13 @@ class Perception:
             quality_report=self.quality.persist(db,key,p,evidence)
             report={'quality':quality_report,'asset_id':p['asset_id'],'revision':p['revision'],'purpose':'direct_perception','space':result['space'],'frame_timestamps':[f.actual_seconds for f in body.frames],'metrics':{'encoding_and_transport_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0},'qwen_invoked':False,'retrieval':'durable_vector_outbox','coverage':'sampled representations; no continuous temporal claims'}
             db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
+        with self.r.db() as db:policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+        if policy.get('concept_tags',True):
+            try:
+                tags=await asyncio.to_thread(self.n.tags.classify,len(records),True,[r['id'] for r in records])
+                report['concept_tags']={'state':'candidate_tags_indexed','vectors':tags['vectors_scored'],'vocabulary_cache_hit':tags['vocabulary_cache_hit'],'total_ms':tags['total_ms'],'review_required':True}
+            except Exception:report['concept_tags']={'state':'unavailable','reason':'Visual vectors preserved; compatible concept encoding pending'}
+            with self.r.db() as db:db.execute('UPDATE media_analysis SET result=? WHERE key=? AND state="completed"',(json.dumps(report),key))
         return report
     def search(self,query,audience='operator',orientation=None):
         began=time.perf_counter();result=self.call('/query',{'query':query})
