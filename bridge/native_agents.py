@@ -156,6 +156,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         result=[]
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            db.execute('CREATE TABLE IF NOT EXISTS native_metadata_pending(asset_id TEXT PRIMARY KEY)')
             if body.baseline_scan_id:
                 baseline=db.execute('SELECT scan_id,complete FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
                 if not baseline or baseline[0]!=body.baseline_scan_id or not baseline[1]:raise ValueError('Discovery baseline unavailable; recovery snapshot required')
@@ -175,14 +176,19 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 identity=('cloud:'+a.cloud_identifier) if a.cloud_identifier else ('node:'+agent+':'+a.local_identifier)
                 asset_id=hashlib.sha256(('apple_photos:'+identity).encode()).hexdigest()
                 source='apple_photos';locator=identity
-                db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?) ON CONFLICT(source,locator) DO UPDATE SET revision=excluded.revision,filename=excluded.filename',
+                old=db.execute('SELECT revision,filename FROM media_assets WHERE id=?',(asset_id,)).fetchone()
+                if not old or tuple(old)!=(a.revision,a.filename):db.execute('INSERT OR IGNORE INTO native_metadata_pending VALUES(?)',(asset_id,))
+                db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?) ON CONFLICT(source,locator) DO UPDATE SET revision=excluded.revision,filename=excluded.filename WHERE media_assets.revision!=excluded.revision OR media_assets.filename!=excluded.filename',
                     (asset_id,source,locator,a.filename,a.revision,None))
-                db.execute('INSERT OR REPLACE INTO native_assets VALUES(?,?,?,?)',(asset_id,agent,a.local_identifier,a.model_dump_json()))
+                db.execute('INSERT INTO native_assets VALUES(?,?,?,?) ON CONFLICT(asset_id,agent_id) DO UPDATE SET local_id=excluded.local_id,payload=excluded.payload WHERE native_assets.local_id!=excluded.local_id OR native_assets.payload!=excluded.payload',(asset_id,agent,a.local_identifier,a.model_dump_json()))
                 result.append({'asset_id':asset_id,'local_identifier':a.local_identifier,'revision':a.revision})
             if body.scan_id:
                 processed=max(expected,body.offset+body.scanned_count)
                 db.execute('INSERT OR REPLACE INTO native_discovery VALUES(?,?,?,?,?,?)',(agent,body.scan_id,processed,body.total,int(body.complete or processed==body.total),time.time()))
-        for record in result:self.retrieval.upsert_metadata(self.r.get(record['asset_id']))
+        with self.r.db() as db:pending=[r[0] for r in db.execute('SELECT asset_id FROM native_metadata_pending LIMIT 100')]
+        for asset_id in pending:
+            self.retrieval.upsert_metadata(self.r.get(asset_id))
+            with self.r.db() as db:db.execute('DELETE FROM native_metadata_pending WHERE asset_id=?',(asset_id,))
         return {'assets':result,'coverage':'authorized Photos changes' if body.baseline_scan_id else 'authorized Photos metadata snapshot' if body.scan_id else 'legacy recent-video discovery','next_offset':body.offset+(body.scanned_count or len(body.assets))}
 
     def inspect_page(self,agent,body):
@@ -264,7 +270,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
         with self.r.db() as db:
-            node=db.execute('SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1',(asset_id,a['revision'])).fetchone()
+            node=db.execute("SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1",(asset_id,a['revision'])).fetchone()
         if not node:raise ValueError('No authorized Photos agent')
         if json.loads(node[2]).get('media_type','video')!='video' and purpose!='perception':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')

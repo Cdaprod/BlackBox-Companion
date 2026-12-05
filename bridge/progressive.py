@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             if policy.get('asset_ids'):
                 query+=' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')';args.extend(policy['asset_ids'])
             eligible=db.execute(query,args).fetchone()[0]
-        return {'eligible_asset_count':eligible,'display_states':display_states,'semantic_enrichment':{'display_states':enrichment_display,'states':enrichment,'admission_interval_seconds':policy.get('enrichment_interval_seconds',60),'eligibility':'completed perception plus a production selection or explicit asset priority'},'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':2,'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
+            eligible_ids=query.replace('SELECT COUNT(DISTINCT a.id)','SELECT DISTINCT a.id')
+            eligible_states=dict(db.execute("SELECT coalesce(p.state,'pending'),count(*) FROM ("+eligible_ids+") e JOIN media_assets a ON a.id=e.id LEFT JOIN indexing_progress p ON p.asset_id=e.id AND p.revision=a.revision GROUP BY 1",args))
+        return {'eligible_asset_count':eligible,'eligible_states':eligible_states,'display_states':display_states,'semantic_enrichment':{'display_states':enrichment_display,'states':enrichment,'admission_interval_seconds':policy.get('enrichment_interval_seconds',60),'eligibility':'completed perception plus a production selection or explicit asset priority'},'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':2,'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
 
     async def refresh_configuration(self):
         if time.monotonic()-self.checked_at<60:return not self.configuration_error
@@ -138,6 +140,8 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if await self.n.perception.quality.advance():
             self.n.retrieval.governor.background_started();return
         if self.n.production.propose_next():return
+        if policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill):
+            self.n.retrieval.governor.background_started();return
         if enabled and not await self.refresh_configuration():return
         if await self.enrich(enrich_policy):
             self.n.retrieval.governor.background_started();return

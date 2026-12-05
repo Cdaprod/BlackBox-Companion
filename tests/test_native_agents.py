@@ -754,3 +754,26 @@ def test_delta_preserves_baseline_and_historical_catalog(native):
         assert db.execute('SELECT count(*) FROM native_assets WHERE asset_id=? AND agent_id=?',(asset,other)).fetchone()[0]==1
     assert native.r.get(asset)['revision']=='r2'
     assert {k:v for k,v in native.discovery_status(agent).items() if k!='eligible_asset_count'}=={k:v for k,v in before.items() if k!='eligible_asset_count'}
+
+
+def test_unchanged_discovery_reuses_metadata_and_filename_update_keeps_revision(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];calls=[]
+    monkeypatch.setattr(native.retrieval,'upsert_metadata',lambda asset:calls.append(asset['asset_id']))
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    native.discover(agent,reference());assert calls==[asset]
+    renamed=reference();renamed.assets[0].filename='New title.mov'
+    native.discover(agent,renamed);assert calls==[asset,asset]
+    assert native.r.get(asset)['revision']=='r1'
+
+
+def test_concept_backfill_reuses_existing_vectors_and_finishes(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    space={'model':'visual','revision':'v1','runtime':'fixture','dimensions':2,'modality':'shared_text_visual'}
+    calls=[]
+    def encoder(path,body=None):
+        calls.append(path);return space if path=='/space' else {'space':space,'vectors':[[1.,0.]]}
+    monkeypatch.setattr(native.perception,'call',encoder)
+    native.retrieval.upsert_many(json.dumps(space,sort_keys=True),[{'id':'backfill-node','asset_id':asset,'revision':'r1','level':'L3','provider':'apple_photos','payload':{'value':'Visual evidence','level':'L3','start_seconds':2,'end_seconds':2},'vector':[1.,0.]}])
+    assert native.tags.backfill() is True
+    count=len(calls);assert native.tags.backfill() is False and len(calls)==count
+    assert '/images' not in calls and native.r.observations.list(asset)==[]

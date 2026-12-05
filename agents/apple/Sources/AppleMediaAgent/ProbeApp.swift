@@ -50,7 +50,7 @@ import Darwin
                 while !Task.isCancelled {
                     guard let self else {return}
                     await self.discoverLibrary(client)
-                    try? await Task.sleep(nanoseconds:900_000_000_000)
+                    try? await Task.sleep(nanoseconds:60_000_000_000)
                 }
             }
             contextRefreshTask=Task { [weak self] in

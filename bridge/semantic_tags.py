@@ -45,6 +45,12 @@ class SemanticTags:
                 vectors[label]=vector
             with self.r.db() as db:db.execute('INSERT OR REPLACE INTO vocabulary_embeddings VALUES(?,?,?)',(key,encoded,json.dumps(vectors)))
             return vectors,False
+    def backfill(self):
+        with self.r.db() as db:
+            rows=db.execute("""SELECT r.id FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.vector IS NOT NULL AND CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual' AND NOT EXISTS(SELECT 1 FROM retrieval_records c WHERE c.id='concepts:'||r.id AND c.revision=r.revision AND json_extract(c.payload,'$.vocabulary_version')=?) ORDER BY r.rowid LIMIT 32""",(VERSION,)).fetchall()
+        if not rows:return False
+        result=self.classify(len(rows),True,[row[0] for row in rows])
+        return bool(result['vectors_scored'])
     def classify(self,limit=128,persist=False,node_ids=None):
         began=time.perf_counter();space=self.n.perception.call('/space')
         if space.get('modality')!='shared_text_visual':raise ValueError('Encoder is not a compatible multimodal space')
