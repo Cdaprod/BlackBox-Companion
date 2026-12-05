@@ -173,7 +173,7 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
         return {'state':state}
     def suggestions(self):
         with self.r.db() as db:
-            rows=db.execute('SELECT s.id,s.payload,a.revision,a.filename FROM interval_suggestions s JOIN media_assets a ON a.id=s.asset_id ORDER BY s.rowid DESC LIMIT 100').fetchall()
+            rows=db.execute("""SELECT s.id,s.payload,a.revision,a.filename FROM interval_suggestions s JOIN media_assets a ON a.id=s.asset_id ORDER BY EXISTS(SELECT 1 FROM production_opportunities p WHERE json_extract(p.payload,'$.selection_id')=s.clip_id) DESC,s.rowid DESC LIMIT 100""").fetchall()
         items=[{'suggestion_id':row[0],'filename':row[3],**json.loads(row[1]),'stale':json.loads(row[1])['revision']!=row[2]} for row in rows]
         ids=list({x['asset_id'] for x in items})
         contexts={}
@@ -182,7 +182,7 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
                 records=db.execute('SELECT r.asset_id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.asset_id IN ('+','.join('?' for _ in ids)+') AND (r.level="L0" OR r.id LIKE "concepts:%") ORDER BY r.rowid DESC LIMIT 500',ids).fetchall()
             for asset,payload in records:
                 value=json.loads(payload);context=contexts.setdefault(asset,{'description':None,'concept_candidates':[]})
-                if value.get('level')=='L0' and not context['description']:context['description']=value.get('value')
+                if value.get('level')=='L0' and value.get('coverage')!='metadata_only' and not context['description']:context['description']=value.get('value')
                 for candidate in value.get('candidates',[])[:3]:
                     if candidate['label'] not in context['concept_candidates']:context['concept_candidates'].append(candidate['label'])
         for item in items:item['context']=contexts.get(item['asset_id'],{'description':None,'concept_candidates':[]})
@@ -215,7 +215,7 @@ def install(app,quality,require_auth):
         if not row:raise HTTPException(404,'Selection unavailable')
         clip=json.loads(row[0])
         if quality.r.get(clip['asset_id'])['revision']!=clip['revision']:raise HTTPException(409,'Source changed')
-        try:return await quality.r.native.analyze(clip['asset_id'],purpose='quality',quality_start=clip['start'],quality_end=clip['end'],preview_refresh=True)
+        try:return await quality.r.native.analyze(clip['asset_id'],purpose='quality',quality_start=clip['start'],quality_end=clip['end'],preview_refresh=True,browser_only=True)
         except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/clips/{clip_id}/refine')
     def refine(req:Request,clip_id:str):

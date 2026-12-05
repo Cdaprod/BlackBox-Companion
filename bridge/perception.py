@@ -49,6 +49,27 @@ class Perception:
             except Exception:report['concept_tags']={'state':'unavailable','reason':'Visual vectors preserved; compatible concept encoding pending'}
             with self.r.db() as db:db.execute('UPDATE media_analysis SET result=? WHERE key=? AND state="completed"',(json.dumps(report),key))
         return report
+    def enrich_cards(self,assets):
+        if not assets:return assets
+        ids=[a['asset_id'] for a in assets];marks=','.join('?' for _ in ids);context={}
+        with self.r.db() as db:
+            rows=db.execute('SELECT r.asset_id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.asset_id IN ('+marks+') AND (r.level="L0" OR r.id LIKE "concepts:%") ORDER BY r.rowid DESC LIMIT 1000',ids).fetchall()
+            metadata=db.execute("SELECT n.asset_id,n.payload FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=json_extract(n.payload,'$.revision') WHERE n.asset_id IN ("+marks+')',ids).fetchall()
+        with self.r.db() as db:jobs=db.execute("SELECT m.asset_id,m.state FROM media_analysis m JOIN native_jobs j ON j.key=m.key JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision WHERE m.asset_id IN ("+marks+") AND json_extract(j.payload,'$.purpose')='perception' AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0 ORDER BY m.updated DESC LIMIT 200",ids).fetchall()
+        states={}
+        for asset,state in jobs:states.setdefault(asset,state)
+        for asset,payload in rows:
+            value=json.loads(payload);c=context.setdefault(asset,{'description':None,'concept_candidates':[]})
+            if value.get('level')=='L0' and value.get('coverage') not in ('metadata_only','source_metadata') and not c['description']:c['description']=value.get('value')
+            for candidate in value.get('candidates',[])[:3]:
+                if candidate['label'] not in c['concept_candidates']:c['concept_candidates'].append(candidate['label'])
+        metadata={a:json.loads(p) for a,p in metadata}
+        for asset in assets:
+            asset['context']=context.get(asset['asset_id'],{'description':None,'concept_candidates':[]})
+            asset['duration']=metadata.get(asset['asset_id'],{}).get('duration',0)
+            asset['capture_kind']=metadata.get(asset['asset_id'],{}).get('capture_kind','unknown')
+            asset['perception_state']=states.get(asset['asset_id'],'deferred screen media' if asset['capture_kind'] in ('screenshot','screen_recording') else 'still image deferred' if asset.get('media_type')=='image' else 'not yet indexed')
+        return assets
     def search(self,query,audience='operator',orientation=None):
         began=time.perf_counter();result=self.call('/query',{'query':query})
         space=json.dumps(result['space'],sort_keys=True)
@@ -59,6 +80,31 @@ class Perception:
         return {**reply,'space':result['space'],'metrics':{'total_ms':(time.perf_counter()-began)*1000},'latency_target_verified':False}
 
 def install(app,perception,require_auth):
+    def preview_asset(asset_id,revision):
+        asset=perception.r.get(asset_id)
+        if asset['revision']!=revision:raise ValueError('Source revision changed')
+        with perception.r.db() as db:
+            if not db.execute("SELECT 1 FROM native_assets n JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0 WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=?",(asset_id,revision)).fetchone():raise ValueError('Authorized source unavailable')
+        return asset
+    @app.get('/api/assets/{asset_id}/preview-frames')
+    def frames(req:WebRequest,asset_id:str,revision:str):
+        require_auth(req)
+        try:
+            asset=preview_asset(asset_id,revision)
+            values=perception.previews.get(asset_id,revision,0,86400)
+            from fastapi.responses import JSONResponse
+            return JSONResponse({'asset':asset,'frames':[{'seconds':f['seconds'],'jpeg':base64.b64encode(f['jpeg']).decode()} for f in values],'kind':'sampled_preview','continuous_video':False},headers={'Cache-Control':'no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.post('/api/assets/{asset_id}/preview-frames')
+    async def acquire_frames(req:WebRequest,asset_id:str,revision:str):
+        require_auth(req)
+        try:preview_asset(asset_id,revision)
+        except ValueError as error:raise HTTPException(409,str(error))
+        with perception.r.db() as db:
+            if not db.execute('SELECT 1 FROM native_assets n JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0 AND a.last_seen>? WHERE n.asset_id=?',(time.time()-45,asset_id)).fetchone():raise HTTPException(409,'Source agent is offline')
+        try:
+            return await perception.n.analyze(asset_id,purpose='perception',browser_only=True)
+        except ValueError as error:raise HTTPException(429,str(error),headers={'Retry-After':'10'})
     @app.post('/api/assets/{asset_id}/perceive')
     async def perceive(req:WebRequest,asset_id:str):
         require_auth(req)

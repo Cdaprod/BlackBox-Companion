@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     for purpose,field in [('perception','perception_state'),('understanding','understanding_state')]:
                         row=db.execute("""SELECT m.state,m.error FROM media_analysis m JOIN native_jobs j ON j.key=m.key
                             WHERE j.agent_id=? AND m.asset_id=? AND m.revision=?
-                            AND json_extract(j.payload,'$.local_identifier')=?
+                            AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0 AND json_extract(j.payload,'$.local_identifier')=?
                             AND coalesce(json_extract(j.payload,'$.purpose'),'understanding')=?
                             ORDER BY m.updated DESC LIMIT 1""",
                             (agent,source[0],ref.revision,ref.local_identifier,purpose)).fetchone()
@@ -268,7 +268,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if len(raw)>2_000_000:raise ValueError('Inference response exceeded policy limit')
         return json.loads(raw)
 
-    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False):
+    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
@@ -278,7 +278,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if json.loads(node[2]).get('media_type','video')!='video' and purpose!='perception':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
         if 'cloud' in model.lower():raise ValueError('Local models only')
-        if purpose=='quality':
+        if browser_only:
+            model='transient-browser-frames';digest=hashlib.sha256(b'browser-frames-v1').hexdigest()
+        elif purpose=='quality':
             from_version=self.perception.quality.version;model='deterministic-preview-signals';digest=hashlib.sha256(from_version.encode()).hexdigest()
         elif purpose=='perception':
             space=await asyncio.to_thread(self.perception.call,'/space')
@@ -293,16 +295,25 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             end=min(duration,quality_start+20) if quality_end is None else quality_end
             if not math.isfinite(quality_start) or not math.isfinite(end) or quality_start<0 or end<=quality_start or end>duration or end-quality_start>20:raise ValueError('Quality windows must be within source duration and at most 20 seconds')
             sampling={**SAMPLING,'fractions':[(quality_start+(end-quality_start)*f)/duration for f in SAMPLING['fractions']],'window_start':quality_start,'window_end':end}
-        if preview_refresh:sampling={**sampling,'browser_preview_epoch':int(time.time()/120)}
+        if browser_only:sampling={**sampling,'browser_only':True}
+        if preview_refresh or browser_only:sampling={**sampling,'browser_preview_epoch':int(time.time()/120)}
         key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,self.perception.quality.version if purpose=='quality' else 'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
         payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':sampling,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
-        if purpose=='perception':payload['space']=space
+        if purpose=='perception' and not browser_only:payload['space']=space
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
+            if browser_only and old and old[0]=='completed' and not self.perception.previews.get(asset_id,a['revision'],0,86400):old=None
             if old and (old[0]=='completed' or old[0] in ('queued','sampling','running') and time.time()-old[1]<900):
                 self.r.metrics['cache_hits' if old[0]=='completed' else 'duplicates_prevented']+=1
                 return self.r.job(key)
+            if browser_only:
+                active=db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]
+                recent=db.execute("SELECT count(*) FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE json_extract(j.payload,'$.sampling.browser_only')=1 AND m.updated>?",(time.time()-60,)).fetchone()[0]
+                if active>=3 or recent>=8:raise ValueError('Preview admission busy; retry later')
+                expired=[r[0] for r in db.execute("SELECT j.key FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE json_extract(j.payload,'$.sampling.browser_only')=1 AND m.state IN ('completed','error','cancelled') AND m.updated<? LIMIT 100",(time.time()-900,))]
+                for expired_key in expired:
+                    db.execute('DELETE FROM native_jobs WHERE key=?',(expired_key,));db.execute('DELETE FROM media_analysis WHERE key=?',(expired_key,))
             if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]>=100:raise ValueError('Analysis queue full')
             db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state="queued",updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],'queued',time.time(),None,None))
             db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,node[0],json.dumps(payload)))
@@ -357,6 +368,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         started=time.monotonic()
         try:
             async with self.r.worker:
+                if p['sampling'].get('browser_only'):
+                    with self.r.db() as db:
+                        valid=db.execute('SELECT 1 FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision JOIN native_jobs j ON j.key=m.key JOIN media_agents agent ON agent.id=j.agent_id AND agent.revoked=0 WHERE m.key=? AND m.state="running"',(key,)).fetchone()
+                        if not valid:raise ValueError('Preview authorization changed')
+                        self.perception.previews.put(p['asset_id'],p['revision'],body.frames)
+                        db.execute('UPDATE media_analysis SET state="completed",result=?,updated=? WHERE key=?',(json.dumps({'purpose':'browser_preview','persistent_media_bytes':0,'qwen_invoked':False}),time.time(),key))
+                    return
                 if p.get('purpose')=='quality':
                     await asyncio.to_thread(self.perception.quality.complete,key,p,body)
                     return

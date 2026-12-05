@@ -786,3 +786,54 @@ def test_concept_filter_abstains_and_rejects_distant_runners_up():
     ranked=[{'label':'software','cosine':.8},{'label':'cooking','cosine':.7},{'label':'food','cosine':.4},{'label':'travel','cosine':.3}]
     chosen=select_candidates(ranked)
     assert [x['label'] for x in chosen]==['software'] and chosen[0]['category']=='object'
+
+
+def test_browser_preview_samples_without_models_and_does_not_mark_indexed(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    def no_model(*args,**kwargs):raise AssertionError('Browser previews must not invoke models')
+    monkeypatch.setattr(native.perception,'call',no_model);monkeypatch.setattr(native,'vision',no_model)
+    async def run():
+        job=await native.analyze(asset,purpose='perception',browser_only=True)
+        assert (await native.analyze(asset,purpose='perception',browser_only=True))['key']==job['key']
+        assert native.claim(agent)['job']['sampling']['browser_only']
+        native.accept(agent,job['key'],frames());await asyncio.gather(*native.r.tasks)
+        assert native.r.job(job['key'])['result']['purpose']=='browser_preview'
+        assert len(native.perception.previews.get(asset,'r1',0,10))==3
+        assert native.r.observations.list(asset)==[]
+        assert native.index_status()['capabilities']['perceptually_indexed']==0
+        native.perception.previews.items.clear()
+        refreshed=await native.analyze(asset,purpose='perception',browser_only=True)
+        assert refreshed['key']==job['key'] and refreshed['state']=='queued'
+    asyncio.run(run())
+
+
+def test_image_browser_preview_needs_no_embedding_encoder(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];body=reference();body.assets[0].media_type='image';body.assets[0].duration=0
+    asset=native.discover(agent,body)['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda *args:(_ for _ in ()).throw(AssertionError('No encoder')))
+    async def run():
+        job=await native.analyze(asset,purpose='perception',browser_only=True)
+        claimed=native.claim(agent)['job'];assert claimed['sampling']['network_access'] is False
+        batch=frames();batch.frames=batch.frames[:1];batch.frames[0].actual_seconds=0;batch.frames[0].requested_seconds=0
+        native.accept(agent,job['key'],batch);await asyncio.gather(*native.r.tasks)
+        assert native.r.job(job['key'])['state']=='completed'
+        assert len(native.perception.previews.get(asset,'r1',0,0))==1
+    asyncio.run(run())
+
+
+def test_asset_preview_api_is_private_and_revision_checked(native):
+    from bridge.perception import install as install_perception
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    native.perception.previews.put(asset,'r1',frames().frames)
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_perception(app,native.perception,auth)
+    path='/api/assets/'+asset+'/preview-frames?revision=r1'
+    with TestClient(app) as client:
+        assert client.get(path).status_code==401
+        response=client.get(path,headers={'x-owner':'yes'})
+        assert len(response.json()['frames'])==3 and response.headers['cache-control']=='no-store'
+        native.discover(agent,reference('r2'))
+        assert client.get(path,headers={'x-owner':'yes'}).status_code==409
+        assert client.post(path,headers={'x-owner':'yes'}).status_code==409

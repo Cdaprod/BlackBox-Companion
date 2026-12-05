@@ -147,7 +147,7 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
     def catalog(self, query='', offset=0):
         with self.db() as db:
             # Persisted descriptions remain searchable even when a source disconnects.
-            rows=db.execute('SELECT id FROM media_assets WHERE filename LIKE ? OR id IN (SELECT asset_id FROM media_analysis WHERE state="completed" AND result LIKE ?) ORDER BY filename LIMIT 50 OFFSET ?',('%'+query+'%','%'+query+'%',offset)).fetchall()
+            rows=db.execute('SELECT id FROM media_assets WHERE filename LIKE ? OR id IN (SELECT asset_id FROM media_analysis WHERE state="completed" AND result LIKE ?) ORDER BY filename DESC LIMIT 50 OFFSET ?',('%'+query+'%','%'+query+'%',offset)).fetchall()
         return [self.get(r[0]) for r in rows]
 
     async def pipe(self, args, limit, timeout=45):
@@ -267,7 +267,9 @@ def install(app, runtime, require_auth):
     @app.get('/api/assets')
     def assets(req:Request,query:str='',offset:int=0):
         checked(req)
-        return {'assets':runtime.catalog(query,max(0,offset)),'sources':list(runtime.sources()),'search_mode':'metadata and observations'}
+        items=runtime.catalog(query,max(0,offset))
+        if hasattr(runtime,'native'):items=runtime.native.perception.enrich_cards(items)
+        return {'assets':items,'sources':list(runtime.sources()),'search_mode':'metadata and observations'}
     @app.get('/api/assets/sources')
     def sources(req:Request):
         checked(req)
