@@ -909,3 +909,69 @@ def test_relationships_and_compositions_are_nonexclusive_private_and_revision_pi
     changed=reference('r2');changed.assets[0].local_identifier='related0';changed.assets[0].cloud_identifier='related0';native.discover(agent,changed)
     assert all(all(x['asset_id']!=ids[0] for x in r['sources']) for r in production.relationships()['relationships'])
     assert all(a['privacy']['visibility']=='private' for r in relationships for a in r['assets'])
+
+
+
+def test_composition_inline_trims_captions_and_saved_export(native):
+    from bridge.production import Composition, install as install_production
+    agent=native.pair('Mac')['agent_id'];selections=[];assets=[]
+    for i in range(2):
+        body=reference();body.assets[0].local_identifier='edit'+str(i);body.assets[0].cloud_identifier='edit'+str(i)
+        asset=native.discover(agent,body)['assets'][0]['asset_id'];assets.append(asset)
+        selections.append(native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Original interval'))['clip_id'])
+    production=native.production
+    draft=production.compose(Composition(name='Trim and caption',selection_ids=selections))
+    version=dict(name=draft['name'],composition_id=draft['composition_id'],expected_revision=draft['revision_id'])
+    cue={'start_us':500000,'end_us':2500000,'text':'Operator note & <example>'}
+    revised=production.compose(Composition(**version,selection_ids=list(reversed(selections)),source_trims=[{'start':2000000,'end':5000000},None],captions=[cue]))
+    timeline=revised['content']['timeline']
+    assert revised['parent_revision']==draft['revision_id']
+    assert revised['content']['duration']==9000000 and timeline[1]['timeline_start']==3000000
+    assert timeline[0]['trim_origin_selection_id']==selections[1]
+    assert production.get(timeline[0]['recipe_revision'])['content']['interval']==timeline[0]['source_interval']
+    assert production.composition(draft['revision_id'])['content']['duration']==12000000
+    assert production.composition(draft['revision_id'])['content']['captions']==[]
+    assert revised['content']['captions'][0]['provenance']=='operator_authored'
+    assert not revised['render_authorized'] and not revised['media_written']
+    with native.r.db() as db:
+        clip=json.loads(db.execute('SELECT payload FROM virtual_clips WHERE id=?',(timeline[0]['selection_id'],)).fetchone()[0])
+        assert (clip['start'],clip['end'])==(2,5)
+    next_version={**version,'expected_revision':revised['revision_id']}
+    ordered=list(reversed(selections))
+    same=[{'start':2000000,'end':5000000},None]
+    with pytest.raises(ValueError,match='review and confirm'):
+        production.compose(Composition(**next_version,selection_ids=ordered,source_trims=[None,None]))
+    with pytest.raises(ValueError,match='review and confirm'):
+        production.compose(Composition(**next_version,selection_ids=ordered,source_trims=[None,None],captions=[]))
+    with pytest.raises(ValueError,match='within the saved'):
+        production.compose(Composition(**next_version,selection_ids=ordered,source_trims=[{'start':0,'end':5000000},None]))
+    with pytest.raises(ValueError,match='overlap'):
+        production.compose(Composition(**next_version,selection_ids=ordered,source_trims=same,captions=[cue,{**cue,'start_us':1000000}]))
+    with pytest.raises(ValueError,match='past composition'):
+        production.compose(Composition(**next_version,selection_ids=ordered,source_trims=same,captions=[{**cue,'end_us':10000000}]))
+    app=FastAPI()
+    def owner(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_production(app,production,owner)
+    path='/api/media/compositions/'+revised['revision_id']+'/captions'
+    with TestClient(app) as client:
+        assert client.get(path).status_code==401
+        headers={'x-owner':'yes'}
+        vtt=client.get(path+'?format=vtt',headers=headers).json()
+        assert vtt['content'].startswith('WEBVTT\n\n00:00:00.500 --> 00:00:02.500')
+        assert 'Operator note &amp; &lt;example&gt;' in vtt['content']
+        assert not vtt['transcript_verified']
+        srt=client.get(path+'?format=srt',headers=headers).json()
+        assert srt['content'].startswith('1\n00:00:00,500 --> 00:00:02,500')
+        assert client.get('/api/media/compositions/'+draft['revision_id']+'/captions',headers=headers).status_code==409
+    # A legacy settings-only update must retain manual cues.
+    legacy=production.compose(Composition(**next_version,selection_ids=[x['selection_id'] for x in timeline],remove_audio=True))
+    assert legacy['content']['captions']==revised['content']['captions']
+    assert legacy['content']['timeline'][0]['trim_origin_selection_id']==selections[1]
+    restored=production.compose(Composition(**{**next_version,'expected_revision':legacy['revision_id']},selection_ids=ordered,source_trims=[None,None],captions=[],confirm_caption_timing=True))
+    assert restored['content']['duration']==12000000 and restored['content']['captions']==[]
+    changed=reference('r2');changed.assets[0].local_identifier='edit1';changed.assets[0].cloud_identifier='edit1';native.discover(agent,changed)
+    with pytest.raises(ValueError,match='stale'):
+        production.compose(Composition(name='Stale trim',selection_ids=ordered,source_trims=same))
+    with TestClient(app) as client:
+        assert client.get(path,headers={'x-owner':'yes'}).status_code==409

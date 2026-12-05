@@ -5,6 +5,7 @@ import time
 from decimal import Decimal
 from typing import Literal
 from fastapi import HTTPException,Request
+from html import escape
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 
 class Output(BaseModel):
@@ -30,10 +31,66 @@ class Recipe(BaseModel):
     recipe_id:str|None=Field(default=None,max_length=64)
     expected_revision:str|None=Field(default=None,max_length=64)
 
+class SourceTrim(BaseModel):
+    """Source-relative integer microseconds within a previously saved selection."""
+    model_config=ConfigDict(extra='forbid')
+    start:int=Field(ge=0,strict=True)
+    end:int=Field(gt=0,strict=True)
+
+    @model_validator(mode='after')
+    def ordered(self):
+        if self.end<=self.start:raise ValueError('Trim end must follow start')
+        return self
+
+class Caption(BaseModel):
+    """Manually authored text, not a transcript or a rights assertion."""
+    model_config=ConfigDict(extra='forbid')
+    start_us:int=Field(ge=0,multiple_of=1000,strict=True)
+    end_us:int=Field(gt=0,multiple_of=1000,strict=True)
+    text:str=Field(min_length=1,max_length=500)
+    provenance:Literal['operator_authored']='operator_authored'
+
+    @model_validator(mode='after')
+    def valid_cue(self):
+        self.text=self.text.strip()
+        if not self.text or any(ord(c)<32 or ord(c)==127 for c in self.text):raise ValueError('Caption must contain a single line of plain text')
+        if self.end_us<=self.start_us:raise ValueError('Caption end must follow start')
+        return self
+
+def ticks(value):
+    return int((Decimal(str(value))*1_000_000).to_integral_value())
+
+def timeline_signature(timeline):
+    return [(item['source'],item['source_interval']) for item in timeline]
+
+def validate_captions(captions,duration):
+    cues=sorted(captions,key=lambda c:(c.start_us,c.end_us))
+    previous=0
+    for cue in cues:
+        if cue.start_us<previous or cue.end_us>duration:raise ValueError('Captions must not overlap or extend past composition duration')
+        previous=cue.end_us
+    return [cue.model_dump() for cue in cues]
+
+def caption_document(cues,format):
+    def stamp(us):
+        seconds,ms=divmod(us//1000,1000)
+        minutes,second=divmod(seconds,60)
+        hours,minute=divmod(minutes,60)
+        separator=',' if format=='srt' else '.'
+        return f'{hours:02d}:{minute:02d}:{second:02d}{separator}{ms:03d}'
+    lines=['WEBVTT',''] if format=='vtt' else []
+    for index,cue in enumerate(cues,1):
+        if format=='srt':lines.append(str(index))
+        lines.extend([stamp(cue['start_us'])+' --> '+stamp(cue['end_us']),escape(cue['text'],quote=False),''])
+    return '\n'.join(lines)+'\n'
+
 class Composition(BaseModel):
     model_config=ConfigDict(extra='forbid')
     name:str=Field(min_length=1,max_length=100)
     selection_ids:list[str]=Field(min_length=2,max_length=12)
+    source_trims:list[SourceTrim|None]|None=Field(default=None,min_length=2,max_length=12)
+    captions:list[Caption]|None=Field(default=None,max_length=100)
+    confirm_caption_timing:bool=False
     composition_id:str|None=None
     expected_revision:str|None=None
     relationship_id:str|None=Field(default=None,max_length=64)
@@ -135,31 +192,81 @@ CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,p
         return {'relationships':result,'coverage':'bounded current indexed assets with saved selections','narrative_evidence':'transcription not implemented','temporal_relationships':'typed capture timestamps unavailable in the current registry'}
 
     def compose(self,body):
-        recipes=[self.create(Recipe(clip_id=clip,name='Composition source '+digest({'output':body.output.model_dump(),'remove_audio':body.remove_audio})[:16],remove_audio=body.remove_audio,output=body.output)) for clip in body.selection_ids]
-        if len({r['content']['source']['asset_id'] for r in recipes})<2:raise ValueError('A multi-source composition requires distinct source assets')
-        offset=0;timeline=[]
-        for recipe in recipes:
-            length=recipe['content']['interval']['end']-recipe['content']['interval']['start']
-            timeline.append({'selection_id':recipe['content']['selection_id'],'recipe_revision':recipe['revision_id'],'source':recipe['content']['source'],'source_interval':recipe['content']['interval'],'timeline_start':offset,'duration':length})
-            offset+=length
-        content={'timeline':timeline,'rate':1000000,'duration':offset,'output':body.output.model_dump(),'audio':'remove' if body.remove_audio else 'preserve','captions':[],'caption_state':'no transcript or approved caption evidence','destination':'personal','schema_version':1}
+        if bool(body.composition_id)!=bool(body.expected_revision):raise ValueError('Version updates require composition ID and expected revision')
+        if body.source_trims is not None and len(body.source_trims)!=len(body.selection_ids):raise ValueError('One trim entry per ordered selection is required')
+        previous=None
         with self.r.db() as db:
+            if body.expected_revision:
+                row=db.execute('SELECT r.payload FROM compositions c JOIN composition_revisions r ON r.id=c.current_revision WHERE c.id=? AND r.id=?',(body.composition_id,body.expected_revision)).fetchone()
+                if not row:raise ValueError('Composition changed; reload before saving')
+                previous=json.loads(row[0])['content']
+            planned=[]
+            for index,clip_id in enumerate(body.selection_ids):
+                row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip_id,)).fetchone()
+                if not row:raise ValueError('Virtual selection not found')
+                clip=json.loads(row[0])
+                source={'asset_id':clip['asset_id'],'revision':clip['revision']}
+                row=db.execute('SELECT revision FROM media_assets WHERE id=?',(clip['asset_id'],)).fetchone()
+                if not row or row[0]!=clip['revision']:raise ValueError('Selection is stale; create an explicitly rebased selection first')
+                original={'start':ticks(clip['start']),'end':ticks(clip['end']),'rate':1000000}
+                trim=body.source_trims[index] if body.source_trims is not None else None
+                interval={'start':trim.start,'end':trim.end,'rate':1000000} if trim else original
+                if not original['start']<=interval['start']<interval['end']<=original['end']:raise ValueError('Trim must remain within the saved source selection')
+                if interval!=original:
+                    # A current, non-revoked source must still support the requested bounds.
+                    rows=db.execute("SELECT n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0 AND json_extract(n.payload,'$.revision')=?",(clip['asset_id'],clip['revision'])).fetchall()
+                    if not any(interval['end']<=ticks(json.loads(r[0])['duration']) for r in rows):raise ValueError('Trim source duration unavailable or changed')
+                item={'selection_id':clip_id,'source':source,'source_interval':interval,'original':original,'clip_start':clip['start'],'clip_end':clip['end']}
+                # Legacy clients may submit the effective trimmed selection ID.
+                # Preserve its original selection provenance on settings-only edits.
+                if previous and interval==original:
+                    old=next((x for x in previous['timeline'] if x['selection_id']==clip_id and x['source']==source and x['source_interval']==interval),None)
+                    if old and 'trim_origin_selection_id' in old:
+                        item['previous_trim_origin']={'trim_origin_selection_id':old['trim_origin_selection_id'],'trim_origin_interval':old['trim_origin_interval']}
+                planned.append(item)
+            sources={(item['source']['asset_id'],item['source']['revision']) for item in planned}
+            if len({asset for asset,revision in sources})<2:raise ValueError('A multi-source composition requires distinct source assets')
             if body.relationship_id:
-                relation=db.execute('SELECT payload FROM media_relationships WHERE id=?',(body.relationship_id,)).fetchone()
-                if not relation:raise ValueError('Relationship changed; refresh the suggestion')
-                snapshot=json.loads(relation[0])
-                if {(s['asset_id'],s['revision']) for s in snapshot['sources']}!={(x['source']['asset_id'],x['source']['revision']) for x in timeline}:raise ValueError('Relationship source evidence does not match composition')
-                content['relationship_evidence']=snapshot
-            elif body.expected_revision:
-                previous=db.execute('SELECT payload FROM composition_revisions WHERE id=?',(body.expected_revision,)).fetchone()
-                if previous:content['relationship_evidence']=json.loads(previous[0])['content'].get('relationship_evidence')
-            else:content['relationship_evidence']=None
+                row=db.execute('SELECT payload FROM media_relationships WHERE id=?',(body.relationship_id,)).fetchone()
+                if not row:raise ValueError('Relationship changed; refresh the suggestion')
+                snapshot=json.loads(row[0])
+                if {(s['asset_id'],s['revision']) for s in snapshot['sources']}!=sources:raise ValueError('Relationship source evidence does not match composition')
+            elif previous and {(s['source']['asset_id'],s['source']['revision']) for s in previous['timeline']}==sources:
+                snapshot=previous.get('relationship_evidence')
+            else:snapshot=None
+        duration=sum(x['source_interval']['end']-x['source_interval']['start'] for x in planned)
+        old_captions=previous.get('captions',[]) if previous else []
+        changed=bool(previous and timeline_signature(previous['timeline'])!=timeline_signature(planned))
+        if changed and old_captions and (body.captions is None or not body.confirm_caption_timing):
+            raise ValueError('Timeline changed; explicitly review and confirm caption timing or remove the captions')
+        cues=validate_captions(body.captions if body.captions is not None else [Caption.model_validate(c) for c in old_captions],duration)
+        offset=0;timeline=[]
+        for item in planned:
+            selection=item['selection_id'];interval=item['source_interval']
+            if interval!=item['original']:
+                try:
+                    from .native_agents import VirtualClip
+                except ImportError:
+                    from native_agents import VirtualClip
+                clip=self.r.native.clip(VirtualClip(asset_id=item['source']['asset_id'],revision=item['source']['revision'],start=item['clip_start'] if interval['start']==item['original']['start'] else interval['start']/1000000,end=item['clip_end'] if interval['end']==item['original']['end'] else interval['end']/1000000,name='Composition trim '+selection[:24]))
+                selection=clip['clip_id']
+            recipe=self.create(Recipe(clip_id=selection,name='Composition source '+digest({'output':body.output.model_dump(),'remove_audio':body.remove_audio})[:16],remove_audio=body.remove_audio,output=body.output))
+            if recipe['content']['interval']!=interval or recipe['content']['source']!=item['source']:raise ValueError('Source interval changed during save')
+            length=interval['end']-interval['start']
+            entry={'selection_id':selection,'recipe_revision':recipe['revision_id'],'source':item['source'],'source_interval':interval,'timeline_start':offset,'duration':length}
+            if selection!=item['selection_id']:
+                entry.update(trim_origin_selection_id=item['selection_id'],trim_origin_interval=item['original'])
+            elif 'previous_trim_origin' in item:entry.update(item['previous_trim_origin'])
+            timeline.append(entry);offset+=length
+        content={'timeline':timeline,'rate':1000000,'duration':offset,'output':body.output.model_dump(),'audio':'remove' if body.remove_audio else 'preserve','captions':cues,'caption_state':'operator-authored timed text; not verified transcription' if cues else 'no transcript or approved caption evidence','destination':'personal','schema_version':1,'relationship_evidence':snapshot}
         identity=body.composition_id or digest({'name':body.name,'initial_selections':body.selection_ids})
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(identity,)).fetchone()
-            if bool(body.composition_id)!=bool(body.expected_revision):raise ValueError('Version updates require composition ID and expected revision')
             if body.composition_id and (not current or current[0]!=body.expected_revision):raise ValueError('Composition changed; reload before saving')
+            for asset,source_revision in sources:
+                row=db.execute('SELECT revision FROM media_assets WHERE id=?',(asset,)).fetchone()
+                if not row or row[0]!=source_revision:raise ValueError('Selection source changed during save')
             if current and not body.composition_id:
                 old=json.loads(db.execute('SELECT payload FROM composition_revisions WHERE id=?',(current[0],)).fetchone()[0])
                 if old['content']!=content:raise ValueError('Composition exists; update using its expected revision')
@@ -187,7 +294,6 @@ CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,p
             if not geometry:raise ValueError('Source geometry requires verification before resizing')
             if output['width']*geometry['height']!=output['height']*geometry['width']:raise ValueError('Output aspect differs; explicitly choose crop or contain')
         # Integer microsecond ticks are explicit timeline units, not a guessed frame rate.
-        ticks=lambda value:int((Decimal(str(value))*1_000_000).to_integral_value())
         content={'schema_version':1,'selection_id':body.clip_id,'source':{'asset_id':selection['asset_id'],'revision':selection['revision']},'interval':{'start':ticks(selection['start']),'end':ticks(selection['end']),'rate':1_000_000},'operations':[{'operation':'remove_audio'}] if body.remove_audio else [],'output':output,'source_geometry':geometry}
         if content['interval']['end']<=content['interval']['start']:raise ValueError('Selection is shorter than the recipe time resolution')
         recipe_id=body.recipe_id or digest({'selection_id':body.clip_id,'name':body.name})
@@ -235,6 +341,15 @@ def install(app,production,require_auth):
         require_auth(req)
         try:return production.composition(revision)
         except ValueError as error:raise HTTPException(404,str(error))
+    @app.get('/api/media/compositions/{revision}/captions')
+    def captions(req:Request,revision:str,format:Literal['srt','vtt']='vtt'):
+        require_auth(req)
+        try:result=production.composition(revision)
+        except ValueError as error:raise HTTPException(404,str(error))
+        if result['source_stale']:raise HTTPException(409,'Composition source changed; review before exporting captions')
+        cues=result['content'].get('captions',[])
+        if not cues:raise HTTPException(409,'No saved captions')
+        return {'format':format,'revision_id':revision,'content':caption_document(cues,format),'provenance':'operator_authored','transcript_verified':False}
     @app.get('/api/media/production-opportunities')
     def opportunities(req:Request):
         require_auth(req)
