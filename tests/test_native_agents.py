@@ -777,3 +777,12 @@ def test_concept_backfill_reuses_existing_vectors_and_finishes(native,monkeypatc
     assert native.tags.backfill() is True
     count=len(calls);assert native.tags.backfill() is False and len(calls)==count
     assert '/images' not in calls and native.r.observations.list(asset)==[]
+
+
+def test_concept_filter_abstains_and_rejects_distant_runners_up():
+    from bridge.semantic_tags import select_candidates
+    assert select_candidates([{'label':'software','cosine':.5},{'label':'food','cosine':.49}])==[]
+    assert select_candidates([{'label':'software','cosine':.75},{'label':'food','cosine':.74}])==[] # Little separation from background.
+    ranked=[{'label':'software','cosine':.8},{'label':'cooking','cosine':.7},{'label':'food','cosine':.4},{'label':'travel','cosine':.3}]
+    chosen=select_candidates(ranked)
+    assert [x['label'] for x in chosen]==['software'] and chosen[0]['category']=='object'

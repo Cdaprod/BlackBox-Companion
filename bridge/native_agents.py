@@ -247,6 +247,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         if candidates:
                             item['description']='Candidate visual concepts (unverified): '+', '.join(candidates[:6])
                             item['keywords']=candidates[:6];item['semantic_source']='zero_shot_candidate_tags'
+                        elif tags:
+                            item['description']='Visual evidence indexed; concept classification inconclusive'
+                            item['keywords']=[];item['semantic_source']='zero_shot_abstention'
                 results.append(item)
         return {'assets':results,'coverage':'current revision; own-agent sampled analysis only'}
 
@@ -487,7 +490,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             scans=[dict(row) for row in db.execute('SELECT agent_id,processed,total,complete,updated FROM native_discovery')]
             metadata_indexed=db.execute("SELECT count(*) FROM retrieval_records WHERE id LIKE 'asset:%'").fetchone()[0]
             perceived=db.execute("SELECT count(DISTINCT r.asset_id) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual'").fetchone()[0]
-            concept_assets=db.execute("SELECT count(DISTINCT r.asset_id) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.id LIKE 'concepts:%'").fetchone()[0]
+            concept_assets=db.execute("SELECT count(DISTINCT r.asset_id) FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.id LIKE 'concepts:%' AND json_array_length(r.payload,'$.candidates')>0").fetchone()[0]
             images=db.execute("SELECT count(DISTINCT asset_id) FROM native_assets WHERE json_extract(payload,'$.media_type')='image'").fetchone()[0]
         return {'discovered_assets':discovered,'analyzed_assets':analyzed,'vectors':vectors,'pending_vectors':pending,'jobs':states,'backend':type(self.retrieval.backend).__name__,'photos_discovery_scope':'authorized library snapshots in 100-reference pages' if scans else 'legacy 100 recent videos; native upgrade required','discovery':scans,'capabilities':{'metadata_indexed':metadata_indexed,'semantically_indexed':analyzed,'perceptually_indexed':perceived,'temporally_indexed':0,'production_analyzed':0},'concept_tagged_assets':concept_assets,'discovered_images':images,'progressive':self.indexer.status(),'image_analysis':'not_implemented','levels':{'L0':'sampled','L1':'not_implemented','L2':'not_implemented','L3':'sampled'},'visual_embeddings':'not_implemented','resource_budget':self.retrieval.governor.status()}
 
