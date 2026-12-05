@@ -1,0 +1,6 @@
+# Verified isolated macOS experiment; excluded from the bridge runtime.
+torch==2.15.0
+torchvision==0.29.2
+sentence-transformers==6.3.0
+transformers==5.26.0
+Pillow==13.0.0
