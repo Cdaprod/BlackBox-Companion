@@ -51,3 +51,8 @@ If commissioning at M01.3 or later, the native bundle source version is 10. Do n
 ## Addendum — M01.4 inspector
 
 Run `node tests/test_metadata_inspector.js` and verify the existing Assets card inspector on desktop and mobile. Check native registered facts, current semantic context and separately labeled commercial scope, without duplicating toolbars or altering preview cards. Opening the panel must not POST an observation. Select a narrow scope and explicitly confirm only on an owner-selected asset; verify observed false, empty, unsupported, unavailable, revision invalidation, five-minute expiry, status recovery after an ambiguous request, cancellation and late-response suppression on navigation/lock. Use synthetic fixtures for destructive or privacy-sensitive cases. Verify no collection outside selected scope, no media retrieval, no caption/keyword mutation, no shared MCP exposure, no rendering. Record actual build 10 SDK/OS and all prior build 9 acceptance evidence before P08e.
+
+
+## Addendum — M02.1 semantic proposals
+
+If present, run `python -m unittest discover -s tests -p test_metadata_proposals.py -v`. On a selected authorized existing asset, check the owner-only GET /api/media/assets/{asset_id}/metadata-proposal?revision={expected_source_revision} against current semantic evidence. Verify identity reproducibility, source revision mismatch, inactive operator context exclusion, bounded abstention, attribution and no model/media access or native/commercial changes. Do not edit originals or initiate broad inference to create fixtures; use synthetic records where needed. No render authorization, publication or Photos writeback. Build 10 must pass all previous build 9 criteria.

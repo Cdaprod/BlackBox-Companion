@@ -18,20 +18,22 @@ try:
     from .curation import Curation
     from .progressive import ProgressiveIndexing
     from .production import Production
-    from .native_metadata import install as install_native_metadata
+    from .native_metadata import install as install_native_metadata, project as project_native_metadata
+    from .metadata_proposals import install as install_metadata_proposals
     from .metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from .perception import Perception
-    from .semantic_tags import SemanticTags
+    from .semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
 except ImportError:
     from media_intelligence import Observation, analysis_identity
     from retrieval import Retrieval
     from curation import Curation
     from progressive import ProgressiveIndexing
     from production import Production
-    from native_metadata import install as install_native_metadata
+    from native_metadata import install as install_native_metadata, project as project_native_metadata
+    from metadata_proposals import install as install_metadata_proposals
     from metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from perception import Perception
-    from semantic_tags import SemanticTags
+    from semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
 
 VERSION='photos-chronological-v3'
 SAMPLING={'fractions':[.14,.50,.84],'max_edge':768,'max_frames':3,'representation':'fast'}
@@ -547,6 +549,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
 def install(app,native,require_auth):
     install_native_metadata(app,native.r,require_auth)
     install_metadata_observations(app,native,require_auth)
+    install_metadata_proposals(app,native.r,require_auth,project_native_metadata,SEMANTIC_VOCABULARY_VERSION)
     @app.post('/api/media/agents/pair')
     def pair(req:Request,b:Pair):require_auth(req);return native.pair(b.name)
     @app.get('/api/media/agents')
