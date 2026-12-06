@@ -126,6 +126,13 @@ class CapabilityInspections:
                 return {'job': {'inspection_id': row['id'], 'local_identifier': row['local_id'], 'revision': row['source_revision'], 'network_allowed': False, 'deadline_seconds': int(row['expires']-now)}}
             return {'job': None}
 
+    def active(self, agent, key):
+        # Cancellation check discloses neither the request nor another agent's source.
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            row = db.execute('SELECT * FROM capability_inspections WHERE id=? AND agent=?', (key, agent)).fetchone()
+            return {'active': bool(row and self._view(db, row)['state'] == 'claimed')}
+
     def finish(self, agent, key, body):
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')

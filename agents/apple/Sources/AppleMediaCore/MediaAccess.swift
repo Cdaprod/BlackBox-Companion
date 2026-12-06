@@ -5,6 +5,7 @@ import CoreGraphics
 import CoreImage
 import ImageIO
 import UniformTypeIdentifiers
+import VideoToolbox
 
 public enum MediaAccess {
     public static func requestVideo(_ asset: PHAsset, network: Bool, original: Bool) async -> (AVPlayerItem?,[AnyHashable:Any]?) {
@@ -19,6 +20,99 @@ public enum MediaAccess {
             DispatchQueue.global().asyncAfter(deadline:.now()+45) {
                 state.finish((nil,[PHImageErrorKey:NSError(domain:"Companion.PhotosTimeout",code:1)]))
             }
+        }
+    }
+
+    /// Request only the original AVAsset with PhotoKit network access disabled.
+    /// Do not play, export, decode, or read the resource into application storage.
+    private static func localOriginal(_ asset: PHAsset, seconds: Double) async throws -> (AVAsset?, OriginalAccess) {
+        let gate = InspectionGate<(AVAsset?, OriginalAccess)>()
+        return try await gate.wait(seconds: seconds) {
+            let options = PHVideoRequestOptions()
+            options.version = .original
+            options.isNetworkAccessAllowed = false
+            let manager = PHImageManager.default()
+            let id = manager.requestAVAsset(forVideo: asset, options: options) { original, _, info in
+                if let original {
+                    // Reject streaming URLs and other representations whose locality is not established.
+                    guard let url = (original as? AVURLAsset)?.url, url.isFileURL,
+                          url.host == nil || url.host == "" || url.host == "localhost" else {
+                        gate.finish(.success((nil, .unsupported))); return
+                    }
+                    gate.finish(.success((original, .originalItemResolved)))
+                } else {
+                    let error = info?[PHImageErrorKey] as? NSError
+                    let network = (info?[PHImageResultIsInCloudKey] as? Bool == true) ||
+                        (error?.domain == PHPhotosErrorDomain && error?.code == PHPhotosError.Code.networkAccessRequired.rawValue)
+                    gate.finish(.success((nil, network ? .networkRequired : .unavailable)))
+                }
+            }
+            return { manager.cancelImageRequest(id) }
+        }
+    }
+
+    private static func advertisedH264Encoder() -> Bool? {
+        #if os(macOS)
+        var list: CFArray?
+        guard VTCopyVideoEncoderList(nil, &list) == noErr, let entries = list as? [[String: Any]] else { return nil }
+        return entries.contains { ($0[kVTVideoEncoderList_CodecType as String] as? NSNumber)?.uint32Value == kCMVideoCodecType_H264 }
+        #else
+        return nil
+        #endif
+    }
+
+    /// Metadata only, bounded by a cancellable monotonic deadline. A resolved item is
+    /// not proof of complete residency, stream integrity, or a working encoder.
+    public static func inspectCapabilities(_ asset: PHAsset, revision: String, seconds: Double) async throws -> CapabilityReport {
+        guard asset.mediaType == .video, AssetDiscovery.revision(asset) == revision,
+              seconds.isFinite, (2...30).contains(seconds) else { throw CapabilityError.invalidJob }
+        let gate = InspectionGate<CapabilityReport>()
+        do {
+            return try await gate.wait(seconds: seconds) {
+                let worker = Task {
+                    do {
+                        try Task.checkCancellation()
+                        var report = CapabilityReport(revision: revision)
+                        let (original, access) = try await localOriginal(asset, seconds: min(12, seconds))
+                        report.access = access
+                        try Task.checkCancellation()
+                        if let original {
+                            report = try await withTaskCancellationHandler(operation: {
+                                var measured = report
+                                if let duration = try? await original.load(.duration) {
+                                    measured.durationUS = CapabilityReport.measured(duration.seconds, scale: 1_000_000, maximum: 86_400_000_000)
+                                }
+                                try Task.checkCancellation()
+                                if let tracks = try? await original.loadTracks(withMediaType: .video), let video = tracks.first {
+                                    if let natural = try? await video.load(.naturalSize), let transform = try? await video.load(.preferredTransform) {
+                                        let size = CGRect(origin: .zero, size: natural).applying(transform).standardized.size
+                                        measured.width = CapabilityReport.measured(Double(size.width), maximum: 32768)
+                                        measured.height = CapabilityReport.measured(Double(size.height), maximum: 32768)
+                                    }
+                                    if let fps = try? await video.load(.nominalFrameRate) {
+                                        measured.nominalFPSMilli = CapabilityReport.measured(Double(fps), scale: 1000, maximum: 1_000_000)
+                                    }
+                                }
+                                try Task.checkCancellation()
+                                if let tracks = try? await original.loadTracks(withMediaType: .audio), tracks.count <= 64 {
+                                    measured.audioTracks = Int64(tracks.count)
+                                }
+                                try Task.checkCancellation()
+                                return measured
+                            }, onCancel: { original.cancelLoading() })
+                        }
+                        try Task.checkCancellation()
+                        report.h264EncoderAdvertised = advertisedH264Encoder()
+                        let values = try? FileManager.default.temporaryDirectory.resourceValues(forKeys: [.volumeAvailableCapacityKey])
+                        if let capacity = values?.volumeAvailableCapacity, capacity >= 0 { report.temporaryFreeBytes = Int64(capacity) }
+                        try Task.checkCancellation()
+                        gate.finish(.success(report))
+                    } catch { gate.finish(.failure(error)) }
+                }
+                return { worker.cancel() }
+            }
+        } catch CapabilityError.timedOut {
+            return CapabilityReport(revision: revision, access: .timeout)
         }
     }
 

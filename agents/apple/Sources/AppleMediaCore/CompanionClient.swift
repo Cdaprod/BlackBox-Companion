@@ -13,9 +13,9 @@ public struct CompanionClient {
         self.base=url;self.token=token
     }
     public enum ClientError:Error {case configuration, response(Int), oversized}
-    public func post(_ path:String, _ body:[String:Any]=[:]) async throws -> [String:Any] {
+    public func post(_ path:String, _ body:[String:Any]=[:], timeout:TimeInterval?=nil) async throws -> [String:Any] {
         var request=URLRequest(url:base.appendingPathComponent(path))
-        request.httpMethod="POST";request.timeoutInterval=45
+        request.httpMethod="POST";request.timeoutInterval=timeout ?? 45
         request.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         let data=try JSONSerialization.data(withJSONObject:body)
@@ -23,6 +23,7 @@ public struct CompanionClient {
         request.httpBody=data
         let config=URLSessionConfiguration.ephemeral
         config.urlCache=nil;config.httpCookieStorage=nil;config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let timeout {config.timeoutIntervalForRequest=timeout;config.timeoutIntervalForResource=timeout}
         let session=URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
         defer {session.finishTasksAndInvalidate()}
         let (result,response)=try await session.data(for:request)

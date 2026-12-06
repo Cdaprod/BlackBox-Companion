@@ -92,3 +92,13 @@ class InspectionTests(unittest.TestCase):
             with self.subTest(patch=patch):
                 with self.assertRaises(ValueError): self.service.finish('agent',key,{**result(),**patch})
         self.assertEqual(self.service.finish('agent',key,result())['state'],'completed')
+
+    def test_active_is_agent_scoped_and_respects_cancellation(self):
+        key = self.create()['inspection_id']
+        self.assertEqual(self.service.active('agent',key), {'active': False})
+        self.service.claim('agent')
+        self.assertEqual(self.service.active('agent',key), {'active': True})
+        self.assertEqual(self.service.active('other',key), {'active': False})
+        self.assertEqual(self.service.active('agent','missing'), {'active': False})
+        self.service.status('r',key,cancel=True)
+        self.assertEqual(self.service.active('agent',key), {'active': False})

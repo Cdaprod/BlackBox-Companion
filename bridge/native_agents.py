@@ -568,6 +568,10 @@ def install(app,native,require_auth):
     def claim_capability(req:Request):
         agent=native.authenticate(req)
         return Response(json.dumps(native.production.capabilities.claim(agent)),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+    @app.post('/api/media/agent/capability-inspections/{key}/active')
+    def active_capability(req:Request,key:str):
+        agent=native.authenticate(req)
+        return Response(json.dumps(native.production.capabilities.active(agent,key)),media_type='application/json',headers={'Cache-Control':'private, no-store'})
     @app.post('/api/media/agent/capability-inspections/{key}/result')
     async def finish_capability(req:Request,key:str):
         agent=native.authenticate(req)

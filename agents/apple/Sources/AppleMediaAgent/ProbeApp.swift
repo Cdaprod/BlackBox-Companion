@@ -35,6 +35,7 @@ import Darwin
     private var discoveryTask: Task<Void,Never>?
     private var contextRefreshTask: Task<Void,Never>?
     private var contextLoading = false
+    private var previewLoading = false
     @Published var agentStatus = "Agent not paired"
     private var identities: [String:[String:Any]] = [:]
     private let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BlackBoxCompanion")
@@ -65,14 +66,91 @@ import Darwin
                     guard let self else {return}
                     do {
                         if !self.busy {
-                            let reply=try await client.post("api/media/agent/claim")
-                            if let job=reply["job"] as? [String:Any] {await self.execute(job,client:client)}
+                            let handled = await self.pollCapability(client)
+                            if !handled && !self.busy && !Task.isCancelled {
+                                let reply=try await client.post("api/media/agent/claim")
+                                if let job=reply["job"] as? [String:Any] {await self.execute(job,client:client)}
+                            }
                         }
                     } catch {self.agentStatus="Companion unavailable; retrying securely"}
                     try? await Task.sleep(nanoseconds:10_000_000_000)
                 }
             }
     }
+    private func capabilityActive(_ job: CapabilityJob, client: CompanionClient) async throws -> Bool {
+        let reply = try await client.post("api/media/agent/capability-inspections/"+job.inspectionID+"/active", timeout: 5)
+        return reply["active"] as? Bool == true
+    }
+
+    /// Only claim a separate operator-requested inspection while the native player
+    /// and sampling worker are idle. Older bridges can continue normal polling.
+    private func pollCapability(_ client: CompanionClient) async -> Bool {
+        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard !busy, !previewLoading, player == nil,
+              authorization == .authorized || authorization == .limited else { return false }
+        busy = true
+        defer { busy = false }
+        let began = ContinuousClock.now
+        do {
+            try Task.checkCancellation()
+            let reply: [String: Any]
+            do { reply = try await client.post("api/media/agent/capability-inspections/claim", timeout: 5) }
+            catch CompanionClient.ClientError.response(404) { return false }
+            if reply["job"] is NSNull { return false }
+            guard let raw = reply["job"] as? [String: Any] else { throw CapabilityError.invalidJob }
+            let job = try CapabilityJob.parse(raw)
+            try Task.checkCancellation()
+            guard try await capabilityActive(job, client: client) else { throw CapabilityError.inactive }
+            try Task.checkCancellation()
+            let currentAuthorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard currentAuthorization == .authorized || currentAuthorization == .limited else { throw CapabilityError.inactive }
+            let elapsed = began.duration(to: ContinuousClock.now).components
+            let elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds)/1e18
+            guard let budget = job.workBudget(elapsed: elapsedSeconds),
+                  let asset = AssetDiscovery.asset(localIdentifier: job.localIdentifier),
+                  asset.mediaType == .video, AssetDiscovery.revision(asset) == job.revision else { throw CapabilityError.sourceChanged }
+            agentStatus = "Inspecting selected local original metadata · no export"
+            let worker = Task { try await MediaAccess.inspectCapabilities(asset, revision: job.revision, seconds: budget) }
+            let monitor = Task {
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds: 3_000_000_000)
+                        guard try await self.capabilityActive(job, client: client) else { worker.cancel(); return }
+                        try Task.checkCancellation()
+                        let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                        guard authorization == .authorized || authorization == .limited,
+                              let current = AssetDiscovery.asset(localIdentifier: job.localIdentifier),
+                              AssetDiscovery.revision(current) == job.revision else { worker.cancel(); return }
+                    } catch {
+                        if !Task.isCancelled { worker.cancel() }
+                        return
+                    }
+                }
+            }
+            defer { monitor.cancel(); worker.cancel() }
+            let report = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: {
+                monitor.cancel(); worker.cancel()
+            })
+            monitor.cancel()
+            try Task.checkCancellation()
+            guard try await capabilityActive(job, client: client) else { throw CapabilityError.inactive }
+            try Task.checkCancellation()
+            let finalAuthorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            guard finalAuthorization == .authorized || finalAuthorization == .limited,
+                  let current = AssetDiscovery.asset(localIdentifier: job.localIdentifier),
+                  AssetDiscovery.revision(current) == job.revision else { throw CapabilityError.sourceChanged }
+            let payload = report.payload()
+            guard try JSONSerialization.data(withJSONObject: payload).count <= 4096 else { throw CapabilityError.invalidJob }
+            let result = try await client.post("api/media/agent/capability-inspections/"+job.inspectionID+"/result", payload, timeout: 5)
+            guard result["state"] as? String == "completed" else { throw CapabilityError.inactive }
+            agentStatus = "Local capability evidence recorded · rendering remains unauthorized"
+        } catch {
+            // Never report provider errors, locators, credentials, or partial media.
+            agentStatus = "Capability inspection unavailable, cancelled, or expired"
+        }
+        return true
+    }
+
     func discoverLibrary(_ client:CompanionClient) async {
         // A stable identifier manifest and a small acknowledged cursor survive app/backend restarts.
         // Only references are stored; never thumbnails, frames, previews or originals.
@@ -276,10 +354,12 @@ import Darwin
     }
 
     func preview() {
-        guard photosAuthorized, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
+        guard photosAuthorized, !busy, !previewLoading, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
+        previewLoading = true
         let generation = UUID()
         previewGeneration = generation
         Task {
+            defer { self.previewLoading = false }
             let (item,_)=await self.item(asset,network:true,original:false)
             guard self.previewGeneration == generation, self.selected == asset.localIdentifier else { return }
             self.player?.pause();self.player = item.map {AVPlayer(playerItem:$0)}
@@ -391,7 +471,7 @@ import Darwin
     }
 
     func run() {
-        guard photosAuthorized, !busy, let asset = videos.first(where: {$0.localIdentifier == selected}), asset.mediaType == .video else {return}
+        guard photosAuthorized, !busy, !previewLoading, let asset = videos.first(where: {$0.localIdentifier == selected}), asset.mediaType == .video else {return}
         busy = true
         Task {
             var usageBefore = rusage(); getrusage(RUSAGE_SELF, &usageBefore)
@@ -644,7 +724,7 @@ struct LibraryBrowser: View {
                             }
                             if asset.mediaType == .video {
                                 HStack {
-                                    Button("Play preview", action: probe.preview)
+                                    Button("Play preview", action: probe.preview).disabled(probe.busy)
                                     Button("Probe fast preview", action: probe.run).disabled(probe.busy)
                                 }
                             }
