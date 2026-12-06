@@ -1,0 +1,258 @@
+"""Bounded local composition execution. Authority is injected, never inferred from a plan.
+
+No production resolver or grant issuer is installed here. The same executor can be
+commissioned with a source-side resolver; tests use explicit generated-file roots.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+from .render_plan import digest
+from .render_request import build_render_request, PROFILE
+from .derivative_lineage import prepare_draft
+from .deliverable_contract import build_deliverable_draft
+
+
+class RenderCancelled(Exception):
+    pass
+
+
+def probe(path):
+    result = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format',
+                             '-of', 'json', str(path)], capture_output=True, text=True,
+                            timeout=20, check=True)
+    return json.loads(result.stdout)
+
+
+def file_digest(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for block in iter(lambda: stream.read(1024*1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def vtt(cues):
+    def stamp(us):
+        ms = us//1000
+        return f'{ms//3600000:02}:{ms//60000%60:02}:{ms//1000%60:02}.{ms%1000:03}'
+    # Cue text is plain authored text; prevent WebVTT markup interpretation.
+    from html import escape
+    return 'WEBVTT\n\n' + ''.join(f"{stamp(c['start_us'])} --> {stamp(c['end_us'])}\n{escape(c['text'])}\n\n" for c in cues)
+
+
+class RenderExecutor:
+    """One admitted render at a time, durable status, cancellable child process.
+
+    resolver(source) must return an explicitly authorized local representation.
+    authorize(plan_id, request_id) must recheck a separate execution grant. It is
+    called before acquisition, before encoding and before output registration.
+    A user confirmation in the HTTP body is NOT this grant.
+    """
+    def __init__(self, production, output_root, resolver, authorize):
+        self.production = production
+        self.r = production.r
+        self.root = Path(output_root).resolve(strict=True)
+        if not self.root.is_dir():
+            raise ValueError('Configured output storage must be an existing directory')
+        self.resolve = resolver
+        self.authorize = authorize
+        self.lock = threading.Lock()
+        self.cancellations = {}
+        self.tasks = {}
+        self.r.production_output_root = str(self.root)
+        with self.r.db() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS render_jobs(id TEXT PRIMARY KEY, revision TEXT, state TEXT, payload TEXT)')
+            rows = db.execute("SELECT id,payload FROM render_jobs WHERE state IN ('queued','rendering','validating')").fetchall()
+            for key, raw in rows:
+                payload = json.loads(raw)
+                payload.update(state='failed', error='Process interrupted; approve a retry of the saved revision')
+                db.execute('UPDATE render_jobs SET state=?,payload=? WHERE id=?', ('failed', json.dumps(payload), key))
+                shutil.rmtree(self.root/('.work-'+key), ignore_errors=True)
+
+    def _save(self, job, **changes):
+        job.update(changes, updated=time.time())
+        with self.r.db() as db:
+            db.execute('INSERT OR REPLACE INTO render_jobs VALUES(?,?,?,?)',
+                       (job['job_id'], job['revision'], job['state'], json.dumps(job)))
+
+    def status(self, key):
+        with self.r.db() as db:
+            row = db.execute('SELECT payload FROM render_jobs WHERE id=?', (key,)).fetchone()
+        if not row:
+            raise ValueError('Render job not found')
+        return json.loads(row[0])
+
+    def _check(self, plan, request, cancelled):
+        if cancelled.is_set():
+            raise RenderCancelled()
+        if not self.authorize(plan['plan_id'], request['request_id']):
+            raise PermissionError('Separate render execution authorization required')
+        current = self.production.render_plan(plan['plan']['composition_revision'])
+        if current['plan_id'] != plan['plan_id']:
+            raise ValueError('Saved sources or composition changed')
+
+    def submit(self, revision, plan_id, confirmed):
+        if confirmed is not True:
+            raise ValueError('Explicit render confirmation required')
+        plan = self.production.render_plan(revision)
+        if plan['plan_id'] != plan_id:
+            raise ValueError('Saved render plan changed')
+        request = build_render_request(plan, plan_id, PROFILE,
+                                       'sidecar_vtt' if plan['plan']['captions'] else 'none', True)
+        event = threading.Event()
+        self._check(plan, request, event)
+        if not self.lock.acquire(blocking=False):
+            raise ValueError('Another render is active; retry when it finishes')
+        key = uuid.uuid4().hex
+        job = {'job_id':key, 'revision':revision, 'plan_id':plan_id,
+               'request_id':request['request_id'], 'state':'queued', 'progress':0.,
+               'error':None, 'media_written':False, 'publishing_allowed':False}
+        try:
+            self._save(job)
+            self.cancellations[key] = event
+            task = threading.Thread(target=self._run, args=(job, plan, request, event), daemon=True)
+            self.tasks[key] = task
+            task.start()
+        except BaseException:
+            self.lock.release()
+            raise
+        return self.status(key)
+
+    def cancel(self, key):
+        job = self.status(key)
+        if job['state'] in ('queued','rendering','validating'):
+            event = self.cancellations.get(key)
+            if event:
+                event.set()
+        return self.status(key)
+
+    def output(self, key, role):
+        job = self.status(key)
+        if job['state'] != 'completed' or role not in ('video','captions','metadata'):
+            raise ValueError('Completed deliverable unavailable')
+        filename = {'video':'video.mp4','captions':'captions.vtt','metadata':'deliverable.json'}[role]
+        path = (self.root/key/filename).resolve(strict=True)
+        if not path.is_relative_to(self.root/key) or not path.is_file():
+            raise ValueError('Deliverable unavailable')
+        return path
+
+    def _run(self, job, preflight, request, cancelled):
+        key = job['job_id'];work = self.root/('.work-'+key);final = self.root/key
+        process = None
+        try:
+            work.mkdir(mode=0o700)
+            self._check(preflight, request, cancelled)
+            plan = preflight['plan'];segments = plan['segments'];inputs=[];hashes={};infos=[]
+            for segment in segments:
+                source = segment['source'];identity=(source['asset_id'],source['revision'])
+                # Resolver owns provider/network policy. Never accept request-supplied paths.
+                path = Path(self.resolve(dict(source))).resolve(strict=True)
+                if not path.is_file():raise ValueError('Source representation unavailable')
+                info = probe(path);videos=[s for s in info['streams'] if s['codec_type']=='video']
+                if len(videos)!=1:raise ValueError('Exactly one source video stream required')
+                duration=float(info['format']['duration'])
+                if duration*1000000+1 < segment['source_interval']['end']:
+                    raise ValueError('Source interval exceeds measured duration')
+                inputs.append(path);infos.append(info);hashes[identity]=(path,file_digest(path))
+            self._check(preflight, request, cancelled)
+            width=plan['output']['width'];height=plan['output']['height'];audio=plan['audio']=='preserve'
+            command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-y','-threads','2']
+            for path in inputs:command += ['-i',str(path)]
+            filters=[];concat=[]
+            for i,(segment,info) in enumerate(zip(segments,infos)):
+                start=segment['source_interval']['start']/1000000;duration=segment['duration']/1000000
+                filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]')
+                concat.append(f'[v{i}]')
+                if audio:
+                    tracks=[s for s in info['streams'] if s['codec_type']=='audio']
+                    if len(tracks)>1:raise ValueError('Multiple source audio tracks require explicit selection')
+                    if tracks:
+                        filters.append(f'[{i}:a:0]atrim=start={start:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration:.6f}[a{i}]')
+                    else:
+                        filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6f}[a{i}]')
+                    concat.append(f'[a{i}]')
+            filters.append(''.join(concat)+f'concat=n={len(segments)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
+            command += ['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
+            if audio:command += ['-map','[a]','-c:a','aac','-ar','48000']
+            else:command += ['-an']
+            command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]
+            self._save(job,state='rendering')
+            with open(work/'encoder.log','w') as error:
+                process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=error,text=True)
+                # A reader thread avoids blocking cancellation when FFmpeg stops reporting.
+                def progress():
+                    for line in process.stdout:
+                        if line.startswith('out_time_us='):
+                            try:self._save(job,progress=min(.95,int(line.split('=',1)[1])/plan['duration']))
+                            except ValueError:pass
+                reader=threading.Thread(target=progress,daemon=True);reader.start()
+                deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
+                while process.poll() is None:
+                    if cancelled.wait(.1):raise RenderCancelled()
+                    if time.monotonic()>deadline:raise TimeoutError('Encoding exceeded bounded runtime')
+                reader.join(timeout=2)
+                process.stdout.close()
+                if process.returncode:raise ValueError('Encoding failed: '+(work/'encoder.log').read_text()[-1500:])
+            self._save(job,state='validating')
+            self._check(preflight, request, cancelled)
+            for path,expected in hashes.values():
+                if file_digest(path)!=expected:raise ValueError('Source content changed during rendering')
+            output=work/'video.mp4';measured=probe(output)
+            video=[s for s in measured['streams'] if s['codec_type']=='video']
+            measured_duration=round(float(measured['format']['duration'])*1000000)
+            if len(video)!=1 or video[0]['codec_name']!='h264' or (video[0]['width'],video[0]['height'])!=(width,height) or abs(measured_duration-plan['duration'])>34000:
+                raise ValueError('Encoded output failed geometry, codec or duration validation')
+            # Fully decode the output; a readable container alone is insufficient.
+            subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(output),'-f','null','-'],capture_output=True,timeout=120,check=True)
+            artifact={'sha256':file_digest(output),'bytes':output.stat().st_size,'container':'mp4','width':width,'height':height,'duration_us':measured_duration}
+            revisions={s['source']['asset_id']:s['source']['revision'] for s in segments}
+            # Preserve draft contracts as drafts; measured execution evidence is separate.
+            draft=None;intent=None
+            if measured_duration==plan['duration']:
+                draft=prepare_draft(preflight,request,artifact,revisions)
+                caption=None
+                if plan['captions']:
+                    (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
+                    caption={'sha256':file_digest(work/'captions.vtt'),'bytes':(work/'captions.vtt').stat().st_size}
+                intent=build_deliverable_draft(draft,preflight,request,revisions,'personal_studio_review',{'title':'Personal composition','description':'Rendered saved composition','keywords':[]},caption)
+            elif plan['captions']:
+                (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
+            lineage={'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
+            asset_id=digest(lineage)
+            manifest={'asset_id':asset_id,'lineage':lineage,'artifact_verified':True,'download_ready':True,'publishing_allowed':False,'rights_cleared':False,'caption_provenance':'operator_authored','preparation_draft':draft,'delivery_intent':intent}
+            (work/'deliverable.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
+            (work/'encoder.log').unlink(missing_ok=True)
+            self._check(preflight,request,cancelled)
+            os.rename(work,final)
+            try:
+                with self.r.db() as db:
+                    db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?)',(asset_id,'productions',key+'/video.mp4','composition-'+key[:8]+'.mp4',artifact['sha256'],artifact['bytes']))
+                    db.execute('INSERT INTO media_representations VALUES(?,?,?)',(asset_id,'rendered',json.dumps({'revision':artifact['sha256'],'technical':artifact,'lineage':lineage})))
+                if hasattr(self.r,'native'):self.r.native.retrieval.upsert_metadata(self.r.get(asset_id))
+                self._save(job,state='completed',progress=1.,media_written=True,asset_id=asset_id,artifact=artifact,
+                           playback_url=f'/api/media/renders/{key}/files/video',download_url=f'/api/media/renders/{key}/files/video?download=true',
+                           captions_url=f'/api/media/renders/{key}/files/captions' if plan['captions'] else None,
+                           metadata_url=f'/api/media/renders/{key}/files/metadata')
+            except BaseException:
+                # A valid file with incomplete registration is retained for diagnostics/retry.
+                raise
+        except RenderCancelled:
+            self._save(job,state='cancelled',error='Render cancelled')
+        except Exception as error:
+            self._save(job,state='failed',error=str(error)[:2000])
+        finally:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:process.wait(timeout=3)
+                except subprocess.TimeoutExpired:process.kill();process.wait()
+                if process.stdout:process.stdout.close()
+            shutil.rmtree(work,ignore_errors=True)
+            self.cancellations.pop(key,None);self.tasks.pop(key,None);self.lock.release()

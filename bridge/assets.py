@@ -58,7 +58,10 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
 
     def sources(self):
         # Source registration is operator configuration, never an arbitrary tool URL/path.
-        return json.loads(os.getenv('MEDIA_SOURCE_ROOTS', '{}'))
+        roots = json.loads(os.getenv('MEDIA_SOURCE_ROOTS', '{}'))
+        if hasattr(self, 'production_output_root'):
+            roots['productions'] = self.production_output_root
+        return roots
 
     def source_status(self):
         result=[]
@@ -138,6 +141,9 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         asset = self.get(asset_id)
         path = self.path(asset['source'], asset['locator'])
         revision, size = self.revision(path)
+        if asset['source'] == 'productions':
+            with path.open('rb') as stream:
+                revision = hashlib.file_digest(stream, 'sha256').hexdigest()
         if revision != asset['revision']:
             with self.db() as db: db.execute('UPDATE media_assets SET revision=?,size=? WHERE id=?',(revision,size,asset_id))
             asset.update(revision=revision,size_bytes=size)

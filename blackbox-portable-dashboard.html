@@ -1043,7 +1043,34 @@ async function loadCompositionDrafts(){
   const stopHidden=()=>{if(!panel.open||!planPanel.open)clearPanelEvidence()};
   panel.addEventListener('toggle',stopHidden);planPanel.addEventListener('toggle',stopHidden);
   let requestLoaded=false;planPanel.addEventListener('toggle',async()=>{if(!planPanel.open||requestLoaded)return;requestLoaded=true;preflight.disabled=true;try{showRequest(await requestBridge(requestPath))}catch(e){requestLoaded=false;requestStatus.textContent=e.message}finally{preflight.disabled=composition.source_stale}});
-  panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,planPanel,limits,status);target.append(panel)
+  const renderPanel=document.createElement('details'),renderTitle=document.createElement('summary'),renderState=document.createElement('p'),renderVideo=document.createElement('video');
+  renderTitle.textContent='Render & deliver';renderState.setAttribute('role','status');renderVideo.controls=true;renderVideo.playsInline=true;renderVideo.preload='metadata';renderVideo.hidden=true;renderVideo.style.cssText='width:100%;max-height:420px;background:#000;border-radius:12px';
+  const consent=document.createElement('input');consent.type='checkbox';const consentLabel=document.createElement('label');consentLabel.append(consent,document.createTextNode(' Render this saved revision using its separate execution grant.'));
+  let renderJob=null,renderTimer=null;
+  const cancelOutput=button('Cancel render',async()=>{if(renderJob){try{await requestBridge('/api/media/renders/'+renderJob);await requestBridge('/api/media/renders/'+renderJob,{method:'DELETE'})}catch(e){renderState.textContent=e.message}}});cancelOutput.disabled=true;
+  const files=document.createElement('div');files.className='row';files.style.flexWrap='wrap';
+  const showOutput=async()=>{
+   if(!renderJob||!panel.isConnected)return;
+   try{const job=await requestBridge('/api/media/renders/'+renderJob);renderState.textContent=job.state+' · '+Math.round(job.progress*100)+'%'+(job.error?' · '+job.error:'');
+    if(['queued','rendering','validating'].includes(job.state)){renderTimer=setTimeout(showOutput,1000);return}
+    cancelOutput.disabled=true;startOutput.disabled=composition.source_stale;files.replaceChildren();
+    if(job.state==='completed'){
+     renderVideo.src=bridgeConfig().url+job.playback_url;renderVideo.hidden=false;
+     for(const [label,url] of [['Download video',job.download_url],['Captions',job.captions_url],['Metadata & lineage',job.metadata_url]])if(url){const link=document.createElement('a');link.className='btn';link.textContent=label;link.href=bridgeConfig().url+url;link.download='';files.append(link)}
+     renderState.textContent+=' · Validated derivative · publication and rights remain separate';
+     sessionStorage.setItem('companion-render-'+composition.revision_id,job.job_id)
+    }
+   }catch(e){renderState.textContent=e.message;cancelOutput.disabled=true;startOutput.disabled=composition.source_stale}
+  };
+  const startOutput=button('Render saved composition',async()=>{
+   if(!consent.checked){renderState.textContent='Confirm this saved revision first.';return}
+   startOutput.disabled=true;
+   try{const plan=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-plan');const job=await requestBridge('/api/media/compositions/'+composition.revision_id+'/renders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:plan.plan_id,confirmed:true})});renderJob=job.job_id;sessionStorage.setItem('companion-render-'+composition.revision_id,renderJob);cancelOutput.disabled=false;await showOutput()}
+   catch(e){renderState.textContent=e.message;startOutput.disabled=composition.source_stale}
+  });startOutput.disabled=composition.source_stale;
+  renderPanel.addEventListener('toggle',async()=>{if(!renderPanel.open){clearTimeout(renderTimer);renderVideo.pause();return}try{const capability=await requestBridge('/api/media/rendering');if(!capability.executor_available){renderState.textContent='Executor implemented. This environment requires source-resolution commissioning and a separate execution grant.';startOutput.disabled=true;return}renderJob=sessionStorage.getItem('companion-render-'+composition.revision_id);if(renderJob)await showOutput()}catch(e){renderState.textContent=e.message}});
+  renderPanel.append(renderTitle,consentLabel,startOutput,cancelOutput,renderState,renderVideo,files);
+  panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,renderPanel,planPanel,limits,status);target.append(panel)
  }
 }
 let intervalGeneration=0;

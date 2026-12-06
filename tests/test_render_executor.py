@@ -1,0 +1,166 @@
+"""Actual generated-media execution in temporary storage; no Photos or model calls."""
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import time
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from bridge.assets import Runtime
+from bridge.inventory import Inventory
+from bridge.native_agents import NativeAgents, Discovery, VirtualClip
+from bridge.production import Composition, Output, install
+from bridge.render_executor import RenderExecutor, probe, file_digest
+
+
+@pytest.fixture
+def studio(tmp_path,monkeypatch):
+    monkeypatch.setenv('VECTOR_INDEX','sqlite')
+    runtime=Runtime(Inventory(tmp_path/'catalog.sqlite3'))
+    native=NativeAgents(runtime);runtime.native=native
+    agent=native.pair('Synthetic studio')['agent_id']
+    paths={};clips=[]
+    for i,color in enumerate(('red','blue')):
+        path=tmp_path/(color+'.mp4')
+        command=['ffmpeg','-v','error','-y','-f','lavfi','-i',f'color=c={color}:s=320x180:r=30:d=2']
+        if i==0:command += ['-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=2']
+        command += ['-c:v','libx264','-threads','1','-pix_fmt','yuv420p']
+        if i==0:command += ['-c:a','aac','-shortest']
+        subprocess.run(command+[str(path)],check=True,capture_output=True)
+        body=Discovery(assets=[dict(local_identifier=color,revision='r1',filename=path.name,duration=2,width=320,height=180)])
+        asset=native.discover(agent,body)['assets'][0]['asset_id'];paths[asset]=path
+        clips.append(native.clip(VirtualClip(asset_id=asset,revision='r1',start=.5,end=1.5,name=color))['clip_id'])
+    composition=native.production.compose(Composition(name='Red then blue',selection_ids=clips,output=Output(container='mp4',width=320,height=180,fit='contain'),captions=[{'start_us':0,'end_us':1000000,'text':'Synthetic red','provenance':'operator_authored'}]))
+    output=tmp_path/'outputs';output.mkdir()
+    allowed={'value':True}
+    def resolver(source):
+        assert source['revision']=='r1'
+        return paths[source['asset_id']]
+    service=RenderExecutor(native.production,output,resolver,lambda plan,request:allowed['value'])
+    native.production.rendering=service
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-test')!='owner':raise HTTPException(401)
+    install(app,native.production,auth)
+    yield native,composition,service,app,allowed,paths
+    for task in list(service.tasks.values()):task.join(timeout=30)
+
+
+def wait(service,key):
+    deadline=time.monotonic()+40
+    while time.monotonic()<deadline:
+        job=service.status(key)
+        if job['state'] in ('completed','failed','cancelled'):return job
+        time.sleep(.05)
+    pytest.fail('Render did not finish')
+
+
+def test_actual_render_registration_playback_download_and_lineage(studio):
+    native,composition,service,app,allowed,paths=studio
+    before={key:file_digest(path) for key,path in paths.items()}
+    revision=composition['revision_id'];plan=native.production.render_plan(revision)
+    with TestClient(app) as client:
+        headers={'x-test':'owner'}
+        endpoint=f'/api/media/compositions/{revision}/renders'
+        assert client.post(endpoint,json={'plan_id':plan['plan_id'],'confirmed':True}).status_code==401
+        response=client.post(endpoint,headers=headers,json={'plan_id':plan['plan_id'],'confirmed':True})
+        assert response.status_code==200,response.text
+        job=wait(service,response.json()['job_id'])
+        assert job['state']=='completed',job
+        path=service.output(job['job_id'],'video')
+        info=probe(path)
+        assert len([s for s in info['streams'] if s['codec_type']=='audio'])==1
+        assert info['streams'][0]['width']==320
+        # Inspect decoded pixels on both sides of the cut, not only the container.
+        for stamp,channel in ((.25,0),(1.25,2)):
+            pixel=subprocess.check_output(['ffmpeg','-v','error','-ss',str(stamp),'-i',str(path),'-frames:v','1','-vf','scale=1:1','-f','rawvideo','-pix_fmt','rgb24','-'])
+            assert pixel[channel]>200 and sum(pixel)-pixel[channel]<60
+        manifest=json.loads(service.output(job['job_id'],'metadata').read_text())
+        assert manifest['artifact_verified'] is True and manifest['download_ready'] is True
+        assert manifest['publishing_allowed'] is False
+        assert manifest['preparation_draft']['artifact_verified'] is False
+        assert len(manifest['lineage']['segments'])==2
+        assert manifest['lineage']['source_content_sha256']==before
+        asset=native.r.get(job['asset_id'])
+        assert asset['revision']==job['artifact']['sha256']
+        assert native.r.resolve(asset['asset_id'])[1].is_file()
+        url=job['playback_url']
+        assert client.get(url).status_code==401
+        partial=client.get(url,headers={**headers,'Range':'bytes=0-99'})
+        assert partial.status_code==206 and len(partial.content)==100
+        assert client.get(job['download_url'],headers=headers).headers['content-disposition'].startswith('attachment')
+        assert 'Synthetic red' in client.get(job['captions_url'],headers=headers).text
+    assert before=={key:file_digest(path) for key,path in paths.items()}
+
+
+def test_execution_gate_and_cancellation(studio):
+    native,composition,service,app,allowed,paths=studio
+    plan=native.production.render_plan(composition['revision_id'])
+    allowed['value']=False
+    with pytest.raises(PermissionError):service.submit(composition['revision_id'],plan['plan_id'],True)
+    assert not list(service.root.iterdir())
+    allowed['value']=True
+    original=service.resolve
+    def cancel_on_resolve(source):
+        for event in service.cancellations.values():event.set()
+        return original(source)
+    service.resolve=cancel_on_resolve
+    job=service.submit(composition['revision_id'],plan['plan_id'],True)
+    assert wait(service,job['job_id'])['state']=='cancelled'
+    assert not list(service.root.iterdir())
+
+
+def test_default_application_has_no_execution_authority(studio):
+    native,composition,service,app,allowed,paths=studio
+    native.production.rendering=None
+    with TestClient(app) as client:
+        assert client.get('/api/media/rendering',headers={'x-test':'owner'}).json()['executor_available'] is False
+        response=client.post(f"/api/media/compositions/{composition['revision_id']}/renders",headers={'x-test':'owner'},json={'plan_id':'a'*64,'confirmed':True})
+        assert response.status_code==403
+
+
+def test_browser_composition_render_and_continuous_review(studio):
+    """Real HTML -> actual API -> generated inputs -> encoder -> browser video."""
+    from urllib.parse import urlsplit
+    from playwright.sync_api import sync_playwright, expect
+    native,composition,service,app,allowed,paths=studio
+    html=(Path(__file__).resolve().parents[1]/'blackbox-portable-dashboard.html').read_text()
+    with TestClient(app) as client, sync_playwright() as playwright:
+        browser=playwright.chromium.launch(headless=True)
+        page=browser.new_page(viewport={'width':390,'height':844})
+        errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
+        def respond(route):
+            request=route.request;url=urlsplit(request.url)
+            if url.path.startswith('/api/media/compositions') or url.path.startswith('/api/media/renders') or url.path=='/api/media/rendering':
+                headers={'x-test':'owner'}
+                if request.headers.get('range'):headers['Range']=request.headers['range']
+                result=client.request(request.method,url.path+('?' + url.query if url.query else ''),content=request.post_data,headers={**headers,'Content-Type':'application/json'})
+                return route.fulfill(status=result.status_code,body=result.content,headers={k:v for k,v in result.headers.items() if k.lower() not in ('content-length','transfer-encoding')})
+            if url.path=='/':return route.fulfill(body=html,content_type='text/html')
+            if url.path=='/auth/operator/check':return route.fulfill(json={'authenticated':True})
+            if url.path=='/auth/status':return route.fulfill(json={'state':'authenticated','enabled':True,'last_success':'2026-12-06'})
+            if url.path=='/api/media/relationships':return route.fulfill(json={'relationships':[]})
+            if url.path=='/api/media/production-opportunities':return route.fulfill(json={'opportunities':[]})
+            if url.path=='/api/assets':return route.fulfill(json={'assets':[],'sources':[]})
+            if url.path=='/api/media/index/status':return route.fulfill(json={'analyzed_assets':0,'discovered_assets':2})
+            return route.fulfill(json={})
+        page.route('https://companion.test/**',respond)
+        page.goto('https://companion.test/')
+        page.locator('[data-view="assets"]').click()
+        page.locator('#assets-compositions > details > summary').click()
+        page.get_by_text('Render & deliver',exact=True).click()
+        page.get_by_label('Render this saved revision using its separate execution grant.').check()
+        page.get_by_role('button',name='Render saved composition',exact=True).click()
+        expect(page.locator('#assets-compositions')).to_contain_text('Validated derivative',timeout=30000)
+        video=page.locator('#assets-compositions video').last
+        expect(video).to_be_visible()
+        video.evaluate('(video)=>video.load()')
+        page.wait_for_function("document.querySelector('#assets-compositions details details video:not([hidden])')?.readyState>=2")
+        duration=video.evaluate('(video)=>video.duration')
+        assert abs(duration-2)<.04
+        video.evaluate('(video)=>{video.currentTime=1.25}')
+        expect(page.get_by_role('link',name='Download video',exact=True)).to_be_visible()
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        assert not errors,errors
+        browser.close()

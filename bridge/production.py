@@ -117,6 +117,11 @@ class Composition(BaseModel):
     remove_audio:bool=False
     output:Output=Field(default_factory=lambda:Output(container='mp4',width=1920,height=1080,fit='contain'))
 
+class ExecuteRender(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    plan_id:str=Field(pattern='^[a-f0-9]{64}$')
+    confirmed:bool=Field(strict=True)
+
 class RenderRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
     plan_id:str=Field(pattern='^[a-f0-9]{64}$')
@@ -600,6 +605,44 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         return {'recipe_id':row[0],'revision_id':revision,'parent_revision_id':row[1],**payload,'source_stale':stale,'privacy':asset.get('privacy'),'state':'stale' if stale else 'planned','media_written':False,'render_authorized':False,'publishing_allowed':False,'readiness':{'source_revision':'failed' if stale else 'passed','original_access':'unknown','technical_output':'review_required','rights_clearance':'unknown','destination_policy':'review_required','render_execution':'not_implemented'},'preview':{'type':'declarative_plan','duration_seconds':(payload['content']['interval']['end']-payload['content']['interval']['start'])/1_000_000,'visual_preview':'not_rendered'}}
 
 def install(app,production,require_auth):
+    def executor():
+        service=getattr(production,'rendering',None)
+        if service is None:raise HTTPException(403,'Render executor requires a separately commissioned source resolver and execution grant')
+        return service
+
+    @app.get('/api/media/rendering')
+    def rendering_status(req:Request):
+        require_auth(req)
+        return {'executor_available':getattr(production,'rendering',None) is not None,'execution_requires_separate_grant':True,'publishing_allowed':False}
+
+    @app.post('/api/media/compositions/{revision}/renders')
+    def start_render(req:Request,revision:str,body:ExecuteRender):
+        require_auth(req)
+        try:return executor().submit(revision,body.plan_id,body.confirmed)
+        except PermissionError as error:raise HTTPException(403,str(error))
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.get('/api/media/renders/{key}')
+    def render_status(req:Request,key:str):
+        require_auth(req)
+        try:return executor().status(key)
+        except ValueError as error:raise HTTPException(404,str(error))
+
+    @app.delete('/api/media/renders/{key}')
+    def cancel_render(req:Request,key:str):
+        require_auth(req)
+        try:return executor().cancel(key)
+        except ValueError as error:raise HTTPException(404,str(error))
+
+    @app.get('/api/media/renders/{key}/files/{role}')
+    def render_file(req:Request,key:str,role:str,download:bool=False):
+        require_auth(req)
+        from fastapi.responses import FileResponse
+        try:
+            path=executor().output(key,role)
+            return FileResponse(path,media_type={'video':'video/mp4','captions':'text/vtt','metadata':'application/json'}[role],filename=path.name if download else None,headers={'Cache-Control':'private, no-store'})
+        except (ValueError,FileNotFoundError,KeyError):raise HTTPException(404,'Deliverable unavailable')
+
     @app.get('/api/media/relationships')
     def relationships(req:Request):
         require_auth(req)

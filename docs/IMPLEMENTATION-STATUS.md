@@ -1,3 +1,20 @@
+## Product execution milestone — active, 2026-12-06
+
+The corrected mission authorizes implementation and isolated synthetic rendering, while personal Photos operations and production execution remain default-denied.
+
+Finite completion checklist:
+- [x] Actual local encoder: source interval assembly, contain/framerate normalization, audio preservation/silence, caption sidecar, validation, cancellation and bounded concurrency.
+- [x] Actual synthetic output registration, immutable source lineage, authenticated range playback and video/caption/metadata downloads.
+- [x] Composition interface rendering controls, progress/cancel, continuous HTML video review and seeking, download links and session restoration.
+- [ ] On-device speech/transcription adapter, timestamped text retrieval and reviewed caption import.
+- [ ] Narrative-aware/contextual opportunity collections connected to evidence.
+- [ ] Usable isolated local development workspace and complete end-to-end regression.
+- [ ] Native protected source-resolution execution integration, separately authorized live commissioning and actual-library production demonstration.
+
+Evidence: four new actual-render tests pass, including real HTML → authenticated API → generated red/blue sources → FFmpeg → SQLite registration → continuous browser playback. Decoded pixels on either side of the cut, original file hashes, AAC/silent-source normalization, range responses, sidecars and separate authority denial are tested. Existing 55 native/backend cases also passed; full regression follows the next connected increment. No Photos reads, production writes, deployment or CI. The output renderer is installed only with an explicit trusted resolver and independent grant validator; ordinary preparation confirmation never issues a grant. P09/P10 drafts remain denied; actual measured output is recorded separately. Source timestamp quantization is measured (one-frame validation tolerance), not presented as exact timing when it differs.
+
+Next: implement local speech service and wire transcript-backed caption drafts, then full regression and a persistent generated-media development demonstration.
+
 ## Local integration closeout — 2026-12-06 (current authority)
 
 Objective: complete the authorized offline release-candidate integration; actual-media production acceptance remains separate. Reconciled clean local main `7181da7` with all 55 upstream commits through `8b592b64b7f2485578c43da9bf7cdbab51b50230` using a fast-forward. No unpublished source changes were discarded. Verified code milestone: `868011b31c1bb31600b1050712e86cefc58c80e0` (pushed, `[skip ci]`). This checkpoint supersedes historical source-only verification limitations below where explicitly tested.
