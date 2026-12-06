@@ -185,8 +185,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if time.monotonic()-self.last_related_scan<60:return False
         self.last_related_scan=time.monotonic()
         # Bounded derived suggestions, not a full-library graph or another worker.
+        # Invalid cached JSON and inactive concept nodes cannot generate suggestions.
         with self.r.db() as db:
-            rows=db.execute("SELECT r.id,r.asset_id,r.revision,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.id LIKE 'concepts:%' AND json_array_length(r.payload,'$.candidates')>0 ORDER BY r.rowid DESC LIMIT 600").fetchall()
+            rows=db.execute("SELECT r.id,r.asset_id,r.revision,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id LIKE 'concepts:%' AND coalesce(c.active,1)=1 AND CASE WHEN json_valid(r.payload) THEN json_type(r.payload,'$.candidates')='array' AND json_array_length(r.payload,'$.candidates')>0 ELSE 0 END ORDER BY r.rowid DESC LIMIT 600").fetchall()
         selections={}
         for item in self.r.native.perception.quality.suggestions()['suggestions']:
             if not item['stale']:selections.setdefault(item['asset_id'],item)
@@ -195,9 +196,20 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         for node,asset,revision,payload in rows:
             if asset not in selections:continue
             if asset not in assets and len(assets)>=80:continue
-            record=json.loads(payload);entry=assets.setdefault(asset,{'asset_id':asset,'revision':revision,'selection_id':selections[asset]['clip_id'],'concepts':set(),'label_support':{},'evidence_ids':[]})
-            for candidate in record.get('candidates',[]):
-                if candidate['label'] not in generic:entry['label_support'].setdefault(candidate['label'],set()).add(round(record.get('start_seconds',0),6))
+            try:
+                record=json.loads(payload)
+                candidates=record.get('candidates')
+                timestamp=record.get('start_seconds')
+                if (type(candidates) is not list or type(timestamp) not in (int,float) or
+                        not 0<=timestamp<1000000000000 or
+                        any(type(candidate) is not dict or type(candidate.get('label')) is not str or
+                            not candidate['label'].strip() for candidate in candidates)):
+                    continue
+            except (AttributeError,TypeError,ValueError):
+                continue
+            entry=assets.setdefault(asset,{'asset_id':asset,'revision':revision,'selection_id':selections[asset]['clip_id'],'concepts':set(),'label_support':{},'evidence_ids':[]})
+            for candidate in candidates:
+                if candidate['label'] not in generic:entry['label_support'].setdefault(candidate['label'],set()).add(round(timestamp,6))
             entry['evidence_ids'].append(node)
         for entry in assets.values():entry['concepts']={label for label,times in entry['label_support'].items() if len(times)>=2}
         pairs=[];values=list(assets.values())
