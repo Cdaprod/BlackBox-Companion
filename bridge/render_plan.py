@@ -17,6 +17,14 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def eligible_video_reference(ref, revision, end):
+    # Native observation caches are untrusted; a single bad row may not crash preflight.
+    if type(ref) is not dict or ref.get('revision') != revision or ref.get('media_type', 'video') != 'video':
+        return False
+    duration=ref.get('duration')
+    return type(duration) in (int,float) and 0 < duration < 1000000000000 and ticks(duration) >= end
+
+
 def build_render_plan(composition, recipes, selections, sources):
     """Inputs are registry snapshots, not operator-supplied paths or command lines."""
     content = composition['content']
@@ -41,7 +49,7 @@ def build_render_plan(composition, recipes, selections, sources):
         current = sources.get(source['asset_id'])
         require(current and current['revision'] == source['revision'], 'Composition source is stale or unavailable')
         require(current['provider'] == 'apple_photos', 'Unsupported source provider')
-        require(any(ref['revision'] == source['revision'] and ref.get('media_type', 'video') == 'video' and ticks(ref['duration']) >= end for ref in current['references']), 'Authorized current video reference or duration unavailable')
+        require(any(eligible_video_reference(ref,source['revision'],end) for ref in current['references']), 'Authorized current video reference or duration unavailable')
         selection = selections.get(item['selection_id'])
         require(selection and selection['asset_id'] == source['asset_id'] and selection['revision'] == source['revision'], 'Saved selection source mismatch')
         require(ticks(selection['start']) == start and ticks(selection['end']) == end, 'Saved selection interval mismatch')

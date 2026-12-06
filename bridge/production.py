@@ -10,6 +10,7 @@ from fastapi import HTTPException,Request
 from html import escape
 try:
     from .render_plan import build_render_plan
+    from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
     from .media_preflight import assess_execution
     from .render_admission import assess_admission
@@ -18,6 +19,7 @@ try:
     from .playback_sessions import PlaybackSessions
 except ImportError:
     from render_plan import build_render_plan
+    from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
     from media_preflight import assess_execution
     from render_admission import assess_admission
@@ -429,7 +431,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 source=db.execute('SELECT source,revision FROM media_assets WHERE id=?',(asset,)).fetchone()
                 if not source:raise ValueError('Composition source unavailable')
                 refs=db.execute("SELECT n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0",(asset,)).fetchall()
-                sources[asset]={'provider':source[0],'revision':source[1],'references':[json.loads(ref[0]) for ref in refs]}
+                sources[asset]={'provider':source[0],'revision':source[1],'references':[metadata for ref in refs if (metadata:=current_native_reference(ref[0])) is not None]}
             key=item['recipe_revision']
             if key not in recipes:
                 recipe=db.execute('SELECT payload FROM recipe_revisions WHERE id=?',(key,)).fetchone()
@@ -506,8 +508,21 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 if asset in sources:continue
                 refs=db.execute("SELECT n.agent_id,a.last_seen,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0",(asset,)).fetchall()
                 representations=db.execute("SELECT payload FROM media_representations WHERE asset_id=? AND kind='fast'",(asset,)).fetchall()
-                sources[asset]={'references':[{'agent_id':ref[0],'last_seen':ref[1],**{k:v for k,v in json.loads(ref[2]).items() if k in ('revision','duration','media_type')}} for ref in refs],
-                                'representations':[json.loads(rep[0]) for rep in representations]}
+                reference_reports=[]
+                for agent,last_seen,raw in refs:
+                    metadata=current_native_reference(raw)
+                    if (metadata is None or type(agent) is not str or not agent or
+                            type(last_seen) not in (int,float) or not 0<=last_seen<1000000000000):
+                        continue
+                    reference_reports.append({'agent_id':agent,'last_seen':last_seen,
+                                              **{key:value for key,value in metadata.items()
+                                                 if key in ('revision','duration','media_type')}})
+                representation_reports=[]
+                for (raw,) in representations:
+                    metadata=safe_json_object(raw)
+                    if metadata is not None and type(metadata.get('evidence',{})) is dict:
+                        representation_reports.append(metadata)
+                sources[asset]={'references':reference_reports,'representations':representation_reports}
             now=time.time()
             inspections=self.capabilities.latest_for_plan(db,revision,request['request_id'],plan,now)
         try:bridge_free=shutil.disk_usage(self.r.inventory.path.parent).free
