@@ -83,3 +83,7 @@ Project: `Cdaprod/BlackBox-Companion`; exact native checkout: `~/Documents/Codex
 ### V07 bridge live commissioning
 
 New PhotoKit poster endpoints are live (owner-authenticated GET: HTTP 200 queued), Caddy HTML byte-matches main, and the running bridge preserved 80,388 retrieval records. The current native Library Agent is older and remains untouched because Handoff's isolated command HOME cannot safely replace/re-sign a user's macOS Photos-authorized bundle. Browser test: 390px two columns, 1440px five columns, working comparison, no automatic temporal frame POST. Live bridge is hotpatched, not a replacement Docker image; next standard Compose rebuild uses main. See PHOTOKIT-GALLERY-DELIVERY-V07.md.
+
+### V07 macOS commissioning helper
+
+Prepared executable agents/apple/Commission PhotoKit Agent.command for safe one-click Finder commissioning. Requires the real user session and existing paired app; refuses to overwrite the running process, backs up the signed bundle, verifies build/signature through build.sh, and launches the same bundle. Not executed under Handoff's isolated HOME; live native thumbnail delivery remains unverified.

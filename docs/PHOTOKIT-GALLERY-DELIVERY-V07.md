@@ -50,3 +50,13 @@ No end-to-end live-photo success may be claimed without a verified real source i
 - Real Chromium browser checks at 390px and 1440px showed 50 assets, no page-level horizontal overflow, 2 and 5 gallery columns respectively, functional selection/compare dialog, working collection tabs, zero page errors and **zero POST requests to the temporal preview-frame acquisition endpoint**.
 - The current authorized macOS PhotoKit app has not been reinstalled/restarted: new posters continue to be queued until its independent PhotoThumbnailProvider poller is commissioned. Browser-to-PhotoKit delivery is NOT yet verified end-to-end.
 - The local Docker Compose plugin is unavailable under the isolated Handoff runtime. A temporary clean-context image build was cancelled because it would download a substantial browser/desktop package layer. The existing bridge container was patched in place without pruning Docker assets or changing other running services.
+
+### Safe macOS commissioning helper
+
+Source: agents/apple/Commission PhotoKit Agent.command (executable file).
+
+Under the user's real macOS Finder session: first quit the currently running Companion Library Agent, then double-click the helper in the local repository. It checks for the existing paired app and apple-agent.json, backs up the signed application bundle, invokes the project's audited agents/apple/build.sh, verifies the build and signature through that script, and launches the same existing app bundle. It never copies, prints, or mutates the pairing credentials or the Photos library.
+
+It deliberately refuses to upgrade while the native agent is running. macOS may require Photos permission to be granted again after application code re-signing. Handoff's isolated command worker must not invoke this helper as if it were a genuine Finder login session.
+
+The helper was syntax-checked using bash -n, but **has not been executed** in the real macOS session. Once commissioned, verify that /api/assets/{asset_id}/thumbnail transitions from queued to ready for an actual locally available source, then verify a real thumbnail renders in the mobile gallery. Do not claim that transition in advance.
