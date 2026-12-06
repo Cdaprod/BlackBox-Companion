@@ -564,6 +564,19 @@ def install(app,native,require_auth):
         agent=native.authenticate(req)
         try:return native.perception.quality.finish_preview(agent,key,body.ready)
         except ValueError:raise HTTPException(409,'Preview expired or source changed')
+    @app.post('/api/media/agent/capability-inspections/claim')
+    def claim_capability(req:Request):
+        agent=native.authenticate(req)
+        return Response(json.dumps(native.production.capabilities.claim(agent)),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+    @app.post('/api/media/agent/capability-inspections/{key}/result')
+    async def finish_capability(req:Request,key:str):
+        agent=native.authenticate(req)
+        data=bytearray()
+        async for chunk in req.stream():
+            if len(data)+len(chunk)>4096:raise HTTPException(413,'Capability report exceeds policy limit')
+            data.extend(chunk)
+        try:return native.production.capabilities.finish(agent,key,json.loads(data))
+        except (ValueError,TypeError,KeyError):raise HTTPException(409,'Invalid or inactive capability inspection')
     @app.post('/api/media/agent/claim')
     def claim(req:Request):return native.claim(native.authenticate(req))
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)
