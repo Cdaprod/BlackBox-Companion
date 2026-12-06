@@ -28,7 +28,7 @@ class SyntheticRegistry:
     def __init__(self,path):
         self.path=path
         self.native=SimpleNamespace(perception=SimpleNamespace(quality=SimpleNamespace(
-            suggestions=lambda:{'suggestions':[{'asset_id':asset,'clip_id':'clip:'+asset,'stale':False}
+            suggestions=lambda:{'suggestions':[{'asset_id':asset,'clip_id':'clip:'+asset,'stale':False,'start':0.,'end':3.}
                                                 for asset in ('a','b')]})))
         with self.db() as db:
             db.executescript('''

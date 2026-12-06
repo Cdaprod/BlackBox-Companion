@@ -1082,3 +1082,24 @@ def test_media_execution_evidence_is_read_only(native):
             assert db.execute('SELECT count(*) FROM native_jobs').fetchone()[0]==before
         client.delete(path+'/render-request',headers=headers,params={'request_id':result['request_id']})
         assert client.get(path+'/media-preflight',headers=headers).status_code==409
+
+
+@pytest.mark.parametrize('outside,forged_boolean',[(True,False),(False,True)])
+def test_actual_relationship_validation_rejects_outside_selection_and_boolean_cache(native,outside,forged_boolean):
+    agent=native.pair('Mac')['agent_id']
+    for i in range(2):
+        body=reference();body.assets[0].local_identifier='rc'+str(i);body.assets[0].cloud_identifier='rc'+str(i)
+        asset=native.discover(agent,body)['assets'][0]['asset_id']
+        clip=native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='RC selection'))
+        with native.r.db() as db:
+            db.execute('INSERT INTO interval_suggestions VALUES(?,?,?,?,?)',(asset,asset,'r1',clip['clip_id'],json.dumps({'asset_id':asset,'revision':'r1','start':1,'end':7,'clip_id':clip['clip_id']})))
+            for stamp in ([8,9] if outside else [1,5]):
+                native.retrieval._write(db,'concepts:'+asset+str(stamp),asset,'r1','','L3','apple_photos',{'value':'Candidates','level':'L3','start_seconds':stamp,'candidates':[{'label':'machinery'},{'label':'fabrication'}]},None)
+    native.production.discover_related()
+    if forged_boolean:
+        with native.r.db() as db:
+            key,raw=db.execute('SELECT id,payload FROM media_relationships').fetchone();payload=json.loads(raw)
+            for source in payload['sources']:
+                for label in payload['shared_concepts']:source['concept_sample_times'][label]=[True,5]
+            db.execute('UPDATE media_relationships SET payload=? WHERE id=?',(json.dumps(payload),key))
+    assert native.production.relationships()['relationships']==[]

@@ -209,6 +209,8 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                     continue
             except (AttributeError,TypeError,ValueError):
                 continue
+            start,end=selections[asset].get('start'),selections[asset].get('end')
+            if type(start) not in (int,float) or type(end) not in (int,float) or not 0<=start<end<1000000000000 or not start<=timestamp<=end:continue
             entry=assets.setdefault(asset,{'asset_id':asset,'revision':revision,'selection_id':selections[asset]['clip_id'],'concepts':set(),'label_support':{},'evidence_ids':[]})
             for candidate in candidates:
                 if candidate['label'] not in generic:entry['label_support'].setdefault(candidate['label'],set()).add(round(timestamp,6))
@@ -257,6 +259,8 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                         revision=source['revision']
                         identifiers=source['evidence_ids']
                         expected=source['concept_sample_times']
+                        if type(expected) is not dict or set(expected)!=set(shared):break
+                        if any(type(expected[label]) is not list or len(expected[label])<2 or any(type(t) not in (int,float) or not 0<=t<1000000000000 for t in expected[label]) or expected[label]!=sorted(set(expected[label])) for label in shared):break
                         if not isinstance(identifiers,list) or not identifiers or len(set(identifiers))!=len(identifiers):
                             break
                         asset=db.execute('SELECT revision FROM media_assets WHERE id=?',(asset_id,)).fetchone()
@@ -266,6 +270,8 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                         selection=json.loads(clip[0])
                         if selection.get('asset_id')!=asset_id or selection.get('revision')!=revision:
                             break
+                        start,end=selection.get('start'),selection.get('end')
+                        if type(start) not in (int,float) or type(end) not in (int,float) or not 0<=start<end<1000000000000:break
                         support={label:set() for label in shared}
                         for evidence_id in identifiers:
                             evidence=db.execute("SELECT r.payload FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id=? AND r.asset_id=? AND r.revision=? AND r.id LIKE 'concepts:%' AND coalesce(c.active,1)=1",(evidence_id,asset_id,revision)).fetchone()
@@ -275,6 +281,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                             timestamp=record.get('start_seconds')
                             if type(timestamp) not in (int,float) or not 0 <= timestamp < 1000000000000:
                                 break
+                            if not start<=timestamp<=end:break
                             sample=round(timestamp,6)
                             for candidate in record.get('candidates',[]):
                                 label=candidate.get('label')
