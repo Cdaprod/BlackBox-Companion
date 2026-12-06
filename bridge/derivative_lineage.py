@@ -137,7 +137,7 @@ def validate_draft(record, preflight, request, current_revisions):
                       'composition_content_hash', 'plan_id', 'request_id', 'destination',
                       'segments', 'artifact'), 'lineage')
     expected = prepare_draft(preflight, request, lineage['artifact'], current_revisions)
-    _require(record == expected, 'Derivative lineage mismatch')
+    _require(_canonical(record) == _canonical(expected), 'Derivative lineage mismatch')
     return True
 
 

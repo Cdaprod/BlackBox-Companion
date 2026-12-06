@@ -140,6 +140,14 @@ class DerivativeLineageTests(unittest.TestCase):
         d['schema_version']=True
         with self.assertRaises(ValueError):validate_draft(d,p,r,rev)
 
+    def test_nested_scalar_aliases_rejected(self):
+        d,p,r,a,rev=self.make()
+        d['lineage']['schema_version']=True
+        with self.assertRaises(ValueError):validate_draft(d,p,r,rev)
+        d,p,r,a,rev=self.make()
+        d['lineage']['segments'][0]['source_interval']['start']=False
+        with self.assertRaises(ValueError):validate_draft(d,p,r,rev)
+
     def test_no_writer_side_effects_to_existing_tables(self):
         d,p,r,a,rev=self.make()
         with sqlite3.connect(':memory:') as db:

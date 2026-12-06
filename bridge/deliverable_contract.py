@@ -109,5 +109,5 @@ def validate_deliverable_draft(manifest, derivative, preflight, request, current
         caption = {'sha256': caption['sha256'], 'bytes': caption['bytes']}
     expected = build_deliverable_draft(derivative, preflight, request, current_revisions,
                                        b['destination'], b['metadata'], caption)
-    _require(manifest == expected, 'Manifest changed or authorization was forged')
+    _require(_canonical(manifest) == _canonical(expected), 'Manifest changed or authorization was forged')
     return True

@@ -108,6 +108,12 @@ class DeliverableTests(unittest.TestCase):
         altered=copy.deepcopy(result);altered['binding']['schema_version']=True
         with self.assertRaises(ValueError):validate_deliverable_draft(altered,d,p,r,rev)
 
+    def test_nested_video_scalar_alias_rejected(self):
+        result,inputs=self.build()
+        d,p,r,rev,m,c=inputs
+        result['binding']['video']['bytes']=float(result['binding']['video']['bytes'])
+        with self.assertRaises(ValueError):validate_deliverable_draft(result,d,p,r,rev)
+
     def test_extra_locator_or_link_rejected(self):
         result,inputs=self.build()
         d,p,r,rev,m,c=inputs
