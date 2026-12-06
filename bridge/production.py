@@ -225,6 +225,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         # Read-only reconciliation of the rebuildable suggestion cache.
         # Saved selections, current revisions and active concept support must match.
         with self.r.db() as db:
+            db.execute('BEGIN')  # Stable SQLite snapshot for the cached relation and all evidence queries.
             rows=db.execute('SELECT id,payload FROM media_relationships LIMIT 20').fetchall()
             eligible=[]
             for key,payload in rows:
@@ -232,7 +233,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                     relation=json.loads(payload)
                     sources=relation['sources']
                     shared=relation['shared_concepts']
-                    if relation.get('kind')!='shared_inferred_concepts' or not isinstance(shared,list) or len(set(shared))<2 or len(sources)!=2:
+                    if (relation.get('kind')!='shared_inferred_concepts' or not isinstance(shared,list) or
+                            len(shared)<2 or any(type(label) is not str or not label.strip() for label in shared) or
+                            len(set(shared))!=len(shared) or not isinstance(sources,list) or len(sources)!=2):
                         continue
                     valid=[]
                     for source in sources:
@@ -255,7 +258,10 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                             if not evidence:
                                 break
                             record=json.loads(evidence[0])
-                            sample=round(record.get('start_seconds',0),6)
+                            timestamp=record.get('start_seconds')
+                            if type(timestamp) not in (int,float) or not 0 <= timestamp < 1000000000000:
+                                break
+                            sample=round(timestamp,6)
                             for candidate in record.get('candidates',[]):
                                 label=candidate.get('label')
                                 if label in support:

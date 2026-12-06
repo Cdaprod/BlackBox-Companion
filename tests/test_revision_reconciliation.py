@@ -174,6 +174,51 @@ class ReconciliationTests(unittest.TestCase):
         self.native('a','agent','r1',12.5)
         self.assertEqual(self.duration('a'),12.5)
 
+    def test_duplicate_shared_concepts_do_not_inflate_reconciliation(self):
+        self.make_relationship()
+        with self.r.db() as db:
+            relation=json.loads(db.execute('SELECT payload FROM media_relationships').fetchone()[0])
+            relation['shared_concepts'].append('rain')
+            db.execute('UPDATE media_relationships SET payload=?',(json.dumps(relation),))
+        self.assertEqual(self.listed(),[])
+
+    def test_missing_evidence_sample_timestamp_is_not_assumed_zero(self):
+        self.make_relationship()
+        with self.r.db() as db:
+            db.execute("UPDATE retrieval_records SET payload=? WHERE id='concepts:a:1.0'",
+                       (json.dumps({'candidates':[{'label':'rain'},{'label':'street'}]}),))
+            relation=json.loads(db.execute('SELECT payload FROM media_relationships').fetchone()[0])
+            relation['sources'][0]['concept_sample_times']={'rain':[0,2.0],'street':[0,2.0]}
+            db.execute('UPDATE media_relationships SET payload=?',(json.dumps(relation),))
+        self.assertEqual(self.listed(),[])
+
+    def test_boolean_evidence_sample_timestamp_is_not_numeric(self):
+        self.make_relationship()
+        with self.r.db() as db:
+            db.execute("UPDATE retrieval_records SET payload=? WHERE id='concepts:a:1.0'",
+                       (json.dumps({'start_seconds':True,'candidates':[{'label':'rain'},{'label':'street'}]}),))
+            relation=json.loads(db.execute('SELECT payload FROM media_relationships').fetchone()[0])
+            relation['sources'][0]['concept_sample_times']={'rain':[1,2.0],'street':[1,2.0]}
+            db.execute('UPDATE media_relationships SET payload=?',(json.dumps(relation),))
+        self.assertEqual(self.listed(),[])
+
+    def test_relationship_evidence_reads_use_one_sqlite_snapshot(self):
+        self.make_relationship()
+        trace=[]
+        original=self.r.db
+        from contextlib import contextmanager
+        @contextmanager
+        def instrumented():
+            with original() as db:
+                db.set_trace_callback(trace.append)
+                yield db
+        self.r.db=instrumented
+        self.assertEqual(len(self.listed()),1)
+        observed=[sql.strip().upper() for sql in trace]
+        self.assertIn('BEGIN',observed)
+        self.assertLess(observed.index('BEGIN'),next(i for i,s in enumerate(observed)
+                          if s.startswith('SELECT ID,PAYLOAD FROM MEDIA_RELATIONSHIPS')))
+
     def test_malformed_native_json_is_unknown_not_search_failure(self):
         self.native('a','agent','r1',14)
         with self.r.db() as db:
