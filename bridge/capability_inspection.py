@@ -59,8 +59,9 @@ class CapabilityInspections:
             raise ValueError('Inspection unavailable')
         return row
 
-    def _valid(self, db, row):
-        plan = self._current(db, row['revision'], row['request_id'])
+    def _valid(self, db, row, plan=None):
+        if plan is None:
+            plan = self._current(db, row['revision'], row['request_id'])
         matches = [s for s in plan['plan']['segments'] if s['source'] == {'asset_id': row['asset_id'], 'revision': row['source_revision']}]
         if not matches:
             raise ValueError('Inspection source changed')
@@ -68,22 +69,42 @@ class CapabilityInspections:
         if not ref or ticks(json.loads(ref[0])['duration']) < max(s['source_interval']['end'] for s in matches):
             raise ValueError('Inspection source authorization changed')
 
-    def _view(self, db, row):
+    def _view(self, db, row, plan=None, now=None):
+        now = self.clock() if now is None else now
         state = row['state']
-        if state in ('queued', 'claimed') and self.clock() >= row['expires']:
+        if state in ('queued', 'claimed') and now >= row['expires']:
             state = 'expired'
         if state in ('queued', 'claimed', 'completed'):
             try:
-                self._valid(db, row)
+                self._valid(db, row, plan)
             except ValueError:
                 state = 'source_or_request_changed'
-        if state == 'completed' and self.clock() - row['observed'] >= 300:
+        if state == 'completed' and not (row['observed'] is not None and 0 <= now - row['observed'] < 300):
             state = 'evidence_expired'
         return {'inspection_id': row['id'], 'request_id': row['request_id'], 'asset_id': row['asset_id'],
                 'source_revision': row['source_revision'], 'state': state,
                 'evidence': json.loads(row['result']) if state == 'completed' else None,
-                'observed_at': row['observed'], 'render_authorized': False, 'media_written': False,
+                'observed_at': row['observed'], 'expires_at': row['expires'],
+                'evidence_valid_for_seconds': max(0, int(300 - (now - row['observed']))) if state == 'completed' else 0,
+                'render_authorized': False, 'media_written': False,
                 'publishing_allowed': False, 'limitations': ['No network access, full-original read, decode or encode test; metadata only', 'Temporary space is a snapshot, not a reservation or admission']}
+
+    def latest_for_plan(self, db, revision, request_id, plan, now):
+        """Latest attempt per pinned source; caller holds a validated read snapshot.
+        Do not fall back to older evidence when a newer attempt is pending/cancelled.
+        Only owner-safe views leave this method.
+        """
+        latest = {}
+        for item in plan['plan']['segments']:
+            source = item['source']
+            asset = source['asset_id']
+            if asset in latest:
+                continue
+            row = db.execute("""SELECT * FROM capability_inspections
+                WHERE revision=? AND request_id=? AND asset_id=? AND source_revision=?
+                ORDER BY rowid DESC LIMIT 1""", (revision, request_id, asset, source['revision'])).fetchone()
+            latest[asset] = self._view(db, row, plan, now) if row else None
+        return latest
 
     def create(self, revision, request_id, asset_id, confirmed):
         if confirmed is not True:

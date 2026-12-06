@@ -102,3 +102,30 @@ class InspectionTests(unittest.TestCase):
         self.assertEqual(self.service.active('agent','missing'), {'active': False})
         self.service.status('r',key,cancel=True)
         self.assertEqual(self.service.active('agent',key), {'active': False})
+
+
+    def test_latest_attempt_scope_and_freshness(self):
+        key = self.create()['inspection_id']
+        self.service.claim('agent')
+        self.service.finish('agent',key,result())
+        def latest():
+            with self.runtime.db() as db:
+                return self.service.latest_for_plan(db,'r','q',plan(db,'r'),self.now)['a']
+        self.assertEqual(latest()['state'],'completed')
+        self.assertEqual(latest()['evidence_valid_for_seconds'],300)
+        self.assertNotIn('private-local',str(latest()))
+        self.now = 99
+        self.assertEqual(latest()['state'],'evidence_expired')
+        self.now = 100
+        self.runtime.conn.execute('UPDATE media_agents SET revoked=1'); self.runtime.conn.commit()
+        self.assertIsNone(latest()['evidence'])
+        self.runtime.conn.execute('UPDATE media_agents SET revoked=0'); self.runtime.conn.commit()
+        newer = self.create()['inspection_id']
+        self.assertNotEqual(newer,key)
+        self.assertEqual(latest()['state'],'queued')
+        self.assertIsNone(latest()['evidence'])
+        self.service.status('r',newer,cancel=True)
+        self.assertEqual(latest()['state'],'cancelled')
+        self.assertIsNone(latest()['evidence'])
+        with self.runtime.db() as db:
+            self.assertIsNone(self.service.latest_for_plan(db,'r','other',plan(db,'r'),self.now)['a'])

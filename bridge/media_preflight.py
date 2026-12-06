@@ -7,7 +7,7 @@ except ImportError:
     from render_plan import ticks
 
 
-def assess_execution(request, plan, sources, governor, now, bridge_free_bytes=None):
+def assess_execution(request, plan, sources, governor, now, bridge_free_bytes=None, inspections=None):
     if request['state'] != 'awaiting_media_preflight' or request['spec']['plan_id'] != plan['plan_id']:
         raise ValueError('Current preparation request required')
     spec = request['spec']
@@ -31,10 +31,26 @@ def assess_execution(request, plan, sources, governor, now, bridge_free_bytes=No
         prefix = 'network_required_at_observation' if network is True else 'readable_prefix_at_observation' if network is False else 'unknown'
         observed = fast.get('observed_at')
         age = int(now - observed) if isinstance(observed, (int, float)) and isfinite(observed) and 0 <= observed <= now else None
+        inspection = (inspections or {}).get(asset)
+        if inspection and (inspection['request_id'] != request['request_id'] or inspection['asset_id'] != asset or inspection['source_revision'] != revision):
+            inspection = None
+        if inspection:
+            # Never reuse a stale measurement or conflate metadata with verified streams.
+            inspection = dict(inspection)
+            observed_at = inspection.get('observed_at')
+            fresh = (inspection['state'] == 'completed' and isinstance(observed_at, (int, float))
+                     and isfinite(observed_at) and 0 <= now - observed_at < 300)
+            if inspection['state'] == 'completed' and not fresh:
+                inspection.update(state='evidence_expired', evidence=None, evidence_valid_for_seconds=0)
+            if inspection['state'] != 'completed':
+                inspection['evidence'] = None
+            evidence = inspection.get('evidence')
+            inspection['measured_duration_covers_interval'] = (evidence['duration_us'] >= end
+                if evidence and evidence.get('duration_us') is not None else None)
         reports.append({'asset_id': asset, 'revision': revision, 'required_end_us': end,
                         'connected_agent_count': len(agents), 'resource_prefix_evidence': prefix,
                         'evidence_age_seconds': age, 'original_access': 'unverified',
-                        'stream_properties': 'unverified'})
+                        'stream_properties': 'unverified', 'capability_inspection': inspection})
     # Scenario only, not an encoder setting, upper bound, or native disk measurement.
     duration = spec['duration_us']
     video_bps = 12_000_000

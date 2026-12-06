@@ -396,10 +396,11 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 sources[asset]={'references':[{'agent_id':ref[0],'last_seen':ref[1],**{k:v for k,v in json.loads(ref[2]).items() if k in ('revision','duration','media_type')}} for ref in refs],
                                 'representations':[json.loads(rep[0]) for rep in representations]}
             now=time.time()
+            inspections=self.capabilities.latest_for_plan(db,revision,request['request_id'],plan,now)
         try:bridge_free=shutil.disk_usage(self.r.inventory.path.parent).free
         except OSError:bridge_free=None
         governor=self.r.native.retrieval.governor.status()
-        return assess_execution(request,plan,sources,governor,now,bridge_free)
+        return assess_execution(request,plan,sources,governor,now,bridge_free,inspections)
 
     def cancel_render_request(self,revision,request_id):
         with self.r.db() as db:

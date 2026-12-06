@@ -87,3 +87,24 @@ class MediaPreflightTests(unittest.TestCase):
         result = assess_execution(request, plan, sources, governor, now)
         self.assertEqual(result['common_connected_agent_count'], 0)
         self.assertFalse(result['render_authorized'])
+
+
+    def test_capability_evidence_never_grants_admission(self):
+        request, plan, sources, governor, now = fixture()
+        evidence = {'duration_us': 3_000_000, 'original_access': 'original_item_resolved', 'h264_encoder_advertised': True, 'temporary_free_bytes': 1000000000}
+        inspection = {'request_id': 'q', 'asset_id': 'a', 'source_revision': 'r1', 'state': 'completed', 'observed_at': 99, 'evidence': evidence, 'evidence_valid_for_seconds': 299}
+        report = assess_execution(request,plan,sources,governor,now,inspections={'a':inspection})
+        self.assertEqual(report['sources'][0]['capability_inspection']['evidence'], evidence)
+        self.assertFalse(report['sources'][0]['capability_inspection']['measured_duration_covers_interval'])
+        self.assertIsNone(report['sources'][1]['capability_inspection'])
+        self.assertEqual(report['sources'][0]['original_access'],'unverified')
+        self.assertIsNone(report['resources']['native_free_bytes'])
+        self.assertFalse(report['render_authorized'])
+        self.assertEqual(report['blockers'],assess_execution(request,plan,sources,governor,now)['blockers'])
+        for change in ({'observed_at':-200},{'observed_at':101},{'state':'cancelled'}):
+            observed=assess_execution(request,plan,sources,governor,now,inspections={'a':{**inspection,**change}})['sources'][0]['capability_inspection']
+            self.assertIsNone(observed['evidence'])
+            self.assertIsNone(observed['measured_duration_covers_interval'])
+        for change in ({'source_revision':'r0'},{'request_id':'old'},{'asset_id':'b'}):
+            self.assertIsNone(assess_execution(request,plan,sources,governor,now,inspections={'a':{**inspection,**change}})['sources'][0]['capability_inspection'])
+        self.assertEqual(inspection['evidence'],evidence)

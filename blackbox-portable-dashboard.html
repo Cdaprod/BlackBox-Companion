@@ -157,7 +157,7 @@ function statePill(c){if(c.state==='transferred')return'<span class="pill good">
 function render(){const count=clips.filter(c=>c.metadata?.description).length;const done=clips.filter(c=>c.state==='transferred').length;$('stat-clips').textContent=clips.length;$('stat-meta').textContent=count;$('stat-done').textContent=done;$('stat-size').textContent=formatSize(clips.reduce((s,c)=>s+c.size,0));$('queue-description').textContent=clips.length+' clip(s) · '+count+' with metadata';$('empty-state').classList.toggle('hidden',clips.length!==0);
 $('clip-list').innerHTML=clips.map(c=>{const m=c.metadata||metaDefault();const note=c.file?(c.duration?(Math.round(c.duration)+' sec · '):'')+(c.width?c.width+'×'+c.height+' · ':'')+formatSize(c.size):'Reattach '+formatSize(c.size)+' source file';const pct=(c.progress||0);return `<div class="clip" data-id="${clean(c.id)}"><div class="thumb">${c.poster?`<img src="${c.poster}" alt="Video frame preview">`:'▶'}</div><div style="min-width:0"><h3>${clean(c.name)}</h3><div class="clip-meta">${clean(note)}</div><div class="clip-desc">${clean(m.description||'Metadata has not been generated yet.')}</div><div class="clip-bottom">${statePill(c)}${m.editorial_review_recommended&&!m.reviewed?'<span class="pill warning">Rights review</span>':''}<div class="clip-actions"><button class="btn" data-action="edit">Edit</button><button class="btn" data-action="analyze" ${c.file?'':'disabled'}>✦ AI</button><button class="btn danger" data-action="remove">✕</button></div></div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${pct}%"></span></div>`:''}${c.error?`<div class="small-text" style="color:var(--red)">${clean(c.error)}</div>`:''}</div></div>`}).join('');$('transfers-list').innerHTML=clips.length?clips.map(c=>`<div class="transfer"><div class="row space"><div><strong>${clean(c.name)}</strong><div class="small-text">${clean(formatSize(c.size))} · ${clean(c.info||'No transfer started')}</div></div>${statePill(c)}</div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${c.progress||0}%"></span></div>`:''}</div>`).join(''):'<div class="empty">No footage added yet.</div>';$('schema-badge').textContent=templateHeaders?'Template loaded':'Draft mode';$('template-warning').classList.toggle('hidden',!!templateHeaders);$('schema-state').textContent=templateHeaders?`Imported ${templateHeaders.length} CSV columns: ${templateHeaders.join(' · ')}`:'No template imported. Draft CSV only; compatibility is not guaranteed.';renderMapping();persist();}
 function renderMapping(){const el=$('schema-mapper');if(!templateHeaders){el.innerHTML='';return}el.innerHTML=keys.map(k=>`<div class="field-wrap"><label class="field">${displayNames[k]}</label><select data-key="${k}"><option value="">— No mapping —</option>${templateHeaders.map(h=>`<option value="${clean(h)}" ${schemaMap[k]===h?'selected':''}>${clean(h)}</option>`).join('')}</select></div>`).join('')}
-function switchView(view){closeCompositionReview();if(view==='assets')loadAssets();else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['portfolio','assets','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={portfolio:'My Portfolio',assets:'Assets',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];window.scrollTo({top:0,behavior:'smooth'})}
+function switchView(view){closeCompositionReview();clearCapabilityPanels();if(view==='assets')loadAssets();else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['portfolio','assets','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={portfolio:'My Portfolio',assets:'Assets',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];window.scrollTo({top:0,behavior:'smooth'})}
 async function addFiles(files){const videos=Array.from(files).filter(f=>f.type.startsWith('video/')||/\.(mov|mp4|m4v|mxf|webm)$/i.test(f.name));if(!videos.length){toast('No video files found.',true);return}for(const file of videos){let c=clips.find(existing=>existing.name===file.name&&existing.size===file.size&&!existing.file);if(c){c.file=file;c.state=c.state==='transferred'?'transferred':'ready';c.error=''}else{c=defaultClip(file.name,file.size);c.file=file;clips.push(c)}probeVideo(c).then(async()=>{if(/^https?:$/.test(location.protocol)&&companionAuthorized&&$('auto-metadata').checked&&!c.metadata.description){try{await analyzeClip(c)}catch(e){toast(e.message,true)}}}).catch(()=>{});}render();toast(videos.length+' video(s) added or reattached.');}
 async function probeVideo(c){try{const result=await framesFromVideo(c.file,[0.5],true);c.duration=result.duration;c.width=result.width;c.height=result.height;c.poster=result.frames[0]||'';}catch(e){c.info='Video preview unavailable on this browser';}render()}
 async function framesFromVideo(file,fractions,previewOnly=false){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';v.style.cssText='position:fixed;width:2px;height:2px;left:-9999px;top:0;opacity:0;pointer-events:none';const url=URL.createObjectURL(file);document.body.appendChild(v);v.src=url;
@@ -371,11 +371,31 @@ function savedCompositionReview(composition,owner){
  if(composition.source_stale)message.textContent='Source changed; saved sequence review unavailable until rebased.';
  wrapper.append(summary,note,track,cueTrack,chooser,action,message,visual,cue,strip);return wrapper
 }
+// BEGIN capability status polling
+function capabilityPending(state){return state==='queued'||state==='claimed'}
+async function pollCapabilityStatus({read,alive,update,wait,clock,maxReads=40,budgetMs=120000}){
+ const deadline=clock()+budgetMs;
+ for(let n=0;n<maxReads&&alive()&&clock()<deadline;n++){
+  const result=await read();
+  if(!alive())return 'stopped';
+  if(clock()>=deadline)return 'budget';
+  update(result);
+  if(!capabilityPending(result.state))return 'terminal';
+  if(n+1<maxReads&&clock()<deadline)await wait(Math.min(3000,Math.max(0,deadline-clock())));
+ }
+ return alive()?'budget':'stopped'
+}
+// END capability status polling
+let activeCapabilityPoll=null;
+const capabilityPanelCleanups=new Set();
+function stopCapabilityPoll(){if(activeCapabilityPoll)activeCapabilityPoll()}
+function clearCapabilityPanels(){stopCapabilityPoll();for(const clear of capabilityPanelCleanups)clear()}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clearCapabilityPanels()});
 async function loadCompositionDrafts(){
  const generation=++compositionGeneration;
  const response=await requestBridge('/api/media/compositions');
  if(generation!==compositionGeneration)return;
- closeCompositionReview();const target=$('assets-compositions');target.replaceChildren();
+ closeCompositionReview();clearCapabilityPanels();capabilityPanelCleanups.clear();const target=$('assets-compositions');target.replaceChildren();
  for(const composition of response.compositions){
   const content=composition.content;
   let order=content.timeline.map(x=>({...x,baseId:x.trim_origin_selection_id||x.selection_id,bounds:x.trim_origin_interval||x.source_interval,start:x.source_interval.start,end:x.source_interval.end}));
@@ -458,7 +478,7 @@ async function loadCompositionDrafts(){
   const profileNote=document.createElement('p');profileNote.className='small-text';profileNote.textContent='Initial profile: H.264 MP4, 30 fps, contained framing, up to 1920 × 1080 in either orientation and 120 seconds. Preserve audio as AAC or remove it according to the saved plan. Captions remain a separate WebVTT file.';
   const prepareRequest=button('Record preparation request',async()=>{
    if(!checkedPlan||!confirmation.checked)return;
-   prepareRequest.disabled=true;confirmation.disabled=true;cancelRequest.disabled=true;preflight.disabled=true;preflightGeneration++;mediaCheck.disabled=true;mediaReport.replaceChildren();
+   prepareRequest.disabled=true;confirmation.disabled=true;cancelRequest.disabled=true;preflight.disabled=true;preflightGeneration++;mediaCheck.disabled=true;resetCapabilityRows();mediaReport.replaceChildren();
    try{
     const data=await requestBridge(requestPath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:checkedPlan.plan_id,profile:'personal-h264-30-v1',caption_delivery:checkedPlan.plan.captions.length?'sidecar_vtt':'none',confirmed:true})});
     showRequest(data);confirmation.checked=false;
@@ -468,14 +488,14 @@ async function loadCompositionDrafts(){
   let activeRequest=null;
   const cancelRequest=button('Cancel preparation request',async()=>{
    if(!activeRequest)return;
-   cancelRequest.disabled=true;prepareRequest.disabled=true;confirmation.disabled=true;preflight.disabled=true;preflightGeneration++;mediaCheck.disabled=true;mediaReport.replaceChildren();
+   cancelRequest.disabled=true;prepareRequest.disabled=true;confirmation.disabled=true;preflight.disabled=true;preflightGeneration++;mediaCheck.disabled=true;resetCapabilityRows();mediaReport.replaceChildren();
    try{showRequest(await requestBridge(requestPath+'?request_id='+encodeURIComponent(activeRequest.request_id),{method:'DELETE'}))}
    catch(e){requestStatus.textContent=e.message}
    finally{confirmation.disabled=!checkedPlan||composition.source_stale;prepareRequest.disabled=!checkedPlan||!confirmation.checked||composition.source_stale;cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';preflight.disabled=composition.source_stale;mediaCheck.disabled=activeRequest?.state!=='awaiting_media_preflight'}
   });cancelRequest.disabled=true;
   let preflightGeneration=0;
   function showRequest(data){
-   preflightGeneration++;mediaReport.replaceChildren();mediaCheck.disabled=data.state!=='awaiting_media_preflight';
+   preflightGeneration++;resetCapabilityRows();mediaReport.replaceChildren();mediaCheck.disabled=data.state!=='awaiting_media_preflight';
    activeRequest=data.request_id?data:null;
    requestStatus.textContent=data.state==='not_prepared'?'No preparation request recorded.':data.state.replaceAll('_',' ')+' · '+data.request_id.slice(0,12)+' · no execution authorized'+(data.detail?' · '+data.detail:'');
    cancelRequest.disabled=!activeRequest||activeRequest.state==='cancelled';
@@ -496,26 +516,114 @@ async function loadCompositionDrafts(){
   const planDownload=button('Export checked plan JSON',()=>{});planDownload.disabled=true;
   const planNote=document.createElement('p');planNote.className='small-text';planNote.textContent='Checks the saved revision only. No source media is accessed, exported or rendered.';
   const mediaReport=document.createElement('div');mediaReport.setAttribute('role','status');
+  const capabilityRows=document.createElement('div');
+  const capabilityCleanups=new Set();
+  let capabilityGeneration=0;
+  const capabilityPath='/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/capability-inspections';
+  function resetCapabilityRows(){
+   capabilityGeneration++;
+   for(const cleanup of capabilityCleanups)cleanup();
+   capabilityCleanups.clear();capabilityRows.replaceChildren()
+  }
+  function sourceCapabilityRow(source){
+   const row=document.createElement('div');row.className='media-body';row.style.minWidth='0';
+   const heading=document.createElement('strong');heading.textContent=(composition.source_names[source.asset_id]||'Source').split(' · ').at(-1);
+   const info=document.createElement('p');info.className='small-text';info.setAttribute('role','status');
+   const evidence=document.createElement('div');evidence.className='small-text';
+   const consent=document.createElement('input');consent.type='checkbox';
+   const label=document.createElement('label');label.append(consent,document.createTextNode(' Inspect this saved source locally, with Photos network retrieval disabled.'));
+   const controls=document.createElement('div');controls.className='row';controls.style.flexWrap='wrap';
+   const requestID=activeRequest?.request_id,generation=capabilityGeneration;
+   let current=source.capability_inspection,working=false,watching=false,uncertain=false,epoch=0,controller=null,evidenceTimer=null;
+   const visible=()=>generation===capabilityGeneration&&row.isConnected&&panel.open&&planPanel.open&&!document.hidden&&!$('view-assets').classList.contains('hidden')&&activeRequest?.request_id===requestID&&activeRequest?.state==='awaiting_media_preflight';
+   const matches=result=>result&&result.request_id===requestID&&result.asset_id===source.asset_id&&result.source_revision===source.revision;
+   const pending=()=>capabilityPending(current?.state);
+   const sync=()=>{start.disabled=working||watching||uncertain||!consent.checked||pending()||composition.source_stale;cancel.disabled=working||!pending();watch.disabled=working||watching||!pending()};
+   function stop(){
+    epoch++;controller?.abort();controller=null;watching=false;
+    if(activeCapabilityPoll===stop)activeCapabilityPoll=null;
+    sync()
+   }
+   function clearEvidence(){clearTimeout(evidenceTimer);evidenceTimer=null;evidence.replaceChildren()}
+   function cleanup(){stop();clearEvidence();consent.checked=false;sync()}
+   capabilityCleanups.add(cleanup);
+   async function call(path,opts={}){
+    const abort=new AbortController();controller=abort;const timer=setTimeout(()=>abort.abort(),5000);
+    try{return await requestBridge(path,{...opts,signal:abort.signal})}
+    finally{clearTimeout(timer);if(controller===abort)controller=null}
+   }
+   function paint(result){
+    if(result&&!matches(result))throw Error('Inspection no longer matches this saved source');
+    current=result;clearEvidence();
+    info.textContent=result?result.state.replaceAll('_',' '):'Not inspected';
+    if(result?.state==='completed'&&result.evidence&&result.evidence_valid_for_seconds>0){
+     const e=result.evidence,fmt=v=>v===null||v===undefined?'not measured':String(v);
+     const line=value=>{const p=document.createElement('p');p.textContent=value;evidence.append(p)};
+     line('Original item: '+e.original_access.replaceAll('_',' ')+' · full readability not verified');
+     line('Duration: '+(e.duration_us==null?'not measured':seconds(e.duration_us)+'s')+' · '+(e.width==null||e.height==null?'geometry not measured':e.width+' × '+e.height));
+     line('Nominal FPS: '+(e.nominal_fps_milli==null?'not measured':e.nominal_fps_milli/1000)+' · audio tracks: '+fmt(e.audio_tracks));
+     line('H.264 advertised: '+(e.h264_encoder_advertised==null?'not measured':e.h264_encoder_advertised?'yes':'no')+' · temporary volume free: '+(e.temporary_free_bytes==null?'not measured':(e.temporary_free_bytes/1000000000).toFixed(2)+' GB'));
+     if(e.duration_us!=null)line(e.duration_us>=source.required_end_us?'Measured duration covers required interval.':'Measured duration is shorter than required interval.');
+     line('Observed '+new Date(result.observed_at*1000).toLocaleString()+' · metadata snapshot only; no admission.');
+     evidenceTimer=setTimeout(()=>{clearEvidence();info.textContent='Evidence expired · check execution evidence again'},Math.max(0,result.evidence_valid_for_seconds)*1000)
+    }
+    sync()
+   }
+   async function watchStatus(){
+    if(!pending()||!visible())return;
+    stopCapabilityPoll();watching=true;const token=++epoch;activeCapabilityPoll=stop;sync();
+    const key=current.inspection_id;
+    try{
+     const outcome=await pollCapabilityStatus({read:()=>call(capabilityPath+'/'+encodeURIComponent(key)),alive:()=>token===epoch&&visible(),update:result=>{if(result.inspection_id!==key)throw Error('Inspection identity changed');paint(result)},wait:ms=>new Promise(resolve=>setTimeout(resolve,ms)),clock:()=>performance.now()});
+     if(token===epoch&&visible()&&outcome==='budget')info.textContent='Polling paused · check status or cancel; server expiry still applies.'
+    }catch(error){if(token===epoch&&visible())info.textContent='Status check stopped · '+error.message}
+    finally{if(token===epoch){watching=false;if(activeCapabilityPoll===stop)activeCapabilityPoll=null;sync()}}
+   }
+   const start=button('Request local inspection',async()=>{
+    if(!visible()||!consent.checked||pending()||working||uncertain)return;
+    working=true;consent.checked=false;clearEvidence();info.textContent='Requesting local-only inspection…';sync();
+    try{
+     const result=await call(capabilityPath,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({request_id:requestID,asset_id:source.asset_id,confirmed:true})});
+     if(!visible())return;paint(result);
+     working=false;void watchStatus()
+    }catch(error){uncertain=true;if(visible())info.textContent='Request outcome unknown or rejected · '+error.message+' · check execution evidence before retrying.'}
+    finally{working=false;sync()}
+   });
+   const cancel=button('Cancel inspection',async()=>{
+    if(!visible()||!pending()||working)return;
+    stop();working=true;clearEvidence();info.textContent='Requesting cancellation…';sync();
+    try{const result=await call(capabilityPath+'/'+encodeURIComponent(current.inspection_id),{method:'DELETE'});if(visible())paint(result)}
+    catch(error){if(visible())info.textContent='Cancellation not confirmed · '+error.message+' · check status.'}
+    finally{working=false;sync()}
+   });
+   const watch=button('Watch status',watchStatus);
+   consent.onchange=sync;controls.append(start,cancel,watch);row.append(heading,label,controls,info,evidence);capabilityRows.append(row);paint(current)
+  }
   const mediaCheck=button('Check execution evidence',async()=>{
-   const generation=++preflightGeneration;mediaCheck.disabled=true;mediaReport.textContent='Checking saved registry evidence…';
+   const generation=++preflightGeneration;resetCapabilityRows();mediaCheck.disabled=true;mediaReport.textContent='Checking saved registry evidence…';
    try{
     const result=await requestBridge('/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/media-preflight');
-    if(generation!==preflightGeneration)return;
+    if(generation!==preflightGeneration||!panel.isConnected||!panel.open||!planPanel.open||document.hidden||$('view-assets').classList.contains('hidden')||result.request_id!==activeRequest?.request_id)return;
     mediaReport.replaceChildren();
     const line=text=>{const p=document.createElement('p');p.className='small-text';p.textContent=text;mediaReport.append(p)};
     line('Execution blocked · '+result.common_connected_agent_count+' common recently connected source agents');
     for(const source of result.sources){
      const name=(composition.source_names[source.asset_id]||'Source').split(' · ').at(-1);
-     line(name+' · '+source.connected_agent_count+' connected references · '+source.resource_prefix_evidence.replaceAll('_',' ')+(source.evidence_age_seconds===null?'':' · '+source.evidence_age_seconds+'s old')+' · original and streams unverified')
+     line(name+' · '+source.connected_agent_count+' connected references · '+source.resource_prefix_evidence.replaceAll('_',' ')+(source.evidence_age_seconds===null?'':' · '+source.evidence_age_seconds+'s old')+' · full original and stream integrity unverified');
+     sourceCapabilityRow(source)
     }
     line('Illustrative encoded payload: '+(result.estimate.scenario_encoded_payload_bytes/1000000).toFixed(1)+' MB · '+result.estimate.nominal_output_frames+' nominal frames. Not a reserved budget or maximum.');
-    line('Bridge free storage: '+(result.resources.bridge_free_bytes===null?'unknown':(result.resources.bridge_free_bytes/1000000000).toFixed(2)+' GB')+' · native storage and encoder unverified.');
+    line('Bridge free storage: '+(result.resources.bridge_free_bytes===null?'unknown':(result.resources.bridge_free_bytes/1000000000).toFixed(2)+' GB')+' · see per-source observations below; native resource admission remains unverified.');
     line('Active queries: '+(result.resources.active_queries??'unknown')+' · indexing concurrency: '+(result.resources.analysis_concurrency??'unknown')+' · render admission unavailable.');
     line(result.blockers.map(b=>b.replaceAll('_',' ')).join(' · '));
    }catch(e){if(generation===preflightGeneration)mediaReport.textContent=e.message}
    finally{if(generation===preflightGeneration)mediaCheck.disabled=activeRequest?.state!=='awaiting_media_preflight'}
   });mediaCheck.disabled=true;
-  const planPanel=document.createElement('details');const planSummary=document.createElement('summary');planSummary.textContent='Render preparation';planPanel.append(planSummary,planNote,preflight,planDownload,planDetails,profileNote,confirmationLabel,prepareRequest,cancelRequest,requestStatus,mediaCheck,mediaReport);
+  const planPanel=document.createElement('details');const planSummary=document.createElement('summary');planSummary.textContent='Render preparation';planPanel.append(planSummary,planNote,preflight,planDownload,planDetails,profileNote,confirmationLabel,prepareRequest,cancelRequest,requestStatus,mediaCheck,mediaReport,capabilityRows);
+  const clearPanelEvidence=()=>{preflightGeneration++;resetCapabilityRows();mediaReport.replaceChildren();mediaCheck.disabled=activeRequest?.state!=='awaiting_media_preflight'};
+  capabilityPanelCleanups.add(clearPanelEvidence);
+  const stopHidden=()=>{if(!panel.open||!planPanel.open)clearPanelEvidence()};
+  panel.addEventListener('toggle',stopHidden);planPanel.addEventListener('toggle',stopHidden);
   let requestLoaded=false;planPanel.addEventListener('toggle',async()=>{if(!planPanel.open||requestLoaded)return;requestLoaded=true;preflight.disabled=true;try{showRequest(await requestBridge(requestPath))}catch(e){requestLoaded=false;requestStatus.textContent=e.message}finally{preflight.disabled=composition.source_stale}});
   panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,planPanel,limits,status);target.append(panel)
  }
