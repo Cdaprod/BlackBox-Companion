@@ -59,3 +59,13 @@ Project: `Cdaprod/BlackBox-Companion`; exact native checkout: `~/Documents/Codex
 - Added tests/test_semantic_story_card.js to exercise measured time selection, source provenance, safe text insertion, keyword-search semantics and bounded candidate count. All seven JavaScript contract suites pass.
 - Known blocker remains: some current source preview requests have no actual frame bytes. Never promote pending-image screenshot as marketing artwork, and do not fabricate placeholder footage.
 - The native semantic-context recovery patch was committed locally in cbf0844, but native application bundle commissioning remains unverified. Do not overwrite the ad-hoc-signed PhotoKit installation or change TCC permissions as part of this UI release.
+
+## V05 — immersive media cards and actual-vector Blender pipeline
+
+- Implemented a reusable attachImmersiveMedia UI surface with real source imagery as the full card background and a bounded translucent inspector; reused by Assets, native media search, narratives, related subcards, suggested intervals, and captured Portfolio records.
+- Pointer hover and touch hold use only existing sampled source frames as clearly labeled observations; release, mouse exit, browser visibility changes, card disposal, and scrolling away stop timers. Tap or expand opens a full-frame source inspector.
+- The scaffold for native continuous video explicitly rejects unverified external or same-origin URLs. Source-side streaming is not commissioned; NO claim of full-motion browser playback is made.
+- Poster sources remain actual existing media frames or captured portfolio thumbnails. Missing/invalid images do not get synthetic placeholders or an unsafe img source; existing frontend security test remains enforced.
+- Blender read-only projection created from production SQLite: 7,244 existing 256D L3 embeddings and nine existing 384D L3 embeddings. Sample contains 1,600 actual projected points from two **separate incompatible vector spaces**. The 3D point preview SVG, source data and Blender bpy scene/animation generator are committed. Blender was not executed because no Blender action or binary was exposed to this session.
+- Three additional 384D L0 embeddings were excluded from the L3 sample. Cross-model distances are never treated as meaningful. The published projection omits original captions, IDs, source locators, raw vectors and personal media.
+- No database reset, reanalysis, Photos authorization change, original media access, or publishing operation. The media-content and agent commissioning gates remain intact.

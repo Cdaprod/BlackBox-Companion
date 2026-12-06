@@ -26,6 +26,22 @@ I want this to feel right whether I'm at my MacBook or checking the library on m
 
 *The visual map above represents stored index records—not newly generated video content or approved publishing metadata.*
 
+### Exploring the vectors I already have
+
+![Read-only 3D projection of 1,600 actual source-bound media embeddings, separated into 256-dimensional and 384-dimensional spaces](docs/showcase/semantic-space-preview.svg)
+
+This is built from **my real media embedding records**, not a generic AI point cloud. My index contains **7,244 stored 256-dimensional L3 embeddings** and **9 stored 384-dimensional L3 embeddings**. We sampled 1,600 of them, projected each embedding model into its own 3D space, and rendered the diagram above directly from those coordinates. The positions aren't PCA or UMAP, and distances between different embedding spaces aren't meaningful.
+
+I've added a [Blender scene generator](tools/blender/render_semantic_space.py) that uses these same coordinates to build instanced glowing points, scene labels and a cinematic camera journey. The [read-only exporter](tools/blender/export_semantic_points.py) and [projected data](docs/showcase/semantic-space-points.json) are included for reproducibility. The illustration above is an SVG preview, **not yet a rendered Blender movie**. The export doesn't include my original video files, private asset identifiers, raw embedding vectors or full descriptions.
+
+What matters to me is seeing the structure of the knowledge my media library already contains, then using that understanding to navigate footage naturally.
+
+### Footage is the interface
+
+I'm moving toward reusable, full-card media surfaces instead of a fixed thumbnail-and-text layout. **Assets, semantic search, related recordings, narratives, time-bounded intervals and captured Portfolio media** should use the same immersive source viewer while keeping the relevant contextual overlays for each workflow.
+
+On desktop, hovering previews actual sampled source frames when available. On mobile, holding does the same; tapping opens the expanded source-frame inspector. These are explicitly **sampled frames, not continuous video**. Full-motion playback will require verified, authorized browser streaming from the source, and I won't pretend a filmstrip is already a decoded movie.
+
 ## Assets & Opportunities — real indexed footage
 
 The image below is a capture from the owner's real indexed media library, recorded December 6, 2026—not generated demo footage.
