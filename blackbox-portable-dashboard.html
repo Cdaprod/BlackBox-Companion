@@ -157,7 +157,7 @@ function statePill(c){if(c.state==='transferred')return'<span class="pill good">
 function render(){const count=clips.filter(c=>c.metadata?.description).length;const done=clips.filter(c=>c.state==='transferred').length;$('stat-clips').textContent=clips.length;$('stat-meta').textContent=count;$('stat-done').textContent=done;$('stat-size').textContent=formatSize(clips.reduce((s,c)=>s+c.size,0));$('queue-description').textContent=clips.length+' clip(s) · '+count+' with metadata';$('empty-state').classList.toggle('hidden',clips.length!==0);
 $('clip-list').innerHTML=clips.map(c=>{const m=c.metadata||metaDefault();const note=c.file?(c.duration?(Math.round(c.duration)+' sec · '):'')+(c.width?c.width+'×'+c.height+' · ':'')+formatSize(c.size):'Reattach '+formatSize(c.size)+' source file';const pct=(c.progress||0);return `<div class="clip" data-id="${clean(c.id)}"><div class="thumb">${c.poster?`<img src="${c.poster}" alt="Video frame preview">`:'▶'}</div><div style="min-width:0"><h3>${clean(c.name)}</h3><div class="clip-meta">${clean(note)}</div><div class="clip-desc">${clean(m.description||'Metadata has not been generated yet.')}</div><div class="clip-bottom">${statePill(c)}${m.editorial_review_recommended&&!m.reviewed?'<span class="pill warning">Rights review</span>':''}<div class="clip-actions"><button class="btn" data-action="edit">Edit</button><button class="btn" data-action="analyze" ${c.file?'':'disabled'}>✦ AI</button><button class="btn danger" data-action="remove">✕</button></div></div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${pct}%"></span></div>`:''}${c.error?`<div class="small-text" style="color:var(--red)">${clean(c.error)}</div>`:''}</div></div>`}).join('');$('transfers-list').innerHTML=clips.length?clips.map(c=>`<div class="transfer"><div class="row space"><div><strong>${clean(c.name)}</strong><div class="small-text">${clean(formatSize(c.size))} · ${clean(c.info||'No transfer started')}</div></div>${statePill(c)}</div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${c.progress||0}%"></span></div>`:''}</div>`).join(''):'<div class="empty">No footage added yet.</div>';$('schema-badge').textContent=templateHeaders?'Template loaded':'Draft mode';$('template-warning').classList.toggle('hidden',!!templateHeaders);$('schema-state').textContent=templateHeaders?`Imported ${templateHeaders.length} CSV columns: ${templateHeaders.join(' · ')}`:'No template imported. Draft CSV only; compatibility is not guaranteed.';renderMapping();persist();}
 function renderMapping(){const el=$('schema-mapper');if(!templateHeaders){el.innerHTML='';return}el.innerHTML=keys.map(k=>`<div class="field-wrap"><label class="field">${displayNames[k]}</label><select data-key="${k}"><option value="">— No mapping —</option>${templateHeaders.map(h=>`<option value="${clean(h)}" ${schemaMap[k]===h?'selected':''}>${clean(h)}</option>`).join('')}</select></div>`).join('')}
-function switchView(view){closeCompositionReview();clearCapabilityPanels();if(view==='assets')loadAssets();else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['portfolio','assets','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={portfolio:'My Portfolio',assets:'Assets',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];window.scrollTo({top:0,behavior:'smooth'})}
+function switchView(view){closeCompositionReview();clearCapabilityPanels();clearPlaybackPanels();if(view==='assets')loadAssets();else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['portfolio','assets','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={portfolio:'My Portfolio',assets:'Assets',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];window.scrollTo({top:0,behavior:'smooth'})}
 async function addFiles(files){const videos=Array.from(files).filter(f=>f.type.startsWith('video/')||/\.(mov|mp4|m4v|mxf|webm)$/i.test(f.name));if(!videos.length){toast('No video files found.',true);return}for(const file of videos){let c=clips.find(existing=>existing.name===file.name&&existing.size===file.size&&!existing.file);if(c){c.file=file;c.state=c.state==='transferred'?'transferred':'ready';c.error=''}else{c=defaultClip(file.name,file.size);c.file=file;clips.push(c)}probeVideo(c).then(async()=>{if(/^https?:$/.test(location.protocol)&&companionAuthorized&&$('auto-metadata').checked&&!c.metadata.description){try{await analyzeClip(c)}catch(e){toast(e.message,true)}}}).catch(()=>{});}render();toast(videos.length+' video(s) added or reattached.');}
 async function probeVideo(c){try{const result=await framesFromVideo(c.file,[0.5],true);c.duration=result.duration;c.width=result.width;c.height=result.height;c.poster=result.frames[0]||'';}catch(e){c.info='Video preview unavailable on this browser';}render()}
 async function framesFromVideo(file,fractions,previewOnly=false){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';v.style.cssText='position:fixed;width:2px;height:2px;left:-9999px;top:0;opacity:0;pointer-events:none';const url=URL.createObjectURL(file);document.body.appendChild(v);v.src=url;
@@ -291,6 +291,153 @@ function compositionSamplePosition(segment,sourceSeconds,captions){
 let activeCompositionReview=null;
 function closeCompositionReview(){if(activeCompositionReview)activeCompositionReview()}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)closeCompositionReview()});
+// BEGIN native playback controls contract
+function playbackPending(state){return ['queued','claimed','playing'].includes(state)}
+function playbackSessionView(result,revision,expected=null){
+ const states=['not_requested','queued','claimed','playing','completed','failed','cancelled','expired','source_or_manifest_changed'];
+ if(!result||!states.includes(result.state)||result.playback_verified!==false||result.render_authorized!==false||result.media_written!==false||result.publishing_allowed!==false||typeof result.playback_started!=='boolean')throw Error('Unexpected native playback status');
+ if(result.state==='not_requested'){
+  if(expected||result.playback_started||result.session_id)throw Error('Unexpected missing playback session');
+  return {state:'not_requested',playback_started:false}
+ }
+ if(result.composition_revision!==revision||!(/^[a-f0-9]{32}$/).test(result.session_id)||!(/^[a-f0-9]{64}$/).test(result.manifest_id)||!Number.isFinite(result.expires_at))throw Error('Playback session identity mismatch');
+ if(expected&&((expected.session_id&&result.session_id!==expected.session_id)||result.manifest_id!==expected.manifest_id))throw Error('Playback session changed');
+ if((['playing','completed'].includes(result.state)&&!result.playback_started)||(['queued','claimed'].includes(result.state)&&result.playback_started))throw Error('Inconsistent native playback status');
+ return {state:result.state,session_id:result.session_id,manifest_id:result.manifest_id,expires_at:result.expires_at,playback_started:result.playback_started}
+}
+function playbackManifestView(result,revision){
+ const m=result?.manifest;
+ if(!m||m.composition_revision!==revision||result.state!=='manifest_only'||result.playback_started!==false||result.render_authorized!==false||result.media_written!==false||result.publishing_allowed!==false||m.network_allowed!==false||m.surface!=='native_apple_agent'||!(/^[a-f0-9]{64}$/).test(result.manifest_id)||!Number.isInteger(result.common_connected_agent_count)||result.common_connected_agent_count<0||!Array.isArray(m.segments)||m.segments.length<2||m.segments.length>12||!Array.isArray(m.captions)||!Number.isSafeInteger(m.duration_us)||m.duration_us<=0||m.duration_us>120000000||!m.canvas||m.canvas.fit!=='contain'||!Number.isInteger(m.canvas.width)||!Number.isInteger(m.canvas.height)||Math.min(m.canvas.width,m.canvas.height)<2||Math.min(m.canvas.width,m.canvas.height)>1080||Math.max(m.canvas.width,m.canvas.height)>1920||!['preserve','remove'].includes(m.audio)||!Array.isArray(result.blockers)||!result.blockers.every(x=>typeof x==='string'))throw Error('Unexpected native playback manifest');
+ return result
+}
+function playbackControlsState({known,session,manifest,consent,busy,watching,stale,age}){
+ const active=playbackPending(session?.state);
+ const eligible=known&&!active&&!stale&&!busy&&!watching&&!!manifest&&manifest.common_connected_agent_count>0&&age>=0&&age<45000;
+ return {request:eligible&&consent,cancel:active&&!busy,watch:active&&!busy&&!watching,check:!stale&&!busy,recover:!busy,consent:eligible}
+}
+async function pollNativePlayback({read,alive,update,wait,clock,maxReads=80,budgetMs=240000}){
+ const deadline=clock()+budgetMs;
+ for(let n=0;n<maxReads&&alive()&&clock()<deadline;n++){
+  const result=await read();
+  if(!alive())return 'stopped';
+  if(clock()>=deadline)return 'budget';
+  update(result);
+  if(!playbackPending(result.state))return 'terminal';
+  if(n+1<maxReads&&clock()<deadline)await wait(Math.min(3000,Math.max(0,deadline-clock())))
+ }
+ return alive()?'budget':'stopped'
+}
+// END native playback controls contract
+let activePlaybackWatch=null;
+const playbackPanelCleanups=new Set();
+function stopPlaybackWatch(){if(activePlaybackWatch)activePlaybackWatch()}
+function clearPlaybackPanels(){stopPlaybackWatch();for(const clear of playbackPanelCleanups)clear()}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)clearPlaybackPanels()});
+
+function nativePlaybackControls(composition,visible){
+ const block=document.createElement('div');block.className='media-body';block.style.minWidth='0';
+ const heading=document.createElement('strong');heading.textContent='Native continuous review · Mac Library Agent';
+ const note=document.createElement('p');note.className='small-text';note.textContent='Requires Library Agent build 9 or later and locally accessible originals. Plays on the assigned Mac, not in this browser. No export or render authorization. Check the saved revision, confirm, then request playback.';
+ const detail=document.createElement('p');detail.className='small-text';
+ const status=document.createElement('p');status.setAttribute('role','status');
+ const consent=document.createElement('input');consent.type='checkbox';
+ const label=document.createElement('label');label.append(consent,document.createTextNode(' Play this saved sequence on the assigned Mac using local-only Photos originals.'));
+ const controls=document.createElement('div');controls.className='row';controls.style.flexWrap='wrap';
+ const make=(name,fn)=>{const b=document.createElement('button');b.type='button';b.className='btn';b.textContent=name;b.onclick=fn;return b};
+ const revision=composition.revision_id,base='/api/media/compositions/'+encodeURIComponent(revision),path=base+'/playback-sessions';
+ let epoch=0,controller=null,busy=false,watching=false,known=false,session=null,manifest=null,manifestAt=0,manifestTimer=null,notice='';
+ const age=()=>performance.now()-manifestAt;
+ const live=token=>token===epoch&&visible();
+ const sessionPath=()=>path+'/'+encodeURIComponent(session.session_id);
+ const labels={not_requested:'No session recorded',queued:'Queued · waiting for assigned native agent',claimed:'Claimed · native preparation, playback not reported',playing:'Agent reports playback started · fidelity unverified',completed:'Agent reports completion · fidelity unverified',failed:'Native session failed or stopped',cancelled:'Session cancelled on bridge · native stop not independently verified',expired:'Session lease expired · native stop not independently verified',source_or_manifest_changed:'Session invalidated by source or manifest change'};
+ function state(){return playbackControlsState({known,session,manifest,consent:consent.checked,busy,watching,stale:composition.source_stale,age:age()})}
+ function sync(){
+  const s=state();
+  check.disabled=!s.check;recover.disabled=!s.recover;start.disabled=!s.request;cancel.disabled=!s.cancel;watch.disabled=!s.watch;consent.disabled=!s.consent;
+  const summary=session?labels[session.state]+(session.session_id?' · '+session.session_id.slice(0,10):'')+(session.expires_at&&playbackPending(session.state)?' · lease until '+new Date(session.expires_at*1000).toLocaleTimeString():''):'No current status observation';
+  status.textContent=summary+(known?'':' · status not current')+(notice?' · '+notice:'');
+ }
+ function invalidateManifest(){
+  clearTimeout(manifestTimer);manifestTimer=null;manifest=null;manifestAt=0;consent.checked=false;detail.textContent=''
+ }
+ function stopWatch(){
+  if(!watching)return;
+  epoch++;controller?.abort();controller=null;watching=false;known=false;notice='Polling stopped; recover status or cancel explicitly.';
+  if(activePlaybackWatch===stopWatch)activePlaybackWatch=null;
+  sync()
+ }
+ function clear(){
+  epoch++;controller?.abort();controller=null;busy=false;watching=false;known=false;session=null;notice='Recover status before requesting playback.';
+  if(activePlaybackWatch===stopWatch)activePlaybackWatch=null;
+  invalidateManifest();sync()
+ }
+ async function call(url,opts={}){
+  const abort=new AbortController();controller=abort;const timer=setTimeout(()=>abort.abort(),5000);
+  try{return await requestBridge(url,{...opts,signal:abort.signal})}
+  finally{clearTimeout(timer);if(controller===abort)controller=null}
+ }
+ function paint(raw,expected=null){
+  session=playbackSessionView(raw,revision,expected);known=true;
+  if(playbackPending(session.state))invalidateManifest();
+  sync()
+ }
+ async function watchStatus(){
+  if(!visible()||busy||watching||!playbackPending(session?.state))return;
+  stopPlaybackWatch();watching=true;const token=++epoch,expected={session_id:session.session_id,manifest_id:session.manifest_id},url=sessionPath();
+  activePlaybackWatch=stopWatch;notice='Watching native telemetry';sync();
+  try{
+   const outcome=await pollNativePlayback({read:async()=>playbackSessionView(await call(url),revision,expected),alive:()=>live(token),update:result=>{session=result;known=true;sync()},wait:ms=>new Promise(resolve=>setTimeout(resolve,ms)),clock:()=>performance.now()});
+   if(live(token)){notice=outcome==='budget'?'Polling budget reached; recover status or watch again.':'No browser video or render output.';if(outcome==='budget')known=false}
+  }catch(error){if(live(token)){known=false;notice='Status watch stopped · '+error.message}}
+  finally{if(token===epoch){watching=false;if(activePlaybackWatch===stopWatch)activePlaybackWatch=null;sync()}}
+ }
+ async function refresh(withManifest){
+  if(!visible()||busy)return;
+  stopWatch();invalidateManifest();busy=true;known=false;notice='Recovering latest session…';const token=++epoch;sync();
+  try{
+   const latest=await call(path);
+   if(!live(token))return;paint(latest);
+   if(playbackPending(session.state)){notice='Recovered active session';return}
+   if(!withManifest){notice='Status recovered; check the saved manifest before a new request.';return}
+   if(composition.source_stale){notice='Source changed; rebase before requesting playback.';return}
+   const checked=playbackManifestView(await call(base+'/playback-manifest'),revision);
+   if(!live(token))return;
+   manifest=checked;manifestAt=performance.now();const m=manifest.manifest;
+   detail.textContent=m.segments.length+' saved intervals · '+(m.duration_us/1000000).toFixed(3)+'s · '+m.canvas.width+' × '+m.canvas.height+' contain · audio '+m.audio+' · '+m.captions.length+' caption cues · '+manifest.common_connected_agent_count+' common connected agents at observation. '+manifest.blockers.map(b=>b.replaceAll('_',' ')).join(' · ')+'.';
+   notice='Manifest checked; no playback requested.';
+   manifestTimer=setTimeout(()=>{invalidateManifest();notice='Manifest observation expired; check again.';sync()},45000)
+  }catch(error){if(live(token)){known=false;invalidateManifest();notice='Preparation/status unavailable · '+error.message}}
+  finally{if(token===epoch){busy=false;sync();if(live(token)&&known&&playbackPending(session?.state))void watchStatus()}}
+ }
+ const check=make('Check native sequence preparation',()=>refresh(true));
+ const recover=make('Recover session status',()=>refresh(false));
+ const start=make('Request native playback',async()=>{
+  if(!visible()||!state().request){sync();return}
+  const id=manifest.manifest_id;invalidateManifest();busy=true;known=false;notice='Submitting explicit local playback request…';const token=++epoch;sync();
+  try{
+   const result=await call(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({manifest_id:id,confirmed:true})});
+   if(!live(token))return;paint(result,{manifest_id:id});notice='Request acknowledged; agent telemetry only.'
+  }catch(error){if(live(token)){known=false;notice='Request rejected or outcome unknown · '+error.message+' · recover status before retrying.'}}
+  finally{if(token===epoch){busy=false;sync();if(live(token)&&known&&playbackPending(session?.state))void watchStatus()}}
+ });
+ const cancel=make('Cancel native session',async()=>{
+  if(!visible()||busy||!playbackPending(session?.state))return;
+  stopWatch();invalidateManifest();const expected={session_id:session.session_id,manifest_id:session.manifest_id},url=sessionPath();
+  busy=true;known=false;notice='Requesting cancellation…';const token=++epoch;sync();
+  try{
+   const result=await call(url,{method:'DELETE'});
+   if(!live(token))return;paint(result,expected);
+   notice=session.state==='cancelled'?'Bridge cancellation recorded; physical stop unverified.':'Session status returned; cancellation not asserted.'
+  }catch(error){if(live(token)){known=false;notice='Cancellation not confirmed · '+error.message+' · recover status.'}}
+  finally{if(token===epoch){busy=false;sync()}}
+ });
+ const watch=make('Watch native status',watchStatus);
+ consent.onchange=sync;controls.append(check,recover,start,cancel,watch);
+ block.append(heading,note,detail,label,controls,status);
+ playbackPanelCleanups.add(clear);clear();
+ return {block,clear}
+}
+
 function savedCompositionReview(composition,owner){
  const content=composition.content, timeline=content.timeline;
  const wrapper=document.createElement('details');wrapper.className='composition-review';
@@ -369,28 +516,9 @@ function savedCompositionReview(composition,owner){
   finally{if(token===generation){action.disabled=composition.source_stale;if(!visible())reset()}}
  };
  if(composition.source_stale)message.textContent='Source changed; saved sequence review unavailable until rebased.';
- const manifestStatus=document.createElement('p');manifestStatus.className='small-text';manifestStatus.setAttribute('role','status');
- const manifestCheck=document.createElement('button');manifestCheck.className='btn';manifestCheck.textContent='Check native sequence preparation';manifestCheck.type='button';manifestCheck.disabled=composition.source_stale;
- let manifestGeneration=0,manifestController=null;
- function clearManifest(){
-  manifestGeneration++;manifestController?.abort();manifestController=null;manifestStatus.textContent='';manifestCheck.disabled=composition.source_stale
- }
- wrapper.addEventListener('toggle',()=>{if(!wrapper.open)clearManifest()});owner.addEventListener('toggle',()=>{if(!owner.open)clearManifest()});
- manifestCheck.onclick=async()=>{
-  if(!visible())return;
-  clearManifest();const token=manifestGeneration,controller=new AbortController();manifestController=controller;
-  manifestCheck.disabled=true;manifestStatus.textContent='Checking saved sequence metadata…';
-  const timer=setTimeout(()=>controller.abort(),5000);
-  try{
-   const result=await requestBridge('/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/playback-manifest',{signal:controller.signal});
-   if(token!==manifestGeneration||!visible())return;
-   if(result.manifest.composition_revision!==composition.revision_id||result.state!=='manifest_only')throw Error('Unexpected playback manifest');
-   const m=result.manifest;
-   manifestStatus.textContent=m.segments.length+' saved intervals · '+(m.duration_us/1000000).toFixed(3)+'s · '+m.canvas.width+' × '+m.canvas.height+' contain · audio '+m.audio+' · '+m.captions.length+' caption cues · '+result.common_connected_agent_count+' common connected agents at observation. '+result.blockers.map(b=>b.replaceAll('_',' ')).join(' · ')+'. No playback started.'
-  }catch(e){if(token===manifestGeneration&&visible())manifestStatus.textContent='Sequence preparation unavailable · '+e.message}
-  finally{clearTimeout(timer);if(token===manifestGeneration){manifestController=null;manifestCheck.disabled=composition.source_stale}}
- };
- wrapper.append(summary,note,track,cueTrack,chooser,action,message,visual,cue,strip,manifestCheck,manifestStatus);return wrapper
+ const playback=nativePlaybackControls(composition,visible);
+ wrapper.addEventListener('toggle',()=>{if(!wrapper.open)playback.clear()});owner.addEventListener('toggle',()=>{if(!owner.open)playback.clear()});
+ wrapper.append(summary,note,track,cueTrack,chooser,action,message,visual,cue,strip,playback.block);return wrapper
 }
 // BEGIN capability status polling
 function capabilityPending(state){return state==='queued'||state==='claimed'}
@@ -416,7 +544,7 @@ async function loadCompositionDrafts(){
  const generation=++compositionGeneration;
  const response=await requestBridge('/api/media/compositions');
  if(generation!==compositionGeneration)return;
- closeCompositionReview();clearCapabilityPanels();capabilityPanelCleanups.clear();const target=$('assets-compositions');target.replaceChildren();
+ closeCompositionReview();clearCapabilityPanels();clearPlaybackPanels();capabilityPanelCleanups.clear();playbackPanelCleanups.clear();const target=$('assets-compositions');target.replaceChildren();
  for(const composition of response.compositions){
   const content=composition.content;
   let order=content.timeline.map(x=>({...x,baseId:x.trim_origin_selection_id||x.selection_id,bounds:x.trim_origin_interval||x.source_interval,start:x.source_interval.start,end:x.source_interval.end}));

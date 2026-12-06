@@ -1,0 +1,42 @@
+# Build 9 — consolidated commissioning contract
+
+Scope: P05/P06/P07a/P07b.1–4/P08a–d.3, existing bridge/dashboard and Apple Library Agent build 9. This document is a commissioning contract, not successful deployment evidence. Use the commit introducing this document or a later reviewed fix on main. No rendering, original export, Photos mutation, new services, dependencies, CI, broad inference or database reset. Preserve existing deployment configuration, private tokens, persistent discovery state and all media originals.
+
+## 1. Establish baseline and test source
+
+- Verify local checkout status and main HEAD; preserve unrelated/uncommitted work. Fast-forward only. Inspect installed macOS, SDK, current agent build and bridge deployment. Record versions and baseline index/discovery state without exposing private locators.
+- Run targeted Python tests in the existing bridge environment, including composition/recipe/render/capability cases in test_native_agents.py, plus test_render_plan.py, test_render_request.py, test_media_preflight.py, test_capability_inspection.py, test_playback_plan.py and test_playback_sessions.py. Use existing applicable regression coverage, not new CI.
+- Run node tests/test_composition_review.js, node tests/test_capability_polling.js and node tests/test_playback_controls.js.
+- Compile/run Foundation-only Swift tests from the repository root:
+
+```sh
+swiftc -swift-version 5 agents/apple/Sources/AppleMediaCore/CapabilityContract.swift agents/apple/Tests/CapabilityContractTests.swift -o /tmp/companion-capability-tests
+/tmp/companion-capability-tests
+swiftc -swift-version 5 agents/apple/Sources/AppleMediaCore/PlaybackContract.swift agents/apple/Tests/PlaybackContractTests.swift -o /tmp/companion-playback-tests
+/tmp/companion-playback-tests
+```
+
+Fix actual defects only. Record failing and passing evidence.
+
+## 2. Deploy and build once
+
+- Inspect existing compose configuration; use its normal bridge/dashboard deployment path. Preserve mounted registry, Qdrant and media/discovery state. No volume removal or new infrastructure.
+- Verify HTTP startup, owner/native authentication, unauthorized-call rejection, private/no-store responses, no locator exposure and unchanged render blockers.
+- Build with agents/apple/build.sh. Confirm Apple-framework compilation, bundle build 9, signing and existing configuration. Relaunch with user present; verify Photos authorization (ad-hoc signing may require a new grant), persistent discovery-token reuse and normal sampling. Do not restart a completed baseline without documented need.
+- Stop on unresolved build/startup failure. Do not claim commissioning or initiate media review until prerequisites pass.
+
+## 3. Supervised functional acceptance
+
+Use only owner-selected authorized recordings. No actual session is initiated by this document.
+
+- Exercise trims, manual captions, immutable revision updates, SRT/VTT export and sampled-frame review. Verify prior revisions and originals unchanged. Sidecar text only, no media export.
+- Prepare a personal render plan/request; check execution evidence; explicitly request one local capability inspection. Confirm measured scalar evidence, freshness, cancellation and unavailable/cloud-only behavior without a network-enabled fallback. Rendering must remain unauthorized.
+- In Companion saved sequence review, check native sequence preparation, verify saved timeline and common-agent count, explicitly confirm and request native playback. Do not use unsaved edits. Verify queued/claimed/playing/completed telemetry against Mac UI. Browser must not stream media; no video output file.
+- Review two or more local sources, distinct aspect ratios, a rotated source and a repeated interval. Verify contained canvas, correct cuts/order/duration, preserved audio and silent segment, remove-audio revision, timed captions at boundaries. Assess audio continuity and source-frame boundary accuracy separately; do not presume HDR/color fidelity.
+- Test native play-once/stop, explicit browser cancellation during preparation and playback, expiry, connection loss, unavailable original, unsupported track layout, revision/authorization invalidation (safe synthetic equivalent where needed), duplicate request, reload/status recovery and ignored late telemetry. Confirm normal sampling resumes. Record actual cancellation latency and resource observations. Do not mutate originals to simulate failures.
+- Validate mobile and desktop layouts, touch, overlapping controls and truthful unknown/failure status. Test ambiguous POST recovery without submitting a duplicate. Closing the panel or navigating away must stop browser polling, not cancel native work.
+- Verify no network-enabled original retrieval, media export or render admission. All render/media-write/publication flags remain false. Agent completion is telemetry; only actual supervised review supports faithful-playback acceptance.
+
+## 4. Exit
+
+Record tested commit, build/SDK, commands/results, deployment identity, observed timings/resources, actual-media acceptance and explicit blocked/unverified cases in docs/IMPLEMENTATION-STATUS.md. Do not store private locators or media in logs/docs. Commit only necessary commissioning fixes directly to main after verifying branch lease. Stop before P08e; no final render approval or execution. P09 derivative registration, P10 destination preparation and native metadata projection/enrichment remain separate milestones.
