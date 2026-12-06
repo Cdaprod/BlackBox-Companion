@@ -40,6 +40,7 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 
 #assets-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));gap:16px}#assets-results .media-card{width:100%;max-width:440px}
 #assets-suggestions{display:flex;align-items:flex-start;gap:16px;max-height:none;overflow-x:auto;padding:4px 4px 16px}.media-card{flex:0 0 min(340px,84vw);border-radius:16px;overflow:hidden;background:var(--panel,#101e29);box-shadow:0 8px 22px #0003;border:1px solid #ffffff18;min-width:0}.media-visual{aspect-ratio:16/9;background:linear-gradient(145deg,#203b4b,#0a121d);position:relative;display:grid;place-items:center;overflow:hidden}.media-visual img{width:100%;height:100%;object-fit:contain}.media-caption{position:absolute;bottom:0;left:0;right:0;padding:25px 12px 10px;background:linear-gradient(transparent,#000c);color:white}.media-body{padding:14px}.media-body p{line-height:1.5}.media-storyboard{display:flex;gap:6px;overflow:auto}.media-storyboard button{display:flex;flex-direction:column;flex:0 0 106px;min-width:106px;white-space:nowrap}.media-storyboard span{white-space:nowrap}.media-card .btn{margin:4px 4px 4px 0}.media-concepts{color:#9dd9e8;font-size:12px}
+.metadata-inspector{display:grid;gap:10px;margin-top:12px;border-top:1px solid var(--line);padding-top:12px;min-width:0}.metadata-authority,.metadata-evidence:not(:empty){border:1px solid var(--line);border-radius:10px;padding:10px;background:#142334;min-width:0}.metadata-inspector fieldset{border:1px solid var(--line);border-radius:9px;padding:8px;min-width:0}.metadata-inspector legend{font-size:12px;color:var(--muted)}.metadata-field{display:grid;grid-template-columns:minmax(0,1fr);gap:2px;padding:6px 0;border-bottom:1px solid #ffffff12;overflow-wrap:anywhere}.metadata-field strong{white-space:pre-wrap;font-size:12px}.metadata-field small{color:var(--muted)}.metadata-inspector .checkline{align-items:flex-start}.metadata-inspector .checkline input{flex-shrink:0}.metadata-inspector .row{flex-wrap:wrap}.metadata-inspector .row .btn{flex:1 1 120px}
 [hidden]{display:none!important}
 
 .opportunity-collection{display:flex;gap:16px;overflow-x:auto;padding:8px 0}.relationship-opportunity{flex:0 0 min(560px,90vw);max-width:560px}.relationship-sources{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.relationship-sources .media-card{width:100%;max-width:100%}.relationship-sources .media-visual{aspect-ratio:4/3}.relationship-sources .media-body{padding:8px}.relationship-sources .media-body p,.relationship-sources .media-body small{display:none}
@@ -157,7 +158,7 @@ function statePill(c){if(c.state==='transferred')return'<span class="pill good">
 function render(){const count=clips.filter(c=>c.metadata?.description).length;const done=clips.filter(c=>c.state==='transferred').length;$('stat-clips').textContent=clips.length;$('stat-meta').textContent=count;$('stat-done').textContent=done;$('stat-size').textContent=formatSize(clips.reduce((s,c)=>s+c.size,0));$('queue-description').textContent=clips.length+' clip(s) · '+count+' with metadata';$('empty-state').classList.toggle('hidden',clips.length!==0);
 $('clip-list').innerHTML=clips.map(c=>{const m=c.metadata||metaDefault();const note=c.file?(c.duration?(Math.round(c.duration)+' sec · '):'')+(c.width?c.width+'×'+c.height+' · ':'')+formatSize(c.size):'Reattach '+formatSize(c.size)+' source file';const pct=(c.progress||0);return `<div class="clip" data-id="${clean(c.id)}"><div class="thumb">${c.poster?`<img src="${c.poster}" alt="Video frame preview">`:'▶'}</div><div style="min-width:0"><h3>${clean(c.name)}</h3><div class="clip-meta">${clean(note)}</div><div class="clip-desc">${clean(m.description||'Metadata has not been generated yet.')}</div><div class="clip-bottom">${statePill(c)}${m.editorial_review_recommended&&!m.reviewed?'<span class="pill warning">Rights review</span>':''}<div class="clip-actions"><button class="btn" data-action="edit">Edit</button><button class="btn" data-action="analyze" ${c.file?'':'disabled'}>✦ AI</button><button class="btn danger" data-action="remove">✕</button></div></div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${pct}%"></span></div>`:''}${c.error?`<div class="small-text" style="color:var(--red)">${clean(c.error)}</div>`:''}</div></div>`}).join('');$('transfers-list').innerHTML=clips.length?clips.map(c=>`<div class="transfer"><div class="row space"><div><strong>${clean(c.name)}</strong><div class="small-text">${clean(formatSize(c.size))} · ${clean(c.info||'No transfer started')}</div></div>${statePill(c)}</div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${c.progress||0}%"></span></div>`:''}</div>`).join(''):'<div class="empty">No footage added yet.</div>';$('schema-badge').textContent=templateHeaders?'Template loaded':'Draft mode';$('template-warning').classList.toggle('hidden',!!templateHeaders);$('schema-state').textContent=templateHeaders?`Imported ${templateHeaders.length} CSV columns: ${templateHeaders.join(' · ')}`:'No template imported. Draft CSV only; compatibility is not guaranteed.';renderMapping();persist();}
 function renderMapping(){const el=$('schema-mapper');if(!templateHeaders){el.innerHTML='';return}el.innerHTML=keys.map(k=>`<div class="field-wrap"><label class="field">${displayNames[k]}</label><select data-key="${k}"><option value="">— No mapping —</option>${templateHeaders.map(h=>`<option value="${clean(h)}" ${schemaMap[k]===h?'selected':''}>${clean(h)}</option>`).join('')}</select></div>`).join('')}
-function switchView(view){closeCompositionReview();clearCapabilityPanels();clearPlaybackPanels();if(view==='assets')loadAssets();else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['portfolio','assets','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={portfolio:'My Portfolio',assets:'Assets',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];window.scrollTo({top:0,behavior:'smooth'})}
+function switchView(view){closeMetadataInspector();closeCompositionReview();clearCapabilityPanels();clearPlaybackPanels();if(view==='assets')loadAssets();else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['portfolio','assets','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={portfolio:'My Portfolio',assets:'Assets',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];window.scrollTo({top:0,behavior:'smooth'})}
 async function addFiles(files){const videos=Array.from(files).filter(f=>f.type.startsWith('video/')||/\.(mov|mp4|m4v|mxf|webm)$/i.test(f.name));if(!videos.length){toast('No video files found.',true);return}for(const file of videos){let c=clips.find(existing=>existing.name===file.name&&existing.size===file.size&&!existing.file);if(c){c.file=file;c.state=c.state==='transferred'?'transferred':'ready';c.error=''}else{c=defaultClip(file.name,file.size);c.file=file;clips.push(c)}probeVideo(c).then(async()=>{if(/^https?:$/.test(location.protocol)&&companionAuthorized&&$('auto-metadata').checked&&!c.metadata.description){try{await analyzeClip(c)}catch(e){toast(e.message,true)}}}).catch(()=>{});}render();toast(videos.length+' video(s) added or reattached.');}
 async function probeVideo(c){try{const result=await framesFromVideo(c.file,[0.5],true);c.duration=result.duration;c.width=result.width;c.height=result.height;c.poster=result.frames[0]||'';}catch(e){c.info='Video preview unavailable on this browser';}render()}
 async function framesFromVideo(file,fractions,previewOnly=false){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';v.style.cssText='position:fixed;width:2px;height:2px;left:-9999px;top:0;opacity:0;pointer-events:none';const url=URL.createObjectURL(file);document.body.appendChild(v);v.src=url;
@@ -200,6 +201,168 @@ for(let tries=0;tries<3600;tries++){await sleep(1800);const updated=await reques
 async function uploadBatch(){if(busy)return;if(!clips.length){toast('Add clips first.',true);return}busy=true;let ok=0;try{for(const c of clips){if(c.state==='transferred')continue;try{await uploadClip(c);ok++}catch(e){toast(e.message,true)}}toast(ok+' clip(s) transferred. Confirm arrival and import the CSV in BlackBox.')}finally{busy=false;render()}}
 function editClip(c){editId=c.id;const m=c.metadata||metaDefault();$('editor-title').textContent=c.name;$('edit-title').value=m.title||'';$('edit-description').value=m.description||'';$('edit-keywords').value=(m.keywords||[]).join('; ');$('edit-category').value=m.category||'';$('edit-editorial').checked=!!m.editorial;$('edit-caption').value=m.editorialcaption||'';$('edit-reviewed').checked=!!m.reviewed;$('editor-flag').classList.toggle('hidden',!m.editorial_review_recommended);$('editor-flag').textContent='Possible rights / editorial issue: '+(m.review_reason||'Review identifiable people, brands or protected property.');$('editor').showModal()}
 function saveEditor(){const c=clips.find(x=>x.id===editId);if(!c)return;const m=c.metadata||metaDefault();m.title=$('edit-title').value.trim();m.description=$('edit-description').value.trim();m.keywords=[...new Set($('edit-keywords').value.split(/[;,\n]/).map(x=>x.trim()).filter(Boolean))].slice(0,49);m.category=$('edit-category').value.trim();m.editorial=$('edit-editorial').checked;m.editorialcaption=$('edit-caption').value.trim();m.reviewed=$('edit-reviewed').checked;c.metadata=m;$('editor').close();render();toast('Metadata saved to this workspace')}
+// BEGIN native metadata inspector
+const metadataScopeLabels={original_filename:'Original filename',creation_date:'Creation date',modification_date:'Modification date',favorite:'Favorite',hidden:'Hidden',caption:'Caption',keywords:'Keywords'};
+const metadataProjectionLabels={display_filename:'Registered display name',media_type:'Media type',duration_seconds:'Duration (s)',pixel_width:'Width (px)',pixel_height:'Height (px)',capture_kind:'Capture classification'};
+const metadataFlags=['live_provider_verified','writeback_allowed','media_written','render_authorized','publishing_allowed'];
+function metadataSafeFlags(r){return !!r&&metadataFlags.every(k=>r[k]===false)}
+function metadataPending(state){return state==='queued'||state==='claimed'}
+function metadataScope(fields){return Array.isArray(fields)&&fields.length>0&&fields.length<=7&&new Set(fields).size===fields.length&&fields.every(k=>Object.hasOwn(metadataScopeLabels,k))}
+function metadataTyped(field,value){
+ const string=(s,max,multi=false)=>typeof s==='string'&&s.trim().length>0&&new TextEncoder().encode(s).length<=max&&![...s].some(c=>{const n=c.codePointAt(0);return n===127||(n<32&&!(multi&&[9,10,13].includes(n)))});
+ if(field==='favorite'||field==='hidden')return typeof value==='boolean';
+ if(field==='creation_date'||field==='modification_date')return Number.isSafeInteger(value)&&value>=-62135596800000&&value<=253402300799999;
+ if(field==='original_filename')return string(value,512)&&!value.includes('/')&&!value.includes('\\')&&!['.','..'].includes(value);
+ if(field==='caption')return string(value,4096,true);
+ if(field==='keywords')return Array.isArray(value)&&value.length>0&&value.length<=64&&new Set(value).size===value.length&&value.every(v=>string(v,128));
+ return false
+}
+function metadataObservationView(r,asset,expected=null){
+ if(!metadataSafeFlags(r))throw Error('Unexpected observation authority');
+ if(r.state==='not_requested'){if(expected||r.observation!==null)throw Error('Unexpected missing observation');return {state:r.state,observation:null}}
+ if(!['queued','claimed','completed','cancelled','expired','source_changed','evidence_expired','superseded'].includes(r.state)||r.asset_id!==asset.asset_id||r.source_revision!==asset.revision||!(/^[a-f0-9]{32}$/).test(r.request_id)||!metadataScope(r.scope)||!Number.isFinite(r.expires_at))throw Error('Observation identity or scope mismatch');
+ if(expected&&((expected.request_id&&expected.request_id!==r.request_id)||JSON.stringify([...expected.scope].sort())!==JSON.stringify([...r.scope].sort())))throw Error('Observation identity changed');
+ if(r.state==='completed'){
+  const o=r.observation;
+  if(!o||o.schema_version!==1||o.basis!=='assigned_agent_reported_photokit_read'||!(/^[a-f0-9]{64}$/).test(o.observation_id)||!(/^[a-f0-9]{64}$/).test(o.metadata_fingerprint)||!Number.isFinite(o.observed_at)||!o.fields||JSON.stringify(Object.keys(o.fields).sort())!==JSON.stringify([...r.scope].sort()))throw Error('Invalid metadata evidence');
+  for(const k of r.scope){const f=o.fields[k];if(!f||!['observed','empty','unsupported','denied','unavailable'].includes(f.state)||(f.state==='observed'?!metadataTyped(k,f.value):f.value!==null||(f.state==='empty'&&['favorite','hidden'].includes(k))))throw Error('Invalid typed metadata evidence')}
+ }else if(r.observation!==null)throw Error('Unexpected inactive evidence');
+ return r
+}
+function metadataProjectionView(r,asset){
+ if(!metadataSafeFlags(r)||r.schema_version!==1||r.asset_id!==asset.asset_id||r.source_revision!==asset.revision||!r.native_fields||r.authority?.native?.authority!=='apple_photos'||r.authority?.semantic?.authority!=='companion'||r.authority?.commercial?.authority!=='companion_destination_workflow'||r.authority.semantic.merged_into_native!==false||r.authority.commercial.merged_into_native!==false)throw Error('Native projection identity or authority mismatch');
+ return r
+}
+function metadataEvidenceRemaining(observation,now=Date.now()){
+ const age=now-observation.observed_at*1000;
+ return Number.isFinite(age)&&age>=0&&age<300000?300000-age:0
+}
+async function pollMetadataObservation({read,alive,update,wait,clock,maxReads=40,budgetMs=120000}){
+ const deadline=clock()+budgetMs;
+ for(let i=0;i<maxReads&&alive()&&clock()<deadline;i++){
+  const r=await read();if(!alive())return 'stopped';if(clock()>=deadline)return 'budget';
+  update(r);if(!metadataPending(r.state))return 'terminal';
+  if(i+1<maxReads&&clock()<deadline)await wait(Math.min(3000,Math.max(0,deadline-clock())))
+ }
+ return alive()?'budget':'stopped'
+}
+let activeMetadataInspector=null;
+function closeMetadataInspector(){activeMetadataInspector?.close()}
+document.addEventListener('visibilitychange',()=>{if(document.hidden)closeMetadataInspector()});
+function nativeMetadataInspector(asset,card){
+ const panel=document.createElement('section');panel.className='metadata-inspector';panel.dataset.nativeMetadata='true';
+ const el=(tag,value,cls)=>{const n=document.createElement(tag);if(value!==undefined)n.textContent=value;if(cls)n.className=cls;return n};
+ const button=(name,fn)=>{const b=el('button',name,'btn small');b.type='button';b.onclick=fn;return b};
+ const heading=el('strong','Asset metadata');const intro=el('p','Owner-only · saved source revision · no media retrieval or writeback','small-text');
+ const native=el('div',undefined,'metadata-authority');native.append(el('strong','Native · Apple Photos'),el('p','Registered discovery is not a live Photos read.','small-text'));
+ const projection=el('div');native.append(projection);
+ const semantic=el('div',undefined,'metadata-authority');const commercial=el('div',undefined,'metadata-authority');
+ const contextText=el('p'),contextTerms=el('p',undefined,'media-concepts'),commercialText=el('p');
+ semantic.append(el('strong','Semantic · Companion'),contextText,contextTerms,el('p','Derived and operator context remain separate from Photos captions and keywords.','small-text'));
+ commercial.append(el('strong','Commercial · destination preparation'),commercialText,el('p','Stock title, publication keywords and rights review belong to Stock prep; no commercial draft is loaded by this inspector.','small-text'));
+ const scope=el('fieldset');scope.append(el('legend','Select native fields to observe'));
+ const choices={};for(const [key,name] of Object.entries(metadataScopeLabels)){const input=el('input');input.type='checkbox';const label=el('label',undefined,'checkline');label.append(input,document.createTextNode(name));scope.append(label);choices[key]=input}
+ const consent=el('input');consent.type='checkbox';const label=el('label',undefined,'checkline');label.append(consent,document.createTextNode(' I request only these fields from the assigned Photos agent (build 10 or later).'));
+ const evidence=el('div',undefined,'metadata-evidence');const status=el('p',undefined,'small-text');status.setAttribute('role','status');
+ const controls=el('div',undefined,'row');
+ const root='/api/media/assets/'+encodeURIComponent(asset.asset_id),query='?revision='+encodeURIComponent(asset.revision),base=root+'/metadata-observations';
+ let epoch=0,controller=null,timer=null,busy=false,watching=false,known=false,session=null,projectionReady=false,closed=false,notice='';
+ const visible=()=>!closed&&card.isConnected&&panel.isConnected&&!document.hidden&&!$('view-assets').classList.contains('hidden')&&!document.documentElement.classList.contains('locked');
+ const live=t=>t===epoch&&visible();
+ const selected=()=>Object.keys(choices).filter(k=>choices[k].checked);
+ const pending=()=>metadataPending(session?.state);
+ const exact=()=>base+'/'+encodeURIComponent(session.request_id)+query;
+ function sync(){
+  const disabled=busy||watching||pending()||!known||!projectionReady;
+  for(const input of Object.values(choices))input.disabled=disabled;
+  consent.disabled=disabled||!selected().length;start.disabled=consent.disabled||!consent.checked;
+  recover.disabled=busy;cancel.disabled=busy||!(pending()||session?.state==='completed');watch.disabled=busy||watching||!pending();
+  status.textContent=(session?session.state.replaceAll('_',' '):'No current observation status')+(known?'':' · status not current')+(notice?' · '+notice:'')
+ }
+ function showContext(data){
+  if(data.revision!==asset.revision){close();return}
+  const c=data.context||{};contextText.textContent=typeof c.description==='string'&&c.description?c.description:'No description available in this card.';
+  contextTerms.textContent=Array.isArray(c.concept_candidates)&&c.concept_candidates.length?'Inferred concepts · '+c.concept_candidates.slice(0,12).join(' · '):'No inferred concepts loaded.';
+  const v=data.privacy?.visibility||asset.privacy?.visibility;
+  commercialText.textContent=v==='commercial_candidate'?'Commercial candidate · rights and publication review still required.':v==='private'?'Private asset · no commercial readiness asserted.':v==='personal'?'Personal scope · no commercial readiness asserted.':'Commercial scope not established by this card.'
+ }
+ function fieldRow(target,label,state,value){
+  const row=el('div',undefined,'metadata-field');row.append(el('span',label,'small-text'),el('strong',value===null?state.replaceAll('_',' '):String(value)),el('small',state.replaceAll('_',' ')));target.append(row)
+ }
+ function paintProjection(data){
+  projection.replaceChildren();
+  for(const [k,name] of Object.entries(metadataProjectionLabels)){const row=data.native_fields[k];if(row&&['observed','partial','conflicting','unknown','not_collected'].includes(row.state))fieldRow(projection,name,row.state,['observed','partial'].includes(row.state)&&['string','number'].includes(typeof row.value)?row.value:null)}
+  projection.append(el('p','Original filename, captions and other uncollected fields require an explicit observation. Registered values may be stale or partial.','small-text'));
+  projectionReady=data.state==='registered_observation'
+ }
+ function clearEvidence(){clearTimeout(timer);timer=null;evidence.replaceChildren()}
+ function paint(raw,expected=null){
+  session=metadataObservationView(raw,asset,expected);known=true;clearEvidence();
+  if(session.state==='completed'){
+   const o=session.observation,remaining=metadataEvidenceRemaining(o);
+   if(remaining>0&&projectionReady){
+    evidence.append(el('strong','Native observation · agent reported'),el('p','Observed '+new Date(o.observed_at*1000).toLocaleString()+' · '+o.observation_id.slice(0,12)+' · read only','small-text'));
+    for(const [k,name] of Object.entries(metadataScopeLabels)){
+     const f=o.fields[k];let value=null;
+     if(f?.state==='observed'){value=Array.isArray(f.value)?f.value.join(' · '):typeof f.value==='boolean'?(f.value?'Yes':'No'):['creation_date','modification_date'].includes(k)?new Date(f.value).toISOString():f.value}
+     fieldRow(evidence,name,f?.state||'not_collected',value)
+    }
+    timer=setTimeout(()=>{clearEvidence();notice='Evidence display expired; recover status.';known=false;sync()},remaining)
+   }else{notice='Evidence expired or clock mismatch; no values displayed.';known=false}
+  }
+  sync()
+ }
+ async function call(url,opts={}){
+  const abort=new AbortController();controller=abort;const timeout=setTimeout(()=>abort.abort(),5000);
+  try{return await requestBridge(url,{...opts,signal:abort.signal})}
+  finally{clearTimeout(timeout);if(controller===abort)controller=null}
+ }
+ function stop(){epoch++;controller?.abort();controller=null;busy=false;watching=false;known=false;consent.checked=false;clearEvidence()}
+ function close(){if(closed)return;closed=true;stop();panel.replaceChildren();panel.remove();if(activeMetadataInspector?.panel===panel)activeMetadataInspector=null}
+ async function watchStatus(){
+  if(!visible()||busy||watching||!pending())return;
+  watching=true;const token=++epoch,expected={request_id:session.request_id,scope:session.scope},url=exact();notice='Watching assigned-agent status';sync();
+  try{const result=await pollMetadataObservation({read:()=>call(url),alive:()=>live(token),update:r=>paint(r,expected),wait:ms=>new Promise(resolve=>setTimeout(resolve,ms)),clock:()=>performance.now()});if(live(token)&&result==='budget'){known=false;notice='Watch budget reached; recover status or cancel.'}}
+  catch{if(live(token)){known=false;clearEvidence();notice='Status unavailable; recover before retrying.'}}
+  finally{if(token===epoch){watching=false;sync()}}
+ }
+ async function refresh(){
+  if(!visible()||busy)return;
+  stop();busy=true;projectionReady=false;projection.replaceChildren();notice='Checking current registry and observation';const token=epoch;sync();
+  try{
+   const latest=await call(base+query);if(!live(token))return;
+   const data=metadataProjectionView(await call(root+'/native-metadata'+query),asset);if(!live(token))return;paintProjection(data);paint(latest);
+   if(!projectionReady)clearEvidence();notice=projectionReady?'Registry checked · no new collection requested.':'No current authorized reference.'
+  }catch{if(live(token)){known=false;projectionReady=false;clearEvidence();notice='Registry or status unavailable; refresh the asset if its revision changed.'}}
+  finally{if(token===epoch){busy=false;sync();if(live(token)&&pending()&&known)void watchStatus()}}
+ }
+ const recover=button('Check / recover metadata',refresh);
+ const start=button('Request selected fields',async()=>{
+  if(!visible()||start.disabled)return;
+  const fields=selected();if(!metadataScope(fields))return;
+  stop();busy=true;const token=epoch;notice='Submitting scoped read request';sync();
+  try{const r=await call(base,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:asset.revision,fields,confirmed:true})});if(!live(token))return;paint(r,{scope:fields});notice='Request acknowledged · native evidence pending.'}
+  catch{if(live(token)){known=false;notice='Request rejected or outcome unknown; recover status before retrying.'}}
+  finally{if(token===epoch){busy=false;sync();if(live(token)&&known&&pending())void watchStatus()}}
+ });
+ const cancel=button('Cancel / clear observation',async()=>{
+  if(!visible()||cancel.disabled)return;
+  const expected={request_id:session.request_id,scope:session.scope},url=exact();
+  stop();busy=true;const token=epoch;notice='Requesting cancellation';sync();
+  try{const r=await call(url,{method:'DELETE'});if(live(token)){paint(r,expected);notice=session.state==='cancelled'?'Cancellation recorded; native stop not independently verified.':'Session state returned; cancellation not asserted.'}}
+  catch{if(live(token)){known=false;notice='Cancellation unconfirmed; recover status.'}}
+  finally{if(token===epoch){busy=false;sync()}}
+ });
+ const watch=button('Watch status',watchStatus);
+ for(const input of Object.values(choices))input.onchange=()=>{consent.checked=false;sync()};
+ consent.onchange=sync;controls.append(recover,start,cancel,watch);
+ panel.append(heading,button('Close metadata',close),intro,native,scope,label,controls,status,evidence,semantic,commercial);
+ card.mediaBody.append(panel);activeMetadataInspector={panel,card,close,showContext};showContext(card.metadataContext||asset);sync();
+ // Opening the inspector is an explicit owner action, but only reads the registry.
+ void refresh();return activeMetadataInspector
+}
+// END native metadata inspector
+
 async function assetContextEditor(asset,card){
  const existing=card.querySelector('[data-context-editor]');if(existing){existing.hidden=!existing.hidden;return}
  const panel=document.createElement('div');panel.dataset.contextEditor='true';panel.style.cssText='display:grid;gap:10px;margin-top:14px;width:100%';
@@ -224,12 +387,13 @@ async function assetContextEditor(asset,card){
  }catch(e){status.textContent=e.message}};
  panel.append(save,status);card.append(panel)
 }
-function resetMediaCollection(container){for(const card of container.querySelectorAll('article')){lazyMediaObserver.unobserve(card);visibleMediaCards.delete(card);card.clearMedia?.()}container.replaceChildren()}
+function resetMediaCollection(container){if(activeMetadataInspector&&container.contains(activeMetadataInspector.card))closeMetadataInspector();for(const card of container.querySelectorAll('article')){lazyMediaObserver.unobserve(card);visibleMediaCards.delete(card);card.clearMedia?.()}container.replaceChildren()}
 const visibleMediaCards=new Set();const lazyMediaQueue=[];let lazyMediaActive=false;const loadedMedia=[];
 const lazyMediaObserver=new IntersectionObserver(entries=>{for(const entry of entries){entry.target.mediaVisible=entry.isIntersecting;if(entry.isIntersecting)visibleMediaCards.add(entry.target);else visibleMediaCards.delete(entry.target);if(entry.isIntersecting&&!entry.target.mediaQueued&&!entry.target.mediaLoaded){entry.target.mediaQueued=true;lazyMediaQueue.push(entry.target)}}runLazyMedia()},{rootMargin:'60px'});
 async function runLazyMedia(){if(lazyMediaActive)return;lazyMediaActive=true;try{while(lazyMediaQueue.length){const card=lazyMediaQueue.shift();card.mediaQueued=false;if(!card.isConnected||!card.mediaVisible||document.hidden||$('view-assets').classList.contains('hidden'))continue;await card.loadMedia()}}finally{lazyMediaActive=false}}
 function mediaAssetCard(asset){
- const card=document.createElement('article');card.className='media-card';const visual=document.createElement('div');visual.className='media-visual';const image=document.createElement('img');image.hidden=true;image.alt='Source-resolved preview of '+asset.filename;const state=document.createElement('span');state.textContent='Preview waiting for visibility';const caption=document.createElement('div');caption.className='media-caption';const parts=asset.filename.split(' · ');caption.textContent=(parts.length>1&&!isNaN(Date.parse(parts[0]))?new Date(parts[0]).toLocaleDateString():'Capture date unavailable')+' · '+(asset.duration?asset.duration.toFixed(1)+'s':asset.media_type||'Media');visual.append(state,image,caption);const body=document.createElement('div');body.className='media-body';const title=document.createElement('strong');title.textContent=parts.at(-1);body.append(title);if(asset.geometry){const geometry=document.createElement('p');geometry.textContent=asset.geometry.width+' × '+asset.geometry.height+' · '+asset.geometry.orientation;body.append(geometry)}const description=document.createElement('p');const concepts=document.createElement('p');concepts.className='media-concepts';const coverage=document.createElement('small');body.append(description,concepts,coverage);card.sourceId=asset.asset_id;card.updateContext=data=>{if(data.revision!==asset.revision){card.clearMedia?.();coverage.textContent='Source changed · refresh this view';return}description.textContent=data.context?.description||'';description.hidden=!description.textContent;concepts.textContent=data.context?.concept_candidates?.length?'Inferred candidates · '+data.context.concept_candidates.slice(0,6).join(' · ')+' · not publication keywords':'';concepts.hidden=!concepts.textContent;coverage.textContent=asset.coverage_label||(data.context?.description?'Semantic context available':data.context?.concept_candidates?.length?'Visual concepts available':data.perception_state==='completed'?'Visual indexed · concepts inconclusive':'Visual: '+(data.perception_state||'metadata available')+' · deeper context not yet requested')};card.updateContext(asset);card.append(visual,body);card.mediaBody=body;
+ const card=document.createElement('article');card.className='media-card';const visual=document.createElement('div');visual.className='media-visual';const image=document.createElement('img');image.hidden=true;image.alt='Source-resolved preview of '+asset.filename;const state=document.createElement('span');state.textContent='Preview waiting for visibility';const caption=document.createElement('div');caption.className='media-caption';const parts=asset.filename.split(' · ');caption.textContent=(parts.length>1&&!isNaN(Date.parse(parts[0]))?new Date(parts[0]).toLocaleDateString():'Capture date unavailable')+' · '+(asset.duration?asset.duration.toFixed(1)+'s':asset.media_type||'Media');visual.append(state,image,caption);const body=document.createElement('div');body.className='media-body';const title=document.createElement('strong');title.textContent=parts.at(-1);body.append(title);if(asset.geometry){const geometry=document.createElement('p');geometry.textContent=asset.geometry.width+' × '+asset.geometry.height+' · '+asset.geometry.orientation;body.append(geometry)}const description=document.createElement('p');const concepts=document.createElement('p');concepts.className='media-concepts';const coverage=document.createElement('small');body.append(description,concepts,coverage);card.sourceId=asset.asset_id;card.updateContext=data=>{if(data.revision!==asset.revision){if(activeMetadataInspector?.card===card)closeMetadataInspector();card.clearMedia?.();coverage.textContent='Source changed · refresh this view';return}card.metadataContext=data;if(activeMetadataInspector?.card===card)activeMetadataInspector.showContext(data);description.textContent=data.context?.description||'';description.hidden=!description.textContent;concepts.textContent=data.context?.concept_candidates?.length?'Inferred candidates · '+data.context.concept_candidates.slice(0,6).join(' · ')+' · not publication keywords':'';concepts.hidden=!concepts.textContent;coverage.textContent=asset.coverage_label||(data.context?.description?'Semantic context available':data.context?.concept_candidates?.length?'Visual concepts available':data.perception_state==='completed'?'Visual indexed · concepts inconclusive':'Visual: '+(data.perception_state||'metadata available')+' · deeper context not yet requested')};card.updateContext(asset);card.append(visual,body);card.mediaBody=body;
+ if(asset.source==='apple_photos'){const inspect=document.createElement('button');inspect.type='button';inspect.className='btn small';inspect.textContent='Asset metadata';inspect.onclick=()=>{const same=activeMetadataInspector?.card===card;closeMetadataInspector();if(!same)nativeMetadataInspector(asset,card)};body.append(inspect)}
  card.loadMedia=async()=>{if(asset.source!=='apple_photos'){state.textContent='Source preview unavailable';return}const path='/api/assets/'+asset.asset_id+'/preview-frames?revision='+encodeURIComponent(asset.revision);try{let result=await requestBridge(path);card.updateContext(result.asset);if(!result.frames.length){state.textContent='Resolving source preview…';await requestBridge(path,{method:'POST'});for(let i=0;i<30&&!result.frames.length;i++){await new Promise(resolve=>setTimeout(resolve,2000));if(!card.isConnected||!card.mediaVisible||document.hidden)return;result=await requestBridge(path)}}if(!card.isConnected||!card.mediaVisible)return;if(result.frames.length){image.src='data:image/jpeg;base64,'+result.frames[0].jpeg;image.hidden=false;state.hidden=true;card.mediaLoaded=true;loadedMedia.push(card);card.clearMedia=()=>{image.removeAttribute('src');image.hidden=true;state.hidden=false;card.mediaLoaded=false;state.textContent='Preview expired; re-enter view to refresh'};while(loadedMedia.length>8)loadedMedia.shift().clearMedia();setTimeout(card.clearMedia,120000)}else state.textContent='Source preview unavailable; original remains at source'}catch(e){state.textContent='Preview waiting · '+e.message;if(card.isConnected&&card.mediaVisible&&(card.mediaAttempts||0)<2){card.mediaAttempts=(card.mediaAttempts||0)+1;setTimeout(()=>{if(card.isConnected&&card.mediaVisible&&!card.mediaQueued){card.mediaQueued=true;lazyMediaQueue.push(card);runLazyMedia()}},10000*card.mediaAttempts)}}};
  lazyMediaObserver.observe(card);return card
 }
@@ -855,7 +1019,7 @@ let companionAuthorized=false,portalStatus=null,initialLanding=true,polling=fals
 const stageIds=['signin','enroll','connect','waiting','sync','error'];
 let setupToken=new URLSearchParams(location.hash.slice(1)).get('setup')||'';
 if(setupToken)history.replaceState(null,'',location.pathname+location.search);
-function showStage(stage){$('onboarding-settings').classList.toggle('hidden',stage==='signin'||stage==='enroll');document.documentElement.classList.add('onboarding-active');for(const id of stageIds)$(id+'-stage').classList.toggle('hidden',id!==stage);if(stage!=='waiting'){$('portal-browser').removeAttribute('src')}if(stage==='signin'||stage==='enroll')document.documentElement.classList.add('locked');else document.documentElement.classList.remove('locked')}
+function showStage(stage){closeMetadataInspector();$('onboarding-settings').classList.toggle('hidden',stage==='signin'||stage==='enroll');document.documentElement.classList.add('onboarding-active');for(const id of stageIds)$(id+'-stage').classList.toggle('hidden',id!==stage);if(stage!=='waiting'){$('portal-browser').removeAttribute('src')}if(stage==='signin'||stage==='enroll')document.documentElement.classList.add('locked');else document.documentElement.classList.remove('locked')}
 function showApp(){document.documentElement.classList.remove('locked','onboarding-active');if(initialLanding){switchView('portfolio');initialLanding=false}}
 function showError(text){$('onboarding-error').textContent=text;$('onboarding-error').classList.remove('hidden')}
 function clearError(){$('onboarding-error').classList.add('hidden')}
