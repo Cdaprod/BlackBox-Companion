@@ -17,12 +17,13 @@ def fixture():
     plan = {'schema_version': 1, 'composition_id': 'composition1', 'composition_revision': 'revision1',
             'composition_content_hash': 'hash1', 'destination': 'personal', 'segments': segments,
             'duration': 2000000, 'output': {'container':'mp4','width':1920,'height':1080}}
-    preflight = {'plan_id': _digest(plan), 'plan': plan}
-    spec = {'plan_id': preflight['plan_id'], 'composition_id': 'composition1',
+    preflight = {'plan_id': _digest(plan), 'plan': plan, 'state': 'metadata_preflight_passed'}
+    spec = {'schema_version':1, 'plan_id': preflight['plan_id'], 'composition_id': 'composition1',
             'composition_revision': 'revision1', 'destination':'personal',
             'duration_us': 2000000, 'output': plan['output']}
     request = {'spec': spec, 'request_id': _digest(spec), 'state':'awaiting_media_preflight',
-               'render_authorized':False, 'media_written':False}
+               'render_authorized':False, 'media_written':False, 'preparation_confirmed':True,
+               'publishing_allowed':False}
     artifact = {'sha256':'a'*64,'bytes':200000,'container':'mp4','width':1920,
                 'height':1080,'duration_us':2000000}
     return preflight, request, artifact, {'a':'r1','b':'r1'}
@@ -118,6 +119,21 @@ class DerivativeLineageTests(unittest.TestCase):
                 with self.subTest(statement=statement),self.assertRaises(sqlite3.IntegrityError):
                     db.execute(statement)
             self.assertEqual(db.execute('SELECT count(*) FROM derivative_registration_drafts').fetchone()[0],1)
+
+    def test_noncontiguous_timeline_rejected(self):
+        p,r,a,rev=fixture()
+        p['plan']['segments'][1]['timeline_start']=999
+        p['plan_id']=_digest(p['plan']);r['spec']['plan_id']=p['plan_id'];r['request_id']=_digest(r['spec'])
+        with self.assertRaisesRegex(ValueError,'Noncontiguous'):
+            prepare_draft(p,r,a,rev)
+
+    def test_forged_preflight_version_and_confirmation_rejected(self):
+        for mutate in ('boolean_schema','unconfirmed','unverified_preflight'):
+            p,r,a,rev=fixture()
+            if mutate=='boolean_schema':p['plan']['schema_version']=True;p['plan_id']=_digest(p['plan']);r['spec']['plan_id']=p['plan_id'];r['request_id']=_digest(r['spec'])
+            elif mutate=='unconfirmed':r['preparation_confirmed']=False
+            else:p['state']='blocked'
+            with self.subTest(mutate=mutate),self.assertRaises(ValueError):prepare_draft(p,r,a,rev)
 
     def test_no_writer_side_effects_to_existing_tables(self):
         d,p,r,a,rev=self.make()

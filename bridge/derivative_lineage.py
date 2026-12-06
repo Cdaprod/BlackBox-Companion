@@ -67,7 +67,11 @@ def prepare_draft(preflight, request, artifact, current_revisions):
     _require(request.get('state') == 'awaiting_media_preflight' and
              request.get('render_authorized') is False and request.get('media_written') is False,
              'Execution state is not eligible for offline draft')
-    _require(plan.get('schema_version') == 1 and plan.get('destination') == 'personal',
+    _require(type(plan.get('schema_version')) is int and plan['schema_version'] == 1 and
+             type(spec.get('schema_version')) is int and spec['schema_version'] == 1 and
+             preflight.get('state') == 'metadata_preflight_passed' and
+             request.get('preparation_confirmed') is True and
+             request.get('publishing_allowed') is False and plan.get('destination') == 'personal',
              'Unsupported plan schema or destination')
     _require(spec.get('composition_id') == plan.get('composition_id') and
              spec.get('composition_revision') == plan.get('composition_revision') and
@@ -81,6 +85,7 @@ def prepare_draft(preflight, request, artifact, current_revisions):
     segments = plan.get('segments')
     _require(type(segments) is list and 2 <= len(segments) <= 12, 'Invalid source segments')
     provenance = []
+    offset = 0
     for segment in segments:
         _require(type(segment) is dict and type(segment.get('source')) is dict,
                  'Invalid source evidence')
@@ -97,11 +102,15 @@ def prepare_draft(preflight, request, artifact, current_revisions):
                  'Invalid source interval')
         _require(type(segment.get('duration')) is int and
                  segment['duration'] == interval['end'] - interval['start'], 'Invalid segment duration')
+        _require(type(segment.get('timeline_start')) is int and
+                 segment['timeline_start'] == offset, 'Noncontiguous derivative timeline')
+        offset += segment['duration']
         provenance.append({'source': {'asset_id': asset, 'revision': revision},
                            'selection_id': segment['selection_id'],
                            'recipe_revision': segment['recipe_revision'],
                            'recipe_content_hash': segment['recipe_content_hash'],
                            'source_interval': {'start': interval['start'], 'end': interval['end'], 'rate': 1000000}})
+    _require(type(plan.get('duration')) is int and offset == plan['duration'], 'Plan duration mismatch')
     _require(len({s['source']['asset_id'] for s in provenance}) >= 2, 'At least two assets required')
     lineage = {'schema_version': 1, 'composition_id': _identity(plan['composition_id'], 'composition'),
                'composition_revision': _identity(plan['composition_revision'], 'composition revision'),
