@@ -440,22 +440,29 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             db.execute('BEGIN')
             row=db.execute('SELECT payload,cancelled FROM render_requests WHERE revision_id=?',(revision,)).fetchone()
             if not row:return {'state':'not_prepared','render_authorized':False,'media_written':False,'publishing_allowed':False}
-            result=json.loads(row[0])
+            denied={'render_authorized':False,'media_written':False,'publishing_allowed':False}
+            try:result=json.loads(row[0])
+            except (TypeError,ValueError):return {'state':'source_or_plan_changed',**denied}
+            if not isinstance(result,dict) or not isinstance(result.get('spec'),dict):
+                return {'state':'source_or_plan_changed',**denied}
             if row[1]:
-                result['state']='cancelled'
-                return result
-            current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(result['spec']['composition_id'],)).fetchone()
+                return {**result,'state':'cancelled',**denied}
+            current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(result['spec'].get('composition_id'),)).fetchone()
             if not current or current[0]!=revision:
-                result['state']='superseded'
-                return result
+                return {**result,'state':'superseded',**denied}
             try:
                 preflight=self._render_plan(db,revision)
-                if preflight['plan_id']!=result['spec']['plan_id']:raise ValueError('Render plan changed')
-            except ValueError as error:
-                result.update(state='source_or_plan_changed',detail=str(error))
+                spec=result['spec']
+                checked=build_render_request(preflight,spec['plan_id'],spec['profile'],spec['caption_delivery'],result['preparation_confirmed'])
+                if (preflight['plan_id']!=spec['plan_id'] or
+                        json.dumps(checked,sort_keys=True,separators=(',', ':'),allow_nan=False) !=
+                        json.dumps(result,sort_keys=True,separators=(',', ':'),allow_nan=False)):
+                    raise ValueError('Preparation request differs from the current source and plan')
+            except (KeyError,TypeError,ValueError,OverflowError) as error:
+                return {'state':'source_or_plan_changed','detail':str(error),**denied}
             return result
 
-    def media_preflight(self,revision):
+    def media_preflight(self,revision,return_request=False):
         # No original reads, native jobs, or admission side effects.
         with self.r.db() as db:
             db.execute('BEGIN')
@@ -467,7 +474,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             if not current or current[0]!=revision:raise ValueError('Composition changed; review its current revision')
             spec=request['spec']
             checked=build_render_request(plan,spec['plan_id'],spec['profile'],spec['caption_delivery'],request['preparation_confirmed'])
-            if checked!=request:raise ValueError('Preparation request no longer matches the saved specification')
+            if (json.dumps(checked,sort_keys=True,separators=(',', ':'),allow_nan=False) !=
+                    json.dumps(request,sort_keys=True,separators=(',', ':'),allow_nan=False)):
+                raise ValueError('Preparation request no longer matches the saved specification')
             sources={}
             for item in plan['plan']['segments']:
                 asset=item['source']['asset_id']
@@ -481,12 +490,14 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         try:bridge_free=shutil.disk_usage(self.r.inventory.path.parent).free
         except OSError:bridge_free=None
         governor=self.r.native.retrieval.governor.status()
-        return assess_execution(request,plan,sources,governor,now,bridge_free,inspections)
+        report=assess_execution(request,plan,sources,governor,now,bridge_free,inspections)
+        return (report,request) if return_request else report
 
     def render_admission(self,revision):
-        # Review-only projection; media_preflight and render_request are read paths.
-        # Separate snapshots can race, so assess_admission binds both identities.
-        return assess_admission(self.media_preflight(revision),self.render_request(revision))
+        # Same SQLite read snapshot for current request and derived source evidence.
+        # No follow-on request read that could mix two different revisions.
+        preflight,request=self.media_preflight(revision,return_request=True)
+        return assess_admission(preflight,request)
 
     def cancel_render_request(self,revision,request_id):
         with self.r.db() as db:
