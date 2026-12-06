@@ -25,7 +25,7 @@ public enum MediaAccess {
 
     /// Request only the original AVAsset with PhotoKit network access disabled.
     /// Do not play, export, decode, or read the resource into application storage.
-    private static func localOriginal(_ asset: PHAsset, seconds: Double) async throws -> (AVAsset?, OriginalAccess) {
+    static func localOriginal(_ asset: PHAsset, seconds: Double) async throws -> (AVAsset?, OriginalAccess) {
         let gate = InspectionGate<(AVAsset?, OriginalAccess)>()
         return try await gate.wait(seconds: seconds) {
             let options = PHVideoRequestOptions()

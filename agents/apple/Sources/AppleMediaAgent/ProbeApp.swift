@@ -29,6 +29,10 @@ import Darwin
     @Published var report = ""
     @Published var busy = false
     @Published var player: AVPlayer? = nil
+    @Published private(set) var compositionPlayback = false
+    @Published private(set) var playbackCaption = ""
+    @Published private(set) var playbackPosition: Double = 0
+    private var playbackWorker: Task<Void,Error>?
     private var requests: [PHImageRequestID] = []
     private var client: CompanionClient?
     private var poller: Task<Void,Never>?
@@ -65,9 +69,12 @@ import Darwin
                 while !Task.isCancelled {
                     guard let self else {return}
                     do {
-                        if !self.busy {
-                            let handled = await self.pollCapability(client)
-                            if !handled && !self.busy && !Task.isCancelled {
+                        if !self.busy && !self.previewLoading {
+                            let playbackHandled = await self.pollPlayback(client)
+                            let handled = playbackHandled || Task.isCancelled ? true : await self.pollCapability(client)
+                            if !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
+                                self.busy=true
+                                defer {self.busy=false}
                                 let reply=try await client.post("api/media/agent/claim")
                                 if let job=reply["job"] as? [String:Any] {await self.execute(job,client:client)}
                             }
@@ -77,6 +84,142 @@ import Darwin
                 }
             }
     }
+    private func playbackActive(_ job: PlaybackJob, client: CompanionClient) async throws -> Bool {
+        let reply = try await client.post("api/media/agent/playback-sessions/"+job.sessionID+"/active", timeout: 5)
+        return reply["active"] as? Bool == true
+    }
+
+    private func playbackEvent(_ job: PlaybackJob, event: String, client: CompanionClient) async throws {
+        let reply = try await client.post("api/media/agent/playback-sessions/"+job.sessionID+"/event",
+                                          ["manifest_id":job.manifestID,"event":event], timeout: 5)
+        let expected = event == "started" ? "playing" : event == "completed" ? "completed" : "failed"
+        guard reply["state"] as? String == expected else { throw PlaybackError.inactive }
+    }
+
+    private func elapsed(_ began: ContinuousClock.Instant) -> Double {
+        let d = began.duration(to: ContinuousClock.now).components
+        return Double(d.seconds) + Double(d.attoseconds)/1e18
+    }
+
+    func stopPlayback() {
+        if compositionPlayback {
+            player?.pause(); playbackWorker?.cancel()
+        } else if !busy && !previewLoading {
+            previewGeneration=UUID();player?.pause();player=nil
+        }
+    }
+
+    private func pollPlayback(_ client: CompanionClient) async -> Bool {
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard !busy, !previewLoading, player == nil, auth == .authorized || auth == .limited else { return false }
+        busy=true;defer {busy=false}
+        let began=ContinuousClock.now
+        var claimed: PlaybackJob?
+        do {
+            try Task.checkCancellation()
+            let reply: [String:Any]
+            do { reply=try await client.post("api/media/agent/playback-sessions/claim",timeout:5) }
+            catch CompanionClient.ClientError.response(404) { return false }
+            if reply["job"] is NSNull { return false }
+            guard let raw=reply["job"] as? [String:Any] else {throw PlaybackError.invalidJob}
+            let job=try PlaybackJob.parse(raw);claimed=job
+            compositionPlayback=true;playbackCaption="";playbackPosition=0
+            defer {
+                player?.pause();player?.replaceCurrentItem(with:nil);player=nil
+                playbackWorker=nil;compositionPlayback=false;playbackCaption="";playbackPosition=0
+            }
+            try Task.checkCancellation()
+            let worker=Task {try await self.runPlayback(job,client:client,began:began)}
+            playbackWorker=worker
+            let monitor=Task {
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds:3_000_000_000)
+                        guard try await self.playbackActive(job,client:client) else {throw PlaybackError.inactive}
+                        try Task.checkCancellation()
+                        guard CompositionPlayback.currentSources(job),
+                              self.elapsed(began) < Double(job.deadlineSeconds)-5 else {throw PlaybackError.inactive}
+                    } catch {
+                        if !Task.isCancelled {self.player?.pause();worker.cancel()}
+                        return
+                    }
+                }
+            }
+            defer {monitor.cancel();worker.cancel()}
+            try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{monitor.cancel();worker.cancel()})
+            agentStatus="Native sequence playback ended · verification pending"
+        } catch {
+            if let job=claimed, !Task.isCancelled {
+                // A cancelled/expired server session rejects this event; no retry.
+                _=try? await playbackEvent(job,event:"failed",client:client)
+            }
+            agentStatus="Native sequence stopped, unavailable, or expired"
+        }
+        return true
+    }
+
+    private func runPlayback(_ job: PlaybackJob, client: CompanionClient, began: ContinuousClock.Instant) async throws {
+        guard try await playbackActive(job,client:client), CompositionPlayback.currentSources(job),
+              let budget=job.preparationBudget(elapsed:elapsed(began)) else {throw PlaybackError.inactive}
+        try Task.checkCancellation()
+        agentStatus="Assembling saved sequence in memory · local originals only"
+        let item=try await CompositionPlayback.prepare(job,seconds:budget)
+        try Task.checkCancellation()
+        guard try await playbackActive(job,client:client), CompositionPlayback.currentSources(job) else {throw PlaybackError.inactive}
+        try Task.checkCancellation()
+        let native=AVPlayer(playerItem:item);native.actionAtItemEnd = .pause
+        player=native
+        defer {native.pause()}
+        let signal=PlaybackEndSignal()
+        let observer=NotificationCenter.default.addObserver(forName:AVPlayerItem.didPlayToEndTimeNotification,object:item,queue:.main) { _ in
+            Task { @MainActor in signal.ended=true }
+        }
+        let failure=NotificationCenter.default.addObserver(forName:AVPlayerItem.failedToPlayToEndTimeNotification,object:item,queue:.main) { _ in
+            Task { @MainActor in signal.failed=true }
+        }
+        let ticker=native.addPeriodicTimeObserver(forInterval:CMTime(value:1,timescale:30),queue:.main) { [weak self] position in
+            Task { @MainActor in
+                guard let self, self.player === native, self.compositionPlayback,
+                      let us=CapabilityReport.measured(position.seconds,scale:1_000_000,minimum:0,maximum:job.duration) else {return}
+                self.playbackPosition=Double(us)/1_000_000
+                self.playbackCaption=job.caption(at:us)
+            }
+        }
+        defer {NotificationCenter.default.removeObserver(observer);NotificationCenter.default.removeObserver(failure);native.removeTimeObserver(ticker)}
+        let readyDeadline=ContinuousClock.now.advanced(by:.seconds(8))
+        while item.status != .readyToPlay {
+            try Task.checkCancellation()
+            guard item.status != .failed, ContinuousClock.now < readyDeadline,
+                  elapsed(began)<Double(job.deadlineSeconds)-5 else {throw PlaybackError.deadline}
+            try await Task.sleep(nanoseconds:50_000_000)
+        }
+        guard try await playbackActive(job,client:client), CompositionPlayback.currentSources(job),
+              elapsed(began)+Double(job.duration)/1_000_000+5 < Double(job.deadlineSeconds) else {throw PlaybackError.inactive}
+        try Task.checkCancellation()
+        playbackCaption=job.caption(at:0)
+        native.play()
+        let startDeadline=ContinuousClock.now.advanced(by:.seconds(5))
+        while native.timeControlStatus != .playing && !signal.ended {
+            try Task.checkCancellation()
+            guard !signal.failed,item.status != .failed,ContinuousClock.now<startDeadline else {throw PlaybackError.failed}
+            try await Task.sleep(nanoseconds:50_000_000)
+        }
+        try Task.checkCancellation()
+        guard !signal.failed, item.status != .failed else {throw PlaybackError.failed}
+        try await playbackEvent(job,event:"started",client:client)
+        agentStatus="Reviewing saved native sequence · 30 fps preview canvas"
+        while !signal.ended {
+            try Task.checkCancellation()
+            guard !signal.failed,item.status != .failed,elapsed(began)<Double(job.deadlineSeconds)-5 else {throw PlaybackError.failed}
+            try await Task.sleep(nanoseconds:50_000_000)
+        }
+        native.pause()
+        try Task.checkCancellation()
+        guard !signal.failed, CompositionPlayback.currentSources(job), try await playbackActive(job,client:client) else {throw PlaybackError.inactive}
+        try Task.checkCancellation()
+        try await playbackEvent(job,event:"completed",client:client)
+    }
+
     private func capabilityActive(_ job: CapabilityJob, client: CompanionClient) async throws -> Bool {
         let reply = try await client.post("api/media/agent/capability-inspections/"+job.inspectionID+"/active", timeout: 5)
         return reply["active"] as? Bool == true
@@ -347,7 +490,7 @@ import Darwin
         }
     }
     func select(_ id: String) {
-        guard selected != id else { return }
+        guard !compositionPlayback, selected != id else { return }
         previewGeneration = UUID()
         player?.pause(); player = nil
         selected = id
@@ -369,6 +512,7 @@ import Darwin
     }
 
     func refreshLibrary(images: Bool? = nil, oldest: Bool? = nil) {
+        guard !compositionPlayback else { stopPlayback(); return }
         contextTask?.cancel()
         contextLoading = false
         contextGeneration = UUID()
@@ -393,6 +537,7 @@ import Darwin
     }
 
     func loadPage(_ offset: Int) {
+        guard !compositionPlayback else { stopPlayback(); return }
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         guard auth == .authorized || auth == .limited else { refreshLibrary(); return }
         guard let library else { return }
@@ -630,6 +775,8 @@ private func durationLabel(_ duration: Double) -> String {
         : String(format: "%d:%02d", seconds / 60, seconds % 60)
 }
 
+@MainActor private final class PlaybackEndSignal { var ended=false; var failed=false }
+
 struct LibraryBrowser: View {
     @ObservedObject var probe: Probe
     private var selectedAsset: PHAsset? { probe.videos.first { $0.localIdentifier == probe.selected } ?? AssetDiscovery.asset(localIdentifier:probe.selected) }
@@ -712,7 +859,21 @@ struct LibraryBrowser: View {
                     }
                 }.frame(minWidth: 370)
                 ScrollView {
-                    if let asset = selectedAsset {
+                    if probe.compositionPlayback {
+                        VStack(alignment:.leading,spacing:12) {
+                            Text("Saved composition review").font(.headline)
+                            if let player=probe.player {
+                                NativePlayer(player:player,composition:true).frame(height:300)
+                            } else {
+                                ProgressView("Preparing local sequence")
+                            }
+                            Text(probe.playbackCaption).frame(maxWidth:.infinity,alignment:.center)
+                                .font(.body).padding(6)
+                            Text(String(format:"Timeline %.2f s",probe.playbackPosition)).monospacedDigit()
+                            Button("Stop sequence",action:probe.stopPlayback)
+                            Text("Native in-memory review · captions shown separately · no rendered output").font(.caption)
+                        }.frame(maxWidth:.infinity,alignment:.leading).padding(12)
+                    } else if let asset = selectedAsset {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(probe.filenames[asset.localIdentifier] ?? "Photos asset").font(.headline).textSelection(.enabled)
                             Text(asset.creationDate?.formatted() ?? "Unknown capture date").foregroundStyle(.secondary)
@@ -725,6 +886,7 @@ struct LibraryBrowser: View {
                             if asset.mediaType == .video {
                                 HStack {
                                     Button("Play preview", action: probe.preview).disabled(probe.busy)
+                                    Button("Stop preview", action: probe.stopPlayback).disabled(probe.busy)
                                     Button("Probe fast preview", action: probe.run).disabled(probe.busy)
                                 }
                             }
@@ -771,6 +933,7 @@ struct LibraryBrowser: View {
 import AVKit
 struct NativePlayer: NSViewRepresentable {
     let player: AVPlayer
-    func makeNSView(context: Context) -> AVPlayerView { let view=AVPlayerView();view.player=player;return view }
-    func updateNSView(_ view: AVPlayerView, context: Context) {view.player=player}
+    var composition = false
+    func makeNSView(context: Context) -> AVPlayerView { let view=AVPlayerView();view.player=player;view.controlsStyle=composition ? .none : .inline;return view }
+    func updateNSView(_ view: AVPlayerView, context: Context) {view.player=player;view.controlsStyle=composition ? .none : .inline}
 }
