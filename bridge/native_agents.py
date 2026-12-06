@@ -263,6 +263,26 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         if isinstance(description,str):
                             item['description']=description[:2000]
                             item['keywords']=[k[:100] for k in report.get('keywords',[])[:20] if isinstance(k,str)]
+                    # Recover already-persisted current-revision L0 evidence if the
+                    # original job result is unavailable. Do not invoke inference,
+                    # broaden the agent's scope, or surface operator-authored context.
+                    if not item.get('description'):
+                        persisted=db.execute('''SELECT r.payload FROM retrieval_records r
+                            JOIN native_jobs j ON j.key=json_extract(r.payload,'$.analysis_key')
+                            WHERE r.asset_id=? AND r.revision=? AND r.level='L0'
+                              AND json_extract(r.payload,'$.epistemic_state')='inferred'
+                              AND json_extract(r.payload,'$.coverage') NOT IN ('metadata_only','source_metadata')
+                              AND json_extract(r.payload,'$.content_revision')=?
+                              AND j.agent_id=?
+                              AND json_extract(j.payload,'$.local_identifier')=?
+                            ORDER BY r.rowid DESC LIMIT 1''',
+                            (source[0],ref.revision,ref.revision,agent,ref.local_identifier)).fetchone()
+                        if persisted:
+                            observation=json.loads(persisted[0])
+                            description=observation.get('value')
+                            if isinstance(description,str) and description.strip():
+                                item['description']=description[:2000]
+                                item['semantic_source']='persisted_current_revision_observation'
                     if not item.get('description'):
                         tags=db.execute("SELECT r.payload FROM retrieval_records r JOIN native_jobs j ON j.key=substr(r.id,10,64) WHERE r.asset_id=? AND r.revision=? AND r.id LIKE 'concepts:%' AND j.agent_id=? ORDER BY r.rowid DESC LIMIT 3",(source[0],ref.revision,agent)).fetchall()
                         candidates=[]

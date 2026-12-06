@@ -425,6 +425,36 @@ def test_native_library_page_context_is_agent_and_revision_scoped(native):
         assert c.post(path,json=request,headers=owner_auth).status_code==401
 
 
+def test_inspect_recovers_existing_current_revision_retrieval_without_rerunning_inference(native):
+    """The native page can project previously indexed evidence without a completed job payload."""
+    from bridge.native_agents import InspectPage
+    owner=native.pair('Mac')
+    other=native.pair('Other Mac')
+    asset=native.discover(owner['agent_id'],reference())['assets'][0]['asset_id']
+    key=asyncio.run(native.analyze(asset))['key']
+    evidence={
+        'analysis_key':key,'asset_id':asset,'content_revision':'r1',
+        'value':'Existing indexed description','coverage':'sampled_frames',
+        'epistemic_state':'inferred','level':'L0',
+        'predicate':'sampled_video_description'
+    }
+    # Synthetic persisted evidence, not a model or Photos invocation.
+    with native.r.db() as db:
+        db.execute('''INSERT INTO retrieval_records
+            (id,asset_id,revision,space,level,provider,payload,vector,synced)
+            VALUES(?,?,?,?,?,?,?,?,0)''',
+            ('existing:evidence',asset,'r1','','L0','apple_photos',json.dumps(evidence),None))
+    request=InspectPage(assets=[{'local_identifier':'local1','revision':'r1'}])
+    matched=native.inspect_page(owner['agent_id'],request)['assets'][0]
+    assert matched['description']=='Existing indexed description'
+    assert matched['semantic_source']=='persisted_current_revision_observation'
+    assert 'observations' not in matched and 'vector' not in matched
+    # This agent did not produce or own the source. No cross-agent exposure.
+    assert 'description' not in native.inspect_page(other['agent_id'],request)['assets'][0]
+    native.discover(owner['agent_id'],reference('r2'))
+    assert 'description' not in native.inspect_page(owner['agent_id'],request)['assets'][0]
+
+
 def test_perception_scheduler_uses_encoder_and_includes_images(native,monkeypatch):
     from bridge.progressive import IndexingPolicy
     import time
@@ -681,7 +711,7 @@ def test_storyboard_cache_is_bounded_and_expires(monkeypatch):
     assert len(cache.get('asset','r1',0,10))==3
     assert cache.get('asset','r2',0,10)==[]
     assert cache.get('asset','r1',2,6)[0]['seconds']==5
-    now=module.time.monotonic();monkeypatch.setattr(module.time,'monotonic',lambda:now+121)
+    now=module.time.monotonic();monkeypatch.setattr(module.time,'monotonic',lambda:now+cache.ttl+1)
     assert cache.get('asset','r1',0,10)==[] and not cache.items
 
 

@@ -9,3 +9,4 @@ tests/sample.mp4
 
 .env.local
 bridge/.env.qdrant
+agents/apple/.build/

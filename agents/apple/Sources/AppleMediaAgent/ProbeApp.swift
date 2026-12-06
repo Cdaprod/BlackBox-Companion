@@ -588,10 +588,11 @@ import Darwin
         contextLoading = false
         contextGeneration = UUID()
         select("")
-        contexts = [:]; filenames = [:]; identities = [:]
+        filenames = [:]
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         photosAuthorized = auth == .authorized || auth == .limited
         guard photosAuthorized else {
+            contexts = [:]; identities = [:]
             library = nil; videos = []; libraryCount = 0; pageOffset = 0
             contextStatus = "Photos authorization required"
             status = "Photos access not granted. No library data read."
@@ -616,10 +617,12 @@ import Darwin
         contextLoading = false
         contextGeneration = UUID()
         select("")
-        contexts = [:]; identities = [:]
         let last = max(0, (library.count - 1) / Self.pageSize * Self.pageSize)
         pageOffset = max(0, min(offset, last))
         videos = (pageOffset..<min(pageOffset + Self.pageSize, library.count)).map { library.object(at: $0) }
+        let revisions = Dictionary(uniqueKeysWithValues: videos.map { ($0.localIdentifier, AssetDiscovery.revision($0)) })
+        contexts = contexts.filter { revisions[$0.key] == $0.value.revision && revisions[$0.key] != nil }
+        identities = identities.filter { revisions[$0.key] != nil && revisions[$0.key] == ($0.value["revision"] as? String) }
         filenames = Dictionary(uniqueKeysWithValues: videos.map { asset in
             (asset.localIdentifier, PHAssetResource.assetResources(for: asset).first?.originalFilename ?? "Photos asset")
         })
@@ -642,14 +645,25 @@ import Darwin
             do {
                 let result = try await client.post("api/media/agent/inspect", ["assets": references])
                 guard let self, !Task.isCancelled, self.contextGeneration == generation else { return }
-                let rows = result["assets"] as? [[String:Any]] ?? []
-                var values: [String:LibraryContext] = [:]
+                guard let rows = result["assets"] as? [[String:Any]] else {
+                    self.contextStatus = "Incomplete context response · showing last loaded results"
+                    return
+                }
+                var values = self.contexts
                 for row in rows {
                     guard let local = row["local_identifier"] as? String,
                           let asset = self.videos.first(where: { $0.localIdentifier == local }),
                           row["revision"] as? String == AssetDiscovery.revision(asset) else { continue }
-                    values[local] = LibraryContext(row)
-                    if row["asset_id"] is String { self.identities[local] = row }
+                    let incoming = LibraryContext(row)
+                    // An incomplete server response must not erase previously
+                    // verified, same-revision evidence. Cached text is display
+                    // only when current discovery cannot be established.
+                    values[local] = incoming.preservingEvidence(from: values[local])
+                    if incoming.discovered {
+                        self.identities[local] = row
+                    } else {
+                        self.identities.removeValue(forKey: local)
+                    }
                 }
                 self.contexts = values
                 self.contextStatus = "Current-revision analysis · sampled evidence only"
@@ -775,17 +789,49 @@ import Darwin
 
 // Context is intentionally read-only and limited to existing source-agent analysis.
 struct LibraryContext {
+    let revision: String
+    let assetID: String?
+    let evidenceAssetID: String?
     let discovered: Bool
+    let cachedEvidence: Bool
     let perception: String
     let understanding: String
     let description: String?
     let keywords: [String]
     init(_ value: [String:Any]) {
-        discovered = value["asset_id"] is String
+        revision = value["revision"] as? String ?? ""
+        assetID = value["asset_id"] as? String
+        evidenceAssetID = value["evidence_asset_id"] as? String ?? assetID
+        discovered = assetID != nil
+        cachedEvidence = value["cached_evidence"] as? Bool ?? false
         perception = value["perception_state"] as? String ?? "not requested"
         understanding = value["understanding_state"] as? String ?? "not requested"
         description = value["description"] as? String
         keywords = value["keywords"] as? [String] ?? []
+    }
+    func preservingEvidence(from prior: LibraryContext?) -> LibraryContext {
+        // Never project evidence onto a changed asset revision or another
+        // identity. A missing current association may retain text for display,
+        // but it never restores a privileged/authorized asset identity.
+        guard let prior, (prior.discovered || prior.cachedEvidence), !revision.isEmpty,
+              revision == prior.revision, let originalAssetID = prior.evidenceAssetID,
+              assetID == originalAssetID || assetID == nil else { return self }
+        let oldDescription = prior.description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let currentDescription = description?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let carryDescription = currentDescription.isEmpty && !oldDescription.isEmpty
+        let carryKeywords = keywords.isEmpty && !prior.keywords.isEmpty
+        guard carryDescription || carryKeywords else { return self }
+        var recovered: [String:Any] = [
+            "revision": revision,
+            "evidence_asset_id": originalAssetID,
+            "perception_state": perception,
+            "understanding_state": understanding,
+            "cached_evidence": true,
+            "description": carryDescription ? oldDescription : currentDescription,
+            "keywords": carryKeywords ? prior.keywords : keywords
+        ]
+        if let assetID {recovered["asset_id"] = assetID}
+        return LibraryContext(recovered)
     }
 }
 
@@ -966,6 +1012,10 @@ struct LibraryBrowser: View {
                             if let context = probe.contexts[asset.localIdentifier] {
                                 Text(context.description ?? "No generated description for this revision.")
                                     .textSelection(.enabled)
+                                if context.cachedEvidence {
+                                    Text("Previously verified context · current source association pending")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
                                 if !context.keywords.isEmpty {
                                     Text(context.keywords.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                                 }

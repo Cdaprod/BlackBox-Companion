@@ -37,3 +37,15 @@ Project: `Cdaprod/BlackBox-Companion`; exact native checkout: `~/Documents/Codex
 - Authenticated local browser tests checked mobile/desktop widths 320/375/390/430/768/1440 without page-level horizontal overflow or JavaScript exceptions. Running library had 12 suggested intervals and 13 related groups.
 - The README now intentionally embeds three screenshots of authentic, owner-approved private library material (desktop and mobile). No authentication tokens, service config, account credentials or media originals were added.
 - Regression evidence: 260 Python tests and 172 subtests; six Node contract suites including 12 new preview lifecycle checks. Existing production source resolver, inline original-media streaming and audio-analysis grants remain separately commissioned/default-denied.
+
+## V03.2 — semantic context and preview regression recovery
+
+- Production SQLite was audited in read-only mode: 65,879 Apple Photos reference rows; 80,379 current-revision retrieval records; 7,244 concept rows covering 3,036 assets (2,809 with candidates); 2 completed sampled-understanding reports. These numbers are observations, not a mandate to reindex.
+- The existing native inspection projection was exercised read-only against 15 production records with stored concept candidates: all 15 returned descriptions and keywords without Photos access, model calls, or database changes.
+- Native LibraryContext now retains confirmed text and keywords after incomplete/empty responses, across navigation, and across repeated transient failures. It tracks the evidence's original asset ID separately from the current authorized identity; changed asset/revision evidence is not reused, and missing server identities are never restored as authority.
+- Native inspect now projects existing persisted inferred L0 retrieval evidence when an original job result is absent. Selection requires the same agent, native local identifier, asset and content revision. It cannot expose operator-authored context or another native agent's knowledge.
+- Frame storyboard cache increased to a bounded 48 MB and 15-minute TTL and merges distinct frames for identical asset+revision rather than discarding previous evidence. No original media or persistent proxy files were created.
+- Production native Swift application compiled; macOS-only Foundation contract exercises seven retention and identity invariants. Python regression suite reached 263 passed and 172 subtests before the standalone Swift contract was added; native inspection/preview targeted tests passed.
+- The running macOS PhotoKit bundle is ad-hoc signed with the existing dev.cdaprod.companion.photosprobe identity. Do not replace/re-sign or restart it without verifying Photos TCC authorization continuity. The new Swift executable is built but not commissioned into that bundle.
+- README promotes only the mobile showcase with confirmed real storyboard frames. Other screenshots remain in the repository for review rather than marketing until source visuals are complete.
+- No discovery reset, mass reindex, semantic inference, asset deletion, Photos access, publishing, or cloud transcription was performed.

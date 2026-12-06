@@ -3,11 +3,17 @@ import base64,time,threading
 from collections import OrderedDict
 
 class PreviewCache:
-    def __init__(self):self.items=OrderedDict();self.lock=threading.Lock();self.limit=12_000_000;self.ttl=120
+    def __init__(self):self.items=OrderedDict();self.lock=threading.Lock();self.limit=48_000_000;self.ttl=900
     def put(self,asset,revision,frames):
         values=[{'seconds':f.actual_seconds,'jpeg':base64.b64decode(f.jpeg)} for f in frames]
         with self.lock:
-            self.items[(asset,revision)]=(time.monotonic(),values);self.items.move_to_end((asset,revision));self.prune()
+            self.prune()
+            key=(asset,revision)
+            previous=self.items.get(key)
+            merged={f['seconds']:f for f in (previous[1] if previous else [])}
+            merged.update({f['seconds']:f for f in values})
+            self.items[key]=(time.monotonic(),sorted(merged.values(),key=lambda f:f['seconds']))
+            self.items.move_to_end(key);self.prune()
     def prune(self):
         now=time.monotonic()
         for key,(created,_) in list(self.items.items()):
