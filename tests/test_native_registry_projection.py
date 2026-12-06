@@ -50,7 +50,7 @@ CREATE TABLE native_assets(asset_id TEXT,agent_id TEXT,payload TEXT);
 CREATE TABLE media_agents(id TEXT PRIMARY KEY,last_seen REAL,revoked INTEGER);
 CREATE TABLE recipe_revisions(id TEXT PRIMARY KEY,payload TEXT);
 CREATE TABLE virtual_clips(id TEXT PRIMARY KEY,payload TEXT);
-CREATE TABLE composition_revisions(id TEXT PRIMARY KEY,composition_id TEXT,payload TEXT);
+CREATE TABLE composition_revisions(id TEXT PRIMARY KEY,composition_id TEXT,parent_id TEXT,payload TEXT);
 CREATE TABLE compositions(id TEXT PRIMARY KEY,current_revision TEXT);
 CREATE TABLE render_requests(revision_id TEXT PRIMARY KEY,payload TEXT,cancelled INTEGER);
 CREATE TABLE media_representations(asset_id TEXT,kind TEXT,payload TEXT);
@@ -81,14 +81,16 @@ class NativeRegistryProjectionTests(unittest.TestCase):
                            json.dumps(self.recipes['recipe:'+asset])))
                 db.execute('INSERT INTO virtual_clips VALUES(?,?)',('clip:'+asset,
                            json.dumps(self.selections['clip:'+asset])))
-            db.execute('INSERT INTO composition_revisions VALUES(?,?,?)',
-                       (self.revision,self.composition['composition_id'],
+            db.execute('INSERT INTO composition_revisions VALUES(?,?,?,?)',
+                       (self.revision,self.composition['composition_id'],None,
                         json.dumps({'content':self.composition['content'],
                                     'content_hash':self.composition['content_hash']})))
             db.execute('INSERT INTO compositions VALUES(?,?)',
                        (self.composition['composition_id'],self.revision))
         self.service=SimpleNamespace(r=self.registry,capabilities=SimpleNamespace(latest_for_plan=lambda *_:{}))
+        self.registry.get=lambda asset_id:{'revision':'r1','filename':asset_id+'.mov'}
         self.service._render_plan=MethodType(extracted('_render_plan'),self.service)
+        self.service.composition=MethodType(extracted('composition'),self.service)
         self.service.media_preflight=MethodType(extracted('media_preflight'),self.service)
         self.plan=self.read_plan()
         request=build_render_request(self.plan,self.plan['plan_id'],PROFILE,'none',True)
@@ -137,6 +139,31 @@ class NativeRegistryProjectionTests(unittest.TestCase):
             db.execute("DELETE FROM native_assets WHERE asset_id='a'")
         self.add_ref('[]')
         with self.assertRaises(ValueError):self.read_plan()
+
+    def test_saved_revision_payload_cannot_override_registry_identity(self):
+        for forged in ('composition_id','revision_id','parent_revision','render_authorized','media_written'):
+            with self.subTest(forged=forged):
+                payload={'content':self.composition['content'],
+                         'content_hash':self.composition['content_hash'],forged:'attacker-override'}
+                with self.registry.db() as db:
+                    db.execute('UPDATE composition_revisions SET payload=? WHERE id=?',
+                               (json.dumps(payload),self.revision))
+                with self.assertRaisesRegex(ValueError,'Malformed composition revision'):
+                    self.read_plan()
+
+    def test_public_composition_projection_preserves_registry_identity(self):
+        result=self.service.composition(self.revision)
+        self.assertEqual(result['composition_id'],self.composition['composition_id'])
+        self.assertEqual(result['revision_id'],self.revision)
+        self.assertFalse(result['render_authorized'])
+        self.assertFalse(result['media_written'])
+        payload={'content':self.composition['content'],
+                 'content_hash':self.composition['content_hash'],'composition_id':'forged'}
+        with self.registry.db() as db:
+            db.execute('UPDATE composition_revisions SET payload=? WHERE id=?',
+                       (json.dumps(payload),self.revision))
+        with self.assertRaisesRegex(ValueError,'Malformed composition revision'):
+            self.service.composition(self.revision)
 
     def test_no_saved_or_original_mutations(self):
         with self.registry.db() as db:

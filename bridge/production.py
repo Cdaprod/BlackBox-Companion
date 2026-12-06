@@ -390,7 +390,11 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
     def composition(self,revision):
         with self.r.db() as db:row=db.execute('SELECT composition_id,parent_id,payload FROM composition_revisions WHERE id=?',(revision,)).fetchone()
         if not row:raise ValueError('Composition unavailable')
-        payload=json.loads(row[2]);assets={x['source']['asset_id']:self.r.get(x['source']['asset_id']) for x in payload['content']['timeline']};stale=any(assets[x['source']['asset_id']]['revision']!=x['source']['revision'] for x in payload['content']['timeline'])
+        payload=json.loads(row[2])
+        if (type(payload) is not dict or any(key in payload for key in
+                ('composition_id','revision_id','parent_revision','render_authorized','media_written'))):
+            raise ValueError('Malformed composition revision payload')
+        assets={x['source']['asset_id']:self.r.get(x['source']['asset_id']) for x in payload['content']['timeline']};stale=any(assets[x['source']['asset_id']]['revision']!=x['source']['revision'] for x in payload['content']['timeline'])
         return {'composition_id':row[0],'revision_id':revision,'parent_revision':row[1],**payload,'source_names':{key:a['filename'] for key,a in assets.items()},'source_stale':stale,'render_authorized':False,'media_written':False,'playback':'source-by-source review only; not continuous composition playback'}
 
     def playback_manifest(self,revision):
@@ -420,7 +424,11 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
     def _render_plan(self,db,revision):
         row=db.execute('SELECT composition_id,payload FROM composition_revisions WHERE id=?',(revision,)).fetchone()
         if not row:raise ValueError('Composition unavailable')
-        composition={'composition_id':row[0],'revision_id':revision,**json.loads(row[1])}
+        payload=json.loads(row[1])
+        if (type(payload) is not dict or any(key in payload for key in
+                ('composition_id','revision_id','parent_revision','render_authorized','media_written'))):
+            raise ValueError('Malformed composition revision payload')
+        composition={**payload,'composition_id':row[0],'revision_id':revision}
         content=composition['content']
         Output.model_validate(content['output'])
         validate_captions([Caption.model_validate(cue) for cue in content.get('captions',[])],content['duration'])
