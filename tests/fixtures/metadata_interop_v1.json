@@ -1,0 +1,372 @@
+{
+  "version": 1,
+  "normalization": [
+    [
+      "Stra\u00dfe",
+      "strasse"
+    ],
+    [
+      "STRASSE",
+      "strasse"
+    ],
+    [
+      "\u0130",
+      "i\u0307"
+    ],
+    [
+      "\u0131",
+      "\u0131"
+    ],
+    [
+      "\u03a3",
+      "\u03c3"
+    ],
+    [
+      "\u03c2",
+      "\u03c3"
+    ],
+    [
+      "\u212a",
+      "k"
+    ],
+    [
+      "\ufb01",
+      "fi"
+    ],
+    [
+      "\u00e9",
+      "\u00e9"
+    ],
+    [
+      "e\u0301",
+      "\u00e9"
+    ],
+    [
+      "\uff26\uff21\uff22\uff32\uff29\uff23\uff21\uff34\uff29\uff2f\uff2e",
+      "fabrication"
+    ],
+    [
+      "  Hand\u00a0 Tools  ",
+      "hand tools"
+    ],
+    [
+      "a \u0301b",
+      "a \u0301b"
+    ],
+    [
+      "\u200b",
+      "\u200b"
+    ],
+    [
+      "\u0085",
+      ""
+    ],
+    [
+      "\u001c",
+      ""
+    ],
+    [
+      "\u1f88",
+      "\u1f00\u03b9"
+    ],
+    [
+      "\ufeff",
+      "\ufeff"
+    ]
+  ],
+  "observations": [
+    [
+      "caption",
+      null,
+      "empty"
+    ],
+    [
+      "caption",
+      "",
+      "empty"
+    ],
+    [
+      "caption",
+      "  ",
+      "unavailable"
+    ],
+    [
+      "caption",
+      "\u200b",
+      "observed"
+    ],
+    [
+      "caption",
+      "\u0085",
+      "unavailable"
+    ],
+    [
+      "caption",
+      "Line\nTwo\tThree",
+      "observed"
+    ],
+    [
+      "caption",
+      "bad\u007f",
+      "unavailable"
+    ],
+    [
+      "original_filename",
+      "../clip.mov",
+      "unavailable"
+    ],
+    [
+      "original_filename",
+      "\ud83d\ude00.mov",
+      "observed"
+    ],
+    [
+      "keywords",
+      [],
+      "empty"
+    ],
+    [
+      "keywords",
+      [
+        "\u00e9",
+        "e\u0301"
+      ],
+      "observed"
+    ],
+    [
+      "keywords",
+      [
+        "x",
+        "x"
+      ],
+      "unavailable"
+    ],
+    [
+      "keywords",
+      [
+        "Workshop",
+        "WORKSHOP"
+      ],
+      "observed"
+    ],
+    [
+      "keywords",
+      [
+        "a\u0085b"
+      ],
+      "observed"
+    ]
+  ],
+  "limits": [
+    [
+      "caption",
+      "\u00e9",
+      2048,
+      true
+    ],
+    [
+      "caption",
+      "\u00e9",
+      2049,
+      false
+    ],
+    [
+      "original_filename",
+      "\ud83d\ude00",
+      128,
+      true
+    ],
+    [
+      "original_filename",
+      "\ud83d\ude00",
+      129,
+      false
+    ],
+    [
+      "keywords",
+      "\u00e9",
+      64,
+      true
+    ],
+    [
+      "keywords",
+      "\u00e9",
+      65,
+      false
+    ]
+  ],
+  "base_plan": {
+    "intent_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "comparison_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "proposal_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "evidence_snapshot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "native_observation_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "native_metadata_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "asset_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "grant_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "approval_record_id": "cccccccccccccccccccccccccccccccc",
+    "local_identifier": "local/\ud83d\ude00",
+    "source_revision": "r\u00e9vision",
+    "baseline": {
+      "caption": null,
+      "keywords": [
+        "\u00e9",
+        "e\u0301",
+        "Workshop",
+        "WORKSHOP"
+      ]
+    },
+    "additions": {
+      "caption": "Caf\u00e9 / \"fixture\"\n\ud83d\ude00",
+      "keywords": [
+        "fabrication"
+      ]
+    },
+    "deadline_seconds": 60,
+    "network_allowed": false,
+    "confirmed": true
+  },
+  "canonical_binding": "{\"additions\":{\"caption\":\"Caf\\u00e9 / \\\"fixture\\\"\\n\\ud83d\\ude00\",\"keywords\":[\"fabrication\"]},\"approval_record_id\":\"cccccccccccccccccccccccccccccccc\",\"asset_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseline\":{\"caption\":null,\"keywords\":[\"\\u00e9\",\"e\\u0301\",\"Workshop\",\"WORKSHOP\"]},\"comparison_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"confirmed\":true,\"deadline_seconds\":60,\"evidence_snapshot_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"grant_id\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"intent_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"local_identifier\":\"local/\\ud83d\\ude00\",\"native_metadata_fingerprint\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"native_observation_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"network_allowed\":false,\"proposal_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"source_revision\":\"r\\u00e9vision\"}",
+  "plan_cases": [
+    [
+      "integer",
+      "deadline_seconds",
+      1,
+      true
+    ],
+    [
+      "float",
+      "deadline_seconds",
+      60.0,
+      false
+    ],
+    [
+      "bool",
+      "deadline_seconds",
+      true,
+      false
+    ],
+    [
+      "numeric confirmation",
+      "confirmed",
+      1,
+      false
+    ],
+    [
+      "numeric network",
+      "network_allowed",
+      0,
+      false
+    ],
+    [
+      "missing baseline",
+      "baseline",
+      {
+        "caption": null
+      },
+      false
+    ],
+    [
+      "replace caption",
+      "baseline",
+      {
+        "caption": "Existing",
+        "keywords": []
+      },
+      false
+    ],
+    [
+      "empty string",
+      "additions",
+      {
+        "caption": "",
+        "keywords": []
+      },
+      false
+    ],
+    [
+      "canonical spelling duplicate",
+      "additions",
+      {
+        "caption": null,
+        "keywords": [
+          "\u00c9"
+        ]
+      },
+      false
+    ],
+    [
+      "whitespace mark preserved",
+      "baseline",
+      {
+        "caption": null,
+        "keywords": [
+          "a \u0301b"
+        ]
+      },
+      true
+    ],
+    [
+      "duplicate keyword bytes",
+      "baseline",
+      {
+        "caption": null,
+        "keywords": [
+          "\u00e9",
+          "\u00e9"
+        ]
+      },
+      false
+    ],
+    [
+      "empty baseline",
+      "baseline",
+      {
+        "caption": null,
+        "keywords": []
+      },
+      true
+    ],
+    [
+      "bad revision",
+      "source_revision",
+      "  ",
+      false
+    ],
+    [
+      "null revision",
+      "source_revision",
+      null,
+      false
+    ],
+    [
+      "zero-width revision",
+      "source_revision",
+      "\u200b",
+      true
+    ],
+    [
+      "bad identifier",
+      "local_identifier",
+      "",
+      false
+    ]
+  ],
+  "revision_cases": [
+    [
+      "r\u00e9vision",
+      "re\u0301vision",
+      false
+    ],
+    [
+      "r1",
+      "r1",
+      true
+    ],
+    [
+      "r1",
+      "r2",
+      false
+    ]
+  ]
+}

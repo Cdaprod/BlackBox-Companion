@@ -26,8 +26,21 @@ public struct MutationPlan: Sendable {
     public let grantID: String, approvalID: String, localIdentifier: String
     public let baseline: MutationSnapshot, captionAddition: String?, keywordAdditions: [String]
     public let binding: Data, deadlineSeconds: Int
+    // Python str.isspace() scalar set; Foundation CharacterSet also treats some
+    // format characters as whitespace, and Character splitting can discard marks.
+    static func whitespace(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 9...13, 28...32, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000: return true
+        default: return false
+        }
+    }
+    static func integer(_ number: NSNumber) -> Int? {
+        guard CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !["f", "d"].contains(String(cString: number.objCType)) else { return nil }
+        return Int(exactly: number.doubleValue)
+    }
     private static func text(_ s: String, max: Int, multiline: Bool = false) -> Bool {
-        !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && s.utf8.count <= max &&
+        s.unicodeScalars.contains { !whitespace($0) } && s.utf8.count <= max &&
         !s.unicodeScalars.contains { ($0.value < 32 && !(multiline && [9,10,13].contains($0.value))) || $0.value == 127 }
     }
     private static func hex(_ v: Any?, _ length: Int) -> Bool {
@@ -35,7 +48,8 @@ public struct MutationPlan: Sendable {
         return s.utf8.count == length && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
     static func key(_ s: String) -> String {
-        s.precomposedStringWithCompatibilityMapping.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX")).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        let folded = s.precomposedStringWithCompatibilityMapping.folding(options: .caseInsensitive, locale: Locale(identifier: "en_US_POSIX"))
+        return folded.unicodeScalars.split(whereSeparator: whitespace).map { String(String.UnicodeScalarView($0)) }.joined(separator: " ")
     }
     public static func parse(_ raw: [String:Any]) throws -> Self {
         let pins = ["intent_id","comparison_id","proposal_id","evidence_snapshot_id","native_observation_id","native_metadata_fingerprint","asset_id"]
@@ -45,7 +59,7 @@ public struct MutationPlan: Sendable {
               let rev = raw["source_revision"] as? String, text(rev,max:800), rev.unicodeScalars.count <= 200,
               let n = raw["network_allowed"] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID(), !n.boolValue,
               let c = raw["confirmed"] as? NSNumber, CFGetTypeID(c) == CFBooleanGetTypeID(), c.boolValue,
-              let d = raw["deadline_seconds"] as? NSNumber, CFGetTypeID(d) != CFBooleanGetTypeID(), let seconds = Int(exactly:d.doubleValue), (1...60).contains(seconds),
+              let d = raw["deadline_seconds"] as? NSNumber, let seconds = integer(d), (1...60).contains(seconds),
               let b = raw["baseline"] as? [String:Any], Set(b.keys) == Set(["caption","keywords"]),
               let a = raw["additions"] as? [String:Any], Set(a.keys) == Set(["caption","keywords"]),
               let existing = b["keywords"] as? [String], existing.count <= 64, Set(MutationSnapshot.sorted(existing)).count == existing.count,
@@ -59,16 +73,59 @@ public struct MutationPlan: Sendable {
         }
         let before = try caption(b["caption"]), addition = try caption(a["caption"])
         guard (addition != nil || !added.isEmpty), addition == nil || before == nil else { throw MutationContractError.invalidPlan }
-        var seen = Set(existing.map(key))
-        for value in added { let k = key(value); guard !k.isEmpty, seen.insert(k).inserted else { throw MutationContractError.invalidPlan } }
-        let binding = try JSONSerialization.data(withJSONObject:raw, options:[.sortedKeys])
+        var seen = Set(existing.map { Data(key($0).utf8) })
+        for value in added { let k = Data(key(value).utf8); guard !k.isEmpty, seen.insert(k).inserted else { throw MutationContractError.invalidPlan } }
+        let binding = Data(try canonical(raw).utf8)
         guard binding.count <= 32768 else { throw MutationContractError.invalidPlan }
         return Self(grantID:raw["grant_id"] as! String, approvalID:raw["approval_record_id"] as! String, localIdentifier:local,
                     baseline:MutationSnapshot(revision:rev,caption:before,keywords:existing),captionAddition:addition,keywordAdditions:added,binding:binding,deadlineSeconds:seconds)
     }
+    // v1 plan binding: restricted canonical JSON, ASCII keys, integer/boolean/null
+    // scalars, ASCII escaped strings (UTF-16 surrogate pairs), ordered arrays.
+    // Not a general-purpose replacement for existing Python evidence digests.
+    private static func quote(_ s: String) -> String {
+        var out = "\""
+        for unit in s.utf16 {
+            switch unit {
+            case 34: out += "\\\""
+            case 92: out += "\\\\"
+            case 8: out += "\\b"
+            case 9: out += "\\t"
+            case 10: out += "\\n"
+            case 12: out += "\\f"
+            case 13: out += "\\r"
+            case 32...126: out.unicodeScalars.append(Unicode.Scalar(unit)!)
+            default: out += String(format: "\\u%04x", Int(unit))
+            }
+        }
+        return out + "\""
+    }
+    private static func canonical(_ value: Any) throws -> String {
+        if value is NSNull { return "null" }
+        if let string = value as? String { return quote(string) }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue ? "true" : "false" }
+            guard let n = integer(number), (1...60).contains(n) else { throw MutationContractError.invalidPlan }
+            return String(n)
+        }
+        if let array = value as? [Any] { return "[" + (try array.map(canonical)).joined(separator: ",") + "]" }
+        if let object = value as? [String: Any] {
+            guard object.keys.allSatisfy({ $0.utf8.allSatisfy { $0 < 128 } }) else { throw MutationContractError.invalidPlan }
+            return "{" + (try object.keys.sorted().map { quote($0) + ":" + (try canonical(object[$0]!)) }).joined(separator: ",") + "}"
+        }
+        throw MutationContractError.invalidPlan
+    }
+    // Future transport must supply these exact bytes, not a lossy decoded map.
+    // Re-encoding equality also rejects duplicate keys and noncanonical numbers.
+    public static func parseCanonical(_ bytes: Data) throws -> Self {
+        guard bytes.count <= 32768, let raw = try JSONSerialization.jsonObject(with: bytes) as? [String: Any] else { throw MutationContractError.invalidPlan }
+        let plan = try parse(raw)
+        guard plan.binding == bytes else { throw MutationContractError.invalidPlan }
+        return plan
+    }
     public func verifies(_ actual: MutationSnapshot) -> Bool {
         // Metadata edits can legitimately alter modificationDate/source revision.
-        !actual.revision.isEmpty && actual.sameValues(MutationSnapshot(revision:actual.revision,caption:captionAddition ?? baseline.caption,keywords:baseline.keywords+keywordAdditions))
+        Self.text(actual.revision,max:800) && actual.revision.unicodeScalars.count <= 200 && actual.sameValues(MutationSnapshot(revision:actual.revision,caption:captionAddition ?? baseline.caption,keywords:baseline.keywords+keywordAdditions))
     }
 }
 

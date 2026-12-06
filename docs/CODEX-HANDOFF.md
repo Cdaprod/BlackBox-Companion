@@ -43,3 +43,8 @@ Unresolved Apple framework compilation, missing authorization, unexpected regist
 ## V01 continuation
 
 Source-level integration hardening reproduced and fixed ambiguous local reference aliasing and terminal metadata expiry rollback. Existing legacy ambiguity fails closed until authorized discovery repairs the reference; catalog history remains. See latest IMPLEMENTATION-STATUS entry for exact scope and test evidence. Before deployment, execute the full-constructor `python -m unittest discover -s tests -p 'test_metadata_integration.py' -v` (not yet run in a complete checkout), then `python -m unittest discover -s tests -p 'test_*metadata*.py' -v`. The separate schema suite and existing portable metadata tests passed in the isolated environment; full runtime acceptance has not. Next parallel source candidate: V02 Python/Swift interoperability fixtures, keeping all execution flags false. Do not commission live rendering or metadata mutation from source tests.
+
+
+## V02 continuation
+
+Shared Python/Swift metadata interoperability fixture and canonical disconnected plan binding are implemented; 37 isolated Python methods and three Foundation-only Swift executables passed on Linux. Before local deployment, run the V02 commands in IMPLEMENTATION-STATUS.md and BUILD-9-COMMISSIONING.md using the installed Apple SDK/Foundation runtime, plus the pending V01 full-constructor suite. Record actual Unicode/runtime discrepancies and do not silently normalize preserved values. Canonical plan bytes are not grants; no production caller or issuance added. Existing server hashes unchanged. Do not enable metadata recording/mutation or render execution. Next parallel source candidate V03 browser lifecycle integration hardening.

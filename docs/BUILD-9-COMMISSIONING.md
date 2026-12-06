@@ -81,3 +81,15 @@ Run `python -m unittest discover -s tests -p test_metadata_audit.py -v` and all 
 ## Addendum — V01 real-schema integration
 
 Before deploying, run `python -m unittest discover -s tests -p 'test_metadata_schema_integration.py' -v` and `python -m unittest discover -s tests -p 'test_metadata_integration.py' -v` from a complete checkout, using disposable synthetic inventory databases only. The latter has not yet run in a full checkout. Verify local/cloud identity reassignment detaches only superseded same-agent references, preserves catalog/history, invalidates pending/completed metadata, retains independent agents, and persists terminal expiry after rejected late results. Verify actual retrieval/context writers, cached concept classification, owner-only metadata route chain, default denial and isolated audit without calling models or Photos. No production recording, mutation or rendering. All original build 9 acceptance criteria remain mandatory.
+
+
+## Addendum — V02 Python/Swift interoperability
+
+From repository root run `python -m unittest discover -s tests -p test_metadata_interop.py -v` and both existing Foundation metadata tests, then:
+
+```bash
+swiftc -swift-version 5 agents/apple/Sources/AppleMediaCore/MetadataContract.swift agents/apple/Sources/AppleMediaCore/MetadataMutationContract.swift agents/apple/Tests/MetadataInteropTests.swift -o /tmp/companion-metadata-interop-tests
+/tmp/companion-metadata-interop-tests tests/fixtures/metadata_interop_v1.json
+```
+
+Verify exact UTF-8 preservation, distinct composed/decomposed values, scalar whitespace, strict integer/boolean/null types, byte boundaries, canonical plan binding bytes and rejection of altered encodings on the installed Apple runtime. Record actual runtime/Unicode behavior; fixture coverage is not exhaustive Unicode parity. Do not use actual Photos metadata to manufacture these tests. Preserve prior evidence digests and all execution gates. V01 full constructor suite still required. No production grant issuance, execution admission or actual writes; all build 9 acceptance criteria remain mandatory.

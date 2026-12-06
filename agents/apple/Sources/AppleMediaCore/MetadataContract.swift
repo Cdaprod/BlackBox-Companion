@@ -17,8 +17,8 @@ public struct MetadataJob: Sendable {
               let local = raw["local_identifier"] as? String, validText(local, maxBytes: 2000), local.unicodeScalars.count <= 500,
               let revision = raw["revision"] as? String, validText(revision, maxBytes: 800), revision.unicodeScalars.count <= 200,
               let network = raw["network_allowed"] as? NSNumber, CFGetTypeID(network) == CFBooleanGetTypeID(), !network.boolValue,
-              let lease = raw["deadline_seconds"] as? NSNumber, CFGetTypeID(lease) != CFBooleanGetTypeID(),
-              let seconds = Int(exactly: lease.doubleValue), (1...120).contains(seconds),
+              let lease = raw["deadline_seconds"] as? NSNumber,
+              let seconds = integer(lease), (1...120).contains(seconds),
               let names = raw["fields"] as? [String], (1...MetadataField.allCases.count).contains(names.count), Set(names).count == names.count
         else { throw MetadataError.invalidJob }
         let fields = names.compactMap(MetadataField.init(rawValue:))
@@ -30,8 +30,21 @@ public struct MetadataJob: Sendable {
         let remaining = min(15, Double(deadlineSeconds) - elapsed - 10)
         return remaining >= 2 ? remaining : nil
     }
+    // Python str.isspace() scalar set; Foundation CharacterSet also treats some
+    // format characters as whitespace, and Character splitting can discard marks.
+    static func whitespace(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 9...13, 28...32, 0x85, 0xA0, 0x1680, 0x2000...0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000: return true
+        default: return false
+        }
+    }
+    static func integer(_ number: NSNumber) -> Int? {
+        guard CFGetTypeID(number) != CFBooleanGetTypeID(),
+              !["f", "d"].contains(String(cString: number.objCType)) else { return nil }
+        return Int(exactly: number.doubleValue)
+    }
     fileprivate static func validText(_ value: String, maxBytes: Int, multiline: Bool = false) -> Bool {
-        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.utf8.count <= maxBytes &&
+        value.unicodeScalars.contains { !whitespace($0) } && value.utf8.count <= maxBytes &&
         !value.unicodeScalars.contains { ($0.value < 32 && !(multiline && [9,10,13].contains($0.value))) || $0.value == 127 }
     }
 }
@@ -55,7 +68,7 @@ public enum MetadataObservation: Sendable {
     }
     public static func keywords(_ values: [String]) -> Self {
         if values.isEmpty { return .empty }
-        guard values.count <= 64, Set(values).count == values.count,
+        guard values.count <= 64, Set(values.map { Data($0.utf8) }).count == values.count,
               values.allSatisfy({ MetadataJob.validText($0, maxBytes: 128) }) else { return .unavailable }
         return .words(values)
     }
@@ -79,14 +92,14 @@ public enum MetadataObservation: Sendable {
             return ["state": "observed", "value": value]
         case .words(let values):
             guard field == .keywords, case .words = Self.keywords(values) else { throw MetadataError.invalidReport }
-            return ["state": "observed", "value": values]
+            return ["state": "observed", "value": values.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }]
         }
     }
 }
 
 public enum MetadataReport {
     public static func payload(job: MetadataJob, before: String, after: String, observations: [MetadataField: MetadataObservation]) throws -> [String: Any] {
-        guard before == job.revision, after == job.revision, Set(observations.keys) == Set(job.fields) else { throw MetadataError.invalidReport }
+        guard before.utf8.elementsEqual(job.revision.utf8), after.utf8.elementsEqual(job.revision.utf8), Set(observations.keys) == Set(job.fields) else { throw MetadataError.invalidReport }
         var fields: [String: Any] = [:]
         for (key, value) in observations { fields[key.rawValue] = try value.wire(for: key) }
         let payload: [String: Any] = ["revision_before": before, "revision_after": after, "network_allowed": false, "fields": fields]

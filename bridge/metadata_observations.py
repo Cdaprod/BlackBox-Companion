@@ -30,7 +30,10 @@ def scope_fields(fields):
 
 
 def text_value(value, limit, multiline=False):
-    return (isinstance(value, str) and bool(value.strip()) and len(value.encode('utf-8')) <= limit
+    if not isinstance(value, str): return False
+    try: size = len(value.encode('utf-8'))
+    except UnicodeEncodeError: return False
+    return (bool(value.strip()) and size <= limit
             and not any((ord(c) < 32 and not (multiline and c in '\n\r\t')) or ord(c) == 127 for c in value))
 
 
@@ -59,7 +62,7 @@ def validate_result(body, revision, fields):
     result = {}
     for field in fields:
         item = body['fields'][field]
-        if not isinstance(item, dict) or set(item) != {'state', 'value'} or item['state'] not in STATES:
+        if not isinstance(item, dict) or set(item) != {'state', 'value'} or not isinstance(item['state'], str) or item['state'] not in STATES:
             raise ValueError('Invalid metadata field observation')
         state, value = item['state'], item['value']
         if state == 'observed':
@@ -208,8 +211,26 @@ async def bounded_json(req):
     async for chunk in req.stream():
         if len(data)+len(chunk)>32768: raise HTTPException(413,'Metadata body exceeds policy limit')
         data.extend(chunk)
-    try: return json.loads(data)
-    except (ValueError,TypeError): raise HTTPException(422,'Invalid metadata request')
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result: raise ValueError('Duplicate JSON key')
+            result[key] = value
+        return result
+    def nonfinite(_): raise ValueError('Nonfinite JSON number')
+    try:
+        value = json.loads(data.decode('utf-8'), object_pairs_hook=unique, parse_constant=nonfinite)
+        # Reject lone surrogate escapes and overflowed floats as well as invalid UTF-8.
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        pending = [(value, 0)]
+        while pending:
+            item, depth = pending.pop()
+            if depth > 16: raise ValueError('JSON nesting exceeds metadata policy')
+            if isinstance(item, dict): pending.extend((v, depth+1) for v in item.values())
+            elif isinstance(item, list): pending.extend((v, depth+1) for v in item)
+        return value
+    except (ValueError, TypeError, RecursionError):
+        raise HTTPException(422,'Invalid metadata request',headers={'Cache-Control':'private, no-store'})
 
 
 def install(app, native, require_auth):
