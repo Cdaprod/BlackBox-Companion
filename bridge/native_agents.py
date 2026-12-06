@@ -581,6 +581,27 @@ def install(app,native,require_auth):
             data.extend(chunk)
         try:return native.production.capabilities.finish(agent,key,json.loads(data))
         except (ValueError,TypeError,KeyError):raise HTTPException(409,'Invalid or inactive capability inspection')
+    @app.post('/api/media/agent/playback-sessions/claim')
+    def claim_playback(req:Request):
+        agent=native.authenticate(req)
+        return Response(json.dumps(native.production.playback.claim(agent)),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+    @app.post('/api/media/agent/playback-sessions/{key}/active')
+    def active_playback(req:Request,key:str):
+        agent=native.authenticate(req)
+        return Response(json.dumps(native.production.playback.active(agent,key)),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+    @app.post('/api/media/agent/playback-sessions/{key}/event')
+    async def playback_event(req:Request,key:str):
+        agent=native.authenticate(req)
+        data=bytearray()
+        async for chunk in req.stream():
+            if len(data)+len(chunk)>1024:raise HTTPException(413,'Playback event exceeds policy limit')
+            data.extend(chunk)
+        try:
+            body=json.loads(data)
+            if not isinstance(body,dict) or set(body)!={'manifest_id','event'} or not isinstance(body['manifest_id'],str) or body['event'] not in ('started','completed','failed'):raise ValueError('Invalid playback event')
+            result=native.production.playback.event(agent,key,body['manifest_id'],body['event'])
+            return Response(json.dumps(result),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+        except (ValueError,TypeError,KeyError):raise HTTPException(409,'Invalid or inactive playback session')
     @app.post('/api/media/agent/claim')
     def claim(req:Request):return native.claim(native.authenticate(req))
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)

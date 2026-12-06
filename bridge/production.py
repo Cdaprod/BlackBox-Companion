@@ -13,12 +13,14 @@ try:
     from .media_preflight import assess_execution
     from .capability_inspection import CapabilityInspections
     from .playback_plan import build_playback_manifest
+    from .playback_sessions import PlaybackSessions
 except ImportError:
     from render_plan import build_render_plan
     from render_request import build_render_request
     from media_preflight import assess_execution
     from capability_inspection import CapabilityInspections
     from playback_plan import build_playback_manifest
+    from playback_sessions import PlaybackSessions
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 
 class Output(BaseModel):
@@ -125,6 +127,11 @@ class CapabilityRequest(BaseModel):
     asset_id:str=Field(pattern='^[a-f0-9]{64}$')
     confirmed:bool=Field(strict=True)
 
+class PlaybackRequest(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    manifest_id:str=Field(pattern='^[a-f0-9]{64}$')
+    confirmed:bool=Field(strict=True)
+
 class Production:
     def __init__(self,runtime):
         self.r=runtime;self.last_related_scan=0
@@ -136,6 +143,7 @@ CREATE TABLE IF NOT EXISTS composition_revisions(id TEXT PRIMARY KEY,composition
 CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,parent_id TEXT,payload TEXT,created REAL);
 CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,payload TEXT NOT NULL,cancelled INTEGER NOT NULL DEFAULT 0,updated REAL NOT NULL);''')
         self.capabilities=CapabilityInspections(runtime,self._render_plan)
+        self.playback=PlaybackSessions(runtime,self._playback_snapshot)
 
     def propose_refinement(self,refinement_id):
         refinement=self.r.native.perception.quality.refinement(refinement_id)
@@ -315,16 +323,20 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
     def playback_manifest(self,revision):
         with self.r.db() as db:
             db.execute('BEGIN')
-            preflight=self._render_plan(db,revision)
-            current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(preflight['plan']['composition_id'],)).fetchone()
-            if not current or current[0]!=revision:raise ValueError('Composition changed; review its current revision')
-            references={}
-            for item in preflight['plan']['segments']:
-                asset=item['source']['asset_id']
-                if asset in references:continue
-                rows=db.execute("SELECT n.agent_id,a.last_seen,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0",(asset,)).fetchall()
-                references[asset]=[{'agent_id':row[0],'last_seen':row[1],**{k:v for k,v in json.loads(row[2]).items() if k in ('revision','duration','media_type')}} for row in rows]
-            return build_playback_manifest(preflight,references,time.time())
+            report,_=self._playback_snapshot(db,revision,time.time())
+            return report
+
+    def _playback_snapshot(self,db,revision,now):
+        preflight=self._render_plan(db,revision)
+        current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(preflight['plan']['composition_id'],)).fetchone()
+        if not current or current[0]!=revision:raise ValueError('Composition changed; review its current revision')
+        references={}
+        for item in preflight['plan']['segments']:
+            asset=item['source']['asset_id']
+            if asset in references:continue
+            rows=db.execute("SELECT n.agent_id,a.last_seen,n.payload,n.local_id FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0",(asset,)).fetchall()
+            references[asset]=[{'agent_id':row[0],'last_seen':row[1],'local_identifier':row[3],**{k:v for k,v in json.loads(row[2]).items() if k in ('revision','duration','media_type')}} for row in rows]
+        return build_playback_manifest(preflight,references,now),references
 
     def render_plan(self,revision):
         # One SQLite read snapshot. No source access, jobs, or database writes.
@@ -492,6 +504,30 @@ def install(app,production,require_auth):
         try:
             from fastapi.responses import JSONResponse
             return JSONResponse(production.playback_manifest(revision),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.post('/api/media/compositions/{revision}/playback-sessions')
+    def request_playback(req:Request,revision:str,body:PlaybackRequest):
+        require_auth(req)
+        from fastapi.responses import JSONResponse
+        try:return JSONResponse(production.playback.create(revision,body.manifest_id,body.confirmed),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.get('/api/media/compositions/{revision}/playback-sessions')
+    def latest_playback(req:Request,revision:str):
+        require_auth(req)
+        from fastapi.responses import JSONResponse
+        try:return JSONResponse(production.playback.status(revision),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.get('/api/media/compositions/{revision}/playback-sessions/{key}')
+    def playback_status(req:Request,revision:str,key:str):
+        require_auth(req)
+        from fastapi.responses import JSONResponse
+        try:return JSONResponse(production.playback.status(revision,key),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.delete('/api/media/compositions/{revision}/playback-sessions/{key}')
+    def cancel_playback(req:Request,revision:str,key:str):
+        require_auth(req)
+        from fastapi.responses import JSONResponse
+        try:return JSONResponse(production.playback.status(revision,key,cancel=True),headers={'Cache-Control':'private, no-store'})
         except ValueError as error:raise HTTPException(409,str(error))
     @app.get('/api/media/compositions/{revision}/render-plan')
     def render_plan(req:Request,revision:str):
