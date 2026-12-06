@@ -246,6 +246,37 @@ async function pollMetadataObservation({read,alive,update,wait,clock,maxReads=40
  }
  return alive()?'budget':'stopped'
 }
+// BEGIN metadata comparison contract
+function comparisonView(r,asset){
+ const hash=v=>typeof v==='string'&&/^[a-f0-9]{64}$/.test(v);
+ const native=(f,k)=>f&&['observed','empty','not_collected','unsupported','denied','unavailable'].includes(f.state)&&(f.state==='observed'?metadataTyped(k,f.value):f.value===null);
+ const refs=v=>Array.isArray(v)&&v.length<=8&&v.every(e=>e&&typeof e.record_id==='string'&&e.record_id.length<=200&&hash(e.record_fingerprint)&&typeof e.kind==='string'&&Number.isFinite(e.start_seconds)&&Number.isFinite(e.end_seconds)&&e.start_seconds>=0&&e.end_seconds>=e.start_seconds);
+ const item=k=>k&&metadataTyped('keywords',[k.value])&&typeof k.basis==='string'&&refs(k.evidence)&&k.evidence.length>0;
+ const caption=c=>c&&['proposed','abstained'].includes(c.state)&&typeof c.reason==='string'&&refs(c.evidence)&&(c.state==='proposed'?metadataTyped('caption',c.value)&&c.evidence.length>0:c.value===null);
+ if(!metadataSafeFlags(r)||r.media_accessed!==false||r.inference_invoked!==false||r.review_required!==true||r.schema_version!==1||r.policy!=='metadata-comparison-v1'||r.authority!=='companion_local_comparison'||r.asset_id!==asset.asset_id||r.source_revision!==asset.revision||!hash(r.comparison_id)||!hash(r.proposal_id)||!hash(r.evidence_snapshot_id)||!Number.isFinite(r.checked_at))throw Error('Comparison identity or authority mismatch');
+ if(r.native_observation_id===null){
+  if(r.native_metadata_fingerprint!==null||r.native_observed_at!==null||r.native_expires_at!==null)throw Error('Unexpected native identity');
+ }else if(!hash(r.native_observation_id)||!hash(r.native_metadata_fingerprint)||!Number.isFinite(r.native_observed_at)||r.native_expires_at!==r.native_observed_at+300||r.checked_at<r.native_observed_at||r.checked_at>=r.native_expires_at)throw Error('Native evidence expired or inconsistent');
+ const c=r.caption,k=r.keywords;
+ if(!c||!native(c.native,'caption')||!caption(c.proposal)||!['preserve_existing','review_addition','abstained','blocked'].includes(c.action)||!k||!native(k.native,'keywords')||!k.proposals||!Array.isArray(k.proposals.items)||k.proposals.items.length>12||!k.proposals.items.every(item)||!['proposed','abstained'].includes(k.proposals.state)||typeof k.proposals.reason!=='string'||!Array.isArray(k.additions)||!Array.isArray(k.duplicates)||k.additions.length+k.duplicates.length>12||![...k.additions,...k.duplicates].every(item)||!Number.isInteger(k.remaining_capacity))throw Error('Invalid comparison fields');
+ const baseline=k.native.state==='observed'?k.native.value:k.native.state==='empty'?[]:null;
+ if((r.native_observation_id===null&&(c.native.state!=='not_collected'||k.native.state!=='not_collected'))||(c.native.state==='observed'&&c.action!=='preserve_existing')||(c.action==='review_addition'&&(c.native.state!=='empty'||c.proposal.state!=='proposed'))||k.remaining_capacity!==(baseline===null?0:64-baseline.length)||(baseline===null&&(k.additions.length||k.duplicates.length))||new Set(k.additions.map(x=>x.value)).size!==k.additions.length||![...k.additions,...k.duplicates].every(x=>k.proposals.items.some(p=>JSON.stringify(p)===JSON.stringify(x))))throw Error('Invalid preservation policy');
+ if(!Array.isArray(r.caption_candidates)||r.caption_candidates.length>4||!r.caption_candidates.every(x=>metadataTyped('caption',x.value)&&refs(x.evidence))||!Array.isArray(r.operator_context)||r.operator_context.length>2||!r.operator_context.every(x=>metadataTyped('caption',x.value)&&refs(x.evidence))||!Array.isArray(r.warnings)||r.warnings.length>32||!r.warnings.every(x=>typeof x==='string'))throw Error('Invalid proposal attribution');
+ return r
+}
+function comparisonPreview(r,selection){
+ const c=r.caption,k=r.keywords,base=k.native.state==='observed'?k.native.value.slice():k.native.state==='empty'?[]:null;
+ const selected=selection.keywords;
+ if(typeof selection.caption!=='boolean'||!Array.isArray(selected)||new Set(selected).size!==selected.length||selected.length>k.remaining_capacity||selected.some(v=>!k.additions.some(a=>a.value===v))||(selection.caption&&c.action!=='review_addition')||(base===null&&selected.length))throw Error('Invalid local review selection');
+ return {caption:c.native.state==='observed'?c.native.value:c.native.state==='empty'?(selection.caption?c.proposal.value:null):null,
+  keywords:base===null?null:[...base,...k.additions.filter(x=>selected.includes(x.value)).map(x=>x.value)],writeback_allowed:false}
+}
+function comparisonFresh(r,wallNow,elapsedSinceCheck,elapsedTotal){
+ return elapsedSinceCheck>=0&&elapsedSinceCheck<15000&&elapsedTotal>=0&&elapsedTotal<60000&&
+ (r.native_expires_at===null||(wallNow>=r.native_observed_at*1000&&wallNow<r.native_expires_at*1000))
+}
+// END metadata comparison contract
+
 let activeMetadataInspector=null;
 function closeMetadataInspector(){activeMetadataInspector?.close()}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)closeMetadataInspector()});
@@ -263,12 +294,16 @@ function nativeMetadataInspector(asset,card){
  const scope=el('fieldset');scope.append(el('legend','Select native fields to observe'));
  const choices={};for(const [key,name] of Object.entries(metadataScopeLabels)){const input=el('input');input.type='checkbox';const label=el('label',undefined,'checkline');label.append(input,document.createTextNode(name));scope.append(label);choices[key]=input}
  const consent=el('input');consent.type='checkbox';const label=el('label',undefined,'checkline');label.append(consent,document.createTextNode(' I request only these fields from the assigned Photos agent (build 10 or later).'));
+ const comparison=el('div',undefined,'metadata-authority');
+ const reviewContent=el('div');const reviewStatus=el('p','No comparison loaded.','small-text');reviewStatus.setAttribute('role','status');
  const evidence=el('div',undefined,'metadata-evidence');const status=el('p',undefined,'small-text');status.setAttribute('role','status');
  const controls=el('div',undefined,'row');
  const root='/api/media/assets/'+encodeURIComponent(asset.asset_id),query='?revision='+encodeURIComponent(asset.revision),base=root+'/metadata-observations';
  let epoch=0,controller=null,timer=null,busy=false,watching=false,known=false,session=null,projectionReady=false,closed=false,notice='';
  const visible=()=>!closed&&card.isConnected&&panel.isConnected&&!document.hidden&&!$('view-assets').classList.contains('hidden')&&!document.documentElement.classList.contains('locked');
  const live=t=>t===epoch&&visible();
+ let reviewEpoch=0,reviewController=null,reviewTimer=null,reviewExpiry=null,review=null,reviewStarted=0,reviewChecked=0,reviewBusy=false,reviewSelection={caption:false,keywords:[]},contextSignature=null;
+ const reviewLive=t=>t===reviewEpoch&&visible();
  const selected=()=>Object.keys(choices).filter(k=>choices[k].checked);
  const pending=()=>metadataPending(session?.state);
  const exact=()=>base+'/'+encodeURIComponent(session.request_id)+query;
@@ -277,11 +312,12 @@ function nativeMetadataInspector(asset,card){
   for(const input of Object.values(choices))input.disabled=disabled;
   consent.disabled=disabled||!selected().length;start.disabled=consent.disabled||!consent.checked;
   recover.disabled=busy;cancel.disabled=busy||!(pending()||session?.state==='completed');watch.disabled=busy||watching||!pending();
+  compareButton.disabled=busy||watching||pending()||!known||!projectionReady||reviewBusy;
   status.textContent=(session?session.state.replaceAll('_',' '):'No current observation status')+(known?'':' · status not current')+(notice?' · '+notice:'')
  }
  function showContext(data){
   if(data.revision!==asset.revision){close();return}
-  const c=data.context||{};contextText.textContent=typeof c.description==='string'&&c.description?c.description:'No description available in this card.';
+  const c=data.context||{};const signature=JSON.stringify([c.description||null,c.concept_candidates||[],data.privacy?.visibility||null]);if(contextSignature!==null&&signature!==contextSignature)clearReview('Card context changed; check comparison again.');contextSignature=signature;contextText.textContent=typeof c.description==='string'&&c.description?c.description:'No description available in this card.';
   contextTerms.textContent=Array.isArray(c.concept_candidates)&&c.concept_candidates.length?'Inferred concepts · '+c.concept_candidates.slice(0,12).join(' · '):'No inferred concepts loaded.';
   const v=data.privacy?.visibility||asset.privacy?.visibility;
   commercialText.textContent=v==='commercial_candidate'?'Commercial candidate · rights and publication review still required.':v==='private'?'Private asset · no commercial readiness asserted.':v==='personal'?'Personal scope · no commercial readiness asserted.':'Commercial scope not established by this card.'
@@ -295,7 +331,7 @@ function nativeMetadataInspector(asset,card){
   projection.append(el('p','Original filename, captions and other uncollected fields require an explicit observation. Registered values may be stale or partial.','small-text'));
   projectionReady=data.state==='registered_observation'
  }
- function clearEvidence(){clearTimeout(timer);timer=null;evidence.replaceChildren()}
+ function clearEvidence(){clearTimeout(timer);timer=null;evidence.replaceChildren();clearReview('Native evidence changed or cleared; check comparison again.')}
  function paint(raw,expected=null){
   session=metadataObservationView(raw,asset,expected);known=true;clearEvidence();
   if(session.state==='completed'){
@@ -317,6 +353,64 @@ function nativeMetadataInspector(asset,card){
   try{return await requestBridge(url,{...opts,signal:abort.signal})}
   finally{clearTimeout(timeout);if(controller===abort)controller=null}
  }
+ function clearReview(message){
+  reviewEpoch++;reviewController?.abort();reviewController=null;clearTimeout(reviewTimer);reviewTimer=null;clearTimeout(reviewExpiry);reviewExpiry=null;review=null;reviewBusy=false;reviewSelection={caption:false,keywords:[]};reviewContent.replaceChildren();reviewStatus.textContent=message;
+  compareButton.disabled=busy||watching||pending()||!known||!projectionReady
+ }
+ function renderReview(){
+  const r=review;
+  if(!r)return;
+  if(!comparisonFresh(r,Date.now(),performance.now()-reviewChecked,performance.now()-reviewStarted)){clearReview('Comparison observation expired; check again.');return}
+  const c=r.caption,k=r.keywords;reviewContent.replaceChildren();
+  const describe=(name,f)=>fieldRow(reviewContent,name,f.state,f.state==='observed'?(Array.isArray(f.value)?f.value.join(' · '):f.value):null);
+  const provenance=(parent,refs)=>{for(const e of refs)parent.append(el('p',e.kind.replaceAll('_',' ')+' · '+e.record_id+' · '+e.start_seconds+'–'+e.end_seconds+' s · '+e.record_fingerprint.slice(0,12),'small-text'))};
+  const toggle=(name,checked,disabled,change)=>{const input=el('input');input.type='checkbox';input.checked=checked;input.disabled=disabled;input.onchange=()=>{if(!visible()||!input.isConnected||review!==r)return;if(!comparisonFresh(r,Date.now(),performance.now()-reviewChecked,performance.now()-reviewStarted)){clearReview('Comparison expired; check again.');return}change(input.checked);renderReview()};const label=el('label',undefined,'checkline');label.append(input,document.createTextNode(name));reviewContent.append(label)};
+  reviewContent.append(el('p','Proposal '+r.proposal_id.slice(0,12)+' · evidence '+r.evidence_snapshot_id.slice(0,12)+' · native '+(r.native_observation_id?.slice(0,12)||'not observed'),'small-text'));
+  describe('Native caption',c.native);
+  fieldRow(reviewContent,'Companion caption',c.proposal.state,c.proposal.value);
+  provenance(reviewContent,c.proposal.evidence);
+  reviewContent.append(el('p',c.action==='preserve_existing'?'Existing native caption will be preserved exactly.':c.action==='review_addition'?'Native caption confirmed empty by agent. Select only to preview a proposed addition.':'Caption addition unavailable · '+c.proposal.reason.replaceAll('_',' '),'small-text'));
+  if(c.action==='review_addition')toggle('Review proposed caption addition',reviewSelection.caption,false,v=>{reviewSelection.caption=v});
+  if(c.proposal.state==='abstained')for(const alternative of r.caption_candidates){reviewContent.append(el('p',alternative.value));provenance(reviewContent,alternative.evidence)}
+  describe('Native keywords',k.native);
+  reviewContent.append(el('p','Keyword proposals · '+k.proposals.reason.replaceAll('_',' '),'small-text'));
+  for(const candidate of k.proposals.items){
+   const canAdd=k.additions.some(x=>x.value===candidate.value),duplicate=k.duplicates.some(x=>x.value===candidate.value),selected=reviewSelection.keywords.includes(candidate.value);
+   if(canAdd)toggle('Review addition: '+candidate.value,selected,!selected&&reviewSelection.keywords.length>=k.remaining_capacity,v=>{reviewSelection.keywords=v?[...new Set([...reviewSelection.keywords,candidate.value])].slice(0,k.remaining_capacity):reviewSelection.keywords.filter(x=>x!==candidate.value)});
+   else reviewContent.append(el('p',candidate.value+' · '+(duplicate?'already represented; preserve native spelling':'native baseline unavailable')));
+   reviewContent.append(el('p',candidate.basis.replaceAll('_',' '),'small-text'));provenance(reviewContent,candidate.evidence)
+  }
+  if(r.operator_context.length)reviewContent.append(el('strong','Separate operator context'));
+  for(const ctx of r.operator_context){reviewContent.append(el('p',ctx.value));provenance(reviewContent,ctx.evidence)}
+  for(const warning of r.warnings)reviewContent.append(el('p',warning.replaceAll('_',' '),'small-text'));
+  const preview=comparisonPreview(r,reviewSelection);
+  reviewContent.append(el('strong','Local review preview · not saved or authorized'));
+  fieldRow(reviewContent,'Caption preview',c.native.state==='observed'?'preserved':c.native.state==='empty'?'preview only':'baseline unavailable',preview.caption);
+  fieldRow(reviewContent,'Keyword merge preview',preview.keywords===null?'baseline unavailable':'preview only',preview.keywords===null?null:preview.keywords.join(' · '));
+  reviewContent.append(el('p','Original keywords are retained verbatim, including existing duplicates. '+reviewSelection.keywords.length+' selected additions · '+k.remaining_capacity+' available slots.','small-text'))
+ }
+ async function checkReview(recheck=false){
+  if(!visible()||busy||watching||pending()||!known||!projectionReady||reviewBusy)return;
+  if(!recheck){clearReview('Checking existing evidence only…');reviewStarted=performance.now()}
+  const token=reviewEpoch,abort=new AbortController();reviewController=abort;reviewBusy=true;sync();
+  const timeout=setTimeout(()=>abort.abort(),5000);
+  try{
+   const r=comparisonView(await requestBridge(root+'/metadata-comparison'+query,{signal:abort.signal}),asset);
+   if(!reviewLive(token))return;
+   if(recheck&&(!review||r.comparison_id!==review.comparison_id)){clearReview('Evidence changed; all review selections cleared. Check again.');return}
+   reviewChecked=performance.now();
+   if(!comparisonFresh(r,Date.now(),0,reviewChecked-reviewStarted)){clearReview('Comparison expired or browser clock mismatch. Check again.');return}
+   if(!recheck){review=r;renderReview()}
+   clearTimeout(reviewExpiry);
+   const expires=Math.min(15000,60000-(reviewChecked-reviewStarted),r.native_expires_at===null?60000:r.native_expires_at*1000-Date.now());
+   reviewExpiry=setTimeout(()=>{if(reviewLive(token))clearReview('Comparison observation expired; check again.')},Math.max(0,expires));
+   reviewStatus.textContent='Read-only snapshot · periodically checked for up to 60 seconds. No writeback permission.';
+   reviewTimer=setTimeout(()=>{if(reviewLive(token)){if(performance.now()-reviewStarted>=60000)clearReview('Comparison review window ended; check again.');else void checkReview(true)}},Math.min(10000,Math.max(0,60000-(performance.now()-reviewStarted))));
+  }catch{if(reviewLive(token))clearReview('Comparison unavailable; selections cleared. Check again.')}
+  finally{clearTimeout(timeout);if(token===reviewEpoch){reviewController=null;reviewBusy=false;sync()}}
+ }
+ const compareButton=button('Check metadata comparison',()=>checkReview(false));
+ comparison.append(el('strong','Compare · native and Companion proposal'),el('p','Review only. Select fields to preview, never approve a Photos change. Existing captions are preserved.','small-text'),compareButton,reviewStatus,reviewContent);
  function stop(){epoch++;controller?.abort();controller=null;busy=false;watching=false;known=false;consent.checked=false;clearEvidence()}
  function close(){if(closed)return;closed=true;stop();panel.replaceChildren();panel.remove();if(activeMetadataInspector?.panel===panel)activeMetadataInspector=null}
  async function watchStatus(){
@@ -356,7 +450,7 @@ function nativeMetadataInspector(asset,card){
  const watch=button('Watch status',watchStatus);
  for(const input of Object.values(choices))input.onchange=()=>{consent.checked=false;sync()};
  consent.onchange=sync;controls.append(recover,start,cancel,watch);
- panel.append(heading,button('Close metadata',close),intro,native,scope,label,controls,status,evidence,semantic,commercial);
+ panel.append(heading,button('Close metadata',close),intro,native,scope,label,controls,status,evidence,semantic,comparison,commercial);
  card.mediaBody.append(panel);activeMetadataInspector={panel,card,close,showContext};showContext(card.metadataContext||asset);sync();
  // Opening the inspector is an explicit owner action, but only reads the registry.
  void refresh();return activeMetadataInspector

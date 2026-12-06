@@ -20,6 +20,7 @@ try:
     from .production import Production
     from .native_metadata import install as install_native_metadata, project as project_native_metadata
     from .metadata_proposals import install as install_metadata_proposals
+    from .metadata_comparison import install as install_metadata_comparison
     from .metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from .perception import Perception
     from .semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
@@ -31,6 +32,7 @@ except ImportError:
     from production import Production
     from native_metadata import install as install_native_metadata, project as project_native_metadata
     from metadata_proposals import install as install_metadata_proposals
+    from metadata_comparison import install as install_metadata_comparison
     from metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from perception import Perception
     from semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
@@ -550,6 +552,7 @@ def install(app,native,require_auth):
     install_native_metadata(app,native.r,require_auth)
     install_metadata_observations(app,native,require_auth)
     install_metadata_proposals(app,native.r,require_auth,project_native_metadata,SEMANTIC_VOCABULARY_VERSION)
+    install_metadata_comparison(app,native,require_auth,project_native_metadata,SEMANTIC_VOCABULARY_VERSION)
     @app.post('/api/media/agents/pair')
     def pair(req:Request,b:Pair):require_auth(req);return native.pair(b.name)
     @app.get('/api/media/agents')
