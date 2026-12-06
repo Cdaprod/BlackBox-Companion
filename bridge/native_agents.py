@@ -19,6 +19,7 @@ try:
     from .progressive import ProgressiveIndexing
     from .production import Production
     from .native_metadata import install as install_native_metadata
+    from .metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from .perception import Perception
     from .semantic_tags import SemanticTags
 except ImportError:
@@ -28,6 +29,7 @@ except ImportError:
     from progressive import ProgressiveIndexing
     from production import Production
     from native_metadata import install as install_native_metadata
+    from metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from perception import Perception
     from semantic_tags import SemanticTags
 
@@ -132,6 +134,7 @@ CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,re
 CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.execute('CREATE INDEX IF NOT EXISTS native_assets_agent_local ON native_assets(agent_id,local_id)')
             db.execute('CREATE TABLE IF NOT EXISTS native_discovery(agent_id TEXT PRIMARY KEY,scan_id TEXT,processed INTEGER,total INTEGER,complete INTEGER,updated REAL)')
+        self.metadata_observations=MetadataObservations(runtime)
         self.retrieval=Retrieval(runtime)
         self.curation=Curation(runtime,self)
         self.indexer=ProgressiveIndexing(self)
@@ -168,6 +171,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     db.execute("""UPDATE media_analysis SET state='cancelled',error='Photos source no longer available',updated=?
                         WHERE state IN ('queued','sampling','running') AND key IN
                         (SELECT key FROM native_jobs WHERE agent_id=? AND json_extract(payload,'$.local_identifier')=?)""",(time.time(),agent,local))
+                    invalidate_reference(db,agent,local)
                     db.execute('DELETE FROM native_assets WHERE agent_id=? AND local_id=?',(agent,local))
             if body.scan_id:
                 prior=db.execute('SELECT scan_id,processed FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
@@ -179,6 +183,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 asset_id=hashlib.sha256(('apple_photos:'+identity).encode()).hexdigest()
                 source='apple_photos';locator=identity
                 old=db.execute('SELECT revision,filename FROM media_assets WHERE id=?',(asset_id,)).fetchone()
+                if old and old[0]!=a.revision:invalidate_asset(db,asset_id,a.revision)
+                previous=db.execute('SELECT local_id FROM native_assets WHERE asset_id=? AND agent_id=?',(asset_id,agent)).fetchone()
+                if previous and previous[0]!=a.local_identifier:invalidate_reference(db,agent,previous[0])
+                invalidate_reference(db,agent,a.local_identifier,a.revision)
+                db.execute("UPDATE native_metadata_observations SET state='source_changed',result=NULL WHERE agent=? AND local_id=? AND asset_id!=? AND state IN ('queued','claimed','completed')",(agent,a.local_identifier,asset_id))
                 if not old or tuple(old)!=(a.revision,a.filename):db.execute('INSERT OR IGNORE INTO native_metadata_pending VALUES(?)',(asset_id,))
                 db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?) ON CONFLICT(source,locator) DO UPDATE SET revision=excluded.revision,filename=excluded.filename WHERE media_assets.revision!=excluded.revision OR media_assets.filename!=excluded.filename',
                     (asset_id,source,locator,a.filename,a.revision,None))
@@ -537,6 +546,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
 
 def install(app,native,require_auth):
     install_native_metadata(app,native.r,require_auth)
+    install_metadata_observations(app,native,require_auth)
     @app.post('/api/media/agents/pair')
     def pair(req:Request,b:Pair):require_auth(req);return native.pair(b.name)
     @app.get('/api/media/agents')
@@ -547,7 +557,10 @@ def install(app,native,require_auth):
     @app.delete('/api/media/agents/{agent}')
     def revoke(req:Request,agent:str):
         require_auth(req)
-        with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+        with native.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+            invalidate_agent(db,agent)
         return {'revoked':True}
     @app.post('/api/media/agent/discover')
     def discover(req:Request,b:Discovery):

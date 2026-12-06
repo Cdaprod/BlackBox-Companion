@@ -5,7 +5,7 @@ Scope: P05/P06/P07a/P07b.1–4/P08a–d.3, existing bridge/dashboard and Apple L
 ## 1. Establish baseline and test source
 
 - Verify local checkout status and main HEAD; preserve unrelated/uncommitted work. Fast-forward only. Inspect installed macOS, SDK, current agent build and bridge deployment. Record versions and baseline index/discovery state without exposing private locators.
-- Run targeted Python tests in the existing bridge environment, including composition/recipe/render/capability cases in test_native_agents.py, plus test_render_plan.py, test_render_request.py, test_media_preflight.py, test_capability_inspection.py, test_playback_plan.py, test_playback_sessions.py and test_native_metadata.py. Use existing applicable regression coverage, not new CI.
+- Run targeted Python tests in the existing bridge environment, including composition/recipe/render/capability cases in test_native_agents.py, plus test_render_plan.py, test_render_request.py, test_media_preflight.py, test_capability_inspection.py, test_playback_plan.py, test_playback_sessions.py and test_native_metadata.py and test_metadata_observations.py (if present). Use existing applicable regression coverage, not new CI.
 - Run node tests/test_composition_review.js, node tests/test_capability_polling.js and node tests/test_playback_controls.js.
 - Compile/run Foundation-only Swift tests from the repository root:
 
