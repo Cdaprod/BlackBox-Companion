@@ -91,3 +91,7 @@ Verified portable test command: `cd /mnt/data/p09 && python -m unittest discover
 ## Integration hardening — nested scalar identity
 
 Reproduced acceptance of a nested boolean schema version in the exact committed P09 source using Python. P09/P10 now compare canonical serialized records instead of Python structural equality, preventing nested bool/int and float/int aliases. Added two regression methods. Local portable suite executed 30 tests, all passed; all four source/test Git blob hashes matched the executed files. Full checkout and commissioning remain unverified; no production authority changed.
+
+## Producer digest interoperability
+
+Reproduced Plan identity mismatch with a Unicode caption using the render_plan.digest serialization algorithm against exact prior P09 source. P09 now uses producer-compatible ASCII-escaped JSON for upstream plan/request identity verification while preserving existing derivative draft identity serialization. Portable P09/P10 suite: 31 tests passed, zero failures. Executed modified blob hashes: 59f1120d4701dbabec4538861a498a4fb563f785 and 0997c6c39bb54e815861c1930b477693ed056913. This regression uses the producer digest algorithm, not full producer execution or checkout integration. V04/P08e and commissioning remain outstanding; no authority changes.

@@ -148,6 +148,16 @@ class DerivativeLineageTests(unittest.TestCase):
         d['lineage']['segments'][0]['source_interval']['start']=False
         with self.assertRaises(ValueError):validate_draft(d,p,r,rev)
 
+    def test_unicode_producer_digest_compatibility(self):
+        import hashlib
+        def producer_digest(value):
+            return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+        p,r,a,rev=fixture()
+        p['plan']['captions']=[{'text':'caf\u00e9'}]
+        p['plan_id']=producer_digest(p['plan'])
+        r['spec']['plan_id']=p['plan_id'];r['request_id']=producer_digest(r['spec'])
+        self.assertTrue(validate_draft(prepare_draft(p,r,a,rev),p,r,rev))
+
     def test_no_writer_side_effects_to_existing_tables(self):
         d,p,r,a,rev=self.make()
         with sqlite3.connect(':memory:') as db:

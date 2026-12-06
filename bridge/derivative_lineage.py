@@ -29,6 +29,10 @@ def _digest(value):
     return hashlib.sha256(_canonical(value).encode('utf-8')).hexdigest()
 
 
+def _producer_digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()).hexdigest()
+
+
 def _require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -61,9 +65,9 @@ def prepare_draft(preflight, request, artifact, current_revisions):
     plan = preflight.get('plan')
     spec = request.get('spec')
     _require(type(plan) is dict and type(spec) is dict, 'Missing plan or request')
-    _require(preflight.get('plan_id') == _digest(plan) and spec.get('plan_id') == preflight['plan_id'],
+    _require(preflight.get('plan_id') == _producer_digest(plan) and spec.get('plan_id') == preflight['plan_id'],
              'Plan identity mismatch')
-    _require(request.get('request_id') == _digest(spec), 'Request identity mismatch')
+    _require(request.get('request_id') == _producer_digest(spec), 'Request identity mismatch')
     _require(request.get('state') == 'awaiting_media_preflight' and
              request.get('render_authorized') is False and request.get('media_written') is False,
              'Execution state is not eligible for offline draft')
