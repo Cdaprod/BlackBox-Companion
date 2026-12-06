@@ -113,6 +113,14 @@ CREATE TABLE media_representations(asset_id TEXT,kind TEXT,payload TEXT);''')
             db.execute("UPDATE compositions SET current_revision='r2'")
         self.assertEqual(self.service.render_request_current(self.revision)['state'],'superseded')
 
+    def test_malformed_saved_request_is_conflict_not_server_error(self):
+        for value in ({}, {'spec': {}}, {'spec': {'plan_id':'p'}, 'state':'cancelled'}, []):
+            with self.subTest(value=value):
+                with self.r.db() as db:
+                    db.execute('UPDATE render_requests SET payload=?',(json.dumps(value),))
+                with self.assertRaises(ValueError):
+                    self.service.media_preflight(self.revision)
+
     def test_bool_int_forgery_denied_in_saved_request(self):
         forged=dict(self.request,render_authorized=0)
         with self.r.db() as db:db.execute('UPDATE render_requests SET payload=?',(json.dumps(forged),))

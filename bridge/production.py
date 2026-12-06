@@ -475,6 +475,11 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             row=db.execute('SELECT payload,cancelled FROM render_requests WHERE revision_id=?',(revision,)).fetchone()
             if not row or row[1]:raise ValueError('Active preparation request required')
             request=json.loads(row[0])
+            if (not isinstance(request,dict) or request.get('state')!='awaiting_media_preflight' or
+                    request.get('preparation_confirmed') is not True or
+                    not isinstance(request.get('spec'),dict) or
+                    not all(key in request['spec'] for key in ('plan_id','profile','caption_delivery'))):
+                raise ValueError('Malformed or inactive preparation request')
             plan=self._render_plan(db,revision)
             current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(plan['plan']['composition_id'],)).fetchone()
             if not current or current[0]!=revision:raise ValueError('Composition changed; review its current revision')
