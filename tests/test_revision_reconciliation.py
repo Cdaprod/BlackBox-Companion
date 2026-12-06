@@ -167,6 +167,13 @@ class ReconciliationTests(unittest.TestCase):
                        (json.dumps({'asset_id':'a','revision':'old'}),))
         self.assertEqual(self.listed(),[])
 
+    def test_duration_scalar_type_and_range_rejected(self):
+        for value in ('twelve','12',True,-5,0,None,1e999):
+            self.native('a','agent','r1',value)
+            self.assertIsNone(self.duration('a'), 'Invalid duration accepted: %r' % value)
+        self.native('a','agent','r1',12.5)
+        self.assertEqual(self.duration('a'),12.5)
+
     def test_malformed_native_json_is_unknown_not_search_failure(self):
         self.native('a','agent','r1',14)
         with self.r.db() as db:
