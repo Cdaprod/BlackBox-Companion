@@ -49,3 +49,13 @@ Project: `Cdaprod/BlackBox-Companion`; exact native checkout: `~/Documents/Codex
 - The running macOS PhotoKit bundle is ad-hoc signed with the existing dev.cdaprod.companion.photosprobe identity. Do not replace/re-sign or restart it without verifying Photos TCC authorization continuity. The new Swift executable is built but not commissioned into that bundle.
 - README promotes only the mobile showcase with confirmed real storyboard frames. Other screenshots remain in the repository for review rather than marketing until source visuals are complete.
 - No discovery reset, mass reindex, semantic inference, asset deletion, Photos access, publishing, or cloud transcription was performed.
+
+## V04 — immersive semantic card experience
+
+- README now tells the creator's story in first person using actual read-only production counts and existing inferred visual concepts, without conflating candidate labels with approved publication keywords. Added a source-grounded SVG evidence-to-decision visualization with reduced-motion support.
+- Design contract in docs/MEDIA-EXPERIENCE-V04.md defines semantic evidence, actual sourced frames, bounded loading states, source/revision identity, mobile-first layout, interaction semantics, and commissioning gates.
+- Production HTML Assets suggestion cards now use media-first source hero, revision-aware frame state, measured source-interval timeline, accessible selectable real-frame storyboard, inferred semantic concept chips that search the existing index, progressive details and compact review controls. All source actions, mutation/rights grants and commissioning restrictions remain unchanged.
+- Changed the old clipped horizontal desktop/mobile card rails to responsive intrinsic-height grids. Browser validation at 320/375/390/430/768/1440 px returned no page-wide overflow or JavaScript errors, and 12 interval cards plus 13 related-recording groups rendered. Real concept-button click populated search successfully. Initial V04 viewport/card sizes at 390 px were 390/322 px.
+- Added tests/test_semantic_story_card.js to exercise measured time selection, source provenance, safe text insertion, keyword-search semantics and bounded candidate count. All seven JavaScript contract suites pass.
+- Known blocker remains: some current source preview requests have no actual frame bytes. Never promote pending-image screenshot as marketing artwork, and do not fabricate placeholder footage.
+- The native semantic-context recovery patch was committed locally in cbf0844, but native application bundle commissioning remains unverified. Do not overwrite the ad-hoc-signed PhotoKit installation or change TCC permissions as part of this UI release.

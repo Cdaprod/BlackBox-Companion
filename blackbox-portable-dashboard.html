@@ -81,6 +81,62 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
  .media-card .media-body{padding:12px}
  .media-card .media-body .btn{white-space:normal;min-height:43px}
 }
+
+/* V04: semantic cinema cards. Source frames are never fabricated. */
+#assets-suggestions,.opportunity-collection{
+ display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px),1fr));
+ gap:18px;overflow:visible;max-width:100%;scroll-snap-type:none;align-items:start;
+}
+#assets-suggestions>.media-card,.opportunity-collection>.media-card{
+ width:100%;min-width:0;max-width:none;flex:initial;scroll-snap-align:none;
+}
+.story-card{
+ display:flex;flex-direction:column;border:1px solid #57738166;
+ border-radius:18px;background:linear-gradient(160deg,#172b35,#101b26 75%);
+ box-shadow:0 15px 36px #0004;isolation:isolate;overflow:hidden;
+ transition:border-color .22s,box-shadow .22s,transform .22s;
+}
+.story-card:hover{border-color:#70bdc6aa;box-shadow:0 20px 45px #0006;transform:translateY(-2px)}
+.story-card:focus-within{border-color:#98d8d4;outline:2px solid #98d8d4;outline-offset:2px}
+.story-card .media-visual{aspect-ratio:16/10;max-height:none;background:#13242c}
+.story-card .media-visual.portrait{aspect-ratio:9/12;max-height:430px}
+.story-card .media-visual::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(180deg,#0b1b2a68 0%,transparent 35%,#0a121a22 68%,#0009 100%);}
+.story-card .media-visual>span:not(.story-state){z-index:1;max-width:72%;text-align:center;font-size:13px;color:#d0e0e4}
+.story-card .media-caption{z-index:2;padding:25px 16px 12px;font-size:12px;letter-spacing:.02em}
+.story-state{position:absolute;z-index:3;top:12px;left:12px;display:inline-flex;align-items:center;gap:7px;background:#101f2ad9;backdrop-filter:blur(7px);border:1px solid #accbd044;border-radius:100px;padding:6px 10px;color:#d2edef;font-size:11px;font-weight:650;letter-spacing:.04em}
+.story-state::before{content:"";width:7px;height:7px;border-radius:50%;background:#6dbac7}
+.story-card[data-frame-state="ready"] .story-state::before{background:#8ed9a9}
+.story-card[data-frame-state="stale"] .story-state::before,.story-card[data-frame-state="error"] .story-state::before{background:#edaa75}
+.story-card .media-body{align-items:stretch;gap:12px;padding:17px}
+.story-card .media-body>strong{font-size:16px;line-height:1.35;overflow-wrap:anywhere}
+.story-kicker{display:flex;align-items:center;gap:8px;color:#8ecbd6;letter-spacing:.12em;font-size:10px;font-weight:700;text-transform:uppercase}
+.story-kicker::before{content:"";height:2px;width:18px;background:#89cfdb;border-radius:2px}
+.story-timeline{display:grid;gap:8px;padding:12px;border:1px solid #68818b40;border-radius:10px;background:#0e202b}
+.story-timeline-labels{display:flex;justify-content:space-between;gap:12px;font-size:12px;color:#b6cad0;font-variant-numeric:tabular-nums}
+.story-timeline-track{height:16px;border-radius:5px;position:relative;overflow:hidden;background:repeating-linear-gradient(90deg,#315261 0 1px,transparent 1px 16px),#1d3542}
+.story-timeline-selection{position:absolute;inset:0 auto 0 0;background:linear-gradient(90deg,#4facc18c,#e2a66fbb);border-inline:2px solid #c1e8e9;min-width:3px}
+.story-timeline small{color:#86b2be;font-size:11px}
+.story-keywords{display:flex;flex-wrap:wrap;gap:7px;align-items:center}
+.story-keywords button{background:#244550;color:#d1f1f2;border:1px solid #80bdc55c;padding:7px 10px;border-radius:99px;min-height:36px;font-size:12px;cursor:pointer;transition:background .2s}
+.story-keywords button:hover,.story-keywords button:focus-visible{background:#3b6975;outline:2px solid #aedee0;outline-offset:1px}
+.story-keywords-label{font-size:11px;color:#8caeb7}
+.story-card .media-storyboard{display:flex;gap:8px;padding:5px 2px 8px}
+.story-card .media-storyboard button{flex:0 0 100px;border-radius:9px;min-width:100px;background:#223947;overflow:hidden;padding:4px;min-height:88px}
+.story-card .media-storyboard button img{border-radius:5px}
+.story-card .media-storyboard button[aria-pressed="true"]{border-color:#94dfd6;box-shadow:0 0 0 2px #8ddbd640}
+.story-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.story-actions>.btn{margin:0;min-width:0;min-height:44px;white-space:normal;text-align:center}
+.story-card .story-primary{min-height:44px;display:block;width:100%;font-weight:700;margin:0}
+.story-card [role="status"]{font-size:12px;line-height:1.4;color:#aac6cb}
+@media(max-width:620px){
+ #assets-suggestions,.opportunity-collection{grid-template-columns:minmax(0,1fr);gap:16px;overflow:visible}
+ #assets-suggestions>.media-card,.opportunity-collection>.media-card{width:100%;max-width:none;flex:initial}
+ .story-card:hover{transform:none}
+ .story-card .media-body{padding:14px}
+ .story-card .media-visual{aspect-ratio:16/10}
+ .story-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(prefers-reduced-motion:reduce){.story-card,.story-keywords button{transition:none}.story-card:hover{transform:none}}
 </style>
 </head>
 <body>
@@ -1223,13 +1279,44 @@ async function loadCompositionDrafts(){
  }
 }
 let intervalGeneration=0,intervalRenderedSignature='';
+
+function makeStoryTimeline(suggestion){
+ const start=Number(suggestion.start),end=Number(suggestion.end);
+ const total=Math.max(end,Number(suggestion.duration||suggestion.source_duration||end));
+ const wrap=document.createElement('div');wrap.className='story-timeline';wrap.setAttribute('role','group');wrap.setAttribute('aria-label','Measured source interval');
+ const labels=document.createElement('div');labels.className='story-timeline-labels';
+ const first=document.createElement('span');first.textContent=start.toFixed(2)+'s';const last=document.createElement('span');last.textContent=end.toFixed(2)+'s';
+ labels.append(first,last);
+ const track=document.createElement('div');track.className='story-timeline-track';track.setAttribute('role','img');
+ track.setAttribute('aria-label','Selected interval from '+start.toFixed(2)+' to '+end.toFixed(2)+' seconds');
+ const selection=document.createElement('span');selection.className='story-timeline-selection';
+ selection.style.left=(100*Math.max(0,start)/total).toFixed(2)+'%';
+ selection.style.width=(100*Math.max(0,end-start)/total).toFixed(2)+'%';
+ track.append(selection);
+ const foot=document.createElement('small');foot.textContent=(end-start).toFixed(2)+' seconds selected · actual source timecode';
+ wrap.append(labels,track,foot);return wrap
+}
+function makeStoryConceptChips(suggestion){
+ const wrap=document.createElement('div');wrap.className='story-keywords';
+ const concepts=(suggestion.context?.concept_candidates||[]).filter(x=>typeof x==='string'&&x.trim()).slice(0,4);
+ if(!concepts.length)return wrap;
+ const label=document.createElement('span');label.className='story-keywords-label';label.textContent='Inferred concepts · search only';
+ wrap.append(label);
+ for(const concept of concepts){
+  const button=document.createElement('button');button.type='button';button.textContent=concept;
+  button.title='Find related footage using existing semantic evidence for '+concept;
+  button.setAttribute('aria-label','Search indexed footage for inferred concept '+concept);
+  button.onclick=()=>{$('assets-query').value=concept;void loadIntervalSuggestions(concept);$('assets-query').focus()};
+  wrap.append(button)
+ }return wrap
+}
 async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
  const generation=++intervalGeneration;
  try{const result=await requestBridge('/api/media/interval-suggestions?query='+encodeURIComponent(query));const opportunities=(await requestBridge('/api/media/production-opportunities')).opportunities;if(generation!==intervalGeneration)return;const target=$('assets-suggestions');
   const signature=JSON.stringify([query,result.suggestions,opportunities.map(x=>[x.profile,x.selection_id,x.recipe_revision,x.blockers])]);
   if(signature===intervalRenderedSignature&&target.querySelector('article.media-card'))return;
   resetMediaCollection(target);intervalRenderedSignature=signature;
- for(const suggestion of diversifySuggestions(result.suggestions,12)){const card=document.createElement('article');card.className='media-card';const title=document.createElement('strong');const parts=suggestion.filename.split(' · ');title.textContent=parts.at(-1);const interval=document.createElement('p');interval.textContent=suggestion.start.toFixed(2)+'–'+suggestion.end.toFixed(2)+' seconds · '+(suggestion.stale?'Source changed':'Provisional sampled evidence')+' · review selection before use';const visual=document.createElement('div');visual.className='media-visual';const image=document.createElement('img');image.alt='Sampled source frame';image.hidden=true;const hint=document.createElement('span');hint.textContent='Source preview loads automatically when visible';const caption=document.createElement('div');caption.className='media-caption';caption.textContent=(parts.length>1&&!isNaN(Date.parse(parts[0]))?new Date(parts[0]).toLocaleDateString():'Capture date unavailable')+' · '+(suggestion.end-suggestion.start).toFixed(2)+'s selection';if(suggestion.geometry?.height>suggestion.geometry?.width*1.1)visual.classList.add('portrait');visual.append(hint,image,caption);const body=document.createElement('div');body.className='media-body';body.append(title,interval);const reason=document.createElement('small');reason.textContent='Topic: '+(suggestion.review_topic||'context available');body.append(reason);
+ for(const suggestion of diversifySuggestions(result.suggestions,12)){const card=document.createElement('article');card.className='media-card story-card';card.dataset.frameState=suggestion.stale?'stale':'pending';const title=document.createElement('strong');const parts=suggestion.filename.split(' · ');title.textContent=parts.at(-1);const interval=document.createElement('p');interval.textContent=suggestion.start.toFixed(2)+'–'+suggestion.end.toFixed(2)+' seconds · '+(suggestion.stale?'Source changed':'Provisional sampled evidence')+' · review selection before use';const visual=document.createElement('div');visual.className='media-visual';const image=document.createElement('img');image.alt='Sampled source frame';image.hidden=true;const hint=document.createElement('span');hint.textContent='Source preview loads automatically when visible';const caption=document.createElement('div');caption.className='media-caption';caption.textContent=(parts.length>1&&!isNaN(Date.parse(parts[0]))?new Date(parts[0]).toLocaleDateString():'Capture date unavailable')+' · '+(suggestion.end-suggestion.start).toFixed(2)+'s selection';if(suggestion.geometry?.height>suggestion.geometry?.width*1.1)visual.classList.add('portrait');const frameState=document.createElement('span');frameState.className='story-state';frameState.textContent=suggestion.stale?'Source changed':'Real frames pending';visual.append(hint,image,caption,frameState);const body=document.createElement('div');body.className='media-body';const kicker=document.createElement('div');kicker.className='story-kicker';kicker.textContent=suggestion.review_topic||'Discovered moment';body.append(kicker,title,makeStoryTimeline(suggestion));const reason=document.createElement('small');reason.textContent='Topic: '+(suggestion.review_topic||'context available');
   if(suggestion.recommendation_basis?.length){
    const evidence=document.createElement('details');evidence.className='media-evidence';
    const summary=document.createElement('summary');summary.textContent='Selection evidence & limitations';
@@ -1237,19 +1324,19 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
    evidence.append(summary,detail);body.append(evidence)
   };if(suggestion.context?.description){
  const description=document.createElement('p');const full=suggestion.context.description;
- if(full.length>190){
-  description.textContent=full.slice(0,187).trimEnd()+'…';
+ if(full.length>118){
+  description.textContent=full.slice(0,115).trimEnd()+'…';
   const detail=document.createElement('details');detail.className='media-evidence';
   const label=document.createElement('summary');label.textContent='Full scene description';
   const fullText=document.createElement('p');fullText.textContent=full;
   detail.append(label,fullText);body.append(description,detail)
  }else{description.textContent=full;body.append(description)}
-}if(suggestion.context?.concept_candidates?.length){const concepts=document.createElement('p');concepts.className='media-concepts';concepts.textContent='Inferred candidates · '+suggestion.context.concept_candidates.slice(0,6).join(' · ')+' · not approved keywords';body.append(concepts)}card.append(visual,body);
- const preview=document.createElement('button');preview.className='btn';preview.textContent='Preview interval on Mac';preview.disabled=suggestion.stale;const status=document.createElement('p');status.setAttribute('role','status');
+}body.append(makeStoryConceptChips(suggestion));card.append(visual,body);
+ const preview=document.createElement('button');preview.className='btn';preview.textContent='Preview on Mac';preview.disabled=suggestion.stale;const status=document.createElement('p');status.setAttribute('role','status');
  preview.onclick=async()=>{try{const job=await requestBridge('/api/media/clips/'+suggestion.clip_id+'/preview',{method:'POST'});status.textContent='Preview requested from the native agent.';let attempts=0;const poll=async()=>{const state=await requestBridge('/api/media/previews/'+job.preview_id);status.textContent=state.state==='ready'?'Playing selected interval in Companion Library Agent.':'Native preview: '+state.state;if(['queued','claimed'].includes(state.state)&&++attempts<20)setTimeout(()=>poll().catch(e=>status.textContent=e.message),2000)};poll().catch(e=>status.textContent=e.message)}catch(e){status.textContent=e.message}};
- const refine=document.createElement('button');refine.className='btn';refine.textContent='Inspect interval more closely';refine.disabled=suggestion.stale||suggestion.end-suggestion.start>20;
+ const refine=document.createElement('button');refine.className='btn';refine.textContent='Inspect quality';refine.disabled=suggestion.stale||suggestion.end-suggestion.start>20;
  refine.onclick=async()=>{refine.disabled=true;try{const job=await requestBridge('/api/media/clips/'+suggestion.clip_id+'/refine',{method:'POST'});let attempts=0;const poll=async()=>{const state=await requestBridge('/api/media/quality-refinements/'+job.id);status.textContent='Closer inspection: '+state.state+' · '+state.next_window+'/'+state.windows.length+' bounded windows. '+(state.summary?state.summary.samples+' samples · largest gap '+state.summary.max_sample_gap_seconds.toFixed(2)+'s · sharpness proxy '+state.summary.sharpness_min.toFixed(1)+'–'+state.summary.sharpness_max.toFixed(1)+' · exposure range '+state.summary.luma_range.toFixed(3)+'. Continuity, camera stability and rights remain unverified.':state.error||'Background indexing continues.');if(['queued','processing','retry_pending'].includes(state.state)&&++attempts<120)setTimeout(()=>poll().catch(e=>status.textContent=e.message),3000);else refine.disabled=false};await poll()}catch(e){status.textContent=e.message;refine.disabled=false}};
-  const review=document.createElement('button');review.className='btn primary';review.textContent='Refresh preview';const strip=document.createElement('div');strip.className='media-storyboard';
+  const review=document.createElement('button');review.className='btn primary';review.textContent='Request source frames';const strip=document.createElement('div');strip.className='media-storyboard';
   const storyboardKey=mediaPreviewKey('storyboard',suggestion.clip_id,suggestion.revision||suggestion.source_revision);
   const storyboardPath='/api/media/clips/'+suggestion.clip_id+'/storyboard';
   const showFrames=async(force=false)=>{
@@ -1261,16 +1348,16 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
     const button=document.createElement('button');button.className='btn';button.type='button';
     const frameImage=document.createElement('img');frameImage.src='data:image/jpeg;base64,'+frame.jpeg;frameImage.alt='Source frame at '+frame.seconds.toFixed(2)+' seconds';
     frameImage.style.cssText='display:block;width:96px;height:70px;object-fit:contain';
-    const frameTime=document.createElement('span');frameTime.textContent=frame.seconds.toFixed(2)+'s';
+    const frameTime=document.createElement('span');frameTime.textContent=frame.seconds.toFixed(2)+'s';button.setAttribute('aria-pressed','false');
     button.append(frameImage,frameTime);
-    button.onclick=()=>{image.src=frameImage.src;image.hidden=false;hint.hidden=true};
+    button.onclick=()=>{image.src=frameImage.src;image.hidden=false;hint.hidden=true;for(const item of strip.querySelectorAll('button'))item.setAttribute('aria-pressed',String(item===button))};
     strip.append(button)
    }
-   strip.firstChild?.click();
+   strip.firstChild?.click();card.dataset.frameState='ready';frameState.textContent='Source frames available';review.textContent='Refresh frames';
    status.textContent='Actual sampled frames · inspect the selection for continuity and stability.';
    return true
   };
-  card.clearMedia=()=>{image.removeAttribute('src');image.hidden=true;hint.hidden=false;strip.replaceChildren();card.mediaLoaded=false};
+  card.clearMedia=()=>{image.removeAttribute('src');image.hidden=true;hint.hidden=false;strip.replaceChildren();card.mediaLoaded=false;card.dataset.frameState='pending';frameState.textContent='Real frames pending'};
   review.disabled=suggestion.stale;
   review.onclick=async()=>{
    review.disabled=true;status.textContent='Refreshing source frames…';
@@ -1282,14 +1369,14 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
    finally{review.disabled=suggestion.stale}
   };
   card.loadMedia=async()=>{
-   if(suggestion.stale){card.mediaLoaded=true;hint.textContent='Source revision changed';return}
+   if(suggestion.stale){card.mediaLoaded=true;hint.textContent='Source revision changed';card.dataset.frameState='stale';frameState.textContent='Source changed';return}
    try{
     const found=await showFrames();
-    if(!found){hint.textContent='Frames pending at source · tap Refresh preview';status.textContent='Preview requested; checking again when available.';retryMediaLater(card)}
-   }catch(e){hint.textContent='Preview unavailable';status.textContent=e.message}
+    if(!found){hint.textContent='Frames pending at source';status.textContent='Preview requested; checking again when available.';card.dataset.frameState='pending';frameState.textContent='Frames requested';retryMediaLater(card)}
+   }catch(e){hint.textContent='Preview unavailable';status.textContent=e.message;card.dataset.frameState='error';frameState.textContent='Source unavailable'}
    card.mediaLoaded=true
   };lazyMediaObserver.observe(card);
- body.append(review,strip,preview,refine,editRecipeEditor(suggestion),status);
+ const storyActions=document.createElement('div');storyActions.className='story-actions';storyActions.append(preview,refine);review.classList.add('story-primary');body.append(strip,review,storyActions,editRecipeEditor(suggestion),status);
  for(const opportunity of opportunities.filter(x=>x.selection_id===suggestion.clip_id)){const draft=document.createElement('details');const heading=document.createElement('summary');heading.textContent=(opportunity.profile==='blackbox_stock'?'Stock preparation':'Personal production')+' · draft for review';const copy=document.createElement('p');copy.textContent=opportunity.metadata.title+' — '+opportunity.metadata.description;const blockers=document.createElement('p');blockers.textContent=opportunity.blockers.join(' · ');draft.append(heading,copy,blockers);body.append(draft)}target.append(card)}if(!result.suggestions.length)target.textContent='No content-supported intervals match this view yet. Indexed order is not used as a recommendation.'
  }catch(e){$('assets-suggestions').textContent=e.message}
 }

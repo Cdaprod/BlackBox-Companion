@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 344" role="img" aria-labelledby="title desc">
+<title id="title">BlackBox Companion: from my footage to creative opportunity</title>
+<desc id="desc">A visual diagram grounded in actual indexed media counts: 65,879 Apple Photos references lead to 7,244 stored visual concept records including 2,809 assets with candidate labels, then creator decisions.</desc>
+<defs>
+<linearGradient id="bg" x2="1" y2="1"><stop stop-color="#0b1925"/><stop offset="1" stop-color="#16313b"/></linearGradient>
+<linearGradient id="card" x2="1" y2="1"><stop stop-color="#29414d"/><stop offset="1" stop-color="#172833"/></linearGradient>
+<linearGradient id="signal" x2="1"><stop stop-color="#67c9df"/><stop offset="1" stop-color="#edaf73"/></linearGradient>
+<pattern id="grain" width="22" height="22" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r=".6" fill="#fff" opacity=".08"/></pattern>
+</defs>
+<style>
+text{font-family:system-ui,-apple-system,sans-serif}
+.eyebrow{font-size:11px;letter-spacing:1.9px;fill:#94dbe0;font-weight:650}
+.label{font-size:14px;fill:#aec4cc}.heading{font-size:26px;fill:#f3f8fa;font-weight:730}
+.metric{font-size:30px;fill:white;font-weight:760}
+.signal{stroke-dasharray:7 10;animation:travel 5s linear infinite}
+@keyframes travel{to{stroke-dashoffset:-68}}
+@media(prefers-reduced-motion:reduce){.signal{animation:none}}
+</style>
+<rect x="0" y="0" rx="18" width="1080" height="344" fill="url(#bg)"/>
+<rect width="1080" height="344" fill="url(#grain)"/>
+<text class="eyebrow" x="28" y="36">BLACKBOX COMPANION  /  MEDIA INTELLIGENCE</text>
+<text class="heading" x="28" y="76">My footage already has a story. Now I can find it.</text>
+<text class="label" x="28" y="101">Real indexed records · December 6, 2026 · no new media processing</text>
+<path d="M311 220 H389 M677 220 H758" stroke="url(#signal)" stroke-width="3" fill="none" class="signal"/>
+<g transform="translate(28 130)">
+<rect rx="14" width="284" height="180" fill="url(#card)" stroke="#527582"/>
+<rect x="14" y="15" width="95" height="95" rx="7" fill="#365a69"/>
+<path d="M16 91 L45 50 L63 76 L87 37 L106 75 V108 H16Z" fill="#7a9eaa"/>
+<rect x="124" y="28" width="138" height="12" rx="5" fill="#73939c" opacity=".5"/>
+<rect x="124" y="54" width="103" height="12" rx="5" fill="#73939c" opacity=".25"/>
+<text x="15" y="135" class="eyebrow">01 / SOURCE FOOTAGE</text>
+<text x="15" y="167" class="metric">65,879</text><text x="139" y="166" class="label">references</text>
+</g>
+<g transform="translate(389 130)">
+<rect rx="14" width="288" height="180" fill="url(#card)" stroke="#69c6d5"/>
+<text x="15" y="27" class="eyebrow">02 / STORED VISUAL EVIDENCE</text>
+<text x="15" y="66" class="metric">7,244</text><text x="124" y="65" class="label">records</text>
+<rect x="14" y="83" rx="8" width="72" height="26" fill="#275b69"/><text x="25" y="101" fill="#d1f2f6" font-size="12">outdoors</text>
+<rect x="93" y="83" rx="8" width="63" height="26" fill="#275b69"/><text x="106" y="101" fill="#d1f2f6" font-size="12">sports</text>
+<rect x="163" y="83" rx="8" width="60" height="26" fill="#275b69"/><text x="175" y="101" fill="#d1f2f6" font-size="12">travel</text>
+<text x="15" y="143" class="label">2,809 assets with candidate labels</text>
+<text x="15" y="166" fill="#9ebec6" font-size="11">Search concepts, not publication tags</text>
+</g>
+<g transform="translate(758 130)">
+<rect rx="14" width="292" height="180" fill="url(#card)" stroke="#dea773"/>
+<text x="15" y="27" class="eyebrow">03 / CREATOR'S NEXT MOVE</text>
+<text x="15" y="66" fill="#f5e3d4" font-size="19" font-weight="650">Find the scene</text>
+<text x="15" y="98" fill="#f5e3d4" font-size="19" font-weight="650">Inspect the moment</text>
+<text x="15" y="130" fill="#f5e3d4" font-size="19" font-weight="650">Decide what to create</text>
+<text x="15" y="162" fill="#adc6cd" font-size="11">Actual footage · explicit authorization</text>
+</g>
+</svg>

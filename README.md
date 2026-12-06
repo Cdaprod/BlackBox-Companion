@@ -10,6 +10,22 @@
 
 *Live portfolio example captured December 2, 2026. Account totals and video metadata are a dated snapshot.*
 
+## Why I'm building this library
+
+I've recorded so many moments that even I can't tell you everything that's buried in my footage. Some are personal memories. Others could become a useful scene in a video, a collaboration, or a stock submission. I don't want to spend hours opening one file after another just to remember what I shot.
+
+**That's why I'm building BlackBox Companion.** I want to see the actual image first, understand what the system already knows about it, and move naturally from *what's in this clip?* to *what can I create with it?* My footage should look and feel like a living library, not a spreadsheet with thumbnails attached.
+
+We already have semantic intelligence stored alongside my recordings. A read-only snapshot on December 6, 2026 showed **65,879 indexed Apple Photos references**, **7,244 existing visual concept records**, and **2,809 assets with candidate visual labels**. The system recognized recurring ideas like **outdoors, children, sports, travel, dining, vehicles, and food**. Those labels aren't blindly approved publishing keywords; they're clues that help me discover what I have.
+
+For me, the interesting part isn't just knowing a label exists. It's opening a card and **seeing the real frame, scrubbing an actual sampled moment, following a related concept, and understanding the next useful action**. The heavier provenance should be there when I need it, but it shouldn't drown out the video.
+
+I want this to feel right whether I'm at my MacBook or checking the library on my phone. The interface should have an opinion: *footage first, context second, meaningful actions third*. And nothing about browsing should erase what we've already learned or force my library through analysis again.
+
+![How actual source footage, existing visual evidence, and my creative decisions connect](docs/showcase/media-intelligence-flow.svg)
+
+*The visual map above represents stored index records—not newly generated video content or approved publishing metadata.*
+
 ## Assets & Opportunities — real indexed footage
 
 The image below is a capture from the owner's real indexed media library, recorded December 6, 2026—not generated demo footage.
