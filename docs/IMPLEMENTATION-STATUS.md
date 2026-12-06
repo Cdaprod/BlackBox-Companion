@@ -1,3 +1,43 @@
+## Local integration closeout — 2026-12-06 (current authority)
+
+Objective: complete the authorized offline release-candidate integration; actual-media production acceptance remains separate. Reconciled clean local main `7181da7` with all 55 upstream commits through `8b592b64b7f2485578c43da9bf7cdbab51b50230` using a fast-forward. No unpublished source changes were discarded. Verified code milestone: `868011b31c1bb31600b1050712e86cefc58c80e0` (pushed, `[skip ci]`). This checkpoint supersedes historical source-only verification limitations below where explicitly tested.
+
+Implemented: relationship discovery now requires supporting concept samples inside the selected source interval; read reconciliation also checks interval boundaries and strict cached timestamp lists. Cached boolean/string/nonfinite timestamps cannot masquerade as numeric evidence. Existing embeddings, observations and source records are not rewritten. Two real-runtime regression cases reproduced failures before correction; they instantiate NativeAgents/Runtime with the actual production DDL in temporary SQLite, rather than extracting method bodies. The older discovery fixture now supplies realistic selection bounds.
+
+### Executable acceptance evidence
+
+| Subsystem | Offline evidence / readiness |
+| --- | --- |
+| Registry, revisions, discovery, reuse and indexing policies | Actual Runtime/NativeAgents synthetic SQLite tests pass, including delta preservation, unchanged discovery reuse, video-first policy and existing-vector concept backfill. Live change-history commissioning is not repeated. |
+| Search, cards, previews, privacy and interval state | Actual API tests pass for operator scope, revision-pinned storyboards/previews, context refresh, relevance and deduplication. No real Photos frames were requested. |
+| Relationships and compositions | Actual module tests pass for interval evidence, private/nonexclusive relationships, revision binding, ordered edits, trims, captions and saved revisions. No invented transcript or continuity claim. |
+| Render preparation / P08e | Actual production API and synthetic producer-chain tests pass for immutable plans, request lifecycle, read-only media preflight, conflict/denial and producer interoperability. Execution authority remains denied. |
+| P09 / P10 | Actual pure lineage/deliverable modules pass synthetic producer interoperability and canonical identity tests. These are draft contracts, not registered rendered files or downloadable videos. |
+| Browser | Existing Playwright tests pass on the standalone HTML using synthetic fixtures: desktop/mobile navigation, local synthetic clip metadata editing, saved workspace/template behavior, inventory pagination and failure/onboarding states. All five JavaScript suites pass. Screenshots visually inspected; test-generated tracked screenshots restored, not shipped. Composition-specific visual commissioning remains unverified. |
+| Native | Dependency-free Swift package compiles in `/tmp/companion-closeout-swift-build`, with no install, app launch or Photos access. All five Foundation suites pass: capability, playback, metadata observation, mutation contract using a fake provider, and Python/Swift metadata fixture interoperability. |
+
+Complete checkout Python regression: **255 passed, 172 subtests passed**, 3 upstream httpx upload deprecation warnings, 22.63 s on final source. The 55-case actual native/backend integration file is included in this total. All existing `tests/test_*.js` scripts passed. Separate actual pure producer/P09/P10 runs: 5/18/13 tests passed (also included in Python total).
+
+Reproduction history: 2 actual-runtime failures before the fix; the first complete suite then found two reduced discovery fixtures missing interval bounds (253 passed / 2 failed). Final complete suite passed after fixture correction. The first native package compile reported a source-mtime change during compilation; an unchanged-source retry linked successfully in 5.03 s. Swift 5 mode still emits Sendable/main-actor migration warnings; Swift 6 migration is an enhancement, not claimed complete.
+
+Reproducible local Python command (no installation):
+```sh
+PORTAL_BROWSER_ENABLED=false METADATA_BACKEND=legacy INVENTORY_DB=/tmp/companion-closeout-final.sqlite3 .venv/bin/python -c "import sys;sys.path.append('.blackbox/perception-venv/lib/python3.13/site-packages');import pytest;raise SystemExit(pytest.main(['-q','--tb=short','-p','no:cacheprovider','tests']))"
+```
+The existing main venv lacks Pillow; the command appends the existing same-Python perception environment as a fallback, preserving main-venv precedence. No dependencies were installed. Test logs: `.blackbox/closeout-final.log`, `closeout-js.log`, `closeout-swift.log`, `closeout-metadata-swift.log`, `closeout-swift-build.log` (local ignored diagnostics).
+
+### Remaining work and authority
+
+- Reachable reproduced defects from this closeout: corrected; available local regression passes. No deployment or live-product certification implied.
+- Commissioning dependencies: separately verified Photos authorization; current native build/OS commissioning; exact source/revision selection and original-quality access; bounded explicit playback grant; separate rendering approval and configured output storage; real output validation, canonical registration/reindexing and video download. No production grant issuance, live media read, render, actual-media export, publication or production database write was performed.
+- Product acceptance remains **open** for actual BlackBox and multi-source personal rendered deliverables. P09/P10 synthetic manifests must never satisfy actual-media acceptance. Runtime adoption of these draft contracts and rendered/downloadable artifacts must be verified under the separate execution gate; no renderer was enabled here.
+- Resource evidence: tests use temporary SQLite and synthetic media. No live RSS/cache/WAL/vector measurements were collected, and historical production resource measurements below are not current readings. No new persistent media caches or services introduced. Native output stayed in `/tmp`.
+- Enhancements deferred: Swift 6 concurrency migration, additional visual polish and broad performance optimization. No new model, vocabulary or indexing experiment.
+
+Exact continuation: commission the existing review/preflight path on explicitly authorized source revisions, keeping build 9/10 and M03 gates denied until their exact prerequisites pass. Verify source-aware composition review, then separately authorize and demonstrate the actual render → validate → register → download path for both release workflows. Do not rerun full discovery, regenerate existing embeddings or interpret these synthetic tests as a grant. Current local/offline code has no known failing regression; further live acceptance is blocked by the current explicit commissioning restrictions.
+
+No `.github` workflow files changed or CI/Actions invoked. Native installation, production configuration, databases, credentials and running services were left unchanged.
+
 # Companion — current execution authority
 
 ## Objective
