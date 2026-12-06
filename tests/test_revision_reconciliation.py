@@ -167,6 +167,23 @@ class ReconciliationTests(unittest.TestCase):
                        (json.dumps({'asset_id':'a','revision':'old'}),))
         self.assertEqual(self.listed(),[])
 
+    def test_malformed_native_json_is_unknown_not_search_failure(self):
+        self.native('a','agent','r1',14)
+        with self.r.db() as db:
+            db.execute("UPDATE native_assets SET payload='{bad' WHERE asset_id='a'")
+        with self.r.db() as db:
+            self.assertEqual(self.availability(self.service,db,'a','apple_photos')['state'],'disconnected')
+        self.assertIsNone(self.duration('a'))
+
+    def test_malformed_concept_candidate_is_rejected_without_mutation(self):
+        self.make_relationship()
+        with self.r.db() as db:
+            db.execute("UPDATE retrieval_records SET payload=? WHERE id='concepts:a:1.0'",
+                       (json.dumps({'start_seconds':1.,'candidates':['rain']}),))
+        self.assertEqual(self.listed(),[])
+        with self.r.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM media_relationships').fetchone()[0],1)
+
     def test_revision_changed_but_historical_evidence_is_retained(self):
         self.make_relationship()
         self.asset('a','r2')

@@ -265,7 +265,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                         break
                     if len(valid)==2 and len(set(valid))==2:
                         eligible.append((key,relation))
-                except (KeyError,TypeError,ValueError,IndexError,sqlite3.Error):
+                except (AttributeError,KeyError,TypeError,ValueError,IndexError,sqlite3.Error):
                     continue
         result=[]
         for key,relation in eligible:

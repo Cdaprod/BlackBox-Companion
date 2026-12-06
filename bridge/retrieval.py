@@ -321,7 +321,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
 
     def availability(self,db,asset_id,provider):
         if provider!='apple_photos':return {'state':'unknown','resolve_on_selection':True}
-        row=db.execute("SELECT max(a.last_seen) FROM native_assets n JOIN media_agents a ON a.id=n.agent_id JOIN media_assets m ON m.id=n.asset_id AND m.revision=json_extract(n.payload,'$.revision') WHERE n.asset_id=? AND a.revoked=0",(asset_id,)).fetchone()
+        row=db.execute("SELECT max(a.last_seen) FROM native_assets n JOIN media_agents a ON a.id=n.agent_id JOIN media_assets m ON m.id=n.asset_id AND m.revision=CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.revision') END WHERE n.asset_id=? AND a.revoked=0",(asset_id,)).fetchone()
         seen=row[0] if row else None
         return {'state':'agent_online' if seen and time.time()-seen<45 else 'disconnected','observed_at':seen,'browser_playback':'unverified'}
 
@@ -362,7 +362,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
         with self.r.db() as db:
             connection_wait_ms+=(time.perf_counter()-opening)*1000
             for identity,ranks in sorted(ranked.items(),key=lambda x:x[1]['rrf'],reverse=True)[:200]:
-                row=db.execute("SELECT r.asset_id,r.payload,a.filename,a.source,r.revision,coalesce(s.visibility,'private'),(SELECT CASE WHEN count(*)=count(json_extract(n.payload,'$.duration')) AND count(DISTINCT json_extract(n.payload,'$.duration'))=1 THEN max(json_extract(n.payload,'$.duration')) ELSE NULL END FROM native_assets n JOIN media_agents ag ON ag.id=n.agent_id AND ag.revoked=0 WHERE n.asset_id=r.asset_id AND json_extract(n.payload,'$.revision')=r.revision),g.width,g.height,g.orientation FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN context_nodes c ON c.node_id=r.id LEFT JOIN asset_geometry g ON g.asset_id=r.asset_id WHERE r.id=? AND coalesce(c.active,1)=1",(identity,)).fetchone()
+                row=db.execute("SELECT r.asset_id,r.payload,a.filename,a.source,r.revision,coalesce(s.visibility,'private'),(SELECT CASE WHEN count(*)=count(CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.duration') END) AND count(DISTINCT CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.duration') END)=1 THEN max(CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.duration') END) ELSE NULL END FROM native_assets n JOIN media_agents ag ON ag.id=n.agent_id AND ag.revoked=0 WHERE n.asset_id=r.asset_id AND CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.revision') END=r.revision),g.width,g.height,g.orientation FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN context_nodes c ON c.node_id=r.id LEFT JOIN asset_geometry g ON g.asset_id=r.asset_id WHERE r.id=? AND coalesce(c.active,1)=1",(identity,)).fetchone()
                 if not row:continue
                 if audience=='personal_mcp' and row[5] not in ('personal','commercial_candidate'):continue
                 if filters.get('orientation') and row[9]!=filters['orientation']:continue
