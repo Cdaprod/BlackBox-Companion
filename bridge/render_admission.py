@@ -59,8 +59,11 @@ def assess_admission(preflight, request):
         'operator_render_approval': 'not_granted',
         'render_executor': 'not_implemented',
     }
+    source_identity = sorted((report['asset_id'], report['revision']) for report in source_reports)
+    if len(set(source_identity)) != source_count:
+        raise ValueError('Duplicate or ambiguous source evidence')
     binding = {'schema_version': 1, 'request_id': request_id, 'plan_id': plan_id,
-               'source_count': source_count, 'blockers': blockers, 'conditions': conditions}
+               'sources': source_identity, 'blockers': blockers, 'conditions': conditions}
     assessment_id = hashlib.sha256(json.dumps(binding, sort_keys=True,
                                             separators=(',', ':'), allow_nan=False).encode()).hexdigest()
     return {'schema_version': 1, 'assessment_id': assessment_id, 'request_id': request_id,

@@ -69,6 +69,18 @@ class AdmissionTests(unittest.TestCase):
         self.assertIsNone(result['execution_grant'])
         self.assertIn('render_executor_not_implemented', result['blockers'])
 
+    def test_binding_changes_when_source_revision_changes(self):
+        preflight, request = fixture()
+        baseline = assess_admission(preflight, request)['assessment_id']
+        preflight['sources'][0]['revision'] = 'r2'
+        self.assertNotEqual(assess_admission(preflight, request)['assessment_id'], baseline)
+
+    def test_duplicate_source_identity_rejected(self):
+        preflight, request = fixture()
+        preflight['sources'][1] = {'asset_id': 'a', 'revision': 'r1'}
+        with self.assertRaises(ValueError):
+            assess_admission(preflight, request)
+
     def test_malformed_blockers_and_counts_rejected(self):
         for agent_count in (-1, True, None):
             preflight, request = fixture()

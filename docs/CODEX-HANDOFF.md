@@ -69,3 +69,5 @@ After `24fe7cbc09e7b623634313bed59dbafe57ac15dd`, add guarded native JSON extrac
 ## P08e read-only admission preparation checkpoint
 
 A separate owner-authenticated `render-admission` GET now exposes read-only, deterministic blocked admission conditions using already-supported render-request and media-preflight snapshots. It does not create approval, grant tokens, leases, jobs or output and never authorizes rendering. Validate with `python -m unittest discover -s tests -p test_render_admission.py -v` and existing preflight/routes in the actual checkout. Seven isolated Python unit cases were executed on the pure source before commit; this is **not** a macOS commissioning result. Retain all original-access, capability, approval and execution commissioning gates; do not enable render execution on the basis of this contract.
+
+P08e assessment identity refinement: require unique source revision identities and include them in the deterministic assessment hash. Nine isolated source-contract Python cases pass. No grant or approval is created; local checkout tests and commissioning remain outstanding.
