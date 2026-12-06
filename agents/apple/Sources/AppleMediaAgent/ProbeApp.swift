@@ -36,6 +36,7 @@ import Darwin
     private var requests: [PHImageRequestID] = []
     private var client: CompanionClient?
     private var poller: Task<Void,Never>?
+    private var thumbnailPoller: Task<Void,Never>?
     private var discoveryTask: Task<Void,Never>?
     private var contextRefreshTask: Task<Void,Never>?
     private var contextLoading = false
@@ -65,6 +66,17 @@ import Darwin
                     if !self.contextLoading && self.photosAuthorized && NSApp.isActive {self.refreshContext()}
                 }
             }
+            // Independent lightweight PhotoKit thumbnail lane. Source posters
+            // remain responsive while the analysis or video sampler is busy.
+            thumbnailPoller=Task { [weak self] in
+                while !Task.isCancelled {
+                    guard let self else {return}
+                    if self.photosAuthorized {
+                        await self.pollThumbnails(client)
+                    }
+                    try? await Task.sleep(nanoseconds:2_000_000_000)
+                }
+            }
             poller=Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else {return}
@@ -85,6 +97,20 @@ import Darwin
                 }
             }
     }
+    private func pollThumbnails(_ client: CompanionClient) async {
+        do {
+            let reply = try await client.post("api/media/agent/thumbnails/claim",timeout:8)
+            guard let jobs=reply["items"] as? [[String:Any]], !jobs.isEmpty else {return}
+            let result=await PhotoThumbnailProvider.shared.resolve(jobs)
+            _=try await client.post("api/media/agent/thumbnails/result",["items":result],timeout:25)
+        } catch CompanionClient.ClientError.response(404) {
+            // Bridge has not been commissioned with lightweight poster routes.
+        } catch {
+            // Transient delivery failure must not restart discovery or media analysis.
+            agentStatus="Thumbnail delivery temporarily unavailable"
+        }
+    }
+
     private func playbackActive(_ job: PlaybackJob, client: CompanionClient) async throws -> Bool {
         let reply = try await client.post("api/media/agent/playback-sessions/"+job.sessionID+"/active", timeout: 5)
         return reply["active"] as? Bool == true

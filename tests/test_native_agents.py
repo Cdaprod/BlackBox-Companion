@@ -1133,3 +1133,80 @@ def test_actual_relationship_validation_rejects_outside_selection_and_boolean_ca
                 for label in payload['shared_concepts']:source['concept_sample_times'][label]=[True,5]
             db.execute('UPDATE media_relationships SET payload=? WHERE id=?',(json.dumps(payload),key))
     assert native.production.relationships()['relationships']==[]
+
+
+def test_photokit_posters_use_scoped_memory_queue_and_never_schedule_analysis(native):
+    from bridge.photo_thumbnails import PhotoThumbnailBroker
+    import time
+    app=FastAPI()
+    def owner(req):
+        if req.headers.get('x-owner') != 'yes':
+            raise HTTPException(401)
+    install(app,native,owner)
+    pair=native.pair('Authorized Mac')
+    agent_id=pair['agent_id']
+    auth={'Authorization':'Bearer '+pair['token']}
+    owner_headers={'x-owner':'yes'}
+    asset_id=native.discover(agent_id,reference())['assets'][0]['asset_id']
+    uri=f'/api/assets/{asset_id}/thumbnail?revision=r1'
+    jpeg_io=io.BytesIO()
+    Image.new('RGB',(240,140),'teal').save(jpeg_io,format='JPEG')
+    jpeg=base64.b64encode(jpeg_io.getvalue()).decode()
+    with TestClient(app) as client:
+        assert client.get(uri).status_code==401
+        assert client.get(uri,headers=auth).status_code==401
+        with native.r.db() as db:
+            db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent_id))
+        queued=client.get(uri,headers=owner_headers).json()
+        assert queued['state']=='queued' and queued['retry_after']>0
+        assert client.get(uri,headers=owner_headers).json()['state']=='queued'
+        assert client.post('/api/media/agent/thumbnails/claim',headers=owner_headers).status_code==401
+        claimed=client.post('/api/media/agent/thumbnails/claim',headers=auth).json()['items']
+        assert len(claimed)==1 and claimed[0]['asset_id']==asset_id
+        assert client.post('/api/media/agent/thumbnails/claim',headers=auth).json()['items']==[]
+        payload={'items':[{'key':claimed[0]['key'],'asset_id':asset_id,'revision':'r1','jpeg':jpeg}]}
+        assert client.post('/api/media/agent/thumbnails/result',json=payload).status_code==401
+        response=client.post('/api/media/agent/thumbnails/result',json=payload,headers=auth)
+        assert response.status_code==200,response.text
+        assert response.json()=={'accepted':1,'stored_on_disk':False}
+        assert client.post('/api/media/agent/thumbnails/result',json=payload,headers=auth).json()['accepted']==0
+        ready=client.get(uri,headers=owner_headers).json()
+        assert ready['state']=='ready' and ready['source']=='photokit_thumbnail'
+        assert base64.b64decode(ready['jpeg'])==jpeg_io.getvalue()
+        assert ready['continuous_video'] is False
+        assert client.get(uri.replace('r1','r2'),headers=owner_headers).status_code==409
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+        native.discover(agent_id,reference('r2'))
+        assert client.get(uri,headers=owner_headers).status_code==409
+        assert client.get(uri.replace('r1','r2'),headers=owner_headers).json()['state']=='queued'
+        assert client.delete(f'/api/media/agents/{agent_id}',headers=owner_headers).json()['revoked']
+        assert not native.thumbnails.images and not native.thumbnails.requests
+        assert client.post('/api/media/agent/thumbnails/claim',headers=auth).status_code==401
+
+
+def test_photokit_broker_drops_invalid_jpegs_and_limits_memory():
+    from bridge.photo_thumbnails import PhotoThumbnailBroker
+    broker=PhotoThumbnailBroker(budget=2500,max_pending=2)
+    ids=['a'*64,'b'*64,'c'*64]
+    for asset_id in ids[:2]:
+        assert broker.request(agent='native',asset_id=asset_id,revision='rev',local_id=asset_id)['state']=='queued'
+    assert broker.request(agent='native',asset_id=ids[2],revision='rev',local_id=ids[2])['state']=='capacity'
+    claimed=broker.claim('native')
+    assert len(claimed['items'])==2
+    assert broker.claim('native')['items']==[]
+    bad=base64.b64encode(b'not-a-jpeg').decode()
+    results=[{**claimed['items'][0],'jpeg':bad},{**claimed['items'][1],'jpeg':None}]
+    assert broker.complete('native',results,lambda agent,pending: True)['accepted']==0
+    assert not broker.images
+    assert broker.request(agent='native',asset_id=ids[1],revision='rev',local_id=ids[1])['state']=='not_local'
+    assert broker.request(agent='native',asset_id=ids[2],revision='rev',local_id=ids[2])['state']=='queued'
+    claimed=broker.claim('native')['items']
+    jpeg_io=io.BytesIO()
+    Image.new('RGB',(70,40),'olive').save(jpeg_io,format='JPEG')
+    assert broker.complete('native',[{**claimed[0],'jpeg':base64.b64encode(jpeg_io.getvalue()).decode()}],
+                           lambda a,p:False)['accepted']==0
+    # Invalid ownership may not expose or cache the submitted frame.
+    assert not broker.images
+    broker.revoke('native')
+    assert not broker.requests and not broker.images

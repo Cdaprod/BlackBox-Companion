@@ -69,3 +69,13 @@ Project: `Cdaprod/BlackBox-Companion`; exact native checkout: `~/Documents/Codex
 - Blender read-only projection created from production SQLite: 7,244 existing 256D L3 embeddings and nine existing 384D L3 embeddings. Sample contains 1,600 actual projected points from two **separate incompatible vector spaces**. The 3D point preview SVG, source data and Blender bpy scene/animation generator are committed. Blender was not executed because no Blender action or binary was exposed to this session.
 - Three additional 384D L0 embeddings were excluded from the L3 sample. Cross-model distances are never treated as meaningful. The published projection omits original captions, IDs, source locators, raw vectors and personal media.
 - No database reset, reanalysis, Photos authorization change, original media access, or publishing operation. The media-content and agent commissioning gates remain intact.
+
+## V07 — Proper PhotoKit poster pipeline
+
+- Root cause: default browser cards triggered transient three-frame analysis jobs and saturated the native preview admission guard. Gallery posters now have a different, local-only source path based on PHCachingImageManager.
+- Native AppleMediaAgent PhotoThumbnailProvider batches at most eight PhotoKit references using startCachingImages and requestImage with matching settings, without iCloud downloading. A separate poller does not block the analysis worker.
+- Browser poster requests are single-flight and revision-scoped. Source posters are delivered by a memory-only bridge broker with native identity verification, bounded leases, a small LRU cache and negative caching.
+- Existing transient sampled frames can populate a poster on a read-only basis while native commissioning is pending; new temporal sampling requires an explicit inspection action.
+- Test evidence: Swift build succeeded, 268 Python tests and 172 subtests passed; nine JavaScript suites passed. No source media, existing semantic evidence or authorization policy was mutated.
+- Native runtime commissioning is not verified. The Handoff command executor HOME is isolated and the real authorized macOS Library Agent must not be silently replaced or re-signed from that sandbox. Browser/bridge may be verified independently.
+- Production operator release note: docs/PHOTOKIT-GALLERY-DELIVERY-V07.md.

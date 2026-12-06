@@ -150,6 +150,8 @@ def test_browser_composition_render_and_continuous_review(studio):
         page.route('https://companion.test/**',respond)
         page.goto('https://companion.test/')
         page.locator('[data-view="assets"]').click()
+        # V07 deliberately shows one collection at a time: open Projects.
+        page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
         page.locator('#assets-compositions > details > summary').click()
         page.get_by_text('Render & deliver',exact=True).click()
         page.get_by_label('Render this saved revision using its separate execution grant.').check()

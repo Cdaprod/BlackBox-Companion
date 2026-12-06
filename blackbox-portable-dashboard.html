@@ -207,6 +207,24 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 #view-assets .relationship-group{display:grid;gap:12px;padding:0} #view-assets .relationship-group>p{margin:0;color:#a4bac6} #view-assets .relationship-group>.btn{justify-self:start}
 #view-assets .relationship-sources>.immersive-card{width:100%;max-width:none}
 @media(max-width:620px){#view-assets .asset-shelf,#view-assets .relationship-sources{grid-template-columns:minmax(0,1fr)}#view-assets .asset-shelf .immersive-card{height:clamp(560px,77svh,710px)}#view-assets .asset-shelf .immersive-card>.media-body{max-height:55%}}
+
+/* V07 compact gallery; expanded inspection remains available. */
+#view-assets .asset-section[hidden]{display:none!important}
+#view-assets .asset-nav a[aria-current=true]{background:#356475}
+#view-assets .asset-shelf,#view-assets .relationship-sources{grid-template-columns:repeat(auto-fill,minmax(min(100%,180px),1fr));gap:10px}
+#view-assets .asset-shelf .immersive-card{height:auto;aspect-ratio:3/4;min-height:0}
+#view-assets .asset-shelf .immersive-card>.media-body{max-height:42%;padding:8px;gap:4px;font-size:12px}
+#view-assets .asset-shelf .media-body>strong{font-size:13px;overflow-wrap:anywhere}
+#view-assets .asset-shelf .media-body>button,#view-assets .asset-shelf .media-body>details{display:none}
+#view-assets .asset-shelf .media-body>p{margin:0;font-size:11px}
+#view-assets .asset-shelf .immersive-tools{gap:4px}
+#view-assets .asset-shelf .immersive-tools button{min-width:30px;min-height:30px;padding:4px}
+#view-assets .asset-shelf .media-caption{font-size:10px}
+#view-assets .asset-shelf .media-visual>span:not(.immersive-motion-label){font-size:11px}
+.asset-compare-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.asset-compare-grid img{width:100%;aspect-ratio:4/3;object-fit:contain;background:#101c26}
+.asset-compare-grid p{overflow-wrap:anywhere;font-size:12px}
+@media(max-width:620px){#view-assets .asset-shelf,#view-assets .relationship-sources{grid-template-columns:repeat(2,minmax(0,1fr))}}
 </style>
 </head>
 <body>
@@ -237,7 +255,7 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 </aside>
 <main class="main">
 <header class="topbar"><div class="trail">Creator workspace <span style="color:#536d83">/</span> <strong id="breadcrumb">Dashboard</strong></div><div class="actions"><span class="pill">Independent companion</span><span class="pill" id="connection-label">Private portfolio</span></div></header>
-<section id="view-assets" class="hidden"><div class="hero"><div><h1>Assets</h1><p>Explore your footage, discover connections and build stories.</p></div></div><div class="asset-search-panel"><div class="portfolio-search"><input class="input" id="assets-query" placeholder="Search what happens in your footage" aria-label="Search assets"><select id="assets-orientation" aria-label="Search orientation"><option value="">All orientations</option><option value="landscape">Landscape</option><option value="portrait">Portrait</option><option value="square">Square</option></select><select id="assets-search-mode" aria-label="Search method"><option value="semantic">Descriptions</option><option value="visual">Visual frames — experimental</option></select><button class="btn primary" id="assets-search">Search</button></div><details><summary>Link existing footage</summary><p>Select a configured source and enter a path relative to it. No file is uploaded.</p><select id="assets-source" aria-label="Source"></select><input class="input" id="assets-locator" placeholder="Folder/clip.mov" aria-label="Source path"><button class="btn" id="assets-add">Link footage</button></details><p id="assets-coverage" class="muted"></p></div><nav class="asset-nav" aria-label="Media collections"><a href="#asset-library" onclick="event.preventDefault();document.getElementById('asset-library').scrollIntoView({block:'start'})">All media</a><a href="#asset-intervals" onclick="event.preventDefault();document.getElementById('asset-intervals').scrollIntoView({block:'start'})">Suggested intervals</a><a href="#asset-related-section" onclick="event.preventDefault();document.getElementById('asset-related-section').scrollIntoView({block:'start'})">Related</a><a href="#asset-narrative-section" onclick="event.preventDefault();document.getElementById('asset-narrative-section').scrollIntoView({block:'start'})">Narratives</a><a href="#asset-workbench" onclick="event.preventDefault();document.getElementById('asset-workbench').scrollIntoView({block:'start'})">Projects</a></nav><section class="asset-section" id="asset-library"><header><h2>All media</h2><p>Browse your library or search by content.</p></header><p id="assets-status" role="status"></p><video hidden id="assets-player" controls preload="none" playsinline style="max-width:100%;width:100%"></video><div id="assets-results" class="asset-shelf"></div><button id="assets-more" class="btn" hidden>Show more footage</button><pre id="assets-analysis" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section><section class="asset-section" id="asset-intervals"><header><h2>Suggested intervals</h2><p>Source-bound moments selected for review.</p></header><div id="assets-suggestions" class="asset-shelf"></div></section><section class="asset-section" id="asset-related-section"><header><h2>Related recordings</h2><p>Explore shared visual concepts across recordings.</p></header><div id="assets-related" class="asset-shelf opportunity-collection"></div></section><section class="asset-section" id="asset-narrative-section"><header><h2>Narrative recordings</h2><p>Recordings with recognized speech evidence.</p></header><div id="assets-narratives" class="asset-shelf media-grid"></div></section><section class="asset-section" id="asset-workbench"><header><h2>Projects & preparation</h2><p>Saved edit plans and separately scoped commercial preparation.</p></header><div id="assets-compositions"></div><details id="assets-stock"><summary>Stock preparation — separate licensing scope</summary><p>Only explicitly designated commercial candidates appear here. Technical and rights approval remain separate.</p><div id="assets-stock-items"></div></details><details><summary>Library indexing</summary><p>Index available image representations and sampled video frames in a bounded local queue. Image indexing needs the updated native agent; cloud-only images remain deferred. Pausing stops new jobs; active jobs may finish.</p><label><input type="checkbox" id="assets-enrichment"> Gradually describe production-relevant videos</label><button class="btn" id="assets-index-start">Start progressive indexing</button><button class="btn" id="assets-index-pause">Pause indexing</button><p id="assets-index-state" role="status"></p></details><details><summary>Saved selections &amp; plans</summary><button class="btn" id="assets-saved-load">Load saved selections</button><div id="assets-saved"></div></details></section></section>
+<section id="view-assets" class="hidden"><div class="hero"><div><h1>Assets</h1><p>Explore your footage, discover connections and build stories.</p></div></div><div class="asset-search-panel"><div class="portfolio-search"><input class="input" id="assets-query" placeholder="Search what happens in your footage" aria-label="Search assets"><select id="assets-orientation" aria-label="Search orientation"><option value="">All orientations</option><option value="landscape">Landscape</option><option value="portrait">Portrait</option><option value="square">Square</option></select><select id="assets-search-mode" aria-label="Search method"><option value="semantic">Descriptions</option><option value="visual">Visual frames — experimental</option></select><button class="btn primary" id="assets-search">Search</button></div><details><summary>Link existing footage</summary><p>Select a configured source and enter a path relative to it. No file is uploaded.</p><select id="assets-source" aria-label="Source"></select><input class="input" id="assets-locator" placeholder="Folder/clip.mov" aria-label="Source path"><button class="btn" id="assets-add">Link footage</button></details><p id="assets-coverage" class="muted"></p></div><nav class="asset-nav" aria-label="Media collections"><a href="#asset-library" onclick="event.preventDefault();document.getElementById('asset-library').scrollIntoView({block:'start'})">All media</a><a href="#asset-intervals" onclick="event.preventDefault();document.getElementById('asset-intervals').scrollIntoView({block:'start'})">Suggested intervals</a><a href="#asset-related-section" onclick="event.preventDefault();document.getElementById('asset-related-section').scrollIntoView({block:'start'})">Related</a><a href="#asset-narrative-section" onclick="event.preventDefault();document.getElementById('asset-narrative-section').scrollIntoView({block:'start'})">Narratives</a><a href="#asset-workbench" onclick="event.preventDefault();document.getElementById('asset-workbench').scrollIntoView({block:'start'})">Projects</a></nav><button class="btn" id="asset-compare" type="button">Compare selected (0)</button><section class="asset-section" id="asset-library"><header><h2>All media</h2><p>Browse your library or search by content.</p></header><p id="assets-status" role="status"></p><video hidden id="assets-player" controls preload="none" playsinline style="max-width:100%;width:100%"></video><div id="assets-results" class="asset-shelf"></div><button id="assets-more" class="btn" hidden>Show more footage</button><pre id="assets-analysis" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section><section class="asset-section" id="asset-intervals"><header><h2>Suggested intervals</h2><p>Source-bound moments selected for review.</p></header><div id="assets-suggestions" class="asset-shelf"></div></section><section class="asset-section" id="asset-related-section"><header><h2>Related recordings</h2><p>Explore shared visual concepts across recordings.</p></header><div id="assets-related" class="asset-shelf opportunity-collection"></div></section><section class="asset-section" id="asset-narrative-section"><header><h2>Narrative recordings</h2><p>Recordings with recognized speech evidence.</p></header><div id="assets-narratives" class="asset-shelf media-grid"></div></section><section class="asset-section" id="asset-workbench"><header><h2>Projects & preparation</h2><p>Saved edit plans and separately scoped commercial preparation.</p></header><div id="assets-compositions"></div><details id="assets-stock"><summary>Stock preparation — separate licensing scope</summary><p>Only explicitly designated commercial candidates appear here. Technical and rights approval remain separate.</p><div id="assets-stock-items"></div></details><details><summary>Library indexing</summary><p>Index available image representations and sampled video frames in a bounded local queue. Image indexing needs the updated native agent; cloud-only images remain deferred. Pausing stops new jobs; active jobs may finish.</p><label><input type="checkbox" id="assets-enrichment"> Gradually describe production-relevant videos</label><button class="btn" id="assets-index-start">Start progressive indexing</button><button class="btn" id="assets-index-pause">Pause indexing</button><p id="assets-index-state" role="status"></p></details><details><summary>Saved selections &amp; plans</summary><button class="btn" id="assets-saved-load">Load saved selections</button><div id="assets-saved"></div></details></section></section>
 <section id="view-portfolio" class="hidden"><div class="hero"><div><div class="eyebrow">Your footage library</div><h1>My Portfolio</h1><p id="portfolio-updated">Your submitted footage, together in one place.</p></div></div><div id="portfolio-banner" class="notice session-banner hidden"></div><div class="stats" style="grid-template-columns:repeat(2,minmax(0,1fr))"><div class="stat"><div class="label">Submitted videos</div><div class="value" id="portfolio-total">—</div></div><div class="stat"><div class="label">Lifetime earnings</div><div class="value" id="portfolio-earnings">—</div></div></div><section class="panel"><div class="panelhead"><h2>Submitted content</h2></div><div class="panelbody">
 <div class="portfolio-search"><select class="input" id="inventory-collection" aria-label="Inventory collection"><option value="submitted">Submitted</option><option value="workspace">Workspace</option></select><input class="input" id="inventory-query" placeholder="Search filenames, descriptions, keywords" aria-label="Search portfolio"><button class="btn primary" id="inventory-search">Search</button><button class="btn" id="inventory-export">Export portfolio</button><button class="btn" id="inventory-import">Import captured snapshot</button></div>
 <input type="file" id="inventory-file" accept=".json,application/json" hidden>
@@ -649,6 +667,39 @@ async function assetContextEditor(asset,card){
 // BEGIN shared preview lifecycle
 const mediaPreviewCache=new Map(),mediaPreviewInflight=new Map(),mediaPreviewRequested=new Map();
 const MEDIA_PREVIEW_TTL=8*60*1000,MEDIA_PREVIEW_BUDGET=12*1024*1024;
+const photoPosterInflight=new Map(),photoPosterCache=new Map();
+async function photoPoster(assetId,revision){
+ const key=String(assetId)+':'+String(revision);
+ const cached=photoPosterCache.get(key);
+ if(cached&&Date.now()-cached.at<12*60*1000)return {state:'ready',jpeg:cached.jpeg};
+ if(photoPosterInflight.has(key))return photoPosterInflight.get(key);
+ const task=(async()=>{
+  const response=await requestBridge('/api/assets/'+assetId+'/thumbnail?revision='+encodeURIComponent(revision));
+  if(response.state==='ready'&&typeof response.jpeg==='string'){
+   photoPosterCache.delete(key);photoPosterCache.set(key,{jpeg:response.jpeg,at:Date.now()});
+   while(photoPosterCache.size>64)photoPosterCache.delete(photoPosterCache.keys().next().value)
+  }
+  return response
+ })();
+ photoPosterInflight.set(key,task);
+ try{return await task}finally{photoPosterInflight.delete(key)}
+}
+async function existingSampledPoster(assetId,revision){
+ // Read-only, already cached JPEG observations; never creates inference jobs.
+ try{
+  const response=await requestBridge('/api/assets/'+assetId+'/preview-frames?revision='+encodeURIComponent(revision));
+  return Array.isArray(response.frames)?response.frames:[]
+ }catch{return []}
+}
+function pollPhotoPoster(card,delaySeconds=3){
+ if(card.mediaRetryTimer)return;
+ card.mediaRetryTimer=setTimeout(()=>{
+  card.mediaRetryTimer=null;
+  if(!card.isConnected)return;
+  if(document.hidden||!card.mediaVisible||$('view-assets').classList.contains('hidden')){card.mediaRetryPending=true;return}
+  card.mediaLoaded=false;enqueueMediaCard(card)
+ },Math.max(2,Math.min(30,Number(delaySeconds)||3))*1000)
+}
 function mediaPreviewKey(kind,id,revision){return kind+':'+String(id)+':'+String(revision||'')}
 function cachedPreview(key){
  const entry=mediaPreviewCache.get(key);
@@ -719,7 +770,7 @@ function retryMediaLater(card){
   card.mediaLoaded=false;enqueueMediaCard(card)
  },delay)
 }
-const lazyMediaObserver=new IntersectionObserver(entries=>{for(const entry of entries){entry.target.mediaVisible=entry.isIntersecting;if(entry.isIntersecting)visibleMediaCards.add(entry.target);else {visibleMediaCards.delete(entry.target);entry.target.stopImmersive?.()}if(entry.isIntersecting&&!entry.target.mediaQueued&&!entry.target.mediaLoaded){entry.target.mediaQueued=true;lazyMediaQueue.push(entry.target)}}runLazyMedia()},{rootMargin:'180px'});
+const lazyMediaObserver=new IntersectionObserver(entries=>{for(const entry of entries){entry.target.mediaVisible=entry.isIntersecting;if(entry.isIntersecting)visibleMediaCards.add(entry.target);else {visibleMediaCards.delete(entry.target);entry.target.stopImmersive?.()}if(entry.isIntersecting&&entry.target.mediaRetryPending){entry.target.mediaRetryPending=false;entry.target.mediaLoaded=false}if(entry.isIntersecting&&!entry.target.mediaQueued&&!entry.target.mediaLoaded){entry.target.mediaQueued=true;lazyMediaQueue.push(entry.target)}}runLazyMedia()},{rootMargin:'180px'});
 function runLazyMedia(){while(lazyMediaActive<3&&lazyMediaQueue.length){
  const card=lazyMediaQueue.shift();
  if(!card.isConnected||!card.mediaVisible||document.hidden||$('view-assets').classList.contains('hidden')){card.mediaQueued=false;continue}
@@ -733,6 +784,14 @@ document.addEventListener('visibilitychange',()=>{if(document.hidden){for(const 
  runLazyMedia()
 }});
 
+
+const selectedGalleryCards=new Set();
+function updateGallerySelection(){for(const c of selectedGalleryCards)if(!c.isConnected)selectedGalleryCards.delete(c);$('asset-compare').textContent='Compare selected ('+selectedGalleryCards.size+')';$('asset-compare').disabled=selectedGalleryCards.size<2}
+function selectAssetSection(id){for(const section of document.querySelectorAll('#view-assets .asset-section'))section.hidden=section.id!==id;for(const link of document.querySelectorAll('#view-assets .asset-nav a'))link.setAttribute('aria-current',String(link.hash==='#'+id))}
+for(const link of document.querySelectorAll('#view-assets .asset-nav a')){link.removeAttribute('onclick');link.addEventListener('click',e=>{e.preventDefault();selectAssetSection(link.hash.slice(1))})}
+selectAssetSection('asset-library');
+$('asset-compare').onclick=()=>{updateGallerySelection();if(selectedGalleryCards.size<2)return;const modal=document.createElement('dialog');modal.className='immersive-inspector';const grid=document.createElement('div');grid.className='asset-compare-grid';for(const card of selectedGalleryCards){const col=document.createElement('div');const img=card.querySelector('.media-visual img');if(img?.getAttribute('src')){const copy=document.createElement('img');copy.src=img.src;copy.alt=img.alt;col.append(copy)}else{const p=document.createElement('p');p.textContent='Source preview pending';col.append(p)}const context=document.createElement('p');context.textContent=card.querySelector('.media-body')?.innerText||card.getAttribute('aria-label');col.append(context);grid.append(col)}const close=document.createElement('button');close.className='btn';close.textContent='Close comparison';close.onclick=()=>modal.close();modal.append(grid,close);modal.addEventListener('close',()=>modal.remove(),{once:true});document.body.append(modal);modal.showModal()};
+updateGallerySelection();
 // BEGIN immersive media surface: one component, multiple content variants.
 // A sampled frame sequence is explicitly NOT continuous video playback.
 function attachImmersiveMedia(card,visual,image,options={}){
@@ -752,6 +811,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
  const inspect=document.createElement('button');inspect.type='button';inspect.textContent='⛶';
  inspect.title='Open full-frame media inspector';inspect.setAttribute('aria-label','Open media inspector for '+label);
  tools.append(inspect);card.append(tools);
+ const choose=document.createElement('button');choose.type='button';choose.textContent='＋';choose.setAttribute('aria-label','Select for comparison');choose.setAttribute('aria-pressed','false');choose.onclick=()=>{if(selectedGalleryCards.has(card)){selectedGalleryCards.delete(card);choose.textContent='＋';choose.setAttribute('aria-pressed','false')}else if(selectedGalleryCards.size<4){selectedGalleryCards.add(card);choose.textContent='✓';choose.setAttribute('aria-pressed','true')}updateGallerySelection()};tools.append(choose);
  function poster(){
   if(frames.length&&frames[selected]?.jpeg){
    image.src='data:image/jpeg;base64,'+frames[selected].jpeg;
@@ -823,6 +883,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   const close=document.createElement('button');close.className='btn';close.textContent='Close';
   close.type='button';close.onclick=()=>modal.close();
   footer.append(name,close);modal.append(stage,footer);
+ const body=card.querySelector('.media-body');const marker=document.createComment('media inspector return');if(body){body.before(marker);modal.append(body);modal.addEventListener('close',()=>{marker.replaceWith(body)},{once:true})}
   modal.addEventListener('close',()=>modal.remove(),{once:true});
   modal.addEventListener('click',e=>{if(e.target===modal)modal.close()});
   document.body.append(modal);modal.showModal()
@@ -878,19 +939,29 @@ function mediaAssetCard(asset){
   card.clearMedia=()=>{card.clearImmersive?.();image.removeAttribute('src');image.hidden=true;state.hidden=false;card.mediaLoaded=false;card.dataset.frameState='pending'};
   card.loadMedia=async()=>{
    if(asset.source!=='apple_photos'){state.textContent='Source preview unavailable';card.mediaLoaded=true;return}
-   state.textContent='Loading source preview…';state.hidden=false;retryMedia.hidden=true;
+   state.textContent='Requesting PhotoKit poster…';state.hidden=false;retryMedia.hidden=true;
    try{
-    const result=await sharedPreviewFrames(previewKey,previewPath);
+    const result=await photoPoster(asset.asset_id,asset.revision);
     if(!card.isConnected)return;
-    if(result.asset)card.updateContext(result.asset);
-    if(result.frames?.length){
-     image.src='data:image/jpeg;base64,'+result.frames[0].jpeg;
-     image.hidden=false;state.hidden=true;card.mediaLoaded=true;card.dataset.frameState='ready';card.setPreviewFrames(result.frames)
-    }else{state.textContent='Preview requested from source · retrying';retryMedia.hidden=false;card.mediaLoaded=true;retryMediaLater(card)}
-   }catch(e){if(card.isConnected){state.textContent='Preview unavailable · '+e.message;retryMedia.hidden=false;card.mediaLoaded=true}}
+    if(result.state==='ready'&&result.jpeg){
+     card.setPreviewFrames([{seconds:0,jpeg:result.jpeg}]);
+     image.hidden=false;state.hidden=true;card.mediaLoaded=true;card.dataset.frameState='ready';
+    }else{
+     const saved=await existingSampledPoster(asset.asset_id,asset.revision);
+     if(!card.isConnected)return;
+     if(saved.length){
+      card.setPreviewFrames(saved);image.hidden=false;state.hidden=true;card.dataset.frameState='ready';
+      card.mediaLoaded=true;
+     }else{
+      state.textContent=result.state==='agent_offline'?'PhotoKit agent offline or update required':'PhotoKit thumbnail queued · no analysis started';
+      card.mediaLoaded=true;card.dataset.frameState='pending';
+      pollPhotoPoster(card,result.retry_after||8);
+     }
+    }
+   }catch(e){if(card.isConnected){state.textContent='Poster unavailable · '+e.message;retryMedia.hidden=false;card.mediaLoaded=true;pollPhotoPoster(card,12)}}
   };
-  retryMedia.onclick=()=>{mediaPreviewCache.delete(previewKey);card.mediaRetries=0;card.mediaLoaded=false;retryMedia.hidden=true;void card.loadMedia()};
- lazyMediaObserver.observe(card);return card
+  retryMedia.onclick=()=>{photoPosterCache.delete(asset.asset_id+':'+asset.revision);card.mediaLoaded=false;retryMedia.hidden=true;void card.loadMedia()};
+  lazyMediaObserver.observe(card);return card
 }
 let refreshingMediaContext=false;
 setInterval(async()=>{if(refreshingMediaContext||document.hidden||$('view-assets').classList.contains('hidden'))return;const cards=[...visibleMediaCards].filter(c=>c.isConnected&&c.sourceId).slice(0,16);if(!cards.length)return;refreshingMediaContext=true;try{const data=await requestBridge('/api/media/card-context?asset_ids='+[...new Set(cards.map(c=>c.sourceId))].join(','));for(const asset of data.assets)for(const card of cards)if(card.isConnected&&card.sourceId===asset.asset_id)card.updateContext(asset)}catch{}finally{refreshingMediaContext=false}},15000);
@@ -1567,9 +1638,25 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
   card.loadMedia=async()=>{
    if(suggestion.stale){card.mediaLoaded=true;hint.textContent='Source revision changed';card.dataset.frameState='stale';frameState.textContent='Source changed';return}
    try{
-    const found=await showFrames();
-    if(!found){hint.textContent='Frames pending at source';status.textContent='Preview requested; checking again when available.';card.dataset.frameState='pending';frameState.textContent='Frames requested';retryMediaLater(card)}
-   }catch(e){hint.textContent='Preview unavailable';status.textContent=e.message;card.dataset.frameState='error';frameState.textContent='Source unavailable'}
+    const poster=await photoPoster(suggestion.asset_id,suggestion.revision);
+    if(!card.isConnected)return;
+    if(poster.state==='ready'&&poster.jpeg){
+     card.setPreviewFrames([{seconds:suggestion.start||0,jpeg:poster.jpeg}]);
+     hint.hidden=true;card.dataset.frameState='ready';frameState.textContent='PhotoKit source poster';
+     status.textContent='Gallery poster ready · Request source frames for time-sampled inspection';
+    }else{
+     const saved=await existingSampledPoster(suggestion.asset_id,suggestion.revision);
+     if(!card.isConnected)return;
+     if(saved.length){
+      card.setPreviewFrames(saved);hint.hidden=true;card.dataset.frameState='ready';
+      frameState.textContent='Previously sampled source';status.textContent='Previously sampled source frames; selection accuracy requires interval inspection';
+     }else{
+      hint.textContent=poster.state==='agent_offline'?'PhotoKit agent offline or update required':'PhotoKit poster queued';
+      card.dataset.frameState='pending';frameState.textContent='Source poster pending';
+      pollPhotoPoster(card,poster.retry_after||8)
+     }
+    }
+   }catch(e){hint.textContent='Source poster unavailable';status.textContent=e.message;pollPhotoPoster(card,12)}
    card.mediaLoaded=true
   };lazyMediaObserver.observe(card);
  const storyActions=document.createElement('div');storyActions.className='story-actions';storyActions.append(preview,refine);review.classList.add('story-primary');body.append(strip,review,storyActions,editRecipeEditor(suggestion),status);

@@ -24,6 +24,7 @@ try:
     from .metadata_authorizations import install as install_metadata_authorizations
     from .metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from .perception import Perception
+    from .photo_thumbnails import PhotoThumbnailBroker
     from .semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
 except ImportError:
     from media_intelligence import Observation, analysis_identity
@@ -37,6 +38,7 @@ except ImportError:
     from metadata_authorizations import install as install_metadata_authorizations
     from metadata_observations import MetadataObservations, invalidate_reference, invalidate_asset, invalidate_agent, install as install_metadata_observations
     from perception import Perception
+    from photo_thumbnails import PhotoThumbnailBroker
     from semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
 
 VERSION='photos-chronological-v3'
@@ -107,6 +109,15 @@ class Frames(Strict):
     original_network_required_before:bool|None=None
     original_network_required_after:bool|None=None
 
+class ThumbnailDelivery(Strict):
+    key:str=Field(min_length=20,max_length=100)
+    asset_id:str=Field(min_length=64,max_length=64,pattern=r'^[0-9a-f]{64}$')
+    revision:str=Field(min_length=1,max_length=200)
+    jpeg:str|None=Field(default=None,max_length=267_000)
+
+class ThumbnailBatch(Strict):
+    items:list[ThumbnailDelivery]=Field(max_length=8)
+
 class VirtualClip(Strict):
     asset_id:str
     revision:str
@@ -146,6 +157,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         self.indexer=ProgressiveIndexing(self)
         self.production=Production(runtime)
         self.perception=Perception(self)
+        self.thumbnails=PhotoThumbnailBroker()
         self.tags=SemanticTags(self)
 
     def pair(self,name):
@@ -584,6 +596,45 @@ def install(app,native,require_auth):
     install_metadata_proposals(app,native.r,require_auth,project_native_metadata,SEMANTIC_VOCABULARY_VERSION)
     install_metadata_comparison(app,native,require_auth,project_native_metadata,SEMANTIC_VOCABULARY_VERSION)
     install_metadata_authorizations(app,native,require_auth,project_native_metadata,SEMANTIC_VOCABULARY_VERSION)
+    @app.get('/api/assets/{asset_id}/thumbnail')
+    def photo_thumbnail(req:Request,asset_id:str,revision:str):
+        require_auth(req)
+        if len(asset_id)!=64 or any(c not in '0123456789abcdef' for c in asset_id) or not revision or len(revision)>200:
+            raise HTTPException(422,'Invalid source identity')
+        try: asset=native.r.get(asset_id)
+        except (ValueError,KeyError): raise HTTPException(404,'Asset not available')
+        if asset['revision']!=revision:raise HTTPException(409,'Source revision changed')
+        with native.r.db() as db:
+            source=db.execute('''SELECT n.agent_id,n.local_id FROM native_assets n
+                JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0
+                WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND a.last_seen>?
+                ORDER BY a.last_seen DESC LIMIT 1''',(asset_id,revision,time.time()-120)).fetchone()
+        if not source:
+            return Response(json.dumps({'state':'agent_offline','retry_after':15}),
+                            media_type='application/json',headers={'Cache-Control':'private, no-store'})
+        result=native.thumbnails.request(agent=source[0],asset_id=asset_id,revision=revision,local_id=source[1])
+        return Response(json.dumps(result,separators=(',',':')),media_type='application/json',
+                        headers={'Cache-Control':'private, no-store'})
+
+    @app.post('/api/media/agent/thumbnails/claim')
+    def claim_thumbnails(req:Request):
+        agent=native.authenticate(req)
+        return Response(json.dumps(native.thumbnails.claim(agent),separators=(',',':')),
+                        media_type='application/json',headers={'Cache-Control':'private, no-store'})
+
+    @app.post('/api/media/agent/thumbnails/result')
+    def receive_thumbnails(req:Request,b:ThumbnailBatch):
+        agent=native.authenticate(req)
+        def owns_current_source(agent_id,pending):
+            with native.r.db() as db:
+                return db.execute('''SELECT 1 FROM native_assets n
+                    JOIN media_assets m ON m.id=n.asset_id AND m.revision=?
+                    JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0
+                    WHERE n.agent_id=? AND n.asset_id=? AND n.local_id=?
+                    AND json_extract(n.payload,'$.revision')=?''',
+                    (pending.revision,agent_id,pending.asset_id,pending.local_id,pending.revision)).fetchone() is not None
+        return native.thumbnails.complete(agent,[item.model_dump() for item in b.items],owns_current_source)
+
     @app.post('/api/media/agents/pair')
     def pair(req:Request,b:Pair):require_auth(req);return native.pair(b.name)
     @app.get('/api/media/agents')
@@ -598,6 +649,7 @@ def install(app,native,require_auth):
             db.execute('BEGIN IMMEDIATE')
             db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
             invalidate_agent(db,agent)
+        native.thumbnails.revoke(agent)
         return {'revoked':True}
     @app.post('/api/media/agent/discover')
     def discover(req:Request,b:Discovery):
