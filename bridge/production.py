@@ -12,11 +12,13 @@ try:
     from .render_request import build_render_request
     from .media_preflight import assess_execution
     from .capability_inspection import CapabilityInspections
+    from .playback_plan import build_playback_manifest
 except ImportError:
     from render_plan import build_render_plan
     from render_request import build_render_request
     from media_preflight import assess_execution
     from capability_inspection import CapabilityInspections
+    from playback_plan import build_playback_manifest
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 
 class Output(BaseModel):
@@ -310,6 +312,20 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         payload=json.loads(row[2]);assets={x['source']['asset_id']:self.r.get(x['source']['asset_id']) for x in payload['content']['timeline']};stale=any(assets[x['source']['asset_id']]['revision']!=x['source']['revision'] for x in payload['content']['timeline'])
         return {'composition_id':row[0],'revision_id':revision,'parent_revision':row[1],**payload,'source_names':{key:a['filename'] for key,a in assets.items()},'source_stale':stale,'render_authorized':False,'media_written':False,'playback':'source-by-source review only; not continuous composition playback'}
 
+    def playback_manifest(self,revision):
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            preflight=self._render_plan(db,revision)
+            current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(preflight['plan']['composition_id'],)).fetchone()
+            if not current or current[0]!=revision:raise ValueError('Composition changed; review its current revision')
+            references={}
+            for item in preflight['plan']['segments']:
+                asset=item['source']['asset_id']
+                if asset in references:continue
+                rows=db.execute("SELECT n.agent_id,a.last_seen,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0",(asset,)).fetchall()
+                references[asset]=[{'agent_id':row[0],'last_seen':row[1],**{k:v for k,v in json.loads(row[2]).items() if k in ('revision','duration','media_type')}} for row in rows]
+            return build_playback_manifest(preflight,references,time.time())
+
     def render_plan(self,revision):
         # One SQLite read snapshot. No source access, jobs, or database writes.
         with self.r.db() as db:
@@ -470,6 +486,13 @@ def install(app,production,require_auth):
         require_auth(req)
         try:return production.composition(revision)
         except ValueError as error:raise HTTPException(404,str(error))
+    @app.get('/api/media/compositions/{revision}/playback-manifest')
+    def playback_manifest(req:Request,revision:str):
+        require_auth(req)
+        try:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(production.playback_manifest(revision),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
     @app.get('/api/media/compositions/{revision}/render-plan')
     def render_plan(req:Request,revision:str):
         require_auth(req)

@@ -369,7 +369,28 @@ function savedCompositionReview(composition,owner){
   finally{if(token===generation){action.disabled=composition.source_stale;if(!visible())reset()}}
  };
  if(composition.source_stale)message.textContent='Source changed; saved sequence review unavailable until rebased.';
- wrapper.append(summary,note,track,cueTrack,chooser,action,message,visual,cue,strip);return wrapper
+ const manifestStatus=document.createElement('p');manifestStatus.className='small-text';manifestStatus.setAttribute('role','status');
+ const manifestCheck=document.createElement('button');manifestCheck.className='btn';manifestCheck.textContent='Check native sequence preparation';manifestCheck.type='button';manifestCheck.disabled=composition.source_stale;
+ let manifestGeneration=0,manifestController=null;
+ function clearManifest(){
+  manifestGeneration++;manifestController?.abort();manifestController=null;manifestStatus.textContent='';manifestCheck.disabled=composition.source_stale
+ }
+ wrapper.addEventListener('toggle',()=>{if(!wrapper.open)clearManifest()});owner.addEventListener('toggle',()=>{if(!owner.open)clearManifest()});
+ manifestCheck.onclick=async()=>{
+  if(!visible())return;
+  clearManifest();const token=manifestGeneration,controller=new AbortController();manifestController=controller;
+  manifestCheck.disabled=true;manifestStatus.textContent='Checking saved sequence metadata…';
+  const timer=setTimeout(()=>controller.abort(),5000);
+  try{
+   const result=await requestBridge('/api/media/compositions/'+encodeURIComponent(composition.revision_id)+'/playback-manifest',{signal:controller.signal});
+   if(token!==manifestGeneration||!visible())return;
+   if(result.manifest.composition_revision!==composition.revision_id||result.state!=='manifest_only')throw Error('Unexpected playback manifest');
+   const m=result.manifest;
+   manifestStatus.textContent=m.segments.length+' saved intervals · '+(m.duration_us/1000000).toFixed(3)+'s · '+m.canvas.width+' × '+m.canvas.height+' contain · audio '+m.audio+' · '+m.captions.length+' caption cues · '+result.common_connected_agent_count+' common connected agents at observation. '+result.blockers.map(b=>b.replaceAll('_',' ')).join(' · ')+'. No playback started.'
+  }catch(e){if(token===manifestGeneration&&visible())manifestStatus.textContent='Sequence preparation unavailable · '+e.message}
+  finally{clearTimeout(timer);if(token===manifestGeneration){manifestController=null;manifestCheck.disabled=composition.source_stale}}
+ };
+ wrapper.append(summary,note,track,cueTrack,chooser,action,message,visual,cue,strip,manifestCheck,manifestStatus);return wrapper
 }
 // BEGIN capability status polling
 function capabilityPending(state){return state==='queued'||state==='claimed'}

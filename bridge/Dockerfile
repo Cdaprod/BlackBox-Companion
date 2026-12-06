@@ -9,7 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg chromium
 RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libnss3-tools && rm -rf /var/lib/apt/lists/*
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
-COPY server.py inventory.py companion.py portal.py operator_auth.py local_metadata.py assets.py apple_representations.py media_intelligence.py native_agents.py retrieval.py curation.py progressive.py production.py render_plan.py render_request.py media_preflight.py capability_inspection.py perception.py quality.py semantic_tags.py preview_cache.py blackbox_destination.py /app/
+COPY server.py inventory.py companion.py portal.py operator_auth.py local_metadata.py assets.py apple_representations.py media_intelligence.py native_agents.py retrieval.py curation.py progressive.py production.py playback_plan.py render_plan.py render_request.py media_preflight.py capability_inspection.py perception.py quality.py semantic_tags.py preview_cache.py blackbox_destination.py /app/
 COPY policies/ /app/policies/
 COPY supervisord.conf /app/supervisord.conf
 USER companion
