@@ -109,6 +109,13 @@ class RenderExecutor:
                                        'sidecar_vtt' if plan['plan']['captions'] else 'none', True)
         event = threading.Event()
         self._check(plan, request, event)
+        with self.r.db() as db:
+            completed=db.execute("SELECT payload FROM render_jobs WHERE revision=? AND state='completed' ORDER BY rowid DESC",(revision,)).fetchall()
+        for raw in completed:
+            previous=json.loads(raw[0])
+            if previous['plan_id']==plan_id:
+                path=self.root/previous['job_id']/'video.mp4'
+                if path.is_file() and file_digest(path)==previous['artifact']['sha256']:return previous
         if not self.lock.acquire(blocking=False):
             raise ValueError('Another render is active; retry when it finishes')
         key = uuid.uuid4().hex
@@ -148,6 +155,8 @@ class RenderExecutor:
         key = job['job_id'];work = self.root/('.work-'+key);final = self.root/key
         process = None
         try:
+            if shutil.disk_usage(self.root).free < 128*1024*1024 + preflight['plan']['duration']*2:
+                raise ValueError('Insufficient free output storage for bounded rendering')
             work.mkdir(mode=0o700)
             self._check(preflight, request, cancelled)
             plan = preflight['plan'];segments = plan['segments'];inputs=[];hashes={};infos=[]

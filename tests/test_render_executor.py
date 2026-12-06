@@ -68,6 +68,8 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
         assert response.status_code==200,response.text
         job=wait(service,response.json()['job_id'])
         assert job['state']=='completed',job
+        repeated=client.post(endpoint,headers=headers,json={'plan_id':plan['plan_id'],'confirmed':True}).json()
+        assert repeated['job_id']==job['job_id']
         path=service.output(job['job_id'],'video')
         info=probe(path)
         assert len([s for s in info['streams'] if s['codec_type']=='audio'])==1
@@ -164,3 +166,39 @@ def test_browser_composition_render_and_continuous_review(studio):
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
         assert not errors,errors
         browser.close()
+
+
+def test_transcript_evidence_retrieval_and_caption_mapping(studio,tmp_path):
+    """Synthetic recognizer wire fixture; does not claim acoustic recognition accuracy."""
+    import sys
+    from bridge.transcription import Transcription
+    native,composition,service,app,allowed,paths=studio
+    # An executable deterministic adapter exercises persistence/alignment. Apple engine
+    # commissioning is separate; no fabricated text is attached to personal media.
+    script=tmp_path/'fixture-recognizer'
+    payload={'state':'completed','words':[{'start_us':600000,'end_us':900000,'text':'Synthetic'},{'start_us':1000000,'end_us':1300000,'text':'narration'}]}
+    script.write_text('#!'+sys.executable+'\nimport json\nprint('+repr(json.dumps(payload))+')\n');script.chmod(0o700)
+    speech=Transcription(native.production,script,service.resolve,lambda asset,rev:allowed['value'])
+    native.production.transcription=speech
+    asset=list(paths)[0];record=speech.start(asset,True)
+    deadline=time.monotonic()+5
+    while speech.get(asset)['state']=='processing' and time.monotonic()<deadline:time.sleep(.02)
+    result=speech.get(asset)
+    assert result['state']=='completed',result
+    assert result['operator_verified'] is False and result['publication_keywords']==[]
+    with native.r.db() as db:
+        assert db.execute("SELECT count(*) FROM retrieval_fts WHERE retrieval_fts MATCH 'narration'").fetchone()[0]>0
+    cues=speech.composition_captions(composition['revision_id'])
+    assert cues['requires_operator_review'] is True
+    assert cues['cues'][0]['start_us']==100000 and cues['cues'][0]['end_us']==800000
+    assert cues['cues'][0]['provenance']=='machine_transcript'
+    # Machine transcript evidence must be bound to this exact source revision.
+    current_get=speech.get
+    speech.get=lambda source:{**current_get(source),'revision':'stale-revision'}
+    try:assert speech.composition_captions(composition['revision_id'])['cues']==[]
+    finally:speech.get=current_get
+    with TestClient(app) as client:
+        assert client.get('/api/media/narratives',headers={'x-test':'owner'}).json()['narratives'][0]['operator_verified'] is False
+        assert client.get('/api/media/narratives').status_code==401
+    allowed['value']=False
+    with pytest.raises(PermissionError):speech.start(asset,True)

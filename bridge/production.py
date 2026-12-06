@@ -610,6 +610,39 @@ def install(app,production,require_auth):
         if service is None:raise HTTPException(403,'Render executor requires a separately commissioned source resolver and execution grant')
         return service
 
+    def speech():
+        service=getattr(production,'transcription',None)
+        if service is None:raise HTTPException(403,'Local speech requires the on-device adapter and a separate audio-analysis grant')
+        return service
+
+    @app.get('/api/media/narratives')
+    def narratives(req:Request):
+        require_auth(req)
+        service=getattr(production,'transcription',None)
+        if service is None:return {'narratives':[],'state':'audio_analysis_not_commissioned'}
+        with production.r.db() as db:
+            rows=db.execute("SELECT t.payload FROM transcripts t JOIN media_assets a ON a.id=t.asset_id AND a.revision=t.revision WHERE t.state='completed' AND json_extract(t.payload,'$.text')!='' ORDER BY t.rowid DESC LIMIT 30").fetchall()
+        return {'narratives':[{'asset':production.r.get(item['asset_id']),'excerpt':item['summary'],'segments':item['segments'],'basis':'timestamped on-device speech recognition; operator review required','potential_uses':['standalone_narrative','captioned_composition'],'operator_verified':False} for row in rows for item in [json.loads(row[0])]],'state':'available'}
+
+    @app.get('/api/media/assets/{asset_id}/transcript')
+    def transcript(req:Request,asset_id:str):
+        require_auth(req)
+        try:return speech().get(asset_id)
+        except ValueError as error:raise HTTPException(404,str(error))
+
+    @app.post('/api/media/assets/{asset_id}/transcript')
+    def transcribe(req:Request,asset_id:str,body:dict):
+        require_auth(req)
+        try:return speech().start(asset_id,body.get('confirmed') is True)
+        except PermissionError as error:raise HTTPException(403,str(error))
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.get('/api/media/compositions/{revision}/transcript-captions')
+    def transcript_captions(req:Request,revision:str):
+        require_auth(req)
+        try:return speech().composition_captions(revision)
+        except ValueError as error:raise HTTPException(409,str(error))
+
     @app.get('/api/media/rendering')
     def rendering_status(req:Request):
         require_auth(req)
