@@ -95,6 +95,12 @@ def validate_deliverable_draft(manifest, derivative, preflight, request, current
            'request_id', 'composition_revision', 'destination', 'metadata', 'video', 'captions'),
            'manifest binding')
     b = manifest['binding']
+    _require(type(manifest['schema_version']) is int and manifest['schema_version'] == 1 and
+             type(b['schema_version']) is int and b['schema_version'] == 1 and
+             manifest['originals_unchanged'] is True and
+             all(manifest[name] is False for name in ('files_created', 'download_ready',
+             'destination_authorized', 'rights_cleared', 'publication_allowed')),
+             'Invalid delivery authority flags or schema version')
     caption = b['captions']
     if caption is not None:
         _shape(caption, ('role', 'sha256', 'bytes', 'verified'), 'caption record')

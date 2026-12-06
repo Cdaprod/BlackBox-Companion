@@ -97,6 +97,17 @@ class DeliverableTests(unittest.TestCase):
         result['binding']['captions']['sha256']='e'*64
         with self.assertRaises(ValueError):validate_deliverable_draft(result,d,p,r,rev)
 
+    def test_boolean_and_integer_schema_aliases_rejected(self):
+        result,inputs=self.build()
+        d,p,r,rev,m,c=inputs
+        for key,value in (('schema_version',True),('originals_unchanged',1),
+                          ('download_ready',0)):
+            altered=copy.deepcopy(result);altered[key]=value
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                validate_deliverable_draft(altered,d,p,r,rev)
+        altered=copy.deepcopy(result);altered['binding']['schema_version']=True
+        with self.assertRaises(ValueError):validate_deliverable_draft(altered,d,p,r,rev)
+
     def test_extra_locator_or_link_rejected(self):
         result,inputs=self.build()
         d,p,r,rev,m,c=inputs

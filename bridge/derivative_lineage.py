@@ -128,7 +128,8 @@ def validate_draft(record, preflight, request, current_revisions):
     """Reject tampering and stale evidence without granting registration authority."""
     _fields(record, ('schema_version', 'draft_id', 'lineage', 'state', 'registration_authorized',
                      'media_written', 'published', 'artifact_verified'), 'draft')
-    _require(record['schema_version'] == 1 and record['state'] == 'unregistered' and
+    _require(type(record['schema_version']) is int and record['schema_version'] == 1 and
+             record['state'] == 'unregistered' and
              record['registration_authorized'] is False and record['media_written'] is False and
              record['published'] is False and record['artifact_verified'] is False, 'Draft state must remain denied')
     lineage = record['lineage']

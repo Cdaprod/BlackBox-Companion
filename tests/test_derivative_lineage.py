@@ -135,6 +135,11 @@ class DerivativeLineageTests(unittest.TestCase):
             else:p['state']='blocked'
             with self.subTest(mutate=mutate),self.assertRaises(ValueError):prepare_draft(p,r,a,rev)
 
+    def test_boolean_schema_version_not_accepted(self):
+        d,p,r,a,rev=self.make()
+        d['schema_version']=True
+        with self.assertRaises(ValueError):validate_draft(d,p,r,rev)
+
     def test_no_writer_side_effects_to_existing_tables(self):
         d,p,r,a,rev=self.make()
         with sqlite3.connect(':memory:') as db:
