@@ -12,6 +12,12 @@ else
     printf 'PhotoKit extended metadata: SDK symbols unavailable; using read-only compatibility fallback\n'
     swift build --package-path "$repo_root/agents/apple" --scratch-path "$agent_root/build"
 fi
+# Report mutation symbol availability only; never define COMPANION_PHOTOS_METADATA_MUTATION.
+if swiftc -typecheck -sdk "$sdk_path" "$repo_root/agents/apple/SDKChecks/MetadataMutation.swift" >/dev/null 2>&1; then
+    printf 'PhotoKit mutation API symbols available; execution remains disabled\n'
+else
+    printf 'PhotoKit mutation API symbols unavailable; execution remains disabled\n'
+fi
 app_path="$agent_root/CompanionPhotosProbe.app"
 mkdir -p "$app_path/Contents/MacOS"
 cp "$agent_root/build/debug/CompanionPhotosProbe" "$app_path/Contents/MacOS/CompanionPhotosProbe"
