@@ -79,3 +79,7 @@ Project: `Cdaprod/BlackBox-Companion`; exact native checkout: `~/Documents/Codex
 - Test evidence: Swift build succeeded, 268 Python tests and 172 subtests passed; nine JavaScript suites passed. No source media, existing semantic evidence or authorization policy was mutated.
 - Native runtime commissioning is not verified. The Handoff command executor HOME is isolated and the real authorized macOS Library Agent must not be silently replaced or re-signed from that sandbox. Browser/bridge may be verified independently.
 - Production operator release note: docs/PHOTOKIT-GALLERY-DELIVERY-V07.md.
+
+### V07 bridge live commissioning
+
+New PhotoKit poster endpoints are live (owner-authenticated GET: HTTP 200 queued), Caddy HTML byte-matches main, and the running bridge preserved 80,388 retrieval records. The current native Library Agent is older and remains untouched because Handoff's isolated command HOME cannot safely replace/re-sign a user's macOS Photos-authorized bundle. Browser test: 390px two columns, 1440px five columns, working comparison, no automatic temporal frame POST. Live bridge is hotpatched, not a replacement Docker image; next standard Compose rebuild uses main. See PHOTOKIT-GALLERY-DELIVERY-V07.md.

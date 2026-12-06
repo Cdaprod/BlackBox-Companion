@@ -39,3 +39,14 @@ Handoff's native executor runs with a deliberately isolated HOME, while the exis
 The bridge/browser can be published independently. Native thumbnail delivery requires a safely installed, relaunched bundle with its existing Photos authorization verified. Until that happens, the browser can reuse already-cached source frames, but newly requested PhotoKit posters may remain queued.
 
 No end-to-end live-photo success may be claimed without a verified real source image.
+
+## Live bridge verification (December 6, 2026)
+
+- Current source published to main: 25b18f860611fa83d69cb6bc226e7f951bc5e569.
+- Existing blackbox-companion-blackbox-bridge-1 service was updated with two SHA-matched source modules and restarted in place, leaving its persistent Docker volumes untouched. This is a **live container hotpatch**, not a newly baked replacement image; a future Compose recreation should rebuild from committed main.
+- Authenticated GET /api/assets/{asset_id}/thumbnail?revision={current_revision} responded HTTP 200 with state queued, without launching analysis.
+- Bridge /api/health returned 200 and 80,388 existing retrieval records remained intact immediately before and after service update.
+- Live HTTPS at cda-macbook.local:8443 returned 200; the served dashboard was byte-identical to the committed local HTML.
+- Real Chromium browser checks at 390px and 1440px showed 50 assets, no page-level horizontal overflow, 2 and 5 gallery columns respectively, functional selection/compare dialog, working collection tabs, zero page errors and **zero POST requests to the temporal preview-frame acquisition endpoint**.
+- The current authorized macOS PhotoKit app has not been reinstalled/restarted: new posters continue to be queued until its independent PhotoThumbnailProvider poller is commissioned. Browser-to-PhotoKit delivery is NOT yet verified end-to-end.
+- The local Docker Compose plugin is unavailable under the isolated Handoff runtime. A temporary clean-context image build was cancelled because it would download a substantial browser/desktop package layer. The existing bridge container was patched in place without pruning Docker assets or changing other running services.
