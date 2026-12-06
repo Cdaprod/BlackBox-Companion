@@ -10,6 +10,24 @@
 
 *Live portfolio example captured December 2, 2026. Account totals and video metadata are a dated snapshot.*
 
+## Assets & Opportunities — real indexed footage
+
+These are **screenshots of the running BlackBox Companion using the owner's actual media library**, captured December 6, 2026, and intentionally published as project showcase material. They are not mockups, synthesized demo assets, or screenshots of a test database.
+
+### Suggested intervals · desktop
+
+![Actual Companion Assets & Opportunities interface showing indexed footage, semantic context, source thumbnails, and recommended review intervals](docs/showcase/assets-suggested-owner-desktop.png)
+
+### Real media cards · phone
+
+| Content-based review | Related recordings and compositions |
+| --- | --- |
+| ![Actual source video interval card, sampled frames and editing controls on a phone](docs/showcase/assets-suggested-owner-mobile.png) | ![Actual indexed related recordings with association evidence and composition actions on a phone](docs/showcase/assets-related-owner-mobile.png) |
+
+The interface retains source filenames, measured interval durations, provenance and the distinction between machine-inferred context and operator-approved metadata. Screenshots are a dated application demonstration; recommendations, rights clearance, and media processing authorization are separate from this presentation.
+
+
+
 **Version:** 0.4.0 (2026-12-02)
 **Purpose:** One offline-capable HTML dashboard to carry between devices; optional self-hosted secure HTTP-to-FTPS and video-vision AI bridge.  
 **Status:** Functional independent prototype with automated tests. **Not** connected to or endorsed by BlackBox Global.
