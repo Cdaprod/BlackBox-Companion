@@ -14,6 +14,10 @@
 **Purpose:** One offline-capable HTML dashboard to carry between devices; optional self-hosted secure HTTP-to-FTPS and video-vision AI bridge.  
 **Status:** Functional independent prototype with automated tests. **Not** connected to or endorsed by BlackBox Global.
 
+## Development continuation and Codex commissioning
+
+For the current source checkpoint, local commissioning instructions and safe parallel development scope, start with [docs/CODEX-HANDOFF.md](docs/CODEX-HANDOFF.md). The accumulated build 9/10 acceptance requirements and implementation status are linked there. Historical sections below describe earlier milestones, not current commissioning evidence.
+
 ## Permanent account commissioning (v0.4.0)
 
 **Status: live BlackBox authentication and all 59 submitted records verified; ChatGPT end-to-end commissioning remains pending.** The account screenshots are a dated reference only (December 2, 2026: 59 submitted, zero workspace, $2,808.56 lifetime, $105.62 past 90 days). They do not populate production inventory or prove a live account connection.

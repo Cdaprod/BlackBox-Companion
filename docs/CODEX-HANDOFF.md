@@ -1,0 +1,40 @@
+# Codex handoff — consolidated build 10 commissioning
+
+**State:** Source implementation through M03.3; live build 10 commissioning pending.
+**Baseline source checkpoint:** `77a527978dee302c23015e3ac5e06436ae7b4d63` (main).
+**Repository:** Cdaprod/BlackBox-Companion.
+
+This file is the entry point for a new local Codex session. It is not a record of successful commissioning. Read the latest main HEAD and subsequent checkpoints before acting; the baseline above is a minimum reviewed source reference, not a directive to reset the checkout.
+
+## Start a new Codex session with this instruction
+
+Read docs/CODEX-HANDOFF.md, docs/BUILD-9-COMMISSIONING.md, docs/IMPLEMENTATION-STATUS.md and docs/NATIVE-METADATA-CONTRACT.md in the existing BlackBox Companion checkout. Commission the latest reviewed main source on the existing MacBook deployment, retaining every build 9 acceptance requirement for build 10 or later. Run targeted portable regressions first; fix actual integration defects only. Preserve unrelated local changes, existing configuration, registry, credentials, persistent discovery/indexing state and all original media. Use the existing deployment and build path; rebuild the native agent once after source checks where feasible. Verify actual authorized media behavior, record results and commit necessary fixes directly to main after verifying its current HEAD. Stop before P08e rendering admission and production metadata writeback. Do not enable mutation or approval recording in production.
+
+## Authoritative acceptance documents
+
+- [Consolidated build 9/10 commissioning contract](BUILD-9-COMMISSIONING.md): complete acceptance procedures, including metadata addenda.
+- [Implementation status](IMPLEMENTATION-STATUS.md): subsequent source checkpoints, test evidence and open issues.
+- [Native metadata contract](NATIVE-METADATA-CONTRACT.md): metadata authority, scope, lifecycle, approval and synthetic execution/audit boundaries.
+- [Release acceptance](RELEASE-ACCEPTANCE.md): final stock and personal production demonstrations, not yet satisfied.
+
+## Local Codex responsibilities
+
+1. Inspect local repository status, installed macOS/SDK, current native agent, deployed bridge/dashboard and persistent discovery baseline. Fast-forward only when safe; never discard local changes.
+2. Run the targeted Python, JavaScript and Foundation Swift regressions listed in the commissioning contract. Confirm actual test filenames and prerequisites in the checkout. Distinguish portable tests from full integration tests.
+3. Correct reproducible source/SDK/HTTP integration defects without architectural redesign. Keep existing dependencies and CI unchanged.
+4. Use the current deployment configuration and native build script. Preserve database volumes, Qdrant/index state, pairing and discovery tokens. Do not reset or broadly reindex.
+5. Verify signing, Photos authorization, persistent discovery resumption and normal sampling. Verify supervised native sequence playback, captions/audio/transforms, cancellation, capability inspection and render preflight. No final rendering.
+6. Verify scoped read-only native metadata observation, inspector, semantic proposals and comparison using only owner-selected authorized assets. Confirm actual SDK availability; unsupported is a valid result, not empty. Test private/no-store owner endpoints and truthful status. No broad collection or private value logging.
+7. Exercise M03 approval, executor and audit contracts with synthetic fixtures only. Keep production recording disabled and never define COMPANION_PHOTOS_METADATA_MUTATION. No production execution grants, dispatch or mutation.
+8. Record tested commit, installed/deployed versions, commands, regression results, actual acceptance evidence, unresolved blockers and any changes in IMPLEMENTATION-STATUS.md. Commit necessary fixes directly to main when safe.
+9. Stop before rendering or live metadata writeback admission. Record explicit pass/fail/not-tested results; source tests alone do not establish acceptance.
+
+## Parallel GitHub development
+
+ChatGPT can continue source-level work without using the MacBook's Codex allowance. Prioritize actual-schema integration regressions and cross-component consistency over adding new features to uncommissioned code. The immediate candidate is a metadata integration hardening pass: verify real registry schema and route installation, observation invalidation, proposal evidence/provenance, comparison/approval pinning, browser lifecycle and isolated audit boundaries. Reproduce defects before correcting them; test real existing schema rather than relying solely on simplified fixtures. No production changes or new infrastructure.
+
+Other safe work includes offline regression/contract fixtures, documenting and testing Python/Swift normalization and plan-binding parity, and designing a fail-closed render admission contract with synthetic fixtures only. These are candidates, not permission to execute or bypass gates. Do not convert approval records into live mutation authority, connect the dormant adapter, implement a live dispatch path or initiate rendering while commissioning is outstanding. Actual P08e execution and production metadata writeback require separate admission and explicit operator authorization.
+
+## Stop conditions
+
+Unresolved Apple framework compilation, missing authorization, unexpected registry changes, failed actual-media playback, unresolved privacy/integration defects, or incomplete required acceptance evidence block the affected milestone. No new services, broad inference, database resets, original export, Photos mutation, rendering, publication, infrastructure or CI during this commissioning run. Do not treat a successful synthetic receipt, source commit or provider telemetry as proof of a live operation.
