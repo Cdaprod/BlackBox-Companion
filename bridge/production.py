@@ -1,6 +1,7 @@
 """Immutable production plans. No renderer, media exports or publication side effects."""
 import hashlib
 import json
+import sqlite3
 import time
 import shutil
 from decimal import Decimal
@@ -219,12 +220,62 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         return bool(selected)
 
     def relationships(self):
-        with self.r.db() as db:rows=db.execute('SELECT id,payload FROM media_relationships LIMIT 20').fetchall()
+        # Read-only reconciliation of the rebuildable suggestion cache.
+        # Saved selections, current revisions and active concept support must match.
+        with self.r.db() as db:
+            rows=db.execute('SELECT id,payload FROM media_relationships LIMIT 20').fetchall()
+            eligible=[]
+            for key,payload in rows:
+                try:
+                    relation=json.loads(payload)
+                    sources=relation['sources']
+                    shared=relation['shared_concepts']
+                    if relation.get('kind')!='shared_inferred_concepts' or not isinstance(shared,list) or len(set(shared))<2 or len(sources)!=2:
+                        continue
+                    valid=[]
+                    for source in sources:
+                        asset_id=source['asset_id']
+                        revision=source['revision']
+                        identifiers=source['evidence_ids']
+                        expected=source['concept_sample_times']
+                        if not isinstance(identifiers,list) or not identifiers or len(set(identifiers))!=len(identifiers):
+                            break
+                        asset=db.execute('SELECT revision FROM media_assets WHERE id=?',(asset_id,)).fetchone()
+                        clip=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(source['selection_id'],)).fetchone()
+                        if not asset or asset[0]!=revision or not clip:
+                            break
+                        selection=json.loads(clip[0])
+                        if selection.get('asset_id')!=asset_id or selection.get('revision')!=revision:
+                            break
+                        support={label:set() for label in shared}
+                        for evidence_id in identifiers:
+                            evidence=db.execute("SELECT r.payload FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id=? AND r.asset_id=? AND r.revision=? AND r.id LIKE 'concepts:%' AND coalesce(c.active,1)=1",(evidence_id,asset_id,revision)).fetchone()
+                            if not evidence:
+                                break
+                            record=json.loads(evidence[0])
+                            sample=round(record.get('start_seconds',0),6)
+                            for candidate in record.get('candidates',[]):
+                                label=candidate.get('label')
+                                if label in support:
+                                    support[label].add(sample)
+                        else:
+                            if all(sorted(support[label])==expected.get(label) and len(support[label])>=2 for label in shared):
+                                valid.append(asset_id)
+                                continue
+                        break
+                    if len(valid)==2 and len(set(valid))==2:
+                        eligible.append((key,relation))
+                except (KeyError,TypeError,ValueError,IndexError,sqlite3.Error):
+                    continue
         result=[]
-        for key,payload in rows:
-            relation=json.loads(payload);sources=[self.r.get(x['asset_id']) for x in relation['sources']]
-            if any(a['revision']!=s['revision'] for a,s in zip(sources,relation['sources'])):continue
-            result.append({'relationship_id':key,**relation,'assets':self.r.native.perception.enrich_cards(sources)})
+        for key,relation in eligible:
+            try:
+                sources=[self.r.get(x['asset_id']) for x in relation['sources']]
+                if any(a['revision']!=s['revision'] for a,s in zip(sources,relation['sources'])):
+                    continue
+                result.append({'relationship_id':key,**relation,'assets':self.r.native.perception.enrich_cards(sources)})
+            except (KeyError,ValueError):
+                continue
         return {'relationships':result,'coverage':'bounded current indexed assets with saved selections','narrative_evidence':'transcription not implemented','temporal_relationships':'typed capture timestamps unavailable in the current registry'}
 
     def compose(self,body):
