@@ -56,7 +56,9 @@ async function tests(code,assert,print,Encoder){
  await tick({...p,checked_at:110});assert.equal(choice('Review addition: fabrication').checked,true);
  await tick({...p,checked_at:120,comparison_id:hash('9')});assert.equal(text(inspector.panel).includes('Evidence changed; all review selections cleared'),true);assert.equal(choice('Review addition: fabrication'),undefined);
  replies.push({...p,checked_at:120});await btn.onclick();assert.equal(choice('Review addition: fabrication').checked,false);
+ await tick({...p,checked_at:130,caption:{...p.caption,proposal:{...p.caption.proposal,value:'Changed without changing ID'}}});assert.equal(text(inspector.panel).includes('Evidence changed; all review selections cleared'),true);replies.push({...p,checked_at:130});await btn.onclick();
  const expiry=[...timers].find(([,v])=>v.ms===15000);assert.equal(!!expiry,true);expiry[1].fn();assert.equal(choice('Review addition: fabrication'),undefined);
+ let timed;replies.push(new Promise(resolve=>{timed=resolve}));const timedRead=btn.onclick();await flush();const pendingTimeout=[...timers.values()].find(t=>t.ms===5000);assert.equal(!!pendingTimeout,true);pendingTimeout.fn();timed(p);await timedRead;assert.equal(text(inspector.panel).includes('Comparison unavailable'),true);
  let late;replies.push(new Promise(resolve=>{late=resolve}));const reading=btn.onclick();await flush();const signal=calls.at(-1).opts.signal;closeMetadataInspector();late(p);await reading;
  assert.equal(signal.aborted,true);assert.equal(inspector.panel.children.length,0);assert.equal(calls.every(c=>!c.opts.method),true);assert.equal(replies.length,0);
  print('Comparison identity, preservation, local selection, recheck, expiry and close checks passed')

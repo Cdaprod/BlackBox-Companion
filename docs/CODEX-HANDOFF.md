@@ -48,3 +48,10 @@ Source-level integration hardening reproduced and fixed ambiguous local referenc
 ## V02 continuation
 
 Shared Python/Swift metadata interoperability fixture and canonical disconnected plan binding are implemented; 37 isolated Python methods and three Foundation-only Swift executables passed on Linux. Before local deployment, run the V02 commands in IMPLEMENTATION-STATUS.md and BUILD-9-COMMISSIONING.md using the installed Apple SDK/Foundation runtime, plus the pending V01 full-constructor suite. Record actual Unicode/runtime discrepancies and do not silently normalize preserved values. Canonical plan bytes are not grants; no production caller or issuance added. Existing server hashes unchanged. Do not enable metadata recording/mutation or render execution. Next parallel source candidate V03 browser lifecycle integration hardening.
+
+
+## V03 continuation (source checkpoint)
+
+V03 browser inspector lifecycle and comparison fixes plus extended Node standalone regression entrypoints are documented in IMPLEMENTATION-STATUS.md. Four reproduced baseline failures were corrected: unpaired surrogate acceptance, late aborted observation response, late aborted comparison response and changed comparison evidence under an unchanged comparison_id. Scoped 401 handling closes the inspector; revised card context identity invalidates review on changes. These expanded scripts passed a JS V8 Node-compatible harness, NOT an actual Node CLI or live browser commissioning. Locally run `node tests/test_metadata_inspector.js && node tests/test_metadata_comparison.js`, remaining browser suites, V01 full-constructor integration and V02 Apple SDK/Foundation tests. Source-level V03 work does not commission the installed app or admit P08e rendering or production metadata writeback. Preserve existing gates and default-denied authority.
+
+Next safe source milestone: V04 cross-component revision and evidence invalidation against real schemas, with all production gates preserved.

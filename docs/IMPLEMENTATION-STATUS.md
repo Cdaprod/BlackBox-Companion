@@ -492,3 +492,14 @@ swiftc -swift-version 5 agents/apple/Sources/AppleMediaCore/MetadataContract.swi
 ```
 
 No production schema, existing identity digest, build number, runtime installer, grant issuance, native dispatch, execution gate, infrastructure, dependency, CI, deployment, rendering or actual mutation changes. Keep build 10 read-only and all build 9 acceptance criteria mandatory. Next V03: consolidate actual browser inspector lifecycle and comparison integration regressions without redesign or new authority.
+
+
+## V03 — browser metadata lifecycle and comparison integration hardening (source checkpoint)
+
+Baseline: main 9d4e42312f8408bdd923c285d836691f261b1f33. Source-level isolated regressions reproduced four defects in the unchanged dashboard: unpaired UTF-16 surrogate acceptance in typed metadata, late observation response advancing despite timeout, changed comparison evidence under the same comparison_id retaining a review selection, and late comparison response restoring review state after timeout. Both unchanged test suites passed before adding these new failures. Four targeted regression injections failed on baseline and passed after correction.
+
+Fixes: metadataTyped now rejects unpaired surrogate code points, while preserving valid supplementary characters. Scoped metadata observation calls reject aborted late results, and HTTP 401 closes inspector scope. Comparison reads reject aborted late responses before painting; rechecks use a canonical full comparison snapshot excluding only checked_at rather than relying on comparison_id alone; any changed evidence clears local selection. Card-context refresh checks the supplied asset identity and considers complete context/privacy/perception state for review invalidation. Existing observation, semantic proposal and local preview remain read-only and non-authorizing.
+
+Independently executable Node regression entrypoints were extended: `node tests/test_metadata_inspector.js` and `node tests/test_metadata_comparison.js`. The patched exact dashboard and expanded scripts PASSED a JavaScript V8 harness using Node-compatible fs/assert shims; the Node CLI, full browser integration and Apple Photos/SDK runtime were NOT run here. Run both suites in the complete checkout and perform the existing build 9/10 browser and Apple commissioning before treating this as production accepted. The V01 full-constructor suite and V02 Apple Foundation interoperability are still pending.
+
+Only dashboard source, two existing JS tests and two handoff documents changed. No native Photos access, live mutation, grants, media retrieval, rendering, deployment, schema, CI, infrastructure or dependencies. Build 9/10 commissioning and separate P08e and production writeback admission remain mandatory. Next source milestone: V04 cross-component revision reconciliation, not execution admission.

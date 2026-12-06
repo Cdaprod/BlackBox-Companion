@@ -209,7 +209,7 @@ function metadataSafeFlags(r){return !!r&&metadataFlags.every(k=>r[k]===false)}
 function metadataPending(state){return state==='queued'||state==='claimed'}
 function metadataScope(fields){return Array.isArray(fields)&&fields.length>0&&fields.length<=7&&new Set(fields).size===fields.length&&fields.every(k=>Object.hasOwn(metadataScopeLabels,k))}
 function metadataTyped(field,value){
- const string=(s,max,multi=false)=>typeof s==='string'&&s.trim().length>0&&new TextEncoder().encode(s).length<=max&&![...s].some(c=>{const n=c.codePointAt(0);return n===127||(n<32&&!(multi&&[9,10,13].includes(n)))});
+ const string=(s,max,multi=false)=>typeof s==='string'&&s.trim().length>0&&new TextEncoder().encode(s).length<=max&&![...s].some(c=>{const n=c.codePointAt(0);return (n>=0xD800&&n<=0xDFFF)||n===127||(n<32&&!(multi&&[9,10,13].includes(n)))});
  if(field==='favorite'||field==='hidden')return typeof value==='boolean';
  if(field==='creation_date'||field==='modification_date')return Number.isSafeInteger(value)&&value>=-62135596800000&&value<=253402300799999;
  if(field==='original_filename')return string(value,512)&&!value.includes('/')&&!value.includes('\\')&&!['.','..'].includes(value);
@@ -264,6 +264,11 @@ function comparisonView(r,asset){
  if(!Array.isArray(r.caption_candidates)||r.caption_candidates.length>4||!r.caption_candidates.every(x=>metadataTyped('caption',x.value)&&refs(x.evidence))||!Array.isArray(r.operator_context)||r.operator_context.length>2||!r.operator_context.every(x=>metadataTyped('caption',x.value)&&refs(x.evidence))||!Array.isArray(r.warnings)||r.warnings.length>32||!r.warnings.every(x=>typeof x==='string'))throw Error('Invalid proposal attribution');
  return r
 }
+function comparisonSnapshotIdentity(r){
+ const {checked_at,...snapshot}=r;
+ const canonical=v=>Array.isArray(v)?v.map(canonical):v!==null&&typeof v==='object'?Object.fromEntries(Object.keys(v).sort().map(k=>[k,canonical(v[k])])):v;
+ return JSON.stringify(canonical(snapshot))
+}
 function comparisonPreview(r,selection){
  const c=r.caption,k=r.keywords,base=k.native.state==='observed'?k.native.value.slice():k.native.state==='empty'?[]:null;
  const selected=selection.keywords;
@@ -316,8 +321,8 @@ function nativeMetadataInspector(asset,card){
   status.textContent=(session?session.state.replaceAll('_',' '):'No current observation status')+(known?'':' · status not current')+(notice?' · '+notice:'')
  }
  function showContext(data){
-  if(data.revision!==asset.revision){close();return}
-  const c=data.context||{};const signature=JSON.stringify([c.description||null,c.concept_candidates||[],data.privacy?.visibility||null]);if(contextSignature!==null&&signature!==contextSignature)clearReview('Card context changed; check comparison again.');contextSignature=signature;contextText.textContent=typeof c.description==='string'&&c.description?c.description:'No description available in this card.';
+  if(data.revision!==asset.revision||(data.asset_id!==undefined&&data.asset_id!==asset.asset_id)){close();return}
+  const c=data.context||{};const signature=JSON.stringify([data.context??null,data.privacy??null,data.perception_state??null]);if(contextSignature!==null&&signature!==contextSignature)clearReview('Card context changed; check comparison again.');contextSignature=signature;contextText.textContent=typeof c.description==='string'&&c.description?c.description:'No description available in this card.';
   contextTerms.textContent=Array.isArray(c.concept_candidates)&&c.concept_candidates.length?'Inferred concepts · '+c.concept_candidates.slice(0,12).join(' · '):'No inferred concepts loaded.';
   const v=data.privacy?.visibility||asset.privacy?.visibility;
   commercialText.textContent=v==='commercial_candidate'?'Commercial candidate · rights and publication review still required.':v==='private'?'Private asset · no commercial readiness asserted.':v==='personal'?'Personal scope · no commercial readiness asserted.':'Commercial scope not established by this card.'
@@ -350,7 +355,11 @@ function nativeMetadataInspector(asset,card){
  }
  async function call(url,opts={}){
   const abort=new AbortController();controller=abort;const timeout=setTimeout(()=>abort.abort(),5000);
-  try{return await requestBridge(url,{...opts,signal:abort.signal})}
+  try{
+   const result=await requestBridge(url,{...opts,signal:abort.signal});
+   if(abort.signal.aborted)throw Error('Metadata request timed out or was cancelled');
+   return result
+  }catch(error){if(error.status===401)close();throw error}
   finally{clearTimeout(timeout);if(controller===abort)controller=null}
  }
  function clearReview(message){
@@ -395,9 +404,11 @@ function nativeMetadataInspector(asset,card){
   const token=reviewEpoch,abort=new AbortController();reviewController=abort;reviewBusy=true;sync();
   const timeout=setTimeout(()=>abort.abort(),5000);
   try{
-   const r=comparisonView(await requestBridge(root+'/metadata-comparison'+query,{signal:abort.signal}),asset);
+   const payload=await requestBridge(root+'/metadata-comparison'+query,{signal:abort.signal});
+   if(abort.signal.aborted){if(reviewLive(token))clearReview('Comparison unavailable; selections cleared. Check again.');return}
    if(!reviewLive(token))return;
-   if(recheck&&(!review||r.comparison_id!==review.comparison_id)){clearReview('Evidence changed; all review selections cleared. Check again.');return}
+   const r=comparisonView(payload,asset);
+   if(recheck&&(!review||comparisonSnapshotIdentity(r)!==comparisonSnapshotIdentity(review))){clearReview('Evidence changed; all review selections cleared. Check again.');return}
    reviewChecked=performance.now();
    if(!comparisonFresh(r,Date.now(),0,reviewChecked-reviewStarted)){clearReview('Comparison expired or browser clock mismatch. Check again.');return}
    if(!recheck){review=r;renderReview()}
@@ -406,7 +417,7 @@ function nativeMetadataInspector(asset,card){
    reviewExpiry=setTimeout(()=>{if(reviewLive(token))clearReview('Comparison observation expired; check again.')},Math.max(0,expires));
    reviewStatus.textContent='Read-only snapshot · periodically checked for up to 60 seconds. No writeback permission.';
    reviewTimer=setTimeout(()=>{if(reviewLive(token)){if(performance.now()-reviewStarted>=60000)clearReview('Comparison review window ended; check again.');else void checkReview(true)}},Math.min(10000,Math.max(0,60000-(performance.now()-reviewStarted))));
-  }catch{if(reviewLive(token))clearReview('Comparison unavailable; selections cleared. Check again.')}
+  }catch(error){if(error.status===401)close();else if(reviewLive(token))clearReview('Comparison unavailable; selections cleared. Check again.')}
   finally{clearTimeout(timeout);if(token===reviewEpoch){reviewController=null;reviewBusy=false;sync()}}
  }
  const compareButton=button('Check metadata comparison',()=>checkReview(false));
