@@ -12,6 +12,7 @@ try:
     from .render_plan import build_render_plan
     from .render_request import build_render_request
     from .media_preflight import assess_execution
+    from .render_admission import assess_admission
     from .capability_inspection import CapabilityInspections
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
@@ -19,6 +20,7 @@ except ImportError:
     from render_plan import build_render_plan
     from render_request import build_render_request
     from media_preflight import assess_execution
+    from render_admission import assess_admission
     from capability_inspection import CapabilityInspections
     from playback_plan import build_playback_manifest
     from playback_sessions import PlaybackSessions
@@ -481,6 +483,11 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         governor=self.r.native.retrieval.governor.status()
         return assess_execution(request,plan,sources,governor,now,bridge_free,inspections)
 
+    def render_admission(self,revision):
+        # Review-only projection; media_preflight and render_request are read paths.
+        # Separate snapshots can race, so assess_admission binds both identities.
+        return assess_admission(self.media_preflight(revision),self.render_request(revision))
+
     def cancel_render_request(self,revision,request_id):
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -608,6 +615,13 @@ def install(app,production,require_auth):
         try:
             from fastapi.responses import JSONResponse
             return JSONResponse(production.media_preflight(revision),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.get('/api/media/compositions/{revision}/render-admission')
+    def render_admission(req:Request,revision:str):
+        require_auth(req)
+        try:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(production.render_admission(revision),headers={'Cache-Control':'private, no-store'})
         except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/compositions/{revision}/capability-inspections')
     def request_inspection(req:Request,revision:str,body:CapabilityRequest):
