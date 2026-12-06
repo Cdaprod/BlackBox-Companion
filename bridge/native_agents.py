@@ -18,6 +18,7 @@ try:
     from .curation import Curation
     from .progressive import ProgressiveIndexing
     from .production import Production
+    from .native_metadata import install as install_native_metadata
     from .perception import Perception
     from .semantic_tags import SemanticTags
 except ImportError:
@@ -26,6 +27,7 @@ except ImportError:
     from curation import Curation
     from progressive import ProgressiveIndexing
     from production import Production
+    from native_metadata import install as install_native_metadata
     from perception import Perception
     from semantic_tags import SemanticTags
 
@@ -534,6 +536,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
 
 
 def install(app,native,require_auth):
+    install_native_metadata(app,native.r,require_auth)
     @app.post('/api/media/agents/pair')
     def pair(req:Request,b:Pair):require_auth(req);return native.pair(b.name)
     @app.get('/api/media/agents')
