@@ -5,7 +5,7 @@ Scope: P05/P06/P07a/P07b.1–4/P08a–d.3, existing bridge/dashboard and Apple L
 ## 1. Establish baseline and test source
 
 - Verify local checkout status and main HEAD; preserve unrelated/uncommitted work. Fast-forward only. Inspect installed macOS, SDK, current agent build and bridge deployment. Record versions and baseline index/discovery state without exposing private locators.
-- Run targeted Python tests in the existing bridge environment, including composition/recipe/render/capability cases in test_native_agents.py, plus test_render_plan.py, test_render_request.py, test_media_preflight.py, test_capability_inspection.py, test_playback_plan.py and test_playback_sessions.py. Use existing applicable regression coverage, not new CI.
+- Run targeted Python tests in the existing bridge environment, including composition/recipe/render/capability cases in test_native_agents.py, plus test_render_plan.py, test_render_request.py, test_media_preflight.py, test_capability_inspection.py, test_playback_plan.py, test_playback_sessions.py and test_native_metadata.py. Use existing applicable regression coverage, not new CI.
 - Run node tests/test_composition_review.js, node tests/test_capability_polling.js and node tests/test_playback_controls.js.
 - Compile/run Foundation-only Swift tests from the repository root:
 
@@ -22,6 +22,7 @@ Fix actual defects only. Record failing and passing evidence.
 
 - Inspect existing compose configuration; use its normal bridge/dashboard deployment path. Preserve mounted registry, Qdrant and media/discovery state. No volume removal or new infrastructure.
 - Verify HTTP startup, owner/native authentication, unauthorized-call rejection, private/no-store responses, no locator exposure and unchanged render blockers.
+- If M01.1 is present, verify the owner-only GET /api/media/assets/{asset_id}/native-metadata?revision={expected_source_revision} on an authorized registered Photos asset. Check revision mismatch rejection, native/semantic/commercial authority separation, explicit not_collected states and absence of agent/local/cloud locators. No new Photos reads, shared MCP exposure or metadata writes.
 - Build with agents/apple/build.sh. Confirm Apple-framework compilation, bundle build 9, signing and existing configuration. Relaunch with user present; verify Photos authorization (ad-hoc signing may require a new grant), persistent discovery-token reuse and normal sampling. Do not restart a completed baseline without documented need.
 - Stop on unresolved build/startup failure. Do not claim commissioning or initiate media review until prerequisites pass.
 
