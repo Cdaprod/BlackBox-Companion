@@ -97,6 +97,8 @@ class MetadataObservations:
         if not row or tuple(row) != ('apple_photos', revision): return None
         rows = db.execute('''SELECT n.agent_id,n.local_id,n.payload,a.last_seen FROM native_assets n
             JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0
+        AND NOT EXISTS (SELECT 1 FROM native_assets alias WHERE alias.agent_id=n.agent_id
+            AND alias.local_id=n.local_id AND alias.asset_id!=n.asset_id)
             ORDER BY n.agent_id,n.local_id LIMIT 65''', (asset,)).fetchall()
         if len(rows) > 64: return None
         for aid, locator, payload, seen in rows:
@@ -142,7 +144,10 @@ class MetadataObservations:
                     if (row['asset_id'],row['revision'],json.loads(row['scope'])) == (asset,revision,fields): return self._view(row)
                     raise ValueError('Another metadata observation is active')
             ref = self._reference(db,asset,revision,connected=True)
-            if not ref: raise ValueError('No current connected Photos reference')
+            if not ref:
+                # Do not roll back terminal reconciliation from earlier active rows.
+                db.commit()
+                raise ValueError('No current connected Photos reference')
             key = uuid.uuid4().hex
             db.execute("UPDATE native_metadata_observations SET state='superseded',result=NULL WHERE asset_id=? AND state='completed'",(asset,))
             db.execute('INSERT INTO native_metadata_observations VALUES(?,?,?,?,?,?,?,?,?,NULL,NULL)',(key,asset,revision,*ref,json.dumps(fields),'queued',now,now+120))
@@ -172,7 +177,12 @@ class MetadataObservations:
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             row=self._row(db,key)
-            if row['agent']!=agent or self._refresh(db,row,now)['state']!='claimed': raise ValueError('Observation inactive')
+            if row['agent']!=agent: raise ValueError('Observation inactive')
+            row=self._refresh(db,row,now)
+            if row['state']!='claimed':
+                # Persist expiry/invalidation even though the late result is rejected.
+                db.commit()
+                raise ValueError('Observation inactive')
             fields=validate_result(body,row['revision'],json.loads(row['scope']))
             fingerprint=digest({'schema_version':1,'fields':fields})
             result={'observation_id':digest({'request_id':key,'fingerprint':fingerprint}),

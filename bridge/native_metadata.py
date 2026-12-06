@@ -57,6 +57,8 @@ def project(db, asset_id, expected_revision):
     # One read snapshot; only extant non-revoked references, never semantic or stock tables.
     rows = db.execute('''SELECT n.local_id,n.payload FROM native_assets n
         JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0
+        AND NOT EXISTS (SELECT 1 FROM native_assets alias WHERE alias.agent_id=n.agent_id
+            AND alias.local_id=n.local_id AND alias.asset_id!=n.asset_id)
         LIMIT ?''', (asset_id, MAX_REFERENCES + 1)).fetchall()
     if len(rows) > MAX_REFERENCES:
         raise ValueError('Reference coverage exceeds projection limit')

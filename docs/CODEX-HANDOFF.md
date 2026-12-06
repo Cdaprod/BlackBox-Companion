@@ -38,3 +38,8 @@ Other safe work includes offline regression/contract fixtures, documenting and t
 ## Stop conditions
 
 Unresolved Apple framework compilation, missing authorization, unexpected registry changes, failed actual-media playback, unresolved privacy/integration defects, or incomplete required acceptance evidence block the affected milestone. No new services, broad inference, database resets, original export, Photos mutation, rendering, publication, infrastructure or CI during this commissioning run. Do not treat a successful synthetic receipt, source commit or provider telemetry as proof of a live operation.
+
+
+## V01 continuation
+
+Source-level integration hardening reproduced and fixed ambiguous local reference aliasing and terminal metadata expiry rollback. Existing legacy ambiguity fails closed until authorized discovery repairs the reference; catalog history remains. See latest IMPLEMENTATION-STATUS entry for exact scope and test evidence. Before deployment, execute the full-constructor `python -m unittest discover -s tests -p 'test_metadata_integration.py' -v` (not yet run in a complete checkout), then `python -m unittest discover -s tests -p 'test_*metadata*.py' -v`. The separate schema suite and existing portable metadata tests passed in the isolated environment; full runtime acceptance has not. Next parallel source candidate: V02 Python/Swift interoperability fixtures, keeping all execution flags false. Do not commission live rendering or metadata mutation from source tests.

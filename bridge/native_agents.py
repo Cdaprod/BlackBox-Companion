@@ -193,7 +193,15 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 previous=db.execute('SELECT local_id FROM native_assets WHERE asset_id=? AND agent_id=?',(asset_id,agent)).fetchone()
                 if previous and previous[0]!=a.local_identifier:invalidate_reference(db,agent,previous[0])
                 invalidate_reference(db,agent,a.local_identifier,a.revision)
+                # Cloud identity can become available or change for an existing local ID.
+                # Keep historical catalog assets, but detach superseded local references.
                 db.execute("UPDATE native_metadata_observations SET state='source_changed',result=NULL WHERE agent=? AND local_id=? AND asset_id!=? AND state IN ('queued','claimed','completed')",(agent,a.local_identifier,asset_id))
+                db.execute("""UPDATE media_analysis SET state='cancelled',error='Photos local reference reassigned',updated=?
+                    WHERE state IN ('queued','sampling','running') AND asset_id IN
+                    (SELECT asset_id FROM native_assets WHERE agent_id=? AND local_id=? AND asset_id!=?)
+                    AND key IN (SELECT key FROM native_jobs WHERE agent_id=? AND json_extract(payload,'$.local_identifier')=?)""",
+                    (time.time(),agent,a.local_identifier,asset_id,agent,a.local_identifier))
+                db.execute('DELETE FROM native_assets WHERE agent_id=? AND local_id=? AND asset_id!=?',(agent,a.local_identifier,asset_id))
                 if not old or tuple(old)!=(a.revision,a.filename):db.execute('INSERT OR IGNORE INTO native_metadata_pending VALUES(?)',(asset_id,))
                 db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?) ON CONFLICT(source,locator) DO UPDATE SET revision=excluded.revision,filename=excluded.filename WHERE media_assets.revision!=excluded.revision OR media_assets.filename!=excluded.filename',
                     (asset_id,source,locator,a.filename,a.revision,None))
