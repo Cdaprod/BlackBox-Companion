@@ -71,7 +71,8 @@ import Darwin
                     do {
                         if !self.busy && !self.previewLoading {
                             let playbackHandled = await self.pollPlayback(client)
-                            let handled = playbackHandled || Task.isCancelled ? true : await self.pollCapability(client)
+                            let capabilityHandled = playbackHandled || Task.isCancelled ? true : await self.pollCapability(client)
+                            let handled = capabilityHandled || Task.isCancelled ? true : await self.pollMetadata(client)
                             if !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
                                 self.busy=true
                                 defer {self.busy=false}
@@ -218,6 +219,76 @@ import Darwin
         guard !signal.failed, CompositionPlayback.currentSources(job), try await playbackActive(job,client:client) else {throw PlaybackError.inactive}
         try Task.checkCancellation()
         try await playbackEvent(job,event:"completed",client:client)
+    }
+
+    private func metadataActive(_ job: MetadataJob, client: CompanionClient) async throws -> Bool {
+        let reply = try await client.post("api/media/agent/metadata-observations/"+job.requestID+"/active", timeout: 5)
+        return reply["active"] as? Bool == true
+    }
+
+    /// Metadata-only worker is serialized with other claimed native jobs.
+    /// A synchronous provider read cannot be forcibly interrupted; retain busy
+    /// until it unwinds, and never submit a late or cancelled observation.
+    private func pollMetadata(_ client: CompanionClient) async -> Bool {
+        let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard !busy, !previewLoading, player == nil, auth == .authorized || auth == .limited else { return false }
+        busy = true
+        defer { busy = false }
+        let began = ContinuousClock.now
+        do {
+            try Task.checkCancellation()
+            let reply: [String: Any]
+            do { reply = try await client.post("api/media/agent/metadata-observations/claim", timeout: 5) }
+            catch CompanionClient.ClientError.response(404) { return false }
+            if reply["job"] is NSNull { return false }
+            guard let raw = reply["job"] as? [String: Any] else { throw MetadataError.invalidJob }
+            let job = try MetadataJob.parse(raw)
+            try Task.checkCancellation()
+            guard try await metadataActive(job, client: client),
+                  let budget = job.workBudget(elapsed: elapsed(began)) else { throw MetadataError.inactive }
+            try Task.checkCancellation()
+            agentStatus = "Reading explicitly selected Photos metadata · no media access"
+            let deadline = ContinuousClock.now.advanced(by: .seconds(budget))
+            let worker = Task.detached(priority: .utility) {
+                try PhotoMetadataReader.read(job, seconds: budget)
+            }
+            let monitor = Task {
+                while !Task.isCancelled {
+                    do {
+                        try await Task.sleep(nanoseconds: 2_000_000_000)
+                        guard ContinuousClock.now < deadline,
+                              try await self.metadataActive(job, client: client) else { worker.cancel(); return }
+                        try Task.checkCancellation()
+                        let status = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                        guard status == .authorized || status == .limited else { worker.cancel(); return }
+                    } catch {
+                        if !Task.isCancelled { worker.cancel() }
+                        return
+                    }
+                }
+            }
+            defer { monitor.cancel(); worker.cancel() }
+            let reading = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: {
+                monitor.cancel(); worker.cancel()
+            })
+            monitor.cancel()
+            try Task.checkCancellation()
+            guard !worker.isCancelled, ContinuousClock.now < deadline,
+                  elapsed(began) < Double(job.deadlineSeconds)-5,
+                  try await metadataActive(job, client: client) else { throw MetadataError.inactive }
+            try Task.checkCancellation()
+            let finalRevision = try PhotoMetadataReader.currentRevision(job)
+            guard finalRevision == reading.after, ContinuousClock.now < deadline,
+                  elapsed(began) < Double(job.deadlineSeconds)-5 else { throw MetadataError.deadline }
+            let payload = try MetadataReport.payload(job: job, before: reading.before, after: finalRevision, observations: reading.fields)
+            try Task.checkCancellation()
+            let result = try await client.post("api/media/agent/metadata-observations/"+job.requestID+"/result", payload, timeout: 5)
+            guard result["state"] as? String == "completed", result["writeback_allowed"] as? Bool == false else { throw MetadataError.inactive }
+            agentStatus = "Selected metadata observation recorded · read only"
+        } catch {
+            agentStatus = "Metadata observation unavailable, cancelled, or expired"
+        }
+        return true
     }
 
     private func capabilityActive(_ job: CapabilityJob, client: CompanionClient) async throws -> Bool {

@@ -41,3 +41,8 @@ Use only owner-selected authorized recordings. No actual session is initiated by
 ## 4. Exit
 
 Record tested commit, build/SDK, commands/results, deployment identity, observed timings/resources, actual-media acceptance and explicit blocked/unverified cases in docs/IMPLEMENTATION-STATUS.md. Do not store private locators or media in logs/docs. Commit only necessary commissioning fixes directly to main after verifying branch lease. Stop before P08e; no final render approval or execution. P09 derivative registration, P10 destination preparation and native metadata projection/enrichment remain separate milestones.
+
+
+## Addendum — M01.3 / source build 10
+
+If commissioning at M01.3 or later, the native bundle source version is 10. Do not interpret this increment as passing build 9 acceptance: either commission the original build 9 baseline or execute every preceding build 9 criterion on the current build 10-or-later source. Record installed SDK/OS and compile-probe output, test the compatibility fallback and, only if publicly supported, extended metadata read access. Run the Foundation metadata regression: `swiftc -swift-version 5 agents/apple/Sources/AppleMediaCore/MetadataContract.swift agents/apple/Tests/MetadataContractTests.swift -o /tmp/companion-metadata-tests && /tmp/companion-metadata-tests`. With an owner-selected asset and exact current revision, request a narrow field scope using the authenticated observation API, verify empty/unsupported/unavailable/observed distinctions, cancellation/expiry and revision invalidation without editing Photos. No broad collection. Do not store actual private captions/keywords in commissioning logs. Verify normal sampling/playback/capability polling after observation. No writeback or rendering.
