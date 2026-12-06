@@ -2,6 +2,7 @@
 import copy
 import json
 import sqlite3
+from contextlib import closing
 import unittest
 from bridge.derivative_lineage import DRAFT_SCHEMA, _digest, prepare_draft, validate_draft, stage_synthetic
 
@@ -80,7 +81,7 @@ class DerivativeLineageTests(unittest.TestCase):
 
     def test_idempotent_sqlite_staging_preserves_existing_payload(self):
         d,p,r,a,rev=self.make()
-        with sqlite3.connect(':memory:') as db:
+        with closing(sqlite3.connect(':memory:')) as db:
             db.executescript(DRAFT_SCHEMA)
             self.assertTrue(stage_synthetic(db,d,p,r,rev)['created'])
             self.assertFalse(stage_synthetic(db,d,p,r,rev)['created'])
@@ -89,7 +90,7 @@ class DerivativeLineageTests(unittest.TestCase):
 
     def test_sqlite_collision_detected(self):
         d,p,r,a,rev=self.make()
-        with sqlite3.connect(':memory:') as db:
+        with closing(sqlite3.connect(':memory:')) as db:
             db.executescript(DRAFT_SCHEMA)
             db.execute('INSERT INTO derivative_registration_drafts VALUES(?,?,?)',(d['draft_id'],'{}','unregistered'))
             with self.assertRaisesRegex(ValueError,'collision'):
@@ -97,7 +98,7 @@ class DerivativeLineageTests(unittest.TestCase):
 
     def test_sqlite_transaction_rejects_unregistered_mutation(self):
         d,p,r,a,rev=self.make()
-        with sqlite3.connect(':memory:') as db:
+        with closing(sqlite3.connect(':memory:')) as db:
             db.executescript(DRAFT_SCHEMA)
             stage_synthetic(db,d,p,r,rev)
             with self.assertRaises(sqlite3.IntegrityError):
@@ -111,7 +112,7 @@ class DerivativeLineageTests(unittest.TestCase):
 
     def test_sqlite_immutable_payload_and_deletion(self):
         d,p,r,a,rev=self.make()
-        with sqlite3.connect(':memory:') as db:
+        with closing(sqlite3.connect(':memory:')) as db:
             db.executescript(DRAFT_SCHEMA)
             stage_synthetic(db,d,p,r,rev)
             for statement in ("UPDATE derivative_registration_drafts SET payload='{}'",
@@ -160,7 +161,7 @@ class DerivativeLineageTests(unittest.TestCase):
 
     def test_no_writer_side_effects_to_existing_tables(self):
         d,p,r,a,rev=self.make()
-        with sqlite3.connect(':memory:') as db:
+        with closing(sqlite3.connect(':memory:')) as db:
             db.executescript(DRAFT_SCHEMA)
             db.execute('CREATE TABLE media_assets(id TEXT)')
             db.execute("INSERT INTO media_assets VALUES('original')")
