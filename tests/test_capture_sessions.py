@@ -1,0 +1,81 @@
+import json, sqlite3
+from datetime import datetime
+import pytest
+from bridge.discovery_plans import capture_sessions, capture_timestamp
+from bridge.native_agents import NativeAsset
+
+def db_fixture():
+    db=sqlite3.connect(':memory:')
+    db.executescript("""
+        CREATE TABLE media_assets(id,source,revision);
+        CREATE TABLE media_agents(id,revoked);
+        CREATE TABLE native_assets(asset_id,agent_id,local_id,payload);
+        CREATE TABLE indexing_policy(id,payload);
+        INSERT INTO indexing_policy VALUES(1,'{}');
+        INSERT INTO media_agents VALUES('owner',0),('revoked',1),('other',0);
+    """)
+    return db
+
+def add(db,asset,stamp,*,agent='owner',revision='r1',current='r1',capture='unknown',typed=None,existing=False):
+    if not existing:db.execute("INSERT INTO media_assets VALUES(?,'apple_photos',?)",(asset,current))
+    payload={'local_identifier':asset+'-'+agent,'revision':revision,'media_type':'video','duration':10,
+             'filename':stamp+' · clip.mov','capture_kind':capture}
+    if typed is not None:payload['creation_date_ms']=typed
+    db.execute("INSERT INTO native_assets VALUES(?,?,?,?)",(asset,agent,payload['local_identifier'],json.dumps(payload)))
+
+def ms(stamp):
+    return int(datetime.fromisoformat(stamp.replace('Z','+00:00')).timestamp()*1000)
+
+def test_unindexed_dates_form_chronological_candidates():
+    db=db_fixture()
+    a='2024-12-25T10:00:00Z';b='2024-12-25T10:12:00Z';c='2024-12-25T15:00:00Z'
+    add(db,'one',a,typed=ms(a)+123);add(db,'two',b);add(db,'solo',c)
+    add(db,'stale',a,revision='r0');add(db,'revoked',a,agent='revoked');add(db,'screen',a,capture='screen_recording')
+    add(db,'unknown','Photos')
+    result=capture_sessions(db,ms('2024-12-25T00:00:00Z'),ms('2024-12-26T00:00:00Z'))
+    assert result['eligible_videos']==4 and result['unknown_capture_time']==1
+    assert result['dated_in_range']==3 and result['session_count']==1
+    assert [x['asset_id'] for x in result['sessions'][0]['sources']]==['one','two']
+    assert result['sessions'][0]['sources'][0]['time_basis']=='typed_provider_creation_date'
+    assert result['sessions'][0]['sources'][1]['time_basis']=='legacy_provider_display_prefix'
+    assert result['sessions'][0]['requires_review'] and not result['execution_authorized']
+    assert result==capture_sessions(db,ms('2024-12-25T00:00:00Z'),ms('2024-12-26T00:00:00Z'))
+
+def test_conflicting_sources_and_bounds():
+    db=db_fixture()
+    a='2024-12-25T10:00:00Z';b='2024-12-25T10:12:00Z'
+    add(db,'one',a);add(db,'one',b,agent='other',existing=True);add(db,'two',b)
+    result=capture_sessions(db,ms('2024-12-25T00:00:00Z'),ms('2024-12-26T00:00:00Z'))
+    assert result['conflicting_capture_time']==1 and result['sessions']==[]
+    with pytest.raises(ValueError):capture_sessions(db,0,400*86400000)
+    assert capture_timestamp({'filename':a+' · clip.mov','creation_date_ms':True}) is None
+    assert capture_timestamp({'filename':'2024-02-30T10:00:00Z · clip.mov'}) is None
+    with pytest.raises(ValueError):NativeAsset(local_identifier='x',revision='r1',filename='x',duration=1,width=1,height=1,creation_date_ms=True)
+
+
+def test_context_fuses_distinct_current_assets_across_years():
+    from bridge.discovery_plans import contextual_candidates
+    db=db_fixture()
+    add(db,'old','2021-04-03T10:00:00Z')
+    add(db,'new','2026-04-03T10:00:00Z')
+    add(db,'revoked','2026-04-03T10:01:00Z',agent='revoked')
+    add(db,'screen','2026-04-03T10:02:00Z',capture='screen_recording')
+    db.executescript("""CREATE TABLE retrieval_records(id,asset_id,revision,provider,payload,vector);
+        CREATE TABLE context_nodes(node_id,active);""")
+    hits=[]
+    for asset,node,rev,predicate in [('new','n1','r1','sampled_video_description'),('new','n2','r1','visible_frame_description'),
+            ('old','o1','r1','visible_frame_description'),('old','old-stale','r0','visible_frame_description'),
+            ('revoked','r1','r1','visible_frame_description'),('screen','s1','r1','visible_frame_description'),
+            ('new','metadata','r1','metadata')]:
+        db.execute("INSERT INTO retrieval_records VALUES(?,?,?,'apple_photos',?,?)",(node,asset,rev,json.dumps({'predicate':predicate,'value':'Fabricating a bracket','start_seconds':1,'end_seconds':2}),b'fixture'))
+        hits.append({'asset_id':asset,'revision':rev,'node_id':node})
+    db.execute("INSERT INTO retrieval_records VALUES('o:visual:0','old','r1','apple_photos','{}',?)",(b'fixture',))
+    result=contextual_candidates(db,{'text':{'matches':hits},'visual':{'matches':[{'asset_id':'old','revision':'r1','node_id':'o:visual:0'}]}})
+    assert [x['asset_id'] for x in result['sources']]==['old','new']
+    assert len(result['sources'][0]['evidence'])==2
+    assert len(result['sources'][1]['evidence'])==2
+    assert result['sources'][0]['rank_signals']=={'text':3,'visual':1}
+    assert not result['event_verified'] and not result['execution_authorized']
+    db.execute("INSERT INTO context_nodes VALUES('o1',0),('o:visual:0',0)")
+    result=contextual_candidates(db,{'text':{'matches':hits},'visual':{'matches':[{'asset_id':'old','revision':'r1','node_id':'o:visual:0'}]}})
+    assert [x['asset_id'] for x in result['sources']]==['new']

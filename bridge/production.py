@@ -9,7 +9,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -19,7 +19,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -797,6 +797,29 @@ def install(app,production,require_auth):
         require_auth(req)
         production.discover_related()
         return production.relationships()
+    @app.get('/api/media/discoveries/context')
+    def discovery_context(req:Request,query:str,limit:int=20,visual:bool=False):
+        require_auth(req)
+        if not query.strip() or len(query)>1000 or not 2<=limit<=50:raise HTTPException(422,'Invalid contextual discovery query')
+        native=production.r.native
+        channels={'text':native.search(query,limit=50,provider='apple_photos',media_type='video')}
+        if visual:
+            try:channels['visual']=native.perception.search(query,'operator',None,'video')
+            except (ValueError,OSError):pass
+        with production.r.db() as db:
+            db.execute('BEGIN')
+            result=contextual_candidates(db,channels,limit)
+        return {**result,'channels':list(channels),'query':query,'visual_requested':visual}
+
+    @app.get('/api/media/discoveries/capture-sessions')
+    def discovery_capture_sessions(req:Request,start_ms:int,end_ms:int,limit:int=30,gap_minutes:int=30):
+        require_auth(req)
+        with production.r.db() as db:
+            db.execute('BEGIN')
+            try:
+                return capture_sessions(db,start_ms,end_ms,limit=limit,gap_minutes=gap_minutes)
+            except ValueError as error:raise HTTPException(422,str(error)) from error
+
     @app.get('/api/media/discoveries')
     def discoveries(req:Request):
         require_auth(req)

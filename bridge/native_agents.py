@@ -62,6 +62,7 @@ class NativeAsset(Strict):
     cloud_identifier:str|None=Field(default=None,max_length=1000)
     revision:str=Field(min_length=1,max_length=200)
     filename:str=Field(min_length=1,max_length=300)
+    creation_date_ms:int|None=Field(default=None,strict=True,ge=-62135596800000,le=253402300799999)
     media_type:str=Field(default='video',pattern='^(video|image)$')
     capture_kind:str=Field(default='unknown',pattern='^(camera|screenshot|screen_recording|unknown)$')
     classification_evidence:dict=Field(default_factory=dict)

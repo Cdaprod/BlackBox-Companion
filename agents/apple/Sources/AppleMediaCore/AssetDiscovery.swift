@@ -34,6 +34,12 @@ public enum AssetDiscovery {
                 "media_type":asset.mediaType == .video ? "video" : "image",
                 "filename":"\(asset.creationDate?.ISO8601Format() ?? "Photos") · \(PHAssetResource.assetResources(for:asset).first?.originalFilename ?? "media")",
                 "duration":asset.mediaType == .video ? asset.duration : 0,"width":asset.pixelWidth,"height":asset.pixelHeight]
+            if let creation = asset.creationDate {
+                let milliseconds = (creation.timeIntervalSince1970 * 1000).rounded()
+                if milliseconds.isFinite && milliseconds >= -62135596800000 && milliseconds <= 253402300799999 {
+                    record["creation_date_ms"] = Int64(milliseconds)
+                }
+            }
             let screenshot=asset.mediaSubtypes.contains(.photoScreenshot)
             let recording=asset.mediaSubtypes.contains(.videoScreenRecording)
             record["capture_kind"]=screenshot ? "screenshot" : recording ? "screen_recording" : "unknown"

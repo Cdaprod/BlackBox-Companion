@@ -979,7 +979,7 @@ def test_vector_priority_reserves_temporal_repair_retry_and_dual_gap_turns(nativ
     async def run():
         for phase in range(8):
             with native.r.db() as db:
-                db.execute('UPDATE indexing_lane SET turn=0 WHERE id=1')
+                db.execute('UPDATE indexing_lane SET turn=2 WHERE id=1')
                 db.execute("INSERT OR REPLACE INTO lane_admission VALUES('semantic',?)",(phase,))
             await native.indexer.pipeline_step(policy)
         assert [x[0] for x in events]==['enrich','temporal','enrich','repair','enrich','temporal','enrich','enrich']
@@ -1069,4 +1069,34 @@ def test_live_dual_gap_priority_when_manifest_is_empty(native,monkeypatch):
             assert db.execute("SELECT count(*) FROM retrieval_records WHERE asset_id=? AND level IN ('L0','L1') AND vector IS NOT NULL",(short,)).fetchone()[0]==2
         assert await native.indexer.enrich(policy,prefer_manifest_gaps=True)
         assert native.claim(agent)['job']['asset_id']==long
+    asyncio.run(run())
+
+def test_frontier_skips_existing_evidence_and_stopped_or_active_sources(native,monkeypatch):
+    import time
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None: {'model':'fixture','dimensions':2})
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(5):
+        ref=reference().model_dump()
+        ref['assets'][0].update(local_identifier=f'frontier-local{i}',cloud_identifier=f'frontier-cloud{i}')
+        ids.append(native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id'])
+    known,stopped,active,stale,unseen=sorted(ids)
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        # An active current content vector excludes the asset even before sync.
+        db.execute("INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload,vector,synced) VALUES(?,?,?,?,?,?,?,?,0)",
+                   ('existing:visual:0',known,'r1','fixture','L3','apple_photos','{}',b'abcd'))
+        db.execute("INSERT INTO semantic_enrichment VALUES(?,?, 'stopped',1,NULL,0)",(stopped,'r1'))
+        db.execute("INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload,vector,synced) VALUES(?,?,?,?,?,?,?,?,1)",
+                   ('stale:visual:0',stale,'r0','fixture','L3','apple_photos','{}',b'abcd'))
+    async def run():
+        await native.analyze(active,purpose='perception')
+        policy=IndexingPolicy(enabled=True)
+        assert await native.indexer.base_step(policy,frontier_only=True)
+        with native.r.db() as db:
+            assert db.execute('SELECT asset_id FROM indexing_progress').fetchone()[0]==stale
+        assert await native.indexer.base_step(policy,frontier_only=True)
+        with native.r.db() as db:
+            assert {r[0] for r in db.execute('SELECT asset_id FROM indexing_progress')}=={stale,unseen}
+        assert not await native.indexer.base_step(policy,frontier_only=True)
     asyncio.run(run())

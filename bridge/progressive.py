@@ -42,6 +42,7 @@ class ProgressiveIndexing:
     def __init__(self,native):
         self.n=native;self.r=native.r;self.checked_at=0.;self.configuration_error=None;self.lifecycle_checked_at=0.
         self._semantic_hint_scope=None;self._semantic_hint_cursor=('','');self._semantic_live_cursor=('','')
+        self.frontier_metrics={'attempted':0,'empty':0}
         self.prepared_captions=PreparedCaptionWorker(native)
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS indexing_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT);
@@ -667,9 +668,10 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         vector_priority=os.getenv('MEDIA_VECTOR_GAP_PRIORITY','0')=='1'
         choices=['visual','semantic','preparation']
         if vector_priority:
-            # Prefer the sparsest semantic layers; preserve a dedicated
-            # preparation turn per eight turns and an idle-capacity fallback.
-            first=('semantic','visual','semantic','visual','semantic','visual','semantic','preparation')[turn%8]
+            # Breadth-first discovery: most videos still have no searchable
+            # content. Reserve five visual turns, two semantic turns and one
+            # preparation turn, with idle-lane fallback and no new concurrency.
+            first=('visual','visual','semantic','visual','visual','semantic','visual','preparation')[turn%8]
             choices=[first]+[lane for lane in choices if lane!=first]
             if first!='preparation':
                 choices.sort(key=lambda lane:(lane=='preparation',lane in active))
@@ -696,6 +698,13 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 if policy.temporal_depth and os.getenv('MEDIA_MOTION_PROBES','0')=='1' and lane_turn%(8 if vector_priority else 3)==0 and await self.motion_step(policy):return
                 if policy.prepared_media and await self.n.prepared.frame_step():return
             elif lane=='visual' and ready and policy.mode=='perception':
+                # Three of four visual turns first explore a different unseen
+                # source revision. Every fourth preserves depth/repair fairness.
+                if vector_priority and lane_turn%4!=3:
+                    if await self.base_step(policy,frontier_only=True):
+                        self.frontier_metrics['attempted']+=1
+                        return
+                    self.frontier_metrics['empty']+=1
                 if os.getenv('MEDIA_INTELLIGENCE_MANIFEST','0')=='1' and lane_turn%(4 if vector_priority else 8)==0 and await self.repair_manifest_visual(policy):return
                 if policy.temporal_depth and lane_turn%6==2 and await self.video_sequence_step(policy):return
                 if policy.temporal_depth and lane_turn%4==0 and await self.depth.step(policy,'perception'):return
@@ -798,7 +807,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             except Exception:logging.getLogger(__name__).warning('Relationship reconciliation pending',exc_info=True)
             await asyncio.sleep(5)
 
-    async def base_step(self,policy,preferred_asset=None,prefer_retry=False):
+    async def base_step(self,policy,preferred_asset=None,prefer_retry=False,frontier_only=False):
         with self.r.db() as db:
             # Page durable references. A disconnected source does not delete indexed knowledge.
             query='''SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
@@ -812,6 +821,19 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             if policy.mode=='understanding' or (not policy.include_images and not policy.asset_ids):query+=" AND COALESCE(json_extract(n.payload,'$.media_type'),'video')='video'"
             if policy.asset_ids:
                 query+=' AND a.id IN ('+','.join('?' for _ in policy.asset_ids)+')';args.extend(policy.asset_ids)
+            if frontier_only:
+                # A stored content vector counts even before remote sync.
+                # Do not confuse metadata, posterior frames, a stale revision
+                # or a deactivated node with current searchable evidence.
+                query+=""" AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
+                    AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                        WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL
+                        AND coalesce(c.active,1)=1 AND (r.id LIKE '%:visual:%'
+                        OR json_extract(r.payload,'$.predicate') IN ('visible_frame_description','sampled_video_description','sampled_interval_description','sampled_visual_change')))
+                    AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM media_analysis
+                        WHERE state IN ('queued','sampling','running','cancelled'))
+                    AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM semantic_enrichment WHERE state='stopped')
+                    AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM temporal_depth_jobs WHERE state='stopped')"""
             row=None
             if prefer_retry:row=db.execute(query+" AND p.state='retry_pending' ORDER BY p.next_attempt,a.id LIMIT 1",args).fetchone()
             if row is None and preferred_asset:
@@ -877,7 +899,8 @@ def install(app,indexer,require_auth):
             'coalesced_requests':sum(r[1]>1 for r in rows),'forward_passes':sum(r[2] for r in rows),
             'mean_request_ms':sum(r[3] for r in rows)/len(rows) if rows else None,
             'host_health':indexer.n.perception.host_health,'active_batch_limit':indexer.n.perception.admission_limit(),
-            'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics)}
+            'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics),
+            'discovery_frontier':dict(indexer.frontier_metrics)}
 
     @app.post('/api/media/index/prepared-captions/activation')
     def prepared_caption_activation(req:Request,enabled:bool,qualification:str|None=None):
