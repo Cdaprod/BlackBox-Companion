@@ -77,6 +77,7 @@ def test_inventory_view_and_capture_pagination():
             if path.endswith('/auth/status'): return route.fulfill(json={'state':'authenticated','last_success':'2026-11-30T00:00:00Z','enabled':True,'message':'Connected'})
             if '/api/inventory?' in path: return route.fulfill(json={'total':1,'videos':[{'id':'1','filename':'<img src=x onerror=alert(1)>','description':'Trees','keywords':['nature'],'status':'submitted','observed_at':'2026-11-30'}],'sync_history':[{'observed_at':'2026-11-30'}]})
             if path.endswith('/api/earnings'): return route.fulfill(json={'available':False})
+            if route.request.url.endswith('/api/media/library/grid.js'): return route.fulfill(body=(ROOT/'bridge/library_grid.js').read_text(),content_type='application/javascript')
             return route.fulfill(body=DASH.read_text(),content_type='text/html')
         page.route('https://companion.test/**', respond)
         page.goto('https://companion.test/')
@@ -110,6 +111,7 @@ def test_onboarding_connection_states_on_mobile():
             if '/auth/status' in url:return route.fulfill(json=state)
             if '/api/inventory?' in url:return route.fulfill(json={'total':0,'videos':[],'sync_history':[]})
             if '/api/earnings' in url:return route.fulfill(json={'available':False})
+            if route.request.url.endswith('/api/media/library/grid.js'): return route.fulfill(body=(ROOT/'bridge/library_grid.js').read_text(),content_type='application/javascript')
             return route.fulfill(body=DASH.read_text(),content_type='text/html')
         page.route('https://companion.test/**',respond)
         for remote,success,visible in [('disconnected',None,'connect'),('authenticated',None,'sync'),

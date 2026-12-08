@@ -18,6 +18,7 @@ class E{
  removeAttribute(k){delete this.attributes[k];if(k==='src')this.src=''}
  addEventListener(k,fn){(this.listeners[k]??=[]).push(fn)}
  dispatch(k,e={}){for(const fn of this.listeners[k]||[])fn({target:this,pointerType:'mouse',detail:1,...e})}
+ querySelector(){return null}
  closest(){return null}
  play(){this.paused=false;return Promise.resolve()}
  pause(){this.paused=true}

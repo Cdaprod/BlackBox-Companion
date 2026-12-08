@@ -71,6 +71,63 @@ class ProposalTests(unittest.TestCase):
         self.db.execute("UPDATE media_assets SET revision='r2'");self.db.commit()
         with self.assertRaises(ValueError):self.proposal()
 
+    def test_reconcile_compatible_complete_sentences_and_deduplicate(self):
+        self.description('a','A machine operates.')
+        self.description('b','A machine operates. Metal chips are visible.')
+        self.description('c','A machine operates.  Metal chips are visible.')
+        result=self.proposal()
+        self.assertEqual(result['caption']['value'],'A machine operates. Metal chips are visible.')
+        self.assertEqual(result['caption']['reason'],'reconciled_sampled_description')
+        self.assertEqual(len(result['caption_candidates']),2)
+        self.assertEqual(len(result['caption_candidates'][0]['evidence']),1)
+        self.description('d','The machine is stopped.')
+        self.assertEqual(self.proposal()['caption']['state'],'abstained')
+
+    def test_recover_completed_unindexed_current_report_only(self):
+        self.db.executescript("""CREATE TABLE media_nodes(id,asset_id,analysis_key,level,payload);
+CREATE TABLE media_analysis(key,asset_id,revision,state);""")
+        self.description('seed','A machine operates.')
+        payload=self.db.execute("SELECT payload FROM retrieval_records WHERE id='seed'").fetchone()[0]
+        self.db.execute("DELETE FROM retrieval_records")
+        self.db.execute("INSERT INTO media_nodes VALUES('job:L0','a','job','L0',?)",(payload,))
+        self.db.execute("INSERT INTO media_analysis VALUES('job','a','r1','completed')")
+        self.assertEqual(self.proposal()['caption']['value'],'A machine operates.')
+        self.assertEqual(self.proposal()['caption']['evidence'][0]['record_id'],'job:L0')
+        self.db.execute("UPDATE media_analysis SET state='running'")
+        self.assertIsNone(self.proposal()['caption']['value'])
+        self.db.execute("UPDATE media_analysis SET state='completed',revision='r0'")
+        self.assertIsNone(self.proposal()['caption']['value'])
+        self.db.execute("UPDATE media_analysis SET revision='r1'")
+        self.db.execute("INSERT INTO context_nodes VALUES('job:0',0)")
+        self.assertIsNone(self.proposal()['caption']['value'])
+
+    def test_complementary_temporal_windows_not_conflicting_claims(self):
+        self.description('first','A machine operates.')
+        self.description('second','Metal chips are visible.')
+        raw=self.db.execute("SELECT payload FROM retrieval_records WHERE id='second'").fetchone()[0]
+        p=json.loads(raw);p.update(start_seconds=3,end_seconds=5,evidence_ids=['sha256:'+'b'*64])
+        self.db.execute("UPDATE retrieval_records SET payload=? WHERE id='second'",(json.dumps(p),))
+        result=self.proposal()
+        self.assertEqual(result['caption']['reason'],'reconciled_sampled_intervals')
+        self.assertEqual(result['caption']['value'],'Sampled 0–2 s: A machine operates. Sampled 3–5 s: Metal chips are visible.')
+        self.assertEqual(len(result['caption']['evidence']),2)
+        p['evidence_ids']=['sha256:'+'a'*64]
+        self.db.execute("UPDATE retrieval_records SET payload=? WHERE id='second'",(json.dumps(p),))
+        self.assertEqual(self.proposal()['caption']['state'],'abstained')
+
+    def test_recover_immutable_log_without_nodes_or_index(self):
+        self.db.executescript("""CREATE TABLE media_nodes(id,asset_id,analysis_key,level,payload);
+CREATE TABLE media_analysis(key,asset_id,revision,state);
+CREATE TABLE semantic_observations(id,asset_id,analysis_key,payload);""")
+        self.description('seed')
+        raw=self.db.execute("SELECT payload FROM retrieval_records WHERE id='seed'").fetchone()[0]
+        self.db.execute("DELETE FROM retrieval_records")
+        self.db.execute("INSERT INTO semantic_observations VALUES('log','a','job',?)",(raw,))
+        self.db.execute("INSERT INTO media_analysis VALUES('job','a','r1','completed')")
+        self.assertEqual(self.proposal()['caption']['evidence'][0]['record_id'],'log')
+        self.db.execute("INSERT INTO context_nodes VALUES('job:L0',0)")
+        self.assertIsNone(self.proposal()['caption']['value'])
+
     def test_repeated_samples_and_current_vocabulary(self):
         self.visual('one',0,'a');self.visual('two',1,'a');self.visual('three',0,'b',labels=('machinery',));self.visual('same',0,'c',labels=('machinery',));self.visual('old',2,'c',version='old')
         self.assertEqual(self.proposal()['keywords']['state'],'abstained')

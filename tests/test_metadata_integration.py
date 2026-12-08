@@ -1,4 +1,5 @@
 """Full constructor/route integration on a disposable inventory; no live services."""
+import asyncio
 import hashlib
 import json
 import os
@@ -105,6 +106,253 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.assertEqual(self.get('/metadata-observations/'+row['request_id'],revision='r2').json()['state'],'source_changed')
         self.assertEqual(self.client.post('/api/media/agent/metadata-observations/claim',headers=self.agent).status_code,401)
         self.assertEqual(self.get('/native-metadata',revision='r2').json()['state'],'no_current_authorized_reference')
+
+    def test_gallery_and_metadata_caption_share_current_description_evidence(self):
+        for key,value in [('a'*64,'A tool operates.'),('b'*64,'A tool operates. A workbench is visible.')]:
+            o=Observation(asset_id=self.asset,content_revision='r1',analysis_key=key,
+                representation='fast',representation_revision='r1',level='L0',start_seconds=1,end_seconds=2,
+                predicate='sampled_video_description',value=value,epistemic_state='inferred',
+                evidence_ids=['sha256:'+'a'*64],coverage='sampled_frames',producer='fixture:model')
+            self.n.retrieval.upsert_observations({'asset_id':self.asset,'revision':'r1','observations':[o.model_dump()]},key)
+        card=self.n.perception.enrich_cards([self.r.get(self.asset)])[0]['context']
+        proposal=self.get('/metadata-proposal').json()
+        self.assertEqual(card['description'],proposal['caption']['value'])
+        self.assertEqual(card['description'],'A tool operates. A workbench is visible.')
+        self.assertEqual(card['description_state'],'reconciled_sampled_description')
+        self.assertFalse(proposal['writeback_allowed'])
+        self.assertEqual(self.discover(self.agent,revision='r2'),self.asset)
+        self.assertIsNone(self.n.perception.enrich_cards([self.r.get(self.asset)])[0]['context']['description'])
+
+    def test_native_and_browser_share_descriptions_and_generated_keywords(self):
+        from bridge.native_agents import InspectPage
+        key='d'*64
+        o=Observation(asset_id=self.asset,content_revision='r1',analysis_key=key,
+            representation='fast',representation_revision='r1',level='L0',start_seconds=1,end_seconds=2,
+            predicate='sampled_video_description',value='A tool operates on a workbench.',epistemic_state='inferred',
+            evidence_ids=['sha256:'+'a'*64],coverage='sampled_frames',producer='fixture:model')
+        self.n.retrieval.upsert_observations({'asset_id':self.asset,'revision':'r1','observations':[o.model_dump()]},key)
+        with self.r.db() as db:
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',(key,self.asset,'r1','completed',time.time(),json.dumps({'keywords':['Tool','tool','workbench'],'observations':[o.model_dump()]}),None))
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',(key,self.agent_id,json.dumps({'purpose':'understanding','local_identifier':'local1'}),0))
+        req=InspectPage(assets=[{'local_identifier':'local1','revision':'r1'}])
+        native=self.n.inspect_page(self.agent_id,req)['assets'][0]
+        card=self.n.perception.enrich_cards([self.r.get(self.asset)])[0]['context']
+        self.assertEqual(native['description'],card['description'])
+        self.assertEqual(native['keywords'],card['keywords'])
+        self.assertEqual(card['keywords'],['Tool','workbench'])
+        other=self.n.pair('Other')['agent_id']
+        self.assertNotIn('description',self.n.inspect_page(other,req)['assets'][0])
+        self.assertFalse(self.get('/metadata-proposal').json()['writeback_allowed'])
+
+    def test_prior_revision_description_visible_but_not_current_evidence(self):
+        from bridge.native_agents import InspectPage
+        from bridge.metadata_proposals import display_context, sampled_context, understanding_gaps
+        key='f'*64
+        value='A detailed historical view of a machine and tools on a workbench.'
+        o=Observation(asset_id=self.asset,content_revision='r1',analysis_key=key,
+            representation='fast',representation_revision='r1',level='L0',start_seconds=1,end_seconds=2,
+            predicate='sampled_video_description',value=value,epistemic_state='inferred',
+            evidence_ids=['sha256:'+'a'*64],coverage='sampled_frames',producer='fixture:model')
+        self.n.retrieval.upsert_observations({'asset_id':self.asset,'revision':'r1','observations':[o.model_dump()]},key)
+        with self.r.db() as db:
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',(key,self.asset,'r1','completed',time.time(),json.dumps({'keywords':['machine','tools'],'observations':[o.model_dump()]}),None))
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',(key,self.agent_id,json.dumps({'purpose':'understanding','local_identifier':'local1'}),0))
+        self.assertEqual(self.discover(self.agent,revision='r2'),self.asset)
+        with self.r.db() as db:
+            current=sampled_context(db,self.asset,'r2')
+            self.assertIsNone(current['description'])
+            self.assertIn('description_missing',understanding_gaps(current)['gaps'])
+            restored=display_context(db,self.asset,'r2')
+            self.assertEqual(restored['historical_context']['description'],value)
+            self.assertEqual(restored['keywords'],[])
+        req=InspectPage(assets=[{'local_identifier':'local1','revision':'r2'}])
+        native=self.n.inspect_page(self.agent_id,req)['assets'][0]
+        self.assertIn('Previous revision',native['description'])
+        self.assertIn(value,native['description'])
+        self.assertEqual(native['semantic_source'],'historical_revision_observation')
+        card=self.n.perception.enrich_cards([self.r.get(self.asset)])[0]['context']
+        self.assertEqual(card['historical_context']['keywords'],['machine','tools'])
+        self.assertIsNone(card['description'])
+        self.assertIsNone(self.get('/metadata-proposal',revision='r2').json()['caption']['value'])
+        with self.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(self.agent_id,))
+        with self.r.db() as db:self.assertNotIn('historical_context',display_context(db,self.asset,'r2'))
+
+    def test_video_catalog_filters_before_pagination(self):
+        for i in range(51):
+            ref={'local_identifier':'still'+str(i),'revision':'r1','filename':'z-image-'+str(i)+'.jpeg',
+                 'media_type':'image','duration':0,'width':1920,'height':1080}
+            r=self.client.post('/api/media/agent/discover',headers=self.agent,json={'assets':[ref]})
+            self.assertEqual(r.status_code,200,r.text)
+        rows=self.r.catalog('',0,'video')
+        self.assertEqual([a['asset_id'] for a in rows],[self.asset])
+        self.assertEqual(len(self.r.catalog('',0,'image')),50)
+        self.assertEqual(len(self.r.catalog('',50,'image')),1)
+
+    def test_global_enrichment_admits_unselected_video_and_preserves_scope(self):
+        from bridge.progressive import IndexingPolicy
+        from bridge.native_agents import VisionResult
+        with self.r.db() as db:
+            raw=db.execute('SELECT payload FROM native_assets WHERE asset_id=?',(self.asset,)).fetchone()[0]
+            payload=json.loads(raw);payload['capture_kind']='camera'
+            db.execute('UPDATE native_assets SET payload=? WHERE asset_id=?',(json.dumps(payload),self.asset))
+            db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('visual',self.asset,'r1','completed',time.time(),json.dumps({'purpose':'direct_perception'}),None))
+        calls=[]
+        async def analyze(asset,**kwargs):
+            calls.append((asset,kwargs));return {'key':'semantic','state':'queued'}
+        self.n.analyze=analyze
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True)
+        self.assertTrue(asyncio.run(self.n.indexer.enrich(policy)))
+        self.assertEqual(calls,[(self.asset,{'purpose':'understanding','hydrate':True})])
+        self.assertFalse(asyncio.run(self.n.indexer.enrich(policy)))
+        self.assertEqual(VisionResult(description='A tool operates.',keywords=[' Tool ','tool','work  bench','']).keywords,['Tool','work bench'])
+
+    def test_progressive_enrichment_reuses_completed_authorized_run(self):
+        from bridge.progressive import IndexingPolicy
+        key='c'*64
+        o=Observation(asset_id=self.asset,content_revision='r1',analysis_key=key,
+            representation='fast',representation_revision='r1',level='L0',start_seconds=1,end_seconds=2,
+            predicate='sampled_video_description',value='A metal tool operates on a wooden workbench beside a vise and a collection of small hand tools. The camera shows the tool from the side as the workpiece moves steadily beneath it in the sampled frames.',epistemic_state='inferred',
+            evidence_ids=['sha256:'+'a'*64],coverage='sampled_frames',producer='fixture:model')
+        self.n.retrieval.upsert_observations({'asset_id':self.asset,'revision':'r1','observations':[o.model_dump()]},key)
+        with self.r.db() as db:
+            raw=db.execute('SELECT payload FROM native_assets WHERE asset_id=?',(self.asset,)).fetchone()[0]
+            payload=json.loads(raw);payload['capture_kind']='camera'
+            db.execute('UPDATE native_assets SET payload=? WHERE asset_id=?',(json.dumps(payload),self.asset))
+            db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('visual',self.asset,'r1','completed',time.time(),json.dumps({'purpose':'direct_perception'}),None))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',(key,self.asset,'r1','completed',time.time(),json.dumps({'observations':[o.model_dump()],'keywords':['tool','workbench','vise','wood','metal','hand tools','workpiece','machinery']}),None))
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',(key,self.agent_id,json.dumps({'purpose':'understanding','local_identifier':'local1'}),0))
+        async def forbidden(*args,**kwargs):raise AssertionError('Unnecessary resampling')
+        self.n.analyze=forbidden
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True,asset_ids=[self.asset])
+        self.assertTrue(asyncio.run(self.n.indexer.enrich(policy)))
+        with self.r.db() as db:
+            row=db.execute('SELECT state,attempts,job_key FROM semantic_enrichment WHERE asset_id=?',(self.asset,)).fetchone()
+            self.assertEqual(tuple(row),('completed',0,key))
+
+    def test_rich_caption_missing_keywords_hydrates_text_only(self):
+        from bridge.progressive import IndexingPolicy
+        key='c'*64
+        o=Observation(asset_id=self.asset,content_revision='r1',analysis_key=key,
+            representation='fast',representation_revision='r1',level='L0',start_seconds=1,end_seconds=2,
+            predicate='sampled_video_description',value='A metal tool operates on a wooden workbench beside a vise and a collection of small hand tools. The camera shows the tool from the side as the workpiece moves steadily beneath it in the sampled frames.',epistemic_state='inferred',
+            evidence_ids=['sha256:'+'a'*64],coverage='sampled_frames',producer='fixture:model')
+        self.n.retrieval.upsert_observations({'asset_id':self.asset,'revision':'r1','observations':[o.model_dump()]},key)
+        with self.r.db() as db:
+            raw=db.execute('SELECT payload FROM native_assets WHERE asset_id=?',(self.asset,)).fetchone()[0]
+            payload=json.loads(raw);payload['capture_kind']='camera'
+            db.execute('UPDATE native_assets SET payload=? WHERE asset_id=?',(json.dumps(payload),self.asset))
+            db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('visual',self.asset,'r1','completed',time.time(),json.dumps({'purpose':'direct_perception'}),None))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',(key,self.asset,'r1','completed',time.time(),json.dumps({'observations':[o.model_dump()]}),None))
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',(key,self.agent_id,json.dumps({'purpose':'understanding','local_identifier':'local1'}),0))
+        def vision(profile,endpoint,body):
+            self.assertEqual(endpoint,'/api/chat')
+            self.assertNotIn('images',body['messages'][0])
+            self.assertEqual(body['keep_alive'],0)
+            return {'message':{'content':json.dumps({'keywords':['metal tool','wooden workbench','vise','hand tools','workpiece','camera','side','sampled frames','fabricated location']})}}
+        self.n.vision=vision
+        async def forbidden(*args,**kwargs):raise AssertionError('Unnecessary resampling')
+        self.n.analyze=forbidden
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True,asset_ids=[self.asset])
+        self.assertTrue(asyncio.run(self.n.indexer.enrich(policy)))
+        with self.r.db() as db:
+            row=db.execute('SELECT state,attempts,job_key FROM semantic_enrichment WHERE asset_id=?',(self.asset,)).fetchone()
+            self.assertEqual(tuple(row),('completed',1,key))
+            from bridge.metadata_proposals import sampled_context
+            context=sampled_context(db,self.asset,'r1')
+            self.assertEqual(len(context['keywords']),8)
+            self.assertNotIn('fabricated location',context['keywords'])
+
+    def test_weak_completed_evidence_admits_one_versioned_upgrade(self):
+        from bridge.progressive import IndexingPolicy
+        key='c'*64
+        o=Observation(asset_id=self.asset,content_revision='r1',analysis_key=key,
+            representation='fast',representation_revision='r1',level='L0',start_seconds=1,end_seconds=2,
+            predicate='sampled_video_description',value='A tool operates.',epistemic_state='inferred',
+            evidence_ids=['sha256:'+'a'*64],coverage='sampled_frames',producer='fixture:model')
+        self.n.retrieval.upsert_observations({'asset_id':self.asset,'revision':'r1','observations':[o.model_dump()]},key)
+        with self.r.db() as db:
+            raw=db.execute('SELECT payload FROM native_assets WHERE asset_id=?',(self.asset,)).fetchone()[0]
+            payload=json.loads(raw);payload['capture_kind']='camera'
+            db.execute('UPDATE native_assets SET payload=? WHERE asset_id=?',(json.dumps(payload),self.asset))
+            db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('visual',self.asset,'r1','completed',time.time(),json.dumps({'purpose':'direct_perception'}),None))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',(key,self.asset,'r1','completed',time.time(),json.dumps({'observations':[o.model_dump()]}),None))
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',(key,self.agent_id,json.dumps({'purpose':'understanding','local_identifier':'local1'}),0))
+        calls=[]
+        async def analyze(*args,**kwargs):calls.append(kwargs);return {'key':'upgrade','state':'queued'}
+        self.n.analyze=analyze
+        with self.r.db() as db:db.execute('INSERT INTO semantic_enrichment VALUES(?,?,"completed",1,?,12345)',(self.asset,'r1',key))
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True,asset_ids=[self.asset])
+        self.assertTrue(asyncio.run(self.n.indexer.enrich(policy)))
+        with self.r.db() as db:
+            row=db.execute('SELECT state,attempts,job_key FROM semantic_enrichment WHERE asset_id=?',(self.asset,)).fetchone()
+            self.assertEqual(tuple(row),('queued',2,'upgrade'))
+        self.assertEqual(calls,[{'purpose':'understanding','hydrate':True}])
+        self.assertFalse(asyncio.run(self.n.indexer.enrich(policy)))
+
+    def test_gap_matrix_and_persisted_neighbors_are_revision_bound(self):
+        from bridge.progressive import IndexingPolicy
+        from bridge.metadata_proposals import hydration_status
+        target=self.discover(self.agent,local='local2')
+        space=json.dumps({'model':'fixture','dimensions':3},sort_keys=True)
+        with self.r.db() as db:
+            for aid,key in [(self.asset,'a'*64),(target,'b'*64)]:
+                self.n.retrieval._write(db,key+':visual:0',aid,'r1',space,'L3','apple_photos',
+                    {'value':'Sampled frame','level':'L3','coverage':'sampled_frames'},[1.,0.,0.])
+            db.execute('UPDATE retrieval_records SET synced=1 WHERE vector IS NOT NULL')
+            gaps=hydration_status(db,self.asset,'r1')
+            self.assertIn('description_missing',gaps['gaps'])
+            self.assertIn('keywords_missing',gaps['gaps'])
+            self.assertEqual(gaps['fields']['visual_vectors'],'available')
+        policy=IndexingPolicy(enabled=True,asset_ids=[self.asset,target])
+        self.assertTrue(self.n.production.hydrate_related(policy))
+        with self.r.db() as db:
+            row=db.execute("SELECT payload FROM media_relationships WHERE id LIKE 'visual-neighbors:%'").fetchone()
+            record=json.loads(row[0]);origin=record['asset_id']
+            self.assertEqual(len(record['neighbors']),1)
+            other=record['neighbors'][0]['asset_id']
+            self.assertEqual(self.n.production.visual_neighbors(db,origin,'r1')['neighbors'][0]['asset_id'],other)
+        with self.r.db() as db:
+            db.execute("UPDATE media_assets SET revision='r2' WHERE id=?",(other,))
+            self.assertEqual(self.n.production.visual_neighbors(db,origin,'r1')['neighbors'],[])
+
+    def test_initial_hydration_checkpoint_and_incremental_new_revision(self):
+        from bridge.progressive import IndexingPolicy
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True)
+        with self.r.db() as db:
+            raw=db.execute('SELECT payload FROM native_assets WHERE asset_id=?',(self.asset,)).fetchone()[0]
+            data=json.loads(raw);data['capture_kind']='camera'
+            db.execute('UPDATE native_assets SET payload=? WHERE asset_id=?',(json.dumps(data),self.asset))
+            db.execute('UPDATE indexing_policy SET payload=?',(policy.model_dump_json(),))
+        self.assertEqual(self.n.indexer.status()['hydration_lifecycle']['phase'],'initial_backfill')
+        space=json.dumps({'model':'fixture','dimensions':3},sort_keys=True)
+        seed='a'*64+':visual:0'
+        with self.r.db() as db:
+            self.n.retrieval._write(db,seed,self.asset,'r1',space,'L3','apple_photos',{'value':'Frame','level':'L3'},[1.,0.,0.])
+            self.n.retrieval._write(db,'description-vector',self.asset,'r1',space,'L0','apple_photos',{'value':'Description','level':'L0','predicate':'sampled_video_description'},[1.,0.,0.])
+            db.execute('UPDATE retrieval_records SET synced=1')
+            db.execute('INSERT INTO indexing_progress VALUES(?,?,?,1,0,NULL,NULL,?)',(self.asset,'r1','indexed',time.time()))
+            db.execute('INSERT INTO semantic_enrichment VALUES(?,?,?,1,NULL,-1)',(self.asset,'r1','completed'))
+            db.execute('INSERT INTO media_relationships VALUES(?,?)',('visual-neighbors:'+self.asset,json.dumps({'revision':'r1','node_id':seed,'space':space,'checked_at':0,'neighbors':[],'coverage':'sampled'})))
+        status=self.n.indexer.status()['hydration_lifecycle']
+        self.assertEqual(status['phase'],'incremental')
+        self.assertTrue(status['automatic_scope_complete'])
+        self.n.indexer.checkpoint_if_drained()
+        self.assertIsNotNone(self.n.indexer.status()['hydration_lifecycle']['initial_checkpoint'])
+        self.n.production.last_neighbor_scan=0
+        self.assertFalse(self.n.production.hydrate_related(policy))
+        added=self.discover(self.agent,local='new-video')
+        with self.r.db() as db:
+            raw=db.execute('SELECT payload FROM native_assets WHERE asset_id=?',(added,)).fetchone()[0]
+            data=json.loads(raw);data['capture_kind']='camera'
+            db.execute('UPDATE native_assets SET payload=? WHERE asset_id=?',(json.dumps(data),added))
+        status=self.n.indexer.status()['hydration_lifecycle']
+        self.assertEqual(status['phase'],'incremental_catchup')
+        self.assertEqual(status['counts']['ready'],1)
+        self.assertEqual(status['counts']['pending'],1)
 
     def test_actual_retrieval_context_comparison_approval_and_synthetic_audit(self):
         key='d'*64

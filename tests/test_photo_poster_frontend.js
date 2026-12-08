@@ -12,8 +12,14 @@ function requestBridge(url){
  calls.push(url);
  return pending || Promise.resolve({state:'ready',jpeg:'some-real-jpeg-base64'});
 }
-const fn=new Function('requestBridge',html.slice(begin,end)+';return {photoPoster,photoPosterCache,photoPosterInflight}');
-const {photoPoster,photoPosterCache,photoPosterInflight}=fn(requestBridge);
+const fn=new Function('requestBridge',html.slice(begin,end)+';return {photoPoster,photoPosterCache,photoPosterInflight,photoPosterStatus}');
+const {photoPoster,photoPosterCache,photoPosterInflight,photoPosterStatus}=fn(requestBridge);
+assert.match(photoPosterStatus({state:'queued'}),/awaiting native worker/);
+assert.match(photoPosterStatus({state:'claimed'}),/processing/);
+assert.match(photoPosterStatus({state:'not_local'}),/unavailable/);
+assert.match(photoPosterStatus({state:'agent_offline'}),/offline/);
+assert.match(photoPosterStatus({state:'authorization_required'}),/authorization required/);
+assert.match(photoPosterStatus({state:'unknown'}),/unverified/);
 (async()=>{
  const asset='a'.repeat(64);
  const r1='v1';
@@ -39,7 +45,8 @@ const {photoPoster,photoPosterCache,photoPosterInflight}=fn(requestBridge);
  const intervalStart=html.indexOf('async function loadIntervalSuggestions(');
  const intervalEnd=html.indexOf(';lazyMediaObserver.observe(card)',intervalStart);
  assert(media.includes('await photoPoster('));
- assert(!media.includes('await sharedPreviewFrames('));
+ assert(media.includes('acquireFrames:asset.source'));
+ assert(!media.slice(media.indexOf('card.loadMedia=async()=>')).includes('await sharedPreviewFrames('),'passive browsing does not acquire temporal frames');
  assert(intervalEnd>intervalStart);
  const galleryPath=html.slice(intervalStart,intervalEnd);
  assert(galleryPath.includes('await photoPoster('));
