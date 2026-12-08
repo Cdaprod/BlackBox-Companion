@@ -357,6 +357,17 @@ class CaptionProcessIsolationTests(unittest.TestCase):
             bounded_caption_batch(list(range(12)),generate,lambda:'normal',max_attempts=1)
         self.assertEqual(len(calls),1)
 
+    def test_pressure_recovery_waits_only_for_warning(self):
+        from caption_provider import recover_load_pressure
+        states=iter(['warning','warning','normal'])
+        released=[]
+        self.assertTrue(recover_load_pressure(lambda:next(states),lambda:released.append(1),sleep=lambda _:None))
+        self.assertEqual(len(released),2)
+        with self.assertRaises(RuntimeError):
+            recover_load_pressure(lambda:'critical',lambda:self.fail('critical pressure must not retry'))
+        with self.assertRaises(RuntimeError):
+            recover_load_pressure(lambda:'warning',lambda:None,seconds=0)
+
     def test_partial_batch_retains_independent_successes(self):
         from caption_provider import bounded_caption_batch
         calls=[]

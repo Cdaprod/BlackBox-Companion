@@ -20,6 +20,7 @@ class PreparedCaptionWorker:
         self.n=native
         self.cursor=('','','')
         self.next_attempt=0.
+        self.consecutive_host_failures=0
         self.metrics={'runs':0,'published':0,'errors':0,'last':None}
 
     def configured(self):
@@ -181,12 +182,22 @@ class PreparedCaptionWorker:
             if n.maintenance:raise ValueError('Index maintenance started')
             phase='publication'
             written=publish_inferred(n,candidates,result)
+            self.consecutive_host_failures=0
+            self.metrics['host_failure_streak']=0
+            self.metrics['retry_delay_seconds']=20
             self.metrics['runs']+=1;self.metrics['published']+=written['published']
             self.metrics['last']={'requested':len(candidates),'published':written['published'],'seconds':time.perf_counter()-began,'inference_seconds':result.get('inference_seconds')}
             self.next_attempt=time.monotonic()+20
             return bool(written['published'])
         except Exception as error:
-            self.metrics['errors']+=1;self.next_attempt=time.monotonic()+30
+            self.metrics['errors']+=1
+            if phase in ('health','capabilities','host_residency','host_inference'):
+                self.consecutive_host_failures+=1
+                delay=min(600,30*2**min(5,self.consecutive_host_failures-1))
+            else:delay=30
+            self.next_attempt=time.monotonic()+delay
+            self.metrics['host_failure_streak']=self.consecutive_host_failures
+            self.metrics['retry_delay_seconds']=delay
             # Only fixed stage and exception-class categories: no source IDs,
             # captions, HTTP bodies or exception messages in telemetry.
             kind=type(error).__name__

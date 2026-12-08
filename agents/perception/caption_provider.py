@@ -99,6 +99,19 @@ def bounded_caption_batch(images,generate,pressure,*,max_attempts=7,partial=Fals
     if partial and all(value is None for value in values):raise RuntimeError('No recoverable caption results')
     return values,{'attempts':attempts,'splits':splits}
 
+def recover_load_pressure(pressure,release,*,seconds=8,clock=time.monotonic,sleep=time.sleep):
+    """Wait only for transient warning pressure after allocating weights.
+    Do not run inference under warning, critical or unknown pressure.
+    """
+    deadline=clock()+seconds
+    state=pressure()
+    while state=='warning' and clock()<deadline:
+        release()
+        sleep(min(.5,max(0,deadline-clock())))
+        state=pressure()
+    if state!='normal':raise RuntimeError('Host pressure increased')
+    return True
+
 class CaptionProvider:
     max_frames=24
     def __init__(self,checkpoint,qualification,pressure):
@@ -169,21 +182,23 @@ class CaptionProvider:
         # The visual encoder remains in its separate parent process. The
         # bridge serializes host background model calls.
         previous_limit=mx.set_memory_limit(5*1024**3)
+        previous_cache=mx.set_cache_limit(128*1024**2)
         model=processor=result=None
         started=time.perf_counter()
         phase='load'
         try:
             worker_phase(phase)
             model,processor=load(str(self.checkpoint),trust_remote_code=False)
-            if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
-            phase='warmup';worker_phase(phase)
-            prompt=apply_chat_template(processor,model.config,PROMPT,num_images=1,enable_thinking=False)
-            generate(model,processor,prompt,image=[Image.new('RGB',(256,256),'gray')],max_tokens=32,temperature=0)
+            def release():
+                mx.synchronize();gc.collect();mx.clear_cache()
+            recover_load_pressure(self.pressure,release)
+            # The first actual batch initializes the graph. Avoid a separate
+            # autoregressive warmup and its discarded KV cache.
             captions=[];inference=0.;attempts=splits=0
-            for offset in range(0,len(images),12):
+            for offset in range(0,len(images),6):
                 if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
                 phase='batch';worker_phase(phase)
-                part=images[offset:offset+12];begin=time.perf_counter()
+                part=images[offset:offset+6];begin=time.perf_counter()
                 def generate_part(items):
                     return batch_generate(model,processor,images=items,prompts=[PROMPT]*len(items),
                         max_tokens=64,greedy_sampling=True,group_by_shape=True).texts
@@ -208,7 +223,7 @@ class CaptionProvider:
             worker_phase('cleanup')
             del model,processor,result
             try:
-                gc.collect();mx.clear_cache();mx.set_memory_limit(previous_limit)
+                gc.collect();mx.clear_cache();mx.set_cache_limit(previous_cache);mx.set_memory_limit(previous_limit)
             except Exception as error:
                 worker_failure('cleanup',error)
                 raise
