@@ -1505,3 +1505,46 @@ def test_editorial_ignores_generic_visual_vectors_and_reports_progress(native):
     assert frontier.step()==1
     assert frontier.status()['stored_candidates']['personal_story']==1
     assert frontier.list()['candidates'][0]['idea']['observed_subject']=='A tool cuts aluminum'
+
+
+def test_fresh_capture_cut_is_evidence_bound_and_keep_survives_new_media(native):
+    from datetime import datetime,timezone
+    from bridge.progressive import IndexingPolicy
+    day=datetime.now(timezone.utc).replace(hour=0,minute=0,second=0,microsecond=0)
+    owner=native.pair('Mac')['agent_id'];ids=[]
+    for i in range(2):
+        body=reference();ref=body.assets[0]
+        ref.local_identifier='fresh'+str(i);ref.cloud_identifier='fresh'+str(i)
+        ref.creation_date_ms=int(day.timestamp()*1000)+1000+i*1000
+        asset=native.discover(owner,body)['assets'][0]['asset_id'];ids.append(asset)
+        evidence={'level':'L0','predicate':'sampled_video_description','coverage':'sampled_frames',
+                  'value':'CNC milling aluminum in a workshop','start_seconds':0,'end_seconds':8}
+        with native.r.db() as db:
+            db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+            db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
+                       ('fresh-evidence-'+str(i),asset,'r1','fixture','L0','apple_photos',json.dumps(evidence)))
+    production=native.production;production.editorial.step()
+    fresh=next(c for c in production.cut_feed('cdaprod_youtube_shorts')['cuts'] if c['manifest']['producer']=='fresh_capture')
+    assert [b['asset_id'] for b in fresh['manifest']['beats']]==ids
+    assert fresh['manifest']['duration_us']==16_000_000
+    assert fresh['manifest']['provenance']['capture_day_utc']==day.date().isoformat()
+    kept=production.keep_cut('fresh_capture',day.date().isoformat(),fresh['cut_id'],'cdaprod_youtube_shorts')
+    assert kept['manifest']==fresh['manifest'] and not kept['publishing_allowed']
+    assert not any(c['cut_id']==fresh['cut_id'] for c in production.cut_feed('cdaprod_youtube_shorts')['cuts'])
+    assert all(native.retrieval.scope(a)['visibility']=='private' for a in ids)
+    assert production.cut_shelf()['cuts'][0]['manifest']==fresh['manifest']
+    from bridge.production import CutReaction,CutTrim
+    assert fresh['role_hypotheses'][0][0]['role']=='action'
+    production.react_to_cut(CutReaction(cut_id=fresh['cut_id'],preference='more_like_this'))
+    assert production.cut_shelf()['cuts'][0]['preference']=='more_like_this'
+    production.react_to_cut(CutReaction(cut_id=fresh['cut_id'],preference='neutral'))
+    assert production.cut_shelf()['cuts'][0]['preference']=='neutral'
+    with pytest.raises(ValueError):production.react_to_cut(CutReaction(cut_id='0'*64,preference='more_like_this'))
+    with pytest.raises(ValueError):production.trim_keep(CutTrim(parent_cut_id=fresh['cut_id'],beat_index=0,start_us=0,end_us=9_000_000))
+    remix=production.trim_keep(CutTrim(parent_cut_id=fresh['cut_id'],beat_index=0,start_us=1_000_000,end_us=7_000_000))
+    assert remix['manifest']['provenance']['parent_cut_id']==fresh['cut_id']
+    assert remix['manifest']['duration_us']==14_000_000
+    assert remix['manifest']['beats'][1]==fresh['manifest']['beats'][1]
+    assert not remix['role_hypotheses'][0]
+    assert len(production.cut_shelf()['cuts'])==2
+    assert next(c for c in production.cut_shelf()['cuts'] if c['cut_id']==fresh['cut_id'])['manifest']==fresh['manifest']

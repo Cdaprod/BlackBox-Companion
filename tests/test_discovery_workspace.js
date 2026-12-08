@@ -17,3 +17,15 @@ assert.match(html,/card\.dataset\.selectionId=suggestion\.clip_id/);
 assert.match(html,/card\.dataset\.selectionId=clip\.clip_id/);
 assert.match(html,/c\.dataset\.selectionId===opportunity\.selection_id/);
 console.log('Discovery topic grouping, current evidence, distinct source identities, workspace visibility and source-pinned review checks passed');
+
+// Exact interval planning retains order and never silently truncates a source.
+{
+ const source=require('node:fs').readFileSync(require('node:path').join(__dirname,'..','blackbox-portable-dashboard.html'),'utf8');
+ const planner=new Function(source.slice(source.indexOf('function cutReviewWindows('),source.indexOf('function openCutReview('))+';return cutReviewWindows')();
+ const check=require('node:assert/strict');
+ const windows=planner([{asset_id:'a',revision:'r1',start_us:1250000,end_us:62250000},{asset_id:'b',revision:'r2',start_us:2000000,end_us:5000000}]);
+ check.deepEqual(windows.map(w=>[w.asset,w.revision,w.start,w.end]),[['a','r1',1.25,31.25],['a','r1',31.25,61.25],['a','r1',61.25,62.25],['b','r2',2,5]]);
+ check.throws(()=>planner([{start_us:0,end_us:0}]),/Invalid/);
+ check.throws(()=>planner([{start_us:0,end_us:Number.MAX_SAFE_INTEGER}]),/budget/);
+ console.log('Cut exact-window ordering and preview budget passed');
+}

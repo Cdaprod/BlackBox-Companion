@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -21,7 +21,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -391,11 +391,25 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
 
 class CutKeep(BaseModel):
     model_config=ConfigDict(extra='forbid')
-    kind:Literal['destination_review','discovery','composition']
+    kind:Literal['destination_review','discovery','composition','fresh_capture']
     key:str=Field(min_length=1,max_length=128)
     expected_cut_id:str=Field(pattern='^[a-f0-9]{64}$')
     profile:str|None=Field(default=None,max_length=80)
 
+
+
+class CutReaction(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    cut_id:str=Field(pattern='^[a-f0-9]{64}$')
+    preference:Literal['more_like_this','less_like_this','neutral']
+
+
+class CutTrim(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    parent_cut_id:str=Field(pattern='^[a-f0-9]{64}$')
+    beat_index:int=Field(ge=0,le=11,strict=True)
+    start_us:int=Field(ge=0,strict=True)
+    end_us:int=Field(gt=0,strict=True)
 
 
 class Production:
@@ -409,6 +423,7 @@ CREATE TABLE IF NOT EXISTS compositions(id TEXT PRIMARY KEY,current_revision TEX
 CREATE TABLE IF NOT EXISTS composition_revisions(id TEXT PRIMARY KEY,composition_id TEXT,parent_id TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,parent_id TEXT,payload TEXT,created REAL);
 CREATE TABLE IF NOT EXISTS cut_keeps(id TEXT PRIMARY KEY,payload TEXT NOT NULL,kept_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS cut_preferences(cut_id TEXT PRIMARY KEY,preference TEXT NOT NULL,updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,payload TEXT NOT NULL,cancelled INTEGER NOT NULL DEFAULT 0,updated REAL NOT NULL);''')
         self.capabilities=CapabilityInspections(runtime,self._render_plan)
         self.playback=PlaybackSessions(runtime,self._playback_snapshot)
@@ -470,6 +485,69 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                                                      'parent_revision':item['parent_revision'],
                                                      'content_hash':item['content_hash']})
 
+    @staticmethod
+    def _role_hypotheses(beat):
+        """Conservative lexical hints from a persisted observation, not visual proof."""
+        text=beat.get('description','').casefold()
+        if not text or not beat.get('evidence_id'):return []
+        patterns={
+            'establishing':r'\b(?:wide shot|panorama|overview|landscape|establishing shot)\b',
+            'character':r'\b(?:portrait|person speaking|interview|reaction)\b',
+            'action':r'\b(?:cutting|milling|assembling|machining|turning|walking|running|drilling|soldering|swimming)\b',
+            'texture':r'\b(?:close.up|macro|detail|grain|texture|surface)\b',
+            'payoff':r'\b(?:finished product|finished part|final result|completed project|reveal)\b',
+            'transition':r'\b(?:camera pans|camera tilts|fade|whip pan|transition)\b'}
+        result=[]
+        for role,pattern in patterns.items():
+            match=re.search(pattern,text)
+            if match:result.append({'role':role,'matched_text':match.group(),'evidence_id':beat['evidence_id'],
+                                     'basis':'description cue; editorial hypothesis, not verified story role'})
+        return result
+
+    def react_to_cut(self,body):
+        """Explicit, reversible preference for an immutable Keep. No passive surveillance."""
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if not db.execute('SELECT 1 FROM cut_keeps WHERE id=?',(body.cut_id,)).fetchone():raise ValueError('Keep this Cut before recording a preference')
+            if body.preference=='neutral':
+                db.execute('DELETE FROM cut_preferences WHERE cut_id=?',(body.cut_id,))
+            else:
+                db.execute("""INSERT INTO cut_preferences VALUES(?,?,?) ON CONFLICT(cut_id)
+                    DO UPDATE SET preference=excluded.preference,updated_at=excluded.updated_at""",(body.cut_id,body.preference,time.time()))
+        return {'cut_id':body.cut_id,'preference':body.preference}
+
+    def trim_keep(self,body):
+        """Save a separate child idea with a locally narrowed interval, never edit the parent."""
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT payload FROM cut_keeps WHERE id=?',(body.parent_cut_id,)).fetchone()
+            if not row:raise ValueError('Parent Keep not found')
+            manifest=json.loads(row[0])
+            if digest(manifest)!=body.parent_cut_id:raise ValueError('Parent Cut identity mismatch')
+            if body.beat_index>=len(manifest['beats']):raise ValueError('Beat index unavailable')
+            if manifest['settings']:raise ValueError('Use the existing composition trim workflow to preserve caption and output timing')
+            original=manifest['beats'][body.beat_index]
+            if not original['start_us']<=body.start_us<body.end_us<=original['end_us']:
+                raise ValueError('Trim must stay within the saved interval')
+            if (body.start_us,body.end_us)==(original['start_us'],original['end_us']):
+                raise ValueError('Choose a changed interval')
+            beats=json.loads(json.dumps(manifest['beats']))
+            changed=beats[body.beat_index]
+            changed.update(start_us=body.start_us,end_us=body.end_us)
+            # The observation described the parent interval, not necessarily this trim.
+            for key in ('selection_id','recipe_revision','evidence_id','evidence_fingerprint','description'):
+                changed.pop(key,None)
+            changed['role']='unclassified'
+            cut=self._cut('remix',body.parent_cut_id,manifest['title'],
+                'Operator-trimmed idea; parent evidence does not verify the new interval.',beats,manifest['profile'],
+                provenance={'parent_cut_id':body.parent_cut_id,'operation':'trim','beat_index':body.beat_index,
+                            'parent_interval_us':[original['start_us'],original['end_us']]})
+            available=self._cut_availability(db,cut)
+            if any(x!='current_reference' for x in available['source_states']):raise ValueError('Retained source changed; rebase in production workflow')
+            db.execute('INSERT OR IGNORE INTO cut_keeps VALUES(?,?,?)',(cut['cut_id'],json.dumps(cut['manifest'],sort_keys=True,separators=(',',':'),allow_nan=False),time.time()))
+            kept_at=db.execute('SELECT kept_at FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone()[0]
+        return {**available,'kept_at':kept_at}
+
     def _cut_availability(self,db,cut):
         states=[]
         for beat in cut['manifest']['beats']:
@@ -482,8 +560,58 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? LIMIT 1""",
                 (beat['asset_id'],beat['revision'])).fetchone():state='source_unavailable'
             states.append(state)
-        return {**cut,'source_states':states,'original_access_verified':False,
+        preference=db.execute('SELECT preference FROM cut_preferences WHERE cut_id=?',(cut['cut_id'],)).fetchone()
+        return {**cut,'source_states':states,'preference':preference[0] if preference else 'neutral',
+                'role_hypotheses':[self._role_hypotheses(b) for b in cut['manifest']['beats']],
+                'original_access_verified':False,
                 'submission_ready':False,'render_authorized':False,'publishing_allowed':False}
+
+    def _fresh_cut(self,day,profile):
+        """A recent UTC capture-day proposal, built only from current saved observations."""
+        from datetime import datetime,timezone,timedelta
+        try:begin=datetime.strptime(day,'%Y-%m-%d').replace(tzinfo=timezone.utc)
+        except (ValueError,TypeError):raise ValueError('Invalid capture day')
+        if begin.strftime('%Y-%m-%d')!=day:raise ValueError('Invalid capture day')
+        start_ms=int(begin.timestamp()*1000);end_ms=int((begin+timedelta(days=1)).timestamp()*1000)
+        config=EDITORIAL_PROFILES.get(profile)
+        if not config or not config['requires_commercial_scope']:raise ValueError('Unknown destination profile')
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            policy=self.editorial._policy(db)
+            rows=db.execute("""SELECT DISTINCT a.id,a.revision,a.filename FROM editorial_candidates e
+                JOIN media_assets a ON a.id=e.asset_id AND a.revision=e.revision
+                JOIN native_assets n ON n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision
+                WHERE e.profile='personal_story' AND
+                ((json_extract(n.payload,'$.creation_date_ms')>=? AND json_extract(n.payload,'$.creation_date_ms')<?)
+                OR a.filename LIKE ?) ORDER BY a.id LIMIT 128""",(start_ms,end_ms,day+'T%')).fetchall()
+            options=[]
+            for asset,revision,filename in rows:
+                evidence=self.editorial._evidence(db,asset,revision,policy)
+                if not evidence:continue
+                ref,visibility,obs=evidence
+                stamp=capture_timestamp(ref)
+                if not stamp or not start_ms<=stamp[0]<end_ms or ref.get('capture_kind') in ('screenshot','screen_recording'):continue
+                anchor=max(obs,key=lambda o:(o['end']-o['start'],len(o['description']),o['id']))
+                text=anchor['description'].casefold()
+                # Require positive evidence windows and a shared descriptive topic for multi-source suggestions.
+                topics={t for t in config['topics'] if re.search(r'(?<!\w)'+re.escape(t.casefold())+r'(?!\w)',text)}
+                if config['topics'] and not topics:continue
+                left=ticks(anchor['start']);right=ticks(min(anchor['end'],ref['duration'],anchor['start']+20))
+                if right-left<2_000_000:continue
+                if profile=='blackbox_stock':continue # stock clips remain individual destination review items
+                beat={'asset_id':asset,'revision':revision,'filename':filename,'start_us':left,'end_us':right,
+                      'role':'unclassified','description':anchor['description'],'evidence_id':anchor['id'],
+                      'evidence_fingerprint':anchor['fingerprint'],'capture_time_ms':stamp[0]}
+                options.append((stamp[0],asset,topics,beat))
+            options.sort(key=lambda x:(x[0],x[1]))
+            if not options:return None
+            common=sorted({t for _,_,topics,_ in options for t in topics})
+            if not common:return None
+            topic=max(common,key=lambda t:sum(t in row[2] for row in options))
+            beats=[row[3] for row in options if topic in row[2]][:3]
+            return self._cut('fresh_capture',day,'Fresh footage · '+topic,
+                'Recent captures with sampled evidence of '+topic+'. Capture order is not verified narrative causality.',
+                beats,profile,provenance={'capture_day_utc':day,'shared_topic':topic,'basis':'capture date and sampled descriptions; continuity, rights and creative intent unverified'})
 
     def cut_feed(self,profile='blackbox_stock',offset=0):
         """Live bounded projections; no media retrieval or production writes."""
@@ -492,6 +620,15 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         for item in page['items']:
             try:cuts.append(self._review_cut(item))
             except ValueError:continue
+        if offset==0 and profile!='blackbox_stock':
+            from datetime import datetime,timezone,timedelta
+            today=datetime.now(timezone.utc).date()
+            recent=[]
+            for i in range(7):
+                fresh=self._fresh_cut((today-timedelta(days=i)).isoformat(),profile)
+                if fresh:recent.append(fresh)
+                if len(recent)>=3:break
+            cuts=recent+cuts
         for plan in self.discoveries.list()['discoveries'][:6]:
             try:cuts.append(self._discovery_cut(plan))
             except (ValueError,KeyError):continue
@@ -530,6 +667,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             if not plan:raise ValueError('Discovery changed; refresh the feed')
             cut=self._discovery_cut(plan)
         elif kind=='composition':cut=self._composition_cut(key)
+        elif kind=='fresh_capture':
+            cut=self._fresh_cut(key,profile)
+            if not cut:raise ValueError('Fresh proposal changed; refresh the feed')
         else:raise ValueError('Unknown Cut producer')
         if cut['cut_id']!=expected_id:raise ValueError('Proposal changed; refresh before keeping')
         with self.r.db() as db:
@@ -537,10 +677,10 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             available=self._cut_availability(db,cut)
             if any(x!='current_reference' for x in available['source_states']):
                 raise ValueError('Source changed; refresh before keeping')
-            if kind=='destination_review':
-                beat=cut['manifest']['beats'][0]
-                if evidence_fingerprint(db,beat['asset_id'],beat['revision'],beat['evidence_id'])!=beat['evidence_fingerprint']:
-                    raise ValueError('Evidence changed; refresh before keeping')
+            if kind in ('destination_review','fresh_capture'):
+                for beat in cut['manifest']['beats']:
+                    if evidence_fingerprint(db,beat['asset_id'],beat['revision'],beat['evidence_id'])!=beat['evidence_fingerprint']:
+                        raise ValueError('Evidence changed; refresh before keeping')
             db.execute('INSERT OR IGNORE INTO cut_keeps VALUES(?,?,?)',
                        (cut['cut_id'],json.dumps(cut['manifest'],sort_keys=True,separators=(',',':'),allow_nan=False),time.time()))
             kept_at=db.execute('SELECT kept_at FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone()[0]
@@ -1396,6 +1536,16 @@ def install(app,production,require_auth):
     def keep_cut(req:Request,body:CutKeep):
         require_auth(req)
         try:return production.keep_cut(body.kind,body.key,body.expected_cut_id,body.profile)
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.post('/api/media/cuts/react')
+    def react_to_cut(req:Request,body:CutReaction):
+        require_auth(req)
+        try:return production.react_to_cut(body)
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.post('/api/media/cuts/trim')
+    def trim_keep(req:Request,body:CutTrim):
+        require_auth(req)
+        try:return production.trim_keep(body)
         except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/production-opportunities/from-refinement/{key}')
     def propose(req:Request,key:str):

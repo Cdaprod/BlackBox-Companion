@@ -19,6 +19,10 @@ The v1 manifest records a contract version, producer identity, title, director n
 
 The new routes use the existing operator authorization boundary. A Keep is a private database metadata write, never a source copy, scope designation, render, release, upload or publication. No change to PhotoKit access or indexing admission is required. The saved manifest is content-addressed independently from mutable availability states and its insertion timestamp. Retain and back up the persistent bridge database to protect Keeps; recipe retention does not ensure deleted originals or historical renderer binaries remain available.
 
+## Second increment
+
+The channel supports sequential source-interval playback using existing bounded browser previews, with explicit per-session cloud acquisition approval and cleanup. Fresh Capture projects recent UTC capture days and shared creator topics from current evidence. Story-role hypotheses are lexical evidence cues, not verified editorial judgments. Explicit reversible preferences are stored separately from immutable Keeps. Narrowing a beat in a non-composition Keep produces a new child Keep; parent recipes and other beats are unchanged. Composition timing remains under existing production controls.
+
 ## Subsequent increments
 
-Playback-first delivery, exact retained-interval playback, feed interleaving and recency, fresh-capture producer, story-role evidence, alternatives and immutable beat remix, opt-in reaction history, taste inference, historical runtime reproducibility and recovery/substitution require additional implementation. Existing native playback and production contracts should be reused, not bypassed. Do not score emotional reactions or rights from sparse frame evidence, and do not automatically grant permission to publish.
+Seamless composition playback, feed interleaving and recency, evidence-backed beat replacement, preference-driven ranking, ambient channel delivery, historical runtime reproducibility and recovery/substitution require additional implementation. Existing native playback and production contracts should be reused, not bypassed. Do not score emotional reactions or rights from sparse frame evidence, and do not automatically grant permission to publish.
