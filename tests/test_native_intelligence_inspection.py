@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from array import array
-from bridge.native_intelligence_inspection import selected_evidence, overview
+from bridge.native_intelligence_inspection import selected_evidence, overview, query_budget, InspectionBudgetExceeded
 
 def fixture():
     db=sqlite3.connect(':memory:')
@@ -109,10 +109,28 @@ def test_temporal_and_historical_measurement_provenance():
     db.execute("UPDATE native_jobs SET agent_id='other' WHERE key='key1'")
     assert selected_evidence(db,'owner','a','r1')['inferenceHistory']==[]
 
+def test_query_budget_and_browser_only_exclusion():
+    db=fixture()
+    db.commit()
+    with query_budget(db):
+        assert selected_evidence(db,'owner','a','r1')['embedding'] is not None
+    assert not db.in_transaction
+    try:
+        with query_budget(db,seconds=-1):
+            db.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000) SELECT sum(i) FROM n").fetchone()
+        raise AssertionError('query budget was not enforced')
+    except InspectionBudgetExceeded:
+        pass
+    assert not db.in_transaction and db.execute('SELECT 1').fetchone()==(1,)
+    db.execute("UPDATE native_jobs SET payload=json_set(payload,'$.sampling.browser_only',1) WHERE key='key1'")
+    result=selected_evidence(db,'owner','a','r1')
+    assert result['embedding'] is None and result['inferenceHistory']==[]
+
 if __name__ == '__main__':
     test_scoped_current_revision()
     test_inactive_invalid_and_incomplete()
     test_overview_scoped_projection_and_union()
     test_relationship_requires_both_current_owned_records()
     test_temporal_and_historical_measurement_provenance()
-    print('5 scoped inspection suites passed')
+    test_query_budget_and_browser_only_exclusion()
+    print('6 scoped inspection suites passed')

@@ -1,6 +1,8 @@
 """Bounded, current-revision inspection of one agent's own completed visual jobs.
 No inference, writes, cross-agent evidence, global metrics or original media."""
 from array import array
+from contextlib import contextmanager
+import sqlite3
 import hashlib
 import json
 import math
@@ -8,6 +10,26 @@ import random
 import time
 
 MAX_RECORDS = 24
+
+class InspectionBudgetExceeded(RuntimeError):
+    pass
+
+@contextmanager
+def query_budget(db, seconds=2.0):
+    """Read transaction with a bounded SQLite VM budget. No persistent changes."""
+    deadline=time.monotonic()+seconds
+    db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
+    try:
+        db.execute('BEGIN')
+        yield
+    except sqlite3.OperationalError as error:
+        if 'interrupted' not in str(error).lower():raise
+        raise InspectionBudgetExceeded('Intelligence inspection exceeded query budget') from error
+    finally:
+        db.set_progress_handler(None,0)
+        # End this read snapshot explicitly, including on timeout.
+        db.rollback()
+
 
 def selected_evidence(db, agent, local_identifier, revision):
     source = db.execute("""SELECT a.id,n.payload FROM native_assets n
@@ -28,6 +50,8 @@ def selected_evidence(db, agent, local_identifier, revision):
         WHERE r.asset_id=? AND r.revision=? AND r.provider='apple_photos'
         AND r.level='L3' AND r.id LIKE j.key||':visual:%'
         AND json_extract(j.payload,'$.local_identifier')=?
+        AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
+        AND length(r.payload)<=65536 AND length(r.space)<=8192
         AND r.vector IS NOT NULL AND length(r.vector) BETWEEN 4 AND 16384
         AND coalesce(c.active,1)=1 ORDER BY r.id LIMIT ?""",
         (agent,source[0],revision,local_identifier,MAX_RECORDS)).fetchall()
@@ -78,7 +102,7 @@ def semantic_intervals(db,agent,asset,local,revision,duration):
         WHERE r.asset_id=? AND r.revision=? AND r.provider='apple_photos'
         AND json_extract(j.payload,'$.local_identifier')=?
         AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
-        AND coalesce(c.active,1)=1
+        AND coalesce(c.active,1)=1 AND length(r.payload)<=65536
         AND json_extract(r.payload,'$.predicate') IN ('visible_frame_description','sampled_visual_change','sampled_interval_description')
         ORDER BY r.id LIMIT 72""",(agent,asset,revision,local)).fetchall()
     observations=[]
@@ -106,7 +130,7 @@ def inference_history(db,agent,asset,local,revision):
         WHERE m.asset_id=? AND m.revision=? AND m.state='completed'
         AND json_extract(j.payload,'$.local_identifier')=?
         AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
-        AND m.result IS NOT NULL ORDER BY m.updated DESC,m.key LIMIT 16""",
+        AND m.result IS NOT NULL AND length(m.result)<=262144 ORDER BY m.updated DESC,m.key LIMIT 16""",
         (agent,asset,revision,local)).fetchall()
     observations=[]
     def number(v):
@@ -165,6 +189,7 @@ def related_evidence(db,agent,asset,revision):
                 WHERE r.id=? AND r.asset_id=? AND r.revision=? AND r.space=?
                 AND r.level='L3' AND r.provider='apple_photos' AND r.id LIKE j.key||':visual:%'
                 AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+                AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
                 AND EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=j.agent_id
                     AND n.asset_id=a.id AND n.local_id=json_extract(j.payload,'$.local_identifier')
                     AND json_extract(n.payload,'$.revision')=a.revision)""",
@@ -226,8 +251,11 @@ def overview(db, agent):
     ) """
     params=args+[agent]
     total=db.execute(cte+"SELECT count(*) FROM eligible",params).fetchone()[0]
-    counts=dict(db.execute(cte+"SELECT kind,count(DISTINCT asset_id) FROM owned WHERE kind IS NOT NULL GROUP BY kind",params))
-    counts['L3 union']=db.execute(cte+"SELECT count(DISTINCT asset_id) FROM owned WHERE kind IN ('L3 visual','L3 text')",params).fetchone()[0]
+    keys=('L0','L1','L2','L3 visual','L3 text','L3 union')
+    # Aggregate once rather than evaluating the ownership join twice.
+    expressions=["count(DISTINCT CASE WHEN kind='"+k+"' THEN asset_id END)" for k in keys[:-1]]
+    expressions.append("count(DISTINCT CASE WHEN kind IN ('L3 visual','L3 text') THEN asset_id END)")
+    counts=dict(zip(keys,db.execute(cte+"SELECT "+",".join(expressions)+" FROM owned",params).fetchone()))
     jobs=dict(db.execute(cte+"SELECT state,count(*) FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY state",params))
     sample=db.execute(cte+"SELECT id,space,vector FROM owned WHERE kind='L3 visual' AND length(vector) BETWEEN 4 AND 16384 ORDER BY id LIMIT 256",params).fetchall()
     now=time.time()
