@@ -43,14 +43,24 @@ CORS_ORIGINS = [x.strip() for x in os.getenv('CORS_ORIGINS', 'null').split(',') 
 
 app = FastAPI(title='Portable BlackBox companion bridge', docs_url=None, redoc_url=None, openapi_url=None)
 
-@app.middleware('http')
-async def private_response_headers(request: Request, call_next):
-    response=await call_next(request)
-    if request.url.path.startswith(('/api/','/mcp')):
-        response.headers['Cache-Control']='private, no-store'
-        response.headers['Vary']='Cookie, Authorization'
-    return response
+class PrivateResponseHeaders:
+    """Preserve ASGI transfer extensions; modify only the response-start event."""
+    def __init__(self, app):
+        self.app=app
 
+    async def __call__(self, scope, receive, send):
+        if scope['type']!='http' or not scope.get('path','').startswith(('/api/','/mcp')):
+            return await self.app(scope,receive,send)
+        from starlette.datastructures import MutableHeaders
+        async def private_send(message):
+            if message['type']=='http.response.start':
+                headers=MutableHeaders(scope=message)
+                headers['Cache-Control']='private, no-store'
+                headers.add_vary_header('Cookie, Authorization')
+            await send(message)
+        await self.app(scope,receive,private_send)
+
+app.add_middleware(PrivateResponseHeaders)
 app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=['GET', 'POST', 'PUT'], allow_headers=['Authorization', 'Content-Type'])
 executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ftps')
 lock = threading.Lock()
