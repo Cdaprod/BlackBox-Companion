@@ -5,6 +5,7 @@ Rollback to the prior bridge is allowed only before activation can have committe
 """
 import base64,hashlib,io,json,os,plistlib,subprocess,sys,time
 from pathlib import Path
+from launchd_registration import unload as unload_registration, bootstrap as bootstrap_registration
 from benchmark_mvge import ROOT,SITE,api,active,pressure,reference,fixture,bridge,DOCKER,CONTAINER
 from benchmark_mvge_semantics import CHECKPOINT,bridge_residency,fixtures
 from qualify_frame_captioner import OUTPUT
@@ -30,16 +31,14 @@ def restart():
 def reload_job():
     # Only the already-authorized, existing LaunchAgent is replaced.
     domain=f'gui/{os.getuid()}'
-    target=domain+'/'+LABEL
-    subprocess.run([LAUNCHCTL,'bootout',target],check=True,timeout=30)
-    subprocess.run([LAUNCHCTL,'bootstrap',domain,str(PLIST)],check=True,timeout=30)
+    unload_registration(domain,LABEL)
+    bootstrap_registration(domain,LABEL,PLIST)
 
 def restore_job(plist):
     domain=f'gui/{os.getuid()}'
-    target=domain+'/'+LABEL
-    subprocess.run([LAUNCHCTL,'bootout',target],timeout=30,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    unload_registration(domain,LABEL)
     atomic(PLIST,plist)
-    subprocess.run([LAUNCHCTL,'bootstrap',domain,str(PLIST)],check=True,timeout=30)
+    bootstrap_registration(domain,LABEL,PLIST)
 
 def resume():
     for _ in range(3):
@@ -72,6 +71,9 @@ def main():
     backup_file=BACKUP/'prior-service.py'
     if backup_file.exists():assert backup_file.read_bytes()==prior
     else:atomic(backup_file,prior)
+    plist_backup=BACKUP/'prior-launchagent.plist'
+    if plist_backup.exists():assert plist_backup.read_bytes()==old_plist
+    else:atomic(plist_backup,old_plist)
     OVERRIDE.write_text('services:\n  blackbox-bridge:\n    image: '+TAG+'\n    environment:\n      MEDIA_PREPARED_CAPTION_INFERENCE: "1"\n')
     old=json.loads(run(BASE+['config','--format','json']))
     new=json.loads(run(NEW+['config','--format','json']))
