@@ -1,20 +1,15 @@
 import SwiftUI
 
-/// Read-only, manually refreshed evidence. Selection changes cancel the prior request.
+/// Pure rendering of host-owned, revision-scoped snapshots.
 struct AgentEvidenceView: View {
-    let client: AgentIntelligenceClient
     let reference: AgentAssetReference?
-    @State private var discovery: AgentDiscoveryEvidence?
-    @State private var asset: AgentAssetEvidence?
-    @State private var observedAt: Date?
-    @State private var discoveryUnavailable = false
-    @State private var assetUnavailable = false
-    @State private var refreshID = UUID()
-
-    private struct RequestIdentity: Equatable {
-        let reference: AgentAssetReference?
-        let refreshID: UUID
-    }
+    let discovery: AgentDiscoveryEvidence?
+    let asset: AgentAssetEvidence?
+    let observedAt: Date?
+    let discoveryUnavailable: Bool
+    let assetUnavailable: Bool
+    let refreshing: Bool
+    let refresh: () -> Void
 
     var body: some View {
         ScrollView {
@@ -22,14 +17,15 @@ struct AgentEvidenceView: View {
                 HStack {
                     Text("Native intelligence evidence").font(.title2.bold())
                     Spacer()
-                    Button("Refresh", systemImage: "arrow.clockwise") { refreshID = UUID() }
+                    Button("Refresh", systemImage: "arrow.clockwise", action: refresh).disabled(refreshing)
                 }
                 if let observedAt {
-                    Text("Last request: " + observedAt.formatted()).font(.caption).foregroundStyle(.secondary)
+                    Text("Last verified discovery: " + observedAt.formatted()).font(.caption).foregroundStyle(.secondary)
                 }
                 GroupBox("Catalog discovery") {
                     VStack(alignment: .leading, spacing: 8) {
-                        if let discovery, !discoveryUnavailable {
+                        if let discovery {
+                            if discoveryUnavailable { Label("Refresh unavailable · showing last verified snapshot", systemImage: "clock").font(.caption).foregroundStyle(.orange) }
                             if let fraction = discovery.fraction {
                                 ProgressView(value: fraction)
                                 Text("\(discovery.processed ?? 0) / \(discovery.total ?? 0) discovered")
@@ -43,8 +39,9 @@ struct AgentEvidenceView: View {
                 }
                 GroupBox("Selected asset · sampled intelligence") {
                     VStack(alignment: .leading, spacing: 8) {
-                        if let asset, let reference, !assetUnavailable,
+                        if let asset, let reference,
                            asset.localIdentifier == reference.localIdentifier, asset.revision == reference.revision {
+                            if assetUnavailable { Label("Refresh unavailable · previous revision-matched evidence", systemImage: "clock").font(.caption).foregroundStyle(.orange) }
                             LabeledContent("Perception", value: asset.perceptionState)
                             LabeledContent("Understanding", value: asset.understandingState)
                             Text(asset.provenanceLabel).font(.caption.bold()).foregroundStyle(.secondary)
@@ -61,34 +58,5 @@ struct AgentEvidenceView: View {
                 }
             }.padding(24)
         }
-        .task(id: RequestIdentity(reference: reference, refreshID: refreshID)) {
-            await refresh()
-        }
-    }
-
-    @MainActor private func refresh() async {
-        guard !Task.isCancelled else { return }
-        discovery = nil; asset = nil; observedAt = nil
-        discoveryUnavailable = false; assetUnavailable = false
-        do {
-            let result = try await client.discovery()
-            guard !Task.isCancelled else { return }
-            discovery = result
-        } catch {
-            guard !Task.isCancelled else { return }
-            discoveryUnavailable = true
-        }
-        if let reference {
-            do {
-                let result = try await client.inspect(reference)
-                guard !Task.isCancelled else { return }
-                asset = result
-            } catch {
-                guard !Task.isCancelled else { return }
-                assetUnavailable = true
-            }
-        }
-        guard !Task.isCancelled else { return }
-        observedAt = Date()
     }
 }

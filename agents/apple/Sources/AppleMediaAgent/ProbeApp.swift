@@ -117,6 +117,9 @@ import Darwin
     private var contextLoading = false
     private var previewLoading = false
     @Published var agentStatus = "Agent not paired"
+    @Published private(set) var thumbnailStatus = "Thumbnail service awaiting first observation"
+    @Published private(set) var playbackStatus = "No active native sequence"
+    @Published private(set) var discoveryStatus = "Catalog status awaiting first observation"
     private var identities: [String:[String:Any]] = [:]
     private let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BlackBoxCompanion")
 
@@ -216,14 +219,16 @@ import Darwin
     private func pollThumbnails(_ client: CompanionClient) async {
         do {
             let reply = try await client.post("api/media/agent/thumbnails/claim",timeout:8)
-            guard let jobs=reply["items"] as? [[String:Any]], !jobs.isEmpty else {return}
+            guard let jobs=reply["items"] as? [[String:Any]] else {return}
+            thumbnailStatus="Thumbnail service connected"
+            guard !jobs.isEmpty else {return}
             let result=await PhotoThumbnailProvider.shared.resolve(jobs)
             _=try await client.post("api/media/agent/thumbnails/result",["items":result],timeout:25)
         } catch CompanionClient.ClientError.response(404) {
             // Bridge has not been commissioned with lightweight poster routes.
         } catch {
             // Transient delivery failure must not restart discovery or media analysis.
-            agentStatus="Thumbnail delivery temporarily unavailable"
+            thumbnailStatus="Thumbnail delivery temporarily unavailable · saved catalog retained"
         }
     }
 
@@ -290,13 +295,18 @@ import Darwin
             }
             defer {monitor.cancel();worker.cancel()}
             try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{monitor.cancel();worker.cancel()})
-            agentStatus="Native sequence playback ended · verification pending"
+            playbackStatus="Native sequence playback ended · verification pending"
         } catch {
             if let job=claimed, !Task.isCancelled {
                 // A cancelled/expired server session rejects this event; no retry.
                 _=try? await playbackEvent(job,event:"failed",client:client)
             }
-            agentStatus="Native sequence stopped, unavailable, or expired"
+            // Transport failures before a claim are not failed playback sessions.
+            guard claimed != nil else {
+                playbackStatus="Playback service temporarily unavailable · analysis intake independent"
+                return false
+            }
+            playbackStatus="Native sequence stopped, unavailable, or expired"
         }
         return true
     }
@@ -553,16 +563,16 @@ import Darwin
                             try? FileManager.default.removeItem(at:tokenURL)
                             // The next tick creates a recovery baseline.
                             try FileManager.default.removeItem(at:cursorURL)
-                            agentStatus="Photos change history unavailable · recovery baseline needed"
+                            discoveryStatus="Photos change history unavailable · recovery baseline needed"
                             return
                         } catch PHPhotosError.persistentChangeDetailsUnavailable {
                             try? FileManager.default.removeItem(at:tokenURL)
                             try FileManager.default.removeItem(at:cursorURL)
-                            agentStatus="Photos change history unavailable · recovery baseline needed"
+                            discoveryStatus="Photos change history unavailable · recovery baseline needed"
                             return
                         }
                         let count=delta.ids.count+delta.removed.count
-                        if count>0 {agentStatus="Photos changes · \(count) references"}
+                        if count>0 {discoveryStatus="Photos changes · \(count) references"}
                         for start in stride(from:0,to:delta.ids.count,by:100) {
                             try Task.checkCancellation()
                             let ids=Array(delta.ids[start..<min(start+100,delta.ids.count)])
@@ -577,7 +587,7 @@ import Darwin
                         if let advanced=delta.token {
                             try JSONEncoder().encode(Checkpoint(scan:stored.scan,token:advanced)).write(to:tokenURL,options:[.atomic,.completeFileProtection])
                         }
-                        agentStatus=count==0 ? "Catalog current · no Photos changes · saved analysis retained" : "Catalog updated · \(count) changed references · saved analysis retained"
+                        discoveryStatus=count==0 ? "Catalog current · no Photos changes · saved analysis retained" : "Catalog updated · \(count) changed references · saved analysis retained"
                         if count>0 {
                             if let current=try? await client.post("api/media/agent/discovery/status") {eligibleAssetCount=current["eligible_asset_count"] as? Int}
                             if !contextLoading {refreshContext()}
@@ -624,14 +634,14 @@ import Darwin
                 guard reply?["next_offset"] as? Int == offset+count else {throw CompanionClient.ClientError.configuration}
                 offset+=count
                 try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:offset,completedAt:offset==total ? Date() : nil)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
-                agentStatus="Metadata baseline · \(offset) / \(total) references · saved catalog available"
+                discoveryStatus="Metadata baseline · \(offset) / \(total) references · saved catalog available"
                 // Cooperative yield between bounded metadata pages.
                 try await Task.sleep(nanoseconds:100_000_000)
             } while offset<total
-            agentStatus="Photos catalog reconciled · \(offset) references · originals remain at source"
+            discoveryStatus="Photos catalog reconciled · \(offset) references · originals remain at source"
             if let current=try? await client.post("api/media/agent/discovery/status") {eligibleAssetCount=current["eligible_asset_count"] as? Int}
             if !contextLoading {refreshContext()}
-        } catch {agentStatus="Discovery paused at \(offset) references; saved catalog retained. Automatic snapshot retry in 15 minutes."}
+        } catch {discoveryStatus="Discovery paused at \(offset) references; saved catalog retained. Automatic metadata retry scheduled."}
     }
     func execute(_ job:[String:Any],client:CompanionClient) async {
         guard let key=job["key"] as? String,let local=job["local_identifier"] as? String,let revision=job["revision"] as? String,
@@ -1079,6 +1089,13 @@ struct LibraryBrowser: View {
                     Text("Companion Library Agent").font(.title2.bold())
                     Text(probe.status).font(.caption).foregroundStyle(.secondary)
                     Text(probe.agentStatus).font(.caption)
+                    DisclosureGroup("Service status") {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(probe.discoveryStatus)
+                            Text(probe.thumbnailStatus)
+                            Text(probe.playbackStatus)
+                        }.font(.caption).foregroundStyle(.secondary)
+                    }.font(.caption)
                     if let eligible=probe.eligibleAssetCount {
                         Text("Automatic analysis scope · \(eligible.formatted()) eligible references (includes completed work)").font(.caption).foregroundStyle(.secondary)
                     }

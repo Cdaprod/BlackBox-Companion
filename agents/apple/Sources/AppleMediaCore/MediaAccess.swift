@@ -30,7 +30,7 @@ public enum MediaAccess {
     }
 
     /// Resolve the current edit as a local AVAsset, never a network stream.
-    public static func localCurrentVideo(_ asset:PHAsset) async -> AVPlayerItem? {
+    @MainActor public static func localCurrentVideo(_ asset:PHAsset) async -> AVPlayerItem? {
         let local:AVAsset? = await withCheckedContinuation { continuation in
             let state=CompletionGate(continuation)
             let options=PHVideoRequestOptions()

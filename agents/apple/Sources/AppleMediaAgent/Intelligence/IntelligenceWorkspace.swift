@@ -10,6 +10,13 @@ struct IntelligenceWorkspace: View {
     let models: ModelRuntimeSnapshot?
     let projection: SemanticProjection?
     let captionProjection: SemanticProjection?
+    let catalogDiscovery: AgentDiscoveryEvidence?
+    let catalogAsset: AgentAssetEvidence?
+    let catalogObservedAt: Date?
+    let catalogDiscoveryUnavailable: Bool
+    let catalogAssetUnavailable: Bool
+    let catalogRefreshing: Bool
+    let refreshCatalog: () -> Void
 
     private enum Page: String, CaseIterable, Identifiable {
         case activity = "Activity", catalog = "Catalog", models = "Models",
@@ -65,7 +72,7 @@ struct IntelligenceWorkspace: View {
                 IntelligenceStudioView(snapshot: snapshot, now: context.date)
             }
         case .catalog:
-            if let client { AgentEvidenceView(client: client, reference: selection) }
+            if client != nil { AgentEvidenceView(reference: selection, discovery: catalogDiscovery, asset: catalogAsset, observedAt: catalogObservedAt, discoveryUnavailable: catalogDiscoveryUnavailable, assetUnavailable: catalogAssetUnavailable, refreshing: catalogRefreshing, refresh: refreshCatalog) }
             else { ContentUnavailableView("Agent not connected", systemImage: "link.badge.plus") }
         case .models:
             TimelineView(.periodic(from: .now, by: 5)) { context in
