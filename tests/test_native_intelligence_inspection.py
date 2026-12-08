@@ -13,6 +13,7 @@ def fixture():
     CREATE TABLE native_jobs(key,agent_id,payload);
     CREATE TABLE retrieval_records(id,asset_id,revision,provider,level,space,vector,payload);
     CREATE TABLE context_nodes(node_id,active);
+    CREATE TABLE media_relationships(id,payload);
     INSERT INTO media_assets VALUES('asset','apple_photos','r1');
     INSERT INTO media_agents VALUES('owner',0),('other',0);
     """)
@@ -66,8 +67,29 @@ def test_overview_scoped_projection_and_union():
     result=overview(db,'owner')
     assert result['eligibleVideos']==0 and result['projection'] is None
 
+def test_relationship_requires_both_current_owned_records():
+    db=fixture()
+    db.execute("INSERT INTO media_assets VALUES('target','apple_photos','r2')")
+    db.execute("INSERT INTO native_assets VALUES('owner','c','target',?)",(json.dumps({'revision':'r2'}),))
+    db.execute("INSERT INTO media_analysis VALUES('key3','target','r2','completed')")
+    db.execute("INSERT INTO native_jobs VALUES('key3','owner',?)",(json.dumps({'local_identifier':'c'}),))
+    db.execute("INSERT INTO retrieval_records SELECT 'key3:visual:0','target','r2',provider,level,space,vector,payload FROM retrieval_records WHERE id='key1:visual:0'")
+    space=db.execute("SELECT space FROM retrieval_records WHERE id='key1:visual:0'").fetchone()[0]
+    relation={'kind':'visual_neighbors','asset_id':'asset','revision':'r1','space':space,'node_id':'key1:visual:0',
+              'neighbors':[{'asset_id':'target','revision':'r2','node_id':'key3:visual:0','similarity':.9}]}
+    db.execute("INSERT INTO media_relationships VALUES('visual-neighbors:asset',?)",(json.dumps(relation),))
+    assert len(selected_evidence(db,'owner','a','r1')['relationships']['edges'])==1
+    db.execute("UPDATE native_jobs SET agent_id='other' WHERE key='key3'")
+    assert selected_evidence(db,'owner','a','r1')['relationships']['edges']==[]
+    db.execute("UPDATE native_jobs SET agent_id='owner' WHERE key='key3'")
+    db.execute("UPDATE media_assets SET revision='r3' WHERE id='target'")
+    assert selected_evidence(db,'owner','a','r1')['relationships']['edges']==[]
+    db.execute("INSERT INTO context_nodes VALUES('key1:visual:0',0)")
+    assert selected_evidence(db,'owner','a','r1')['relationships'] is None
+
 if __name__ == '__main__':
     test_scoped_current_revision()
     test_inactive_invalid_and_incomplete()
     test_overview_scoped_projection_and_union()
-    print('3 scoped inspection suites passed')
+    test_relationship_requires_both_current_owned_records()
+    print('4 scoped inspection suites passed')

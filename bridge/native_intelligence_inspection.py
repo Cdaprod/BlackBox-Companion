@@ -32,7 +32,7 @@ def selected_evidence(db, agent, local_identifier, revision):
         AND coalesce(c.active,1)=1 ORDER BY r.id LIMIT ?""",
         (agent,source[0],revision,local_identifier,MAX_RECORDS)).fetchall()
     result = {'schemaVersion':1,'localIdentifier':local_identifier,'revision':revision,
-              'embedding':None,'temporal':None}
+              'embedding':None,'temporal':None,'relationships':None}
     try:
         duration=json.loads(source[1]).get('duration')
     except (ValueError,TypeError,AttributeError):
@@ -62,7 +62,47 @@ def selected_evidence(db, agent, local_identifier, revision):
             continue
     if duration is not None and observations:
         result['temporal']={'revision':revision,'duration':duration,'observations':observations}
+    result['relationships']=related_evidence(db,agent,source[0],revision)
     return result
+
+def related_evidence(db,agent,asset,revision):
+    row=db.execute("SELECT payload FROM media_relationships WHERE id=?",('visual-neighbors:'+asset,)).fetchone()
+    if row is None:return None
+    try:
+        relation=json.loads(row[0])
+        if relation.get('revision')!=revision or relation.get('asset_id')!=asset or relation.get('kind')!='visual_neighbors':return None
+        space=relation['space'];seed=relation['node_id'];neighbors=relation['neighbors']
+        if not isinstance(space,str) or not isinstance(seed,str) or not isinstance(neighbors,list):return None
+        def current(node,expected_asset,expected_revision):
+            return db.execute("""SELECT 1 FROM retrieval_records r
+                JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision AND a.source='apple_photos'
+                JOIN media_analysis m ON m.key=substr(r.id,1,instr(r.id,':')-1)
+                AND m.asset_id=r.asset_id AND m.revision=r.revision AND m.state='completed'
+                JOIN native_jobs j ON j.key=m.key AND j.agent_id=?
+                JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
+                LEFT JOIN context_nodes c ON c.node_id=r.id
+                WHERE r.id=? AND r.asset_id=? AND r.revision=? AND r.space=?
+                AND r.level='L3' AND r.provider='apple_photos' AND r.id LIKE j.key||':visual:%'
+                AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+                AND EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=j.agent_id
+                    AND n.asset_id=a.id AND n.local_id=json_extract(j.payload,'$.local_identifier')
+                    AND json_extract(n.payload,'$.revision')=a.revision)""",
+                (agent,node,expected_asset,expected_revision,space)).fetchone() is not None
+        if not current(seed,asset,revision):return None
+        edges=[];seen=set()
+        for n in neighbors[:5]:
+            if not isinstance(n,dict):continue
+            target=n.get('asset_id');rev=n.get('revision');node=n.get('node_id');score=n.get('similarity')
+            if not all(isinstance(v,str) and v for v in (target,rev,node)):continue
+            if target==asset or target in seen or type(score) not in (float,int) or not math.isfinite(score) or not .65<=score<=1:continue
+            if not current(node,target,rev):continue
+            seen.add(target)
+            edges.append({'id':hashlib.sha256((seed+':'+node).encode()).hexdigest(),
+                'sourceRevision':revision,'targetRevision':rev,'title':'Related recording · '+target[:12],
+                'predicate':'Sampled same-space visual similarity · '+format(score,'.3f'),
+                'evidenceIDs':[seed,node]})
+        return {'sourceRevision':revision,'edges':edges}
+    except (KeyError,ValueError,TypeError,AttributeError):return None
 
 # Every aggregate uses the same own-agent current video denominator. Job-derived
 # records are deliberately conservative: unattached/derived records are excluded.

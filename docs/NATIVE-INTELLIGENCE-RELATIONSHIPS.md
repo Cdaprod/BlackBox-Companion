@@ -1,0 +1,3 @@
+# Scoped visual relationships
+
+The selected endpoint returns cached visual neighbors only when both evidence records are current, active, same-space, completed direct visual jobs of the requesting agent. It uses existing persisted relationships, not projected proximity or new inference. Target labels are opaque identifiers, not filenames. Cached suggestions are approximate sampled-frame similarity, not identity or shared event. Missing/stale source evidence yields unavailable; verified source with no authorized neighbors yields an empty snapshot. The Models panel may display the model identity of the selected stored embedding without claiming residency or runtime performance. All routes remain default-disabled pending coordinated review.

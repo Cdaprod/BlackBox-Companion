@@ -63,7 +63,8 @@ struct IntelligenceWorkspace: View {
             else { ContentUnavailableView("Agent not connected", systemImage: "link.badge.plus") }
         case .models:
             TimelineView(.periodic(from: .now, by: 5)) { context in
-                ModelRuntimeView(snapshot: models, now: context.date)
+                ModelRuntimeView(snapshot: models, now: context.date,
+                                 storedSpace: selectedEvidence?.currentEmbedding(for: selection)?.space)
             }
         case .embedding:
             EmbeddingInspectorView(evidence: selectedEvidence?.currentEmbedding(for: selection))

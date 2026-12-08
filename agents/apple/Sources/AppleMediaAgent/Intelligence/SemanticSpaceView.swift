@@ -13,7 +13,7 @@ struct SemanticSpaceView: View {
             Text("Semantic universe").font(.title2.bold())
             if let projection, projection.valid, !projection.points.isEmpty {
                 Text(projection.space.model + " · " + projection.space.dimensions.formatted() + " dimensions")
-                Text("\(projection.points.count) plotted / \(projection.population) available · " + projection.method)
+                Text("\(projection.points.count) plotted / \(projection.population) supplied sample · " + projection.method)
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("Theme", selection: $theme) {
                     Text("All").tag(nil as String?)
