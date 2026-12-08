@@ -3,13 +3,12 @@
   "scope_paths": {
     "web": [
       "blackbox-portable-dashboard.html",
-      "bridge/library_grid.js",
-      "bridge/native_agents.py",
-      "bridge/server.py"
+      "bridge",
+      "agents/apple/Sources"
     ],
     "native": [
-      "agents/apple/Sources/AppleMediaAgent",
-      "agents/apple/Sources/AppleMediaCore"
+      "agents/apple",
+      "bridge"
     ]
   },
   "slots": [
@@ -18,14 +17,16 @@
       "title": "Discoveries — desktop",
       "scope": "web",
       "path": null,
-      "status": "pending"
+      "status": "pending",
+      "source_kind": "owner-library"
     },
     {
       "id": "02-library-desktop",
       "title": "Media Library — desktop",
       "scope": "web",
       "path": null,
-      "status": "pending"
+      "status": "pending",
+      "source_kind": "owner-library"
     },
     {
       "id": "03-interval-mobile",
@@ -35,21 +36,24 @@
       "status": "historical",
       "captured": "2026-12-06",
       "source": "owner-library",
-      "blob": "32a68f65545ebf88ea25bf1e7be78cd304085ef0"
+      "blob": "32a68f65545ebf88ea25bf1e7be78cd304085ef0",
+      "source_kind": "owner-library"
     },
     {
       "id": "04-semantic-search",
       "title": "Semantic search and related recordings",
       "scope": "web",
       "path": null,
-      "status": "pending"
+      "status": "pending",
+      "source_kind": "owner-library"
     },
     {
       "id": "05-native-agent",
       "title": "Companion Library Agent — macOS",
       "scope": "native",
       "path": null,
-      "status": "pending"
+      "status": "pending",
+      "source_kind": "owner-library"
     },
     {
       "id": "06-portfolio-desktop",
@@ -59,21 +63,24 @@
       "status": "historical",
       "captured": "2026-12-02",
       "source": "owner-portfolio",
-      "blob": "6a282d77d6514d23298084876f289ee9573d6329"
+      "blob": "6a282d77d6514d23298084876f289ee9573d6329",
+      "source_kind": "owner-portfolio"
     },
     {
       "id": "07-composition",
       "title": "Composition and timeline",
       "scope": "web",
       "path": null,
-      "status": "pending"
+      "status": "pending",
+      "source_kind": "owner-library"
     },
     {
       "id": "08-stock-preparation",
       "title": "Stock preparation — real footage",
       "scope": "web",
       "path": null,
-      "status": "pending"
+      "status": "pending",
+      "source_kind": "owner-library"
     }
   ]
 }

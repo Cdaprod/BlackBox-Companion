@@ -31,6 +31,18 @@ def validate(manifest, readme):
     if manifest.get("schema") != 1 or tuple(s["id"] for s in slots) != ORDER:
         errors.append("Unexpected schema or showcase order")
     paths = [s["path"] for s in slots if s.get("path")]
+    markers = re.findall(r"<!-- showcase:([^:]+):start -->", readme)
+    ends = re.findall(r"<!-- showcase:([^:]+):end -->", readme)
+    if tuple(markers) != ORDER or tuple(ends) != ORDER:
+        errors.append("README showcase slot markers must match manifest order")
+    for slot in slots:
+        start = f"<!-- showcase:{slot['id']}:start -->"
+        end = f"<!-- showcase:{slot['id']}:end -->"
+        if readme.count(start) == readme.count(end) == 1:
+            section = readme.split(start, 1)[1].split(end, 1)[0]
+            expected_images = [slot["path"]] if slot.get("path") else []
+            if IMAGE.findall(section) != expected_images:
+                errors.append(f"{slot['id']}: image must be in its own slot")
     if IMAGE.findall(readme) != paths or len(paths) != len(set(paths)):
         errors.append("README images must match the manifest exactly, in order")
     for link in LINK.findall(readme):
@@ -50,7 +62,7 @@ def validate(manifest, readme):
             errors.append(f"{sid}: unknown status")
             continue
         expected = f"docs/showcase/readme/{sid}.png"
-        if path != expected or slot.get("source") not in ("owner-library", "owner-portfolio"):
+        if path != expected or slot.get("source") != ("owner-portfolio" if sid == "06-portfolio-desktop" else "owner-library"):
             errors.append(f"{sid}: invalid path or non-owner source")
             continue
         try:

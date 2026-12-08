@@ -8,10 +8,8 @@ on:
       - tools/showcase/**
       - .github/workflows/readme-showcase.yml
       - blackbox-portable-dashboard.html
-      - bridge/library_grid.js
-      - bridge/native_agents.py
-      - bridge/server.py
-      - agents/apple/Sources/**
+      - bridge/**
+      - agents/apple/**
   workflow_dispatch:
     inputs:
       strict:
@@ -27,8 +25,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - name: Test capture and promotion contracts
+        run: python3 tools/showcase/test_capture_owner_showcase.py
       - name: Validate provenance and build preview
-        run: python3 tools/showcase/check_readme.py --output "$RUNNER_TEMP/readme-showcase" | tee "$RUNNER_TEMP/showcase-report.txt"
+        run: |
+          set -o pipefail
+          python3 tools/showcase/check_readme.py --output "$RUNNER_TEMP/readme-showcase" | tee "$RUNNER_TEMP/showcase-report.txt"
         shell: bash
       - name: Publish review preview
         uses: actions/upload-artifact@v4

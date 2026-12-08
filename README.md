@@ -12,13 +12,25 @@ I built Companion because thousands of recordings should be more than files in a
 
 Companion brings related recordings, suggested moments, semantic search and saved discoveries into one video-first workspace. The separate Media Library is for browsing the broader photo/video catalog. Existing observations, descriptions and embeddings are reused rather than regenerated simply because a card is opened.
 
-The showcase is being refreshed against the latest application. The published screenshots below are **dated, genuine owner-library captures**, not current-build demonstrations. New desktop Discoveries, Media Library and search views will be embedded only after real-media visual verification.
+The showcase is being refreshed against the latest application. The published screenshots below are **dated, genuine owner-library captures**, not current-build demonstrations. New captures will be embedded only after real-media visual verification.
+
+### Discoveries
+
+<!-- showcase:01-discoveries-desktop:start -->
+<!-- showcase:01-discoveries-desktop:end -->
+
+### Media Library
+
+<!-- showcase:02-library-desktop:start -->
+<!-- showcase:02-library-desktop:end -->
 
 ### Inspect a moment
 
+<!-- showcase:03-interval-mobile:start -->
 ![Owner footage: a sampled video interval with its real source frame, description and timestamped storyboard](docs/showcase/readme/03-interval-mobile.png)
 
 *Actual mobile interval inspector, December 6, 2026 (historical UI). Sampled frames are evidence, not continuous playback or approved publishing metadata.*
+<!-- showcase:03-interval-mobile:end -->
 
 The current product direction includes an immersive shared card, semantic-first title, story timeline, source-aware preview and contextual descriptions. Native browser video previews are bounded and representation-dependent; the latest personal-media playback acceptance is tracked separately.
 
@@ -27,6 +39,26 @@ The current product direction includes an immersive shared card, semantic-first 
 A durable catalog associates source revisions with timestamped observations, concepts, descriptions and model-specific embeddings. Local inference enriches missing evidence; SQLite is canonical and Qdrant is a derived retrieval index. Search uses stored intelligence rather than reprocessing the entire library.
 
 Explore the [real embedding-space snapshot](docs/showcase/semantic-space-preview.svg), [Blender visualization tools](tools/blender/) and [hydration contract](docs/COMPANION-CONVERGENCE-AND-HYDRATION.md). The snapshot is historical; different embedding spaces are not directly comparable.
+
+### Semantic search and related footage
+
+<!-- showcase:04-semantic-search:start -->
+<!-- showcase:04-semantic-search:end -->
+
+### Native Library Agent
+
+<!-- showcase:05-native-agent:start -->
+<!-- showcase:05-native-agent:end -->
+
+## Connect your stock portfolio
+
+<!-- showcase:06-portfolio-desktop:start -->
+![Owner BlackBox portfolio with actual submitted clips, thumbnails, metadata and account totals](docs/showcase/readme/06-portfolio-desktop.png)
+
+*Actual owner portfolio, December 2, 2026: 59 submitted videos and $2,808.56 lifetime earnings. Historical account snapshot, not live totals.*
+<!-- showcase:06-portfolio-desktop:end -->
+
+Companion connects portfolio records, metadata preparation and transfer workflows without pretending to be the official BlackBox portal. Final submission remains subject to the official workflow.
 
 ## Create from your library
 
@@ -40,13 +72,15 @@ Explore the [real embedding-space snapshot](docs/showcase/semantic-space-preview
 
 Composition rendering, original-quality access, metadata writeback and final publication retain separate authorization and acceptance gates. Inferred concepts and suggested intervals are not verified claims of chronology, rights or licensing eligibility.
 
-## Connect your stock portfolio
+### Composition studio
 
-![Owner BlackBox portfolio with actual submitted clips, thumbnails, metadata and account totals](docs/showcase/readme/06-portfolio-desktop.png)
+<!-- showcase:07-composition:start -->
+<!-- showcase:07-composition:end -->
 
-*Actual owner portfolio, December 2, 2026: 59 submitted videos and $2,808.56 lifetime earnings. Historical account snapshot, not live totals.*
+### Stock preparation
 
-Companion connects portfolio records, metadata preparation and transfer workflows without pretending to be the official BlackBox portal. Final submission remains subject to the official workflow.
+<!-- showcase:08-stock-preparation:start -->
+<!-- showcase:08-stock-preparation:end -->
 
 ## How it fits together
 

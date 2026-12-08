@@ -10,6 +10,32 @@ The root README is a product page, not a changelog. The order in [readme-manifes
 4. Save the approved PNG as `docs/showcase/readme/<slot-id>.png`. Set the slot's path, status to `current`, source to `owner-library` or `owner-portfolio`, captured date (YYYY-MM-DD), `approved: true`, `capture_revision` to the full commit SHA of the source actually running, and `blob` to the output of `git hash-object <image-path>`. If the running source is dirty or not committed, do not label it current until a reproducible revision is available. Record the date in the adjacent README caption and replace the relevant historical image. Embed in manifest order.
 5. Run `python3 tools/showcase/check_readme.py --strict --output /tmp/companion-readme-preview` from the repository. Open the generated index.html and inspect it at desktop and phone widths. Commit only the approved image(s), manifest and README together on a review branch.
 
+## Guided Mac capture (no browser credentials required)
+
+The helper uses the macOS interactive screen/region picker. Sign into your real app normally, navigate to the requested view, and select the window or region yourself. It never reads cookies, logs in, invokes inference or uploads anything. Keep the review checkout separate from the active runtime checkout. This can capture the native Swift app as well as a browser window or a responsive mobile viewport.
+
+From the dedicated draft branch checkout:
+
+```sh
+python3 tools/showcase/capture_owner_showcase.py capture \
+  --source ~/Projects/BlackBox-Companion \
+  --stage ~/CompanionShowcasePrivate/2026-12-08
+```
+
+Use `--slot 03-interval-mobile` (repeatable) to capture a subset. The private directory is created mode 700; images/receipts stay local. The generated review.html is a private contact sheet. A dirty relevant runtime source is explicitly recorded and cannot be promoted as current. Recapture after commissioning a committed revision. This helper does not verify which revision is actually deployed; the operator must verify that separately, including the installed Swift executable and served dashboard.
+
+After reviewing the image(s), create a private JSON file mapping selected slot IDs to accurate plain-text captions (distinguish sampled evidence from actual playback). In a review branch that contains the actual running revision, run:
+
+```sh
+python3 tools/showcase/capture_owner_showcase.py promote \
+  --stage ~/CompanionShowcasePrivate/2026-12-08 \
+  --slot 03-interval-mobile \
+  --captions ~/CompanionShowcasePrivate/captions.json \
+  --approve-public --attest-running-revision
+```
+
+Repeat `--slot` for each approved capture. The helper validates the capture receipt, image hash, clean relevant source, revision ancestry and source drift before copying the selected PNGs into the publication checkout, then updates the corresponding README marker and manifest. It neither commits nor pushes. Review the working-tree diff and run strict validation before publishing. Do not attest a running revision solely from Git HEAD.
+
 ## CI contract
 
 GitHub-hosted CI never authenticates to Companion or Photos, downloads personal originals, starts inference, or captures fake production UI. It validates embedded PNG paths, exact order, blob integrity, capture metadata and relative README links, then builds a standalone HTML contact sheet with the already-published images. It reports missing and historical slots and flags current screenshots whose relevant source has changed. Strict mode requires every slot to be current, explicitly approved and matched to a source revision with no relevant drift. It is required by the showcase workflow on non-draft PRs that affect this surface; manual strict execution is also available. The draft may report incomplete slots without representing them as finished.
