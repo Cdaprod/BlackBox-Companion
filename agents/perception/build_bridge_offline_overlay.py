@@ -133,6 +133,11 @@ for name,expected in json.loads(os.environ['EXPECTED']).items():
     assert hashlib.sha256(data).hexdigest()==expected
     assert f.stat().st_uid==f.stat().st_gid==10001
     if name.endswith('.py'): compile(data,name,'exec')
+import sys
+sys.path.insert(0,str(p))
+import progressive,temporal_depth,native_intelligence_inspection,native_reference
+assert progressive.acquisition_retry_at is native_reference.acquisition_retry_at
+assert temporal_depth.acquisition_retry_at is native_reference.acquisition_retry_at
 """
         docker("run", "--rm", "--pull=never", "--network=none", "--read-only",
                "--entrypoint", "python", "-e", "EXPECTED=" + json.dumps(expected),
