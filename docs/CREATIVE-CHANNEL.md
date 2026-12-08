@@ -23,6 +23,12 @@ The new routes use the existing operator authorization boundary. A Keep is a pri
 
 The channel supports sequential source-interval playback using existing bounded browser previews, with explicit per-session cloud acquisition approval and cleanup. Fresh Capture projects recent UTC capture days and shared creator topics from current evidence. Story-role hypotheses are lexical evidence cues, not verified editorial judgments. Explicit reversible preferences are stored separately from immutable Keeps. Narrowing a beat in a non-composition Keep produces a new child Keep; parent recipes and other beats are unchanged. Composition timing remains under existing production controls.
 
+## Third increment
+
+The feed now applies bounded, profile-scoped reranking using explicit more/less preferences and shared descriptive terms. The score is a taste signal, not creative quality or confidence; candidates are never removed by it, and exact Cut identities remain unchanged. Later destination pages no longer repeat the first-page narrative and composition producers.
+
+`GET /api/media/cuts/{parent_cut_id}/alternatives` returns up to eight distinct, current evidence-linked replacements with matching interval duration. `POST /api/media/cuts/replace` revalidates the selected alternative digest and stores a new child Keep, preserving all other beats and the original recipe. This is lexical descriptive retrieval, not vector similarity, verified continuous coverage or automatic source substitution. Composition edits remain governed by production timing contracts. The Shelf exposes alternate review and explicit replacement controls.
+
 ## Subsequent increments
 
-Seamless composition playback, feed interleaving and recency, evidence-backed beat replacement, preference-driven ranking, ambient channel delivery, historical runtime reproducibility and recovery/substitution require additional implementation. Existing native playback and production contracts should be reused, not bypassed. Do not score emotional reactions or rights from sparse frame evidence, and do not automatically grant permission to publish.
+Seamless composition playback, stronger semantic alternatives and ranking, daily/ambient channel delivery, historical runtime reproducibility and recovery/substitution for composition-specific settings require additional implementation. Existing native playback and production contracts should be reused, not bypassed. Do not score emotional reactions or rights from sparse frame evidence, and do not automatically grant permission to publish.

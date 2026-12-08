@@ -1548,3 +1548,47 @@ def test_fresh_capture_cut_is_evidence_bound_and_keep_survives_new_media(native)
     assert not remix['role_hypotheses'][0]
     assert len(production.cut_shelf()['cuts'])==2
     assert next(c for c in production.cut_shelf()['cuts'] if c['cut_id']==fresh['cut_id'])['manifest']==fresh['manifest']
+
+
+def test_cut_preference_rank_and_replacement(native):
+    from bridge.production import CutReaction,CutReplace
+    from bridge.progressive import IndexingPolicy
+    owner=native.pair('Mac')['agent_id'];ids=[]
+    descriptions=['CNC milling aluminum in a workshop','CNC milling metal in a workshop','Ocean waves beneath clouds']
+    for i,description in enumerate(descriptions):
+        body=reference();body.assets[0].local_identifier='rank'+str(i);body.assets[0].cloud_identifier='rank'+str(i)
+        asset=native.discover(owner,body)['assets'][0]['asset_id'];ids.append(asset)
+        evidence={'level':'L0','predicate':'sampled_video_description','coverage':'sampled_frames',
+                  'value':description,'start_seconds':0,'end_seconds':10}
+        with native.r.db() as db:
+            db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+            db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
+                       ('rank-evidence-'+str(i),asset,'r1','fixture','L0','apple_photos',json.dumps(evidence)))
+    production=native.production;production.editorial.step()
+    def feed():return production.cut_feed()['cuts']
+    def get(cuts,asset):return next(c for c in cuts if c['manifest']['beats'][0]['asset_id']==asset)
+    original=get(feed(),ids[0]);other=get(feed(),ids[1]);unrelated=get(feed(),ids[2])
+    production.keep_cut('destination_review',ids[0],original['cut_id'],'blackbox_stock')
+    for preference in ('more_like_this','less_like_this','neutral'):
+        production.react_to_cut(CutReaction(cut_id=original['cut_id'],preference=preference))
+        ranked=feed();a=get(ranked,ids[1]);b=get(ranked,ids[2])
+        assert a['cut_id']==other['cut_id'] and b['cut_id']==unrelated['cut_id']
+        assert b['ranking']['preference_score']==0
+        if preference=='more_like_this':assert a['ranking']['preference_score']>0 and ranked.index(a)<ranked.index(b)
+        elif preference=='less_like_this':assert a['ranking']['preference_score']<0 and ranked.index(a)>ranked.index(b)
+        else:assert a['ranking']['preference_score']==0
+    alternatives=production.cut_alternatives(original['cut_id'],0)['alternatives']
+    assert [x['beat']['asset_id'] for x in alternatives]==[ids[1]]
+    chosen=alternatives[0]
+    with pytest.raises(ValueError):production.replace_keep(CutReplace(parent_cut_id=original['cut_id'],beat_index=0,alternative_id='0'*64))
+    request=CutReplace(parent_cut_id=original['cut_id'],beat_index=0,alternative_id=chosen['alternative_id'])
+    replaced=production.replace_keep(request)
+    assert replaced['manifest']['duration_us']==original['manifest']['duration_us']
+    assert replaced['manifest']['beats'][0]['asset_id']==ids[1]
+    assert replaced['manifest']['provenance']['parent_cut_id']==original['cut_id']
+    assert not replaced['render_authorized'] and not replaced['publishing_allowed']
+    assert next(c for c in production.cut_shelf()['cuts'] if c['cut_id']==original['cut_id'])['manifest']==original['manifest']
+    with native.r.db() as db:db.execute("INSERT INTO context_nodes VALUES('rank-evidence-1',0)")
+    assert not production.cut_alternatives(original['cut_id'],0)['alternatives']
+    with pytest.raises(ValueError):production.replace_keep(request)
+    assert all(native.retrieval.scope(asset)['visibility']=='private' for asset in ids)

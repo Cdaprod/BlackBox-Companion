@@ -1055,6 +1055,7 @@ function initCutChannel(){
    strip.append(beat)
   }
   card.append(name,note,summary,strip);
+  if(cut.ranking?.matched_preference_terms?.length){const reason=document.createElement('small');reason.textContent='Preference match ('+cut.ranking.preference_score+'): '+cut.ranking.matched_preference_terms.join(', ');card.append(reason)}
   const msg=document.createElement('p');msg.setAttribute('role','status');
   if(cut.source_states.every(s=>s==='current_reference'))card.append(button('Play Cut',()=>{try{openCutReview(cut)}catch(e){msg.textContent=e.message}}));
   if(view==='feed'){
@@ -1084,6 +1085,35 @@ function initCutChannel(){
     saved=r.preference;msg.textContent='Private preference saved.';
    }catch(e){taste.value=saved;msg.textContent=e.message}finally{taste.disabled=false}};
    card.append(taste);
+   if(!Object.keys(m.settings||{}).length){
+    card.append(button('Find alternate beat',()=>{
+     const dialog=document.createElement('dialog');dialog.className='immersive-inspector';
+     const which=document.createElement('select');which.setAttribute('aria-label','Beat to replace');
+     m.beats.forEach((b,i)=>{const o=document.createElement('option');o.value=String(i);o.textContent='Beat '+(i+1)+' · '+b.filename;which.append(o)});
+     const choices=document.createElement('div'),report=document.createElement('p');report.setAttribute('role','status');let ticket=0;
+     async function find(){
+      const id=++ticket;choices.replaceChildren();report.textContent='Finding evidence-linked alternatives…';
+      try{
+       const index=Number(which.value),r=await requestBridge('/api/media/cuts/'+encodeURIComponent(cut.cut_id)+'/alternatives?beat_index='+index);
+       if(id!==ticket||!dialog.open)return;
+       report.textContent=r.alternatives.length?'Review a replacement; the original Keep will remain unchanged.':'No matching duration and descriptive evidence found.';
+       for(const alt of r.alternatives){
+        const row=document.createElement('div'),text=document.createElement('p');
+        text.textContent=alt.beat.filename+' · '+alt.beat.description+' · shared: '+alt.shared_terms.join(', ');
+        const preview=button('Review alternate',()=>{try{openCutReview({manifest:{title:alt.beat.filename,beats:[alt.beat]},source_states:['current_reference']})}catch(e){report.textContent=e.message}});
+        const save=button('Keep replacement',async()=>{save.disabled=true;try{
+         await requestBridge('/api/media/cuts/replace',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({parent_cut_id:cut.cut_id,beat_index:index,alternative_id:alt.alternative_id})});
+         dialog.close();void load('shelf')
+        }catch(e){report.textContent=e.message;save.disabled=false}});
+        row.append(text,preview,save);choices.append(row)
+       }
+      }catch(e){if(id===ticket)report.textContent=e.message}
+     }
+     dialog.append(which,button('Find alternatives',find),report,choices,button('Close',()=>dialog.close()));
+     which.onchange=()=>{ticket++;choices.replaceChildren();report.textContent='Find alternatives for this beat.'};
+     dialog.addEventListener('close',()=>{ticket++;dialog.remove()},{once:true});document.body.append(dialog);dialog.showModal();void find()
+    }))
+   }
    if(cut.source_states.every(s=>s==='current_reference')&&!Object.keys(m.settings||{}).length){
     const trim=button('Remix a beat',()=>{
      const dialog=document.createElement('dialog');dialog.className='immersive-inspector';

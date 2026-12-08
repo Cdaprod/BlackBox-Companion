@@ -412,6 +412,12 @@ class CutTrim(BaseModel):
     end_us:int=Field(gt=0,strict=True)
 
 
+class CutReplace(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    parent_cut_id:str=Field(pattern='^[a-f0-9]{64}$')
+    beat_index:int=Field(ge=0,le=11,strict=True)
+    alternative_id:str=Field(pattern='^[a-f0-9]{64}$')
+
 class Production:
     def __init__(self,runtime):
         self.r=runtime;self.last_related_scan=0;self.last_neighbor_scan=0
@@ -548,6 +554,119 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             kept_at=db.execute('SELECT kept_at FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone()[0]
         return {**available,'kept_at':kept_at}
 
+    @staticmethod
+    def _creative_terms(text):
+        stop=set('about above across after again along also appears around being before below between camera clip could described description does during each footage from have into just like more near only other over people person scene shows shown some than that their them then there these they this those through under video visible what when where which while with would your'.split())
+        return {t for t in re.findall(r'[a-z0-9]{3,}',text.casefold()) if t not in stop and not t.isdigit()}
+
+    def _cut_terms(self,manifest):
+        terms=set()
+        for beat in manifest['beats']:
+            terms.update(self._creative_terms(beat.get('description','')))
+        for topic in manifest.get('provenance',{}).get('relationship_evidence',{}).get('shared_concepts',[]):
+            if isinstance(topic,str):terms.update(self._creative_terms(topic))
+        topic=manifest.get('provenance',{}).get('shared_topic','')
+        if isinstance(topic,str):terms.update(self._creative_terms(topic))
+        return terms
+
+    def _rank_cuts(self,db,cuts,profile):
+        """Explicit saved preferences only; keep all candidates and immutable identities."""
+        weights={};count=0
+        rows=db.execute("""SELECT k.id,k.payload,p.preference FROM cut_preferences p
+            JOIN cut_keeps k ON k.id=p.cut_id ORDER BY p.updated_at DESC,k.id LIMIT 128""").fetchall()
+        for key,raw,preference in rows:
+            m=json.loads(raw)
+            if digest(m)!=key or m.get('profile') not in (None,profile):continue
+            terms=self._cut_terms(m)
+            if not terms:continue
+            count+=1
+            value=1 if preference=='more_like_this' else -1 if preference=='less_like_this' else 0
+            for term in terms:weights[term]=max(-8,min(8,weights.get(term,0)+value))
+        for cut in cuts:
+            matches=sorted(self._cut_terms(cut['manifest']) & weights.keys())
+            cut['ranking']={'preference_score':sum(weights[t] for t in matches),
+                            'matched_preference_terms':[t for t in matches if weights[t]],
+                            'basis':'explicit preference and descriptive term overlap; not quality or confidence'}
+        cuts.sort(key=lambda c:-c['ranking']['preference_score'])
+        return cuts,count
+
+    def _replacement_candidates(self,db,manifest,beat_index,limit=8):
+        if not 0<=beat_index<len(manifest['beats']):raise ValueError('Beat index unavailable')
+        if manifest['settings']:raise ValueError('Use production workflow for composition timing')
+        original=manifest['beats'][beat_index]
+        terms=self._creative_terms(original.get('description',''))
+        if not terms:return []
+        original_roles={r['role'] for r in self._role_hypotheses(original)}
+        desired=original['end_us']-original['start_us']
+        excluded={b['asset_id'] for b in manifest['beats']}
+        policy=self.editorial._policy(db)
+        needles=sorted(terms)[:12]
+        clauses=' OR '.join("instr(lower(json_extract(e.payload,'$.idea.observed_subject')),?)>0" for _ in needles)
+        rows=db.execute("""SELECT a.id,a.revision,a.filename FROM editorial_candidates e
+            JOIN media_assets a ON a.id=e.asset_id AND a.revision=e.revision
+            WHERE e.profile='personal_story' AND ("""+clauses+""")
+            ORDER BY json_extract(e.payload,'$.readiness_score') DESC,a.id LIMIT 128""",needles).fetchall()
+        items=[]
+        for asset,revision,filename in rows:
+            if asset in excluded:continue
+            result=self.editorial._evidence(db,asset,revision,policy)
+            if not result:continue
+            ref,scope,observations=result
+            if scope not in ('private','personal','commercial_candidate'):continue
+            if ref.get('capture_kind') in ('screenshot','screen_recording'):continue
+            for obs in observations:
+                overlap=sorted(terms & self._creative_terms(obs['description']))
+                if not overlap:continue
+                start=ticks(obs['start']);end=ticks(min(obs['end'],ref['duration']))
+                if end-start<desired:continue
+                beat={'asset_id':asset,'revision':revision,'filename':filename,'start_us':start,
+                      'end_us':start+desired,'role':'unclassified','description':obs['description'],
+                      'evidence_id':obs['id'],'evidence_fingerprint':obs['fingerprint']}
+                roles={r['role'] for r in self._role_hypotheses(beat)}
+                item={'beat':beat,'shared_terms':overlap,'shared_roles':sorted(roles & original_roles),
+                      'basis':'description overlap and matching duration; continuity and quality unverified'}
+                item['alternative_id']=digest(item);items.append(item)
+        items.sort(key=lambda a:(-len(a['shared_roles']),-len(a['shared_terms']),a['alternative_id']))
+        distinct=[];seen=set()
+        for item in items:
+            key=item['beat']['asset_id']
+            if key in seen:continue
+            seen.add(key);distinct.append(item)
+            if len(distinct)>=limit:break
+        return distinct
+
+    def cut_alternatives(self,parent_cut_id,beat_index):
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            row=db.execute('SELECT payload FROM cut_keeps WHERE id=?',(parent_cut_id,)).fetchone()
+            if not row:raise ValueError('Parent Keep not found')
+            m=json.loads(row[0])
+            if digest(m)!=parent_cut_id:raise ValueError('Parent Cut identity mismatch')
+            return {'parent_cut_id':parent_cut_id,'beat_index':beat_index,
+                    'alternatives':self._replacement_candidates(db,m,beat_index),'render_authorized':False}
+
+    def replace_keep(self,body):
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute('SELECT payload FROM cut_keeps WHERE id=?',(body.parent_cut_id,)).fetchone()
+            if not row:raise ValueError('Parent Keep not found')
+            m=json.loads(row[0])
+            if digest(m)!=body.parent_cut_id:raise ValueError('Parent Cut identity mismatch')
+            alternative=next((a for a in self._replacement_candidates(db,m,body.beat_index)
+                              if a['alternative_id']==body.alternative_id),None)
+            if not alternative:raise ValueError('Alternative evidence changed; refresh choices')
+            beats=json.loads(json.dumps(m['beats']));beats[body.beat_index]=alternative['beat']
+            cut=self._cut('remix',body.parent_cut_id,m['title'],
+                'Operator-selected replacement with shared descriptive evidence; review the new sequence.',
+                beats,m['profile'],provenance={'parent_cut_id':body.parent_cut_id,'operation':'replace',
+                    'beat_index':body.beat_index,'alternative_id':body.alternative_id,
+                    'shared_terms':alternative['shared_terms'],'shared_roles':alternative['shared_roles']})
+            available=self._cut_availability(db,cut)
+            if any(x!='current_reference' for x in available['source_states']):raise ValueError('Other retained sources changed; resolve them before replacement')
+            db.execute('INSERT OR IGNORE INTO cut_keeps VALUES(?,?,?)',(cut['cut_id'],json.dumps(cut['manifest'],sort_keys=True,separators=(',',':'),allow_nan=False),time.time()))
+            kept_at=db.execute('SELECT kept_at FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone()[0]
+        return {**available,'kept_at':kept_at}
+
     def _cut_availability(self,db,cut):
         states=[]
         for beat in cut['manifest']['beats']:
@@ -629,11 +748,11 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 if fresh:recent.append(fresh)
                 if len(recent)>=3:break
             cuts=recent+cuts
-        for plan in self.discoveries.list()['discoveries'][:6]:
+        for plan in (self.discoveries.list()['discoveries'][:6] if offset==0 else []):
             try:cuts.append(self._discovery_cut(plan))
             except (ValueError,KeyError):continue
         with self.r.db() as db:
-            revisions=[r[0] for r in db.execute('SELECT current_revision FROM compositions ORDER BY rowid DESC LIMIT 6')]
+            revisions=[r[0] for r in db.execute('SELECT current_revision FROM compositions ORDER BY rowid DESC LIMIT 6')] if offset==0 else []
         for revision in revisions:
             try:cuts.append(self._composition_cut(revision))
             except (ValueError,KeyError):continue
@@ -645,7 +764,8 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 if any(x!='current_reference' for x in available['source_states']):continue
                 if db.execute('SELECT 1 FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone():continue
                 result.append(available)
-        return {'cuts':result,'next_offset':page['next_offset'],'basis':'Live evidence projections; kept exact manifests omitted.'}
+            result,feedback=self._rank_cuts(db,result,profile)
+        return {'cuts':result,'next_offset':page['next_offset'],'feedback_examples':feedback,'basis':'Live evidence projections; kept exact manifests omitted; explicit preference reranking within each page.'}
 
     def keep_cut(self,kind,key,expected_id,profile=None):
         """Resolve server-owned proposal again. Never trust a client-authored manifest."""
@@ -1546,6 +1666,16 @@ def install(app,production,require_auth):
     def trim_keep(req:Request,body:CutTrim):
         require_auth(req)
         try:return production.trim_keep(body)
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.get('/api/media/cuts/{parent_cut_id}/alternatives')
+    def cut_alternatives(req:Request,parent_cut_id:str,beat_index:int=0):
+        require_auth(req)
+        try:return production.cut_alternatives(parent_cut_id,beat_index)
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.post('/api/media/cuts/replace')
+    def replace_cut(req:Request,body:CutReplace):
+        require_auth(req)
+        try:return production.replace_keep(body)
         except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/production-opportunities/from-refinement/{key}')
     def propose(req:Request,key:str):
