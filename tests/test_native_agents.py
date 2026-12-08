@@ -1371,7 +1371,7 @@ def test_editorial_frontier_uses_current_evidence_and_separates_destination(nati
     from bridge.progressive import IndexingPolicy
     owner=native.pair('Mac')['agent_id']
     asset=native.discover(owner,reference())['assets'][0]['asset_id']
-    evidence={'level':'L0','coverage':'sampled_frames','value':'A tool moves across a workbench','start_seconds':0,'end_seconds':10}
+    evidence={'level':'L0','predicate':'sampled_video_description','coverage':'sampled_frames','value':'A tool moves across a workbench','start_seconds':0,'end_seconds':10}
     with native.r.db() as db:
         db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
         db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
@@ -1403,7 +1403,7 @@ def test_creator_profiles_match_topics_without_granting_publication(native):
     from bridge.production import EDITORIAL_PROFILES
     owner=native.pair('Mac')['agent_id']
     asset=native.discover(owner,reference())['assets'][0]['asset_id']
-    evidence={'level':'L0','coverage':'sampled_frames','value':'CNC milling aluminum in a workshop','start_seconds':0,'end_seconds':10}
+    evidence={'level':'L0','predicate':'sampled_video_description','coverage':'sampled_frames','value':'CNC milling aluminum in a workshop','start_seconds':0,'end_seconds':10}
     with native.r.db() as db:
         db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
         db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
@@ -1423,3 +1423,24 @@ def test_creator_profiles_match_topics_without_granting_publication(native):
     assert not short['publishing_allowed'] and not short['render_authorized']
     native.retrieval.set_scope(asset,'private')
     assert not frontier.list('cdaprod_youtube_shorts')['candidates']
+
+
+def test_editorial_ignores_generic_visual_vectors_and_reports_progress(native):
+    from bridge.progressive import IndexingPolicy
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        generic={'level':'L3','coverage':'sampled_frames','value':'Direct visual evidence; no generated description','start_seconds':1,'end_seconds':1}
+        db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
+                   ('generic-visual',asset,'r1','fixture','L3','apple_photos',json.dumps(generic)))
+    frontier=native.production.editorial
+    assert frontier.step()==0
+    assert frontier.status()['stored_candidates']['personal_story']==0
+    assert frontier.list()['candidates']==[]
+    with native.r.db() as db:
+        generic.update(predicate='visible_frame_description',value='A tool cuts aluminum')
+        db.execute('UPDATE retrieval_records SET payload=? WHERE id=?',(json.dumps(generic),'generic-visual'))
+    assert frontier.step()==1
+    assert frontier.status()['stored_candidates']['personal_story']==1
+    assert frontier.list()['candidates'][0]['idea']['observed_subject']=='A tool cuts aluminum'

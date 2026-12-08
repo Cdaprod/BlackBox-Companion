@@ -802,6 +802,15 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 raise
         finally:n.keyword_busy=False
 
+    async def editorial_loop(self):
+        while True:
+            try:
+                if not self.n.maintenance and self.n.retrieval.governor.background_allowed():
+                    await asyncio.to_thread(self.n.production.editorial.step,32)
+            except asyncio.CancelledError:raise
+            except Exception:logging.getLogger(__name__).warning('Editorial reconciliation pending',exc_info=True)
+            await asyncio.sleep(5)
+
     async def relationship_loop(self):
         while True:
             try:
@@ -820,7 +829,6 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                         await asyncio.to_thread(self.n.repair_vectors,policy)
                     await asyncio.to_thread(self.n.production.hydrate_related,policy)
                     await asyncio.to_thread(self.n.production.relationship_ledger.step)
-                    await asyncio.to_thread(self.n.production.editorial.step)
             except asyncio.CancelledError:raise
             except Exception:logging.getLogger(__name__).warning('Relationship reconciliation pending',exc_info=True)
             await asyncio.sleep(5)
@@ -882,6 +890,7 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             db.execute('UPDATE indexing_progress SET state="retry_pending" WHERE state="starting"')
             db.execute('UPDATE semantic_enrichment SET state="retry_pending" WHERE state="starting"')
         relationships=asyncio.create_task(self.relationship_loop()) if self.n.pipeline_enabled else None
+        editorial=asyncio.create_task(self.editorial_loop()) if self.n.pipeline_enabled else None
         try:
             while True:
                 try:await self.step()
@@ -889,9 +898,9 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                 except Exception:logging.getLogger(__name__).warning('Indexing admission pending',exc_info=True)
                 await asyncio.sleep(2)
         finally:
-            if relationships:
-                relationships.cancel()
-                await asyncio.gather(relationships,return_exceptions=True)
+            background=[task for task in (relationships,editorial) if task is not None]
+            for task in background:task.cancel()
+            if background:await asyncio.gather(*background,return_exceptions=True)
 
 def install(app,indexer,require_auth):
     @app.get('/api/media/index/manifest/{asset_id}')

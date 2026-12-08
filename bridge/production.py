@@ -169,7 +169,8 @@ def load_editorial_profiles():
     return profiles
 
 EDITORIAL_PROFILES=load_editorial_profiles()
-EDITORIAL_VERSION='evidence-readiness-v1'
+EDITORIAL_VERSION='evidence-readiness-v2'
+EDITORIAL_PREDICATES={'sampled_video_description','sampled_interval_description','sampled_visual_change','visible_frame_description'}
 
 class EditorialFrontier:
     """Bounded projection of existing evidence; never reads media."""
@@ -196,12 +197,10 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             return ref,visibility
         return None
 
-    def _candidate(self,db,asset,revision,profile,policy):
+    def _evidence(self,db,asset,revision,policy):
         source=self._source(db,asset,revision,policy)
         if not source:return None
         ref,visibility=source
-        config=EDITORIAL_PROFILES[profile]
-        if config['requires_commercial_scope'] and visibility!='commercial_candidate':return None
         rows=db.execute("""SELECT r.id,r.payload FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
             WHERE r.asset_id=? AND r.revision=? AND r.provider='apple_photos' AND r.level IN ('L0','L1','L2','L3')
             AND coalesce(c.active,1)=1 ORDER BY r.rowid DESC LIMIT 96""",(asset,revision)).fetchall()
@@ -209,6 +208,7 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
         for key,raw in rows:
             value=safe_json_object(raw)
             if not value or value.get('coverage') not in ('sampled_frames','continuous_interval','operator_attestation'):continue
+            if value.get('predicate') not in EDITORIAL_PREDICATES:continue
             caption=value.get('value');left=value.get('start_seconds');right=value.get('end_seconds')
             if type(caption) is not str or not caption.strip() or value.get('level') not in ('L0','L1','L2','L3'):continue
             if type(left) not in (int,float) or type(right) not in (int,float) or not 0<=left<=right<=ref['duration']+.2:continue
@@ -217,6 +217,17 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             observations.append({'id':key,'fingerprint':fp,'level':value['level'],'start':left,'end':right,'description':caption[:500]})
             if len(observations)>=8:break
         if not observations:return None
+        observations.sort(key=lambda x:(x['start'],x['end'],x['id']))
+        return ref,visibility,observations
+
+    def _candidate(self,db,asset,revision,profile,policy):
+        return self._project(asset,revision,profile,self._evidence(db,asset,revision,policy))
+
+    def _project(self,asset,revision,profile,evidence):
+        if not evidence:return None
+        ref,visibility,observations=evidence
+        config=EDITORIAL_PROFILES[profile]
+        if config['requires_commercial_scope'] and visibility!='commercial_candidate':return None
         text=' '.join(o['description'].casefold() for o in observations)
         matches=[t for t in config['topics'] if re.search(r'(?<!\w)'+re.escape(t.casefold())+r'(?!\w)',text)]
         if config['topics'] and not matches:return None
@@ -262,15 +273,17 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             # Revisit existing candidates too, so withdrawn evidence is retired.
             q="""SELECT a.id,a.revision FROM media_assets a WHERE a.id>? AND (
                 EXISTS(SELECT 1 FROM retrieval_records r WHERE r.asset_id=a.id AND r.revision=a.revision
-                    AND r.provider='apple_photos' AND r.level IN ('L0','L1','L2','L3'))
+                    AND r.provider='apple_photos' AND r.level IN ('L0','L1','L2','L3')
+                    AND CASE WHEN json_valid(r.payload) THEN json_extract(r.payload,'$.predicate') IN ('sampled_video_description','sampled_interval_description','sampled_visual_change','visible_frame_description') ELSE 0 END)
                 OR EXISTS(SELECT 1 FROM editorial_candidates e WHERE e.asset_id=a.id))""";args=[cursor]
             if policy.get('asset_ids'):
                 q+=' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')';args.extend(policy['asset_ids'])
             rows=db.execute(q+' ORDER BY a.id LIMIT ?',args+[limit]).fetchall()
             changed=0
             for asset,rev in rows:
+                evidence=self._evidence(db,asset,rev,policy)
                 for profile in EDITORIAL_PROFILES:
-                    item=self._candidate(db,asset,rev,profile,policy)
+                    item=self._project(asset,rev,profile,evidence)
                     if item:
                         raw=json.dumps(item,sort_keys=True,separators=(',',':'),allow_nan=False)
                         changed+=db.execute("""INSERT INTO editorial_candidates VALUES(?,?,?,?)
@@ -281,6 +294,17 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             else:cursor=rows[-1][0]
             db.execute('INSERT OR REPLACE INTO editorial_frontier VALUES(1,?,?,?)',(scope,cursor,passes))
             return changed
+
+    def status(self):
+        """Stored projection counts are progress, not rights or validity assertions."""
+        with self.r.db() as db:
+            policy=self._policy(db)
+            state=db.execute('SELECT passes,length(cursor) FROM editorial_frontier WHERE id=1').fetchone()
+            counts=dict(db.execute('SELECT profile,count(*) FROM editorial_candidates GROUP BY profile').fetchall())
+        return {'enabled':bool(policy.get('enabled')),'completed_passes':state[0] if state else 0,
+                'cursor_active':bool(state and state[1]),'evaluator':EDITORIAL_VERSION,
+                'stored_candidates':{key:counts.get(key,0) for key in EDITORIAL_PROFILES},
+                'basis':'Stored projections; candidate reads revalidate current evidence, revision and scope.'}
 
     def list(self,profile='personal_story',limit=20):
         if profile not in EDITORIAL_PROFILES or not 1<=limit<=50:raise ValueError('Invalid editorial filter')
@@ -1124,6 +1148,10 @@ def install(app,production,require_auth):
     def opportunities(req:Request):
         require_auth(req)
         return production.opportunities()
+    @app.get('/api/media/editorial-status')
+    def editorial_status(req:Request):
+        require_auth(req)
+        return production.editorial.status()
     @app.get('/api/media/editorial-opportunities')
     def editorial_opportunities(req:Request,profile:str='personal_story',limit:int=20):
         require_auth(req)
