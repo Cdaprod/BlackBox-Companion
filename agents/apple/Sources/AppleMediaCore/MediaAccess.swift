@@ -8,12 +8,12 @@ import UniformTypeIdentifiers
 import VideoToolbox
 
 public enum MediaAccess {
-    public static func requestVideo(_ asset: PHAsset, network: Bool, original: Bool) async -> (AVPlayerItem?,[AnyHashable:Any]?) {
+    public static func requestVideo(_ asset: PHAsset, network: Bool, original: Bool, highQuality: Bool = false) async -> (AVPlayerItem?,[AnyHashable:Any]?) {
         await withCheckedContinuation { continuation in
             let state=CompletionGate(continuation)
             let options=PHVideoRequestOptions();options.isNetworkAccessAllowed=network
             options.version=original ? .original : .current
-            if !original {options.deliveryMode = .fastFormat}
+            if !original {options.deliveryMode = highQuality ? .highQualityFormat : .fastFormat}
             let manager=PHImageManager.default()
             let id=manager.requestPlayerItem(forVideo:asset,options:options) {item,info in state.finish((item,info))}
             state.setCancellation {manager.cancelImageRequest(id)}

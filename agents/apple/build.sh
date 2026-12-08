@@ -2,6 +2,11 @@
 set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 agent_root="$HOME/Library/Application Support/BlackBoxCompanion"
+app_path="$agent_root/CompanionPhotosProbe.app"
+if [[ $# -ne 0 ]]; then
+    [[ $# -eq 2 && "$1" == "--stage" && "$2" == "$agent_root"/.agent-stage.*/CompanionPhotosProbe.app && ! -e "$2" ]] || { echo "Invalid staging destination" >&2; exit 2; }
+    app_path="$2"
+fi
 # Probe public symbols in the selected macOS SDK, without accessing Photos.
 # A plain SwiftPM build remains compatible and uses the unsupported fallback.
 sdk_path="$(xcrun --sdk macosx --show-sdk-path)"
@@ -18,7 +23,6 @@ if swiftc -typecheck -sdk "$sdk_path" "$repo_root/agents/apple/SDKChecks/Metadat
 else
     printf 'PhotoKit mutation API symbols unavailable; execution remains disabled\n'
 fi
-app_path="$agent_root/CompanionPhotosProbe.app"
 mkdir -p "$app_path/Contents/MacOS"
 cp "$agent_root/build/debug/CompanionPhotosProbe" "$app_path/Contents/MacOS/CompanionPhotosProbe"
 python3 - "$app_path/Contents/Info.plist" <<'PY'
