@@ -1,0 +1,44 @@
+name: README showcase
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - README.md
+      - docs/showcase/**
+      - tools/showcase/**
+      - .github/workflows/readme-showcase.yml
+      - blackbox-portable-dashboard.html
+      - bridge/library_grid.js
+      - bridge/native_agents.py
+      - bridge/server.py
+      - agents/apple/Sources/**
+  workflow_dispatch:
+    inputs:
+      strict:
+        description: Require all owner captures to be current
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  showcase:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate provenance and build preview
+        run: python3 tools/showcase/check_readme.py --output "$RUNNER_TEMP/readme-showcase" | tee "$RUNNER_TEMP/showcase-report.txt"
+        shell: bash
+      - name: Publish review preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: readme-showcase
+          path: |
+            ${{ runner.temp }}/readme-showcase/
+            ${{ runner.temp }}/showcase-report.txt
+          if-no-files-found: error
+          retention-days: 14
+      - name: Require current screenshots for review
+        if: ${{ (github.event_name == 'pull_request' && !github.event.pull_request.draft) || (github.event_name == 'workflow_dispatch' && inputs.strict) }}
+        run: python3 tools/showcase/check_readme.py --strict

@@ -1,0 +1,19 @@
+# README showcase — owner media only
+
+The root README is a product page, not a changelog. The order in [readme-manifest.json](readme-manifest.json) is the canonical visual story: Discoveries, Media Library, interval inspector, semantic search, native Library Agent, portfolio, composition, stock preparation. Embed only populated slots, in manifest order. Historical images are deliberately dated; they cannot satisfy current-build acceptance.
+
+## Capture and approve on the owner's machine
+
+1. Use the actual authorized Companion UI against the owner's existing library/account. Do not seed the app, use a test clip, replay mocked API data, regenerate footage, or rerun indexing to obtain a screenshot. Never use a screenshot of the GitHub README itself.
+2. Capture actual desktop (approximately 1440px wide), native macOS window, or mobile (390px CSS width at native DPR) as appropriate. Show populated cards, meaningful thumbnails, readable contextual metadata, real controls, and the relevant UI state. Wait for visible images to finish loading; exclude blank/pending/error cards. For an inspector distinguish sampled frames from continuous video. For composition show real source selections; do not imply final output was rendered.
+3. Review locally before any public commit. Exclude sensitive people/scenes, identifiable private information, account credentials, tokens, URLs with secrets, internal identifiers and unrelated windows. Use only owner-approved media and data for public release. Crop browser chrome or redact private details without inventing UI or data. Do not copy originals, raw vectors, production databases, browser profiles or cookies into GitHub.
+4. Save the approved PNG as `docs/showcase/readme/<slot-id>.png`. Set the slot's path, status to `current`, source to `owner-library` or `owner-portfolio`, captured date (YYYY-MM-DD), `approved: true`, `capture_revision` to the full commit SHA of the source actually running, and `blob` to the output of `git hash-object <image-path>`. If the running source is dirty or not committed, do not label it current until a reproducible revision is available. Record the date in the adjacent README caption and replace the relevant historical image. Embed in manifest order.
+5. Run `python3 tools/showcase/check_readme.py --strict --output /tmp/companion-readme-preview` from the repository. Open the generated index.html and inspect it at desktop and phone widths. Commit only the approved image(s), manifest and README together on a review branch.
+
+## CI contract
+
+GitHub-hosted CI never authenticates to Companion or Photos, downloads personal originals, starts inference, or captures fake production UI. It validates embedded PNG paths, exact order, blob integrity, capture metadata and relative README links, then builds a standalone HTML contact sheet with the already-published images. It reports missing and historical slots and flags current screenshots whose relevant source has changed. Strict mode requires every slot to be current, explicitly approved and matched to a source revision with no relevant drift. It is required by the showcase workflow on non-draft PRs that affect this surface; manual strict execution is also available. The draft may report incomplete slots without representing them as finished.
+
+The CI gate checks declared provenance and file integrity; it cannot prove visual quality or whether a human's provenance statement is true. Human review remains required. Synthetic regression screenshots belong in temporary test outputs, never the README manifest. No unattended publication or automatic owner-library capture is enabled.
+
+The original prototype screenshots and older showcase assets are retained for historical documentation, not the product hero. The existing desktop suggested-interval capture contains pending thumbnails and is intentionally not promoted. The related-recordings image is not promoted pending privacy and visual review.
