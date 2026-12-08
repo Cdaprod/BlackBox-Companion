@@ -87,3 +87,6 @@ New PhotoKit poster endpoints are live (owner-authenticated GET: HTTP 200 queued
 ### V07 macOS commissioning helper
 
 Prepared executable agents/apple/Commission PhotoKit Agent.command for safe one-click Finder commissioning. Requires the real user session and existing paired app; refuses to overwrite the running process, backs up the signed bundle, verifies build/signature through build.sh, and launches the same bundle. Not executed under Handoff's isolated HOME; live native thumbnail delivery remains unverified.
+
+### V08 native upgrade lifecycle
+Replaced the manual-quit commissioning gate with a staged, signed update, exact-bundle normal termination, bounded wait, concurrent upgrade lock, previous-bundle rollback and relaunch. The new Agent menu drains active work before opening the registered local updater. The old running build cannot drain through the new protocol. No actual user-session install, Photos authorization change or live thumbnail verification was performed by the isolated Handoff executor.

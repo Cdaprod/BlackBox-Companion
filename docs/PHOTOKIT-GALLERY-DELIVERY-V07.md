@@ -60,3 +60,10 @@ Under the user's real macOS Finder session: first quit the currently running Com
 It deliberately refuses to upgrade while the native agent is running. macOS may require Photos permission to be granted again after application code re-signing. Handoff's isolated command worker must not invoke this helper as if it were a genuine Finder login session.
 
 The helper was syntax-checked using bash -n, but **has not been executed** in the real macOS session. Once commissioned, verify that /api/assets/{asset_id}/thumbnail transitions from queued to ready for an actual locally available source, then verify a real thumbnail renders in the mobile gallery. Do not claim that transition in advance.
+
+
+## Native update lifecycle (V08 follow-up)
+
+The user-initiated commissioning helper now stages and validates the replacement before asking the exact installed bundle to terminate normally. No force termination, TCC changes, credential copies, automatic network updates or reindexing. The previous signed application is moved aside and restored on installation failure. The helper locks concurrent upgrades and refuses to replace a still-running executable. Successful installation registers the local helper path for the Agent → Install Local Update… menu.
+
+The menu pauses new discovery, thumbnail, context and analysis intake, waits for active work to finish (bounded wait), and opens the local commissioning helper. The original legacy build cannot participate in this drain protocol; its first user-initiated update requests normal termination and uses the existing persistent discovery cursor. If the updater refuses, fails or is cancelled before replacement, the current agent remains installed and the new menu resumes intake when the helper lock disappears. No unattended source pull or automatic installation is enabled. Ad-hoc signing can still require an explicit macOS Photos permission grant.
