@@ -11,6 +11,10 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from PIL import Image
+try:
+    from .native_reference import acquisition_retry_at
+except ImportError:
+    from native_reference import acquisition_retry_at
 
 class PreviewAdmissionDeferred(ValueError):
     """A busy preview queue is not a failed media acquisition."""
@@ -271,12 +275,15 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                     prior=db.execute("SELECT state,attempts,job FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='frames'",(owner,asset,revision)).fetchone()
                 if prior and prior[0]=='queued' and prior[2]:
                     with self.r.db() as db:
-                        state=db.execute("SELECT state,error FROM media_analysis WHERE key=?",(prior[2],)).fetchone()
+                        state=db.execute("""SELECT m.state,m.error FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                            WHERE m.key=? AND m.asset_id=? AND m.revision=? AND j.agent_id=?""",
+                            (prior[2],asset,revision,owner)).fetchone()
+                        retry_at=acquisition_retry_at(db,prior[2],state[1],time.time()) if state and state[0]=='error' else None
                     if state and state[0] in ('queued','sampling','running'):
                         self.defer(owner,asset,revision,'frames');return False
-                    if state and state[0]=='error' and state[1]=='Source acquisition deferred by shared cooldown':
+                    if retry_at is not None:
                         with self.db() as db:
-                            db.execute("UPDATE prepared SET state='retry_pending',attempts=max(0,attempts-1),job=NULL,next_retry=? WHERE owner=? AND asset=? AND revision=? AND kind='frames' AND job=?",(time.time()+30,owner,asset,revision,prior[2]))
+                            db.execute("UPDATE prepared SET state='retry_pending',attempts=max(0,attempts-1),job=NULL,next_retry=? WHERE owner=? AND asset=? AND revision=? AND kind='frames' AND job=?",(retry_at,owner,asset,revision,prior[2]))
                         return False
                     if prior[1]>=3:
                         with self.db() as db:

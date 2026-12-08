@@ -260,3 +260,24 @@ def test_failed_inference_retains_validated_local_frames(native,monkeypatch):
         with native.r.db() as db:
             assert db.execute('SELECT count(*) FROM retrieval_records WHERE asset_id=? AND vector IS NOT NULL',(asset,)).fetchone()[0]==0
     asyncio.run(run())
+
+
+def test_preparation_network_deferral_preserves_attempt_budget(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,include_screen_media=True,prepared_media=True).model_dump_json(),))
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+    key=asyncio.run(native.analyze(asset,purpose='perception',browser_only=True))['key']
+    with native.r.db() as db:
+        db.execute("UPDATE media_analysis SET state='error',error='Photos sampling: source_network_required; previous observations preserved' WHERE key=?",(key,))
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(agent,asset,'r1','source_network_required',3,time.time()-1))
+    with native.prepared.db() as db:
+        db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry,job) VALUES(?,?,?,'frames','queued',3,0,?)",(agent,asset,'r1',key))
+    assert asyncio.run(native.prepared.frame_step()) is False
+    with native.prepared.db() as db:
+        state,attempts,job,retry=db.execute("SELECT state,attempts,job,next_retry FROM prepared").fetchone()
+        assert (state,attempts,job)==('retry_pending',2,None)
+        assert retry>time.time()
