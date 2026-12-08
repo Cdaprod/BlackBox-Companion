@@ -204,6 +204,14 @@ def make_server(provider,token,port,state=None,captioner=None):
                             if image.format!='JPEG' or max(image.size)>384:raise ValueError('Invalid prepared frame')
                             image.load();images.append(image.convert('RGB'))
                         hashes.append(hashlib.sha256(raw).hexdigest())
+                    # Both routes already share the exclusive inference
+                    # semaphore. Do not hold visual weights while loading a
+                    # second model. Identity/processor stay resident; visual
+                    # weights reload on the next visual or query request.
+                    suspend=getattr(provider,'suspend_for_caption',None)
+                    if callable(suspend):
+                        suspend()
+                        if memory_pressure()!='normal':return self.send(503,{'error':'Normal host memory pressure required'})
                     result=state.captioner.generate(images)
                     if len(result.get('captions',[]))!=len(hashes):raise ValueError('Incomplete caption result')
                     return self.send(200,{**result,'frame_sha256':hashes})

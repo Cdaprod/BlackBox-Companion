@@ -64,7 +64,7 @@ def last_worker_failure(output):
     # Preserve the first causal failure even if cleanup subsequently fails.
     return next((allowed[line] for line in output.splitlines() if line in allowed),('unknown','unknown'))
 
-def bounded_caption_batch(images,generate,pressure,*,max_attempts=7):
+def bounded_caption_batch(images,generate,pressure,*,max_attempts=7,partial=False):
     """Recover shape/batch failures in the same loaded model, in input order.
 
     Never retry under elevated memory pressure; never substitute captions.
@@ -73,22 +73,30 @@ def bounded_caption_batch(images,generate,pressure,*,max_attempts=7):
     if not 1<=len(images)<=12 or not 1<=max_attempts<=7:raise ValueError('Invalid physical caption batch')
     attempts=0
     splits=0
-    def run(part):
+    def run(part,reserve=0):
         nonlocal attempts,splits
         if pressure()!='normal':raise RuntimeError('Host pressure increased')
+        if attempts>=max_attempts-reserve:
+            if partial:return [None]*len(part)
+            raise RuntimeError('Caption split budget exhausted')
         attempts+=1
         try:
             values=generate(part)
             if len(values)!=len(part):raise ValueError('Incomplete caption batch')
             return list(values)
-        except (RuntimeError,ValueError,IndexError):
-            if len(part)<2 or attempts+2>max_attempts or pressure()!='normal':raise
+        except (RuntimeError,ValueError,IndexError) as error:
+            if pressure()!='normal':raise
+            if len(part)<2 or attempts+2>max_attempts-reserve:
+                if partial:
+                    worker_failure('batch',error)
+                    return [None]*len(part)
+                raise
             splits+=1
             middle=len(part)//2
-            left=run(part[:middle])
-            if attempts>=max_attempts:raise RuntimeError('Caption split budget exhausted')
-            return left+run(part[middle:])
+            left=run(part[:middle],reserve+1)
+            return left+run(part[middle:],reserve)
     values=run(images)
+    if partial and all(value is None for value in values):raise RuntimeError('No recoverable caption results')
     return values,{'attempts':attempts,'splits':splits}
 
 class CaptionProvider:
@@ -179,11 +187,18 @@ class CaptionProvider:
                 def generate_part(items):
                     return batch_generate(model,processor,images=items,prompts=[PROMPT]*len(items),
                         max_tokens=64,greedy_sampling=True,group_by_shape=True).texts
-                values,stats=bounded_caption_batch(part,generate_part,self.pressure)
+                try:
+                    values,stats=bounded_caption_batch(part,generate_part,self.pressure,partial=True)
+                except RuntimeError:
+                    if self.pressure()!='normal':raise
+                    # A failed physical group cannot discard another group's
+                    # completed captions. A wholly failed request still fails.
+                    values=[None]*len(part);stats={'attempts':0,'splits':0}
                 attempts+=stats['attempts'];splits+=stats['splits']
                 inference+=time.perf_counter()-begin
                 captions.extend(v.strip() if isinstance(v,str) and valid_caption(v.strip()) else None for v in values)
             if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
+            if not any(c is not None for c in captions):raise RuntimeError('No valid caption results')
             return {'captions':captions,'inference_seconds':inference,'elapsed_seconds':time.perf_counter()-started,
                     'physical_attempts':attempts,'fallback_splits':splits,**self.capabilities()}
         except Exception as error:

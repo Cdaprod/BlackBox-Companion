@@ -752,13 +752,22 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             worker.next_attempt=time.monotonic()+20
             return False
         if n.maintenance or n.keyword_busy or not worker.enabled():return False
-        # Stop new background claims, not operator previews or existing leases.
-        # A bounded reservation removes idle-pipeline starvation without forcing
-        # cancellation or an unbounded stop of the other indexing lanes.
+        # Do not reserve the lane while a legacy model is resident. Check
+        # residency before the reservation; allow unrelated native work to
+        # progress during natural expiry rather than holding a 45s barrier.
+        try:
+            resident=await asyncio.to_thread(n.vision,'host','/api/ps')
+        except Exception:
+            worker.next_attempt=time.monotonic()+10
+            return False
+        if resident.get('models'):
+            worker.next_attempt=time.monotonic()+5
+            return False
+        if n.maintenance or n.keyword_busy or not worker.enabled():return False
         n.keyword_busy=True
         began=time.monotonic()
         try:
-            deadline=began+45
+            deadline=began+5
             while True:
                 if n.maintenance or not worker.enabled():return False
                 with self.r.db() as db:
@@ -766,20 +775,10 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                         WHERE m.state='running' OR (m.state='sampling' AND j.lease_until>?) LIMIT 1""",(time.time(),)).fetchone()
                 if not active and not n.active_batches:break
                 if time.monotonic()>=deadline:
-                    worker.next_attempt=time.monotonic()+30
+                    worker.next_attempt=time.monotonic()+5
                     worker.metrics['reservation_deferrals']=worker.metrics.get('reservation_deferrals',0)+1
                     return False
-                await asyncio.sleep(1)
-            # The ordinary host model keep-alive may still be active. Give it
-            # bounded time to expire naturally; never force-unload a model.
-            while True:
-                if n.maintenance or not worker.enabled():return False
-                resident=await asyncio.to_thread(n.vision,'host','/api/ps')
-                if not resident.get('models'):break
-                if time.monotonic()>=deadline:
-                    worker.next_attempt=time.monotonic()+30
-                    return False
-                await asyncio.sleep(2)
+                await asyncio.sleep(.25)
             worker.metrics['last_reservation_seconds']=time.monotonic()-began
             task=asyncio.create_task(asyncio.to_thread(worker.run,selection))
             try:return await asyncio.shield(task)

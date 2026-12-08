@@ -48,10 +48,28 @@ class MLXGemmaProvider:
         self.mx=mx;self.space=CANONICAL;self.execution=dict(EXECUTION)
         self.lock=threading.Lock()
         mx.set_memory_limit(3*1024**3);mx.set_cache_limit(256*1024**2)
-        config=load_config(checkpoint);config["audio_config"]=None
-        self.model=load_embedding_model(checkpoint,config=config,strict=True)
+        self.checkpoint=checkpoint
+        self.model=None
+        self._ensure_model()
         self.processor=local_processor(checkpoint)
         self.prompt=json.loads((checkpoint/"config_sentence_transformers.json").read_text())["prompts"]["SearchQuery"]
+
+    def _ensure_model(self):
+        # Caller owns the provider lock (or is constructing the provider).
+        if self.model is None:
+            from mlx_vlm.embedding_loader import load_embedding_model
+            from mlx_vlm.utils import load_config
+            config=load_config(self.checkpoint);config["audio_config"]=None
+            self.model=load_embedding_model(self.checkpoint,config=config,strict=True)
+
+    def suspend_for_caption(self):
+        """Release visual weights before entering the isolated caption worker."""
+        import gc
+        with self.lock:
+            self.mx.synchronize()
+            self.model=None
+            gc.collect()
+            self.mx.clear_cache()
 
     def _normalize(self,output,count):
         mx=self.mx
@@ -65,12 +83,14 @@ class MLXGemmaProvider:
     def query(self,text):
         if not isinstance(text,str) or not text.strip() or len(text)>1000:raise ValueError("Query requires 1–1000 characters")
         with self.lock:
+            self._ensure_model()
             inputs=self.processor.tokenizer([self.prompt+text],padding=True,return_tensors="np")
             return self._normalize(self.model(**{k:self.mx.array(v) for k,v in inputs.items()}),1)[0]
 
     def images(self,images):
         if not 1<=len(images)<=12 or any(min(i.size)<1 or max(i.size)>768 for i in images):raise ValueError("Invalid image batch")
         with self.lock:
+            self._ensure_model()
             inputs=self.processor(images=[[i.convert("RGB")] for i in images],return_tensors="mlx")
             if inputs["input_ids"].shape[0]!=len(images):raise ValueError("Image batch identity mismatch")
             return self._normalize(self.model(**inputs),len(images))
@@ -95,6 +115,7 @@ class MLXGemmaProvider:
             im=image.convert("RGB");im.thumbnail((384,384),Image.Resampling.LANCZOS);frames.append(np.asarray(im))
         fps=2/(timestamps[-1]-timestamps[0])
         with self.lock:
+            self._ensure_model()
             inputs=self.processor(videos=[np.stack(frames)],video_metadata=[{"fps":fps,"total_num_frames":3}],
                 do_sample_frames=False,return_tensors="mlx")
             return self._normalize(self.model(**inputs),1)[0]

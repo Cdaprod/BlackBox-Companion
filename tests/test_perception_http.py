@@ -203,6 +203,33 @@ class EncoderHTTPTests(unittest.TestCase):
         finally:
             self.url=old;server.shutdown();server.server_close();thread.join(3)
 
+    def test_caption_releases_visual_residency_before_inference(self):
+        import base64,io
+        from PIL import Image
+        events=[]
+        self.provider.suspend_for_caption=lambda:events.append('suspend')
+        class Captioner:
+            max_frames=24
+            def generate(self,images):
+                events.append('caption')
+                return {'captions':['A blue rectangle fills the image']*len(images)}
+        server=make_server(self.provider,self.credential,0,captioner=Captioner())
+        thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
+        old=self.url;self.url='http://127.0.0.1:'+str(server.server_port)
+        im=io.BytesIO();Image.new('RGB',(64,32),'blue').save(im,'JPEG')
+        frame=base64.b64encode(im.getvalue()).decode()
+        try:
+            with patch('service.memory_pressure',return_value='normal'):
+                self.assertEqual(self.call('/captions',{'frames':[frame]})[0],200)
+                self.assertEqual(events,['suspend','caption'])
+                self.assertEqual(self.call('/query',{'query':'next'})[0],200)
+            events.clear()
+            with patch('service.memory_pressure',side_effect=['normal','warning']):
+                self.assertEqual(self.call('/captions',{'frames':[frame]})[0],503)
+                self.assertEqual(events,['suspend'])
+        finally:
+            self.url=old;server.shutdown();server.server_close();thread.join(3)
+
     def test_invalid_input_releases_admission_slot(self):
         self.assertEqual(self.call("/query", {})[0], 422)
         self.assertEqual(self.call("/query", {"query": "next"})[0], 200)
@@ -329,6 +356,19 @@ class CaptionProcessIsolationTests(unittest.TestCase):
         with self.assertRaises(IndexError):
             bounded_caption_batch(list(range(12)),generate,lambda:'normal',max_attempts=1)
         self.assertEqual(len(calls),1)
+
+    def test_partial_batch_retains_independent_successes(self):
+        from caption_provider import bounded_caption_batch
+        calls=[]
+        def generate(items):
+            calls.append(list(items))
+            if 0 in items:raise ValueError('bad frame')
+            return [str(x) for x in items]
+        values,stats=bounded_caption_batch(list(range(4)),generate,lambda:'normal',partial=True)
+        self.assertEqual(values,[None,'1','2','3'])
+        self.assertLessEqual(stats['attempts'],7)
+        with self.assertRaises(RuntimeError):
+            bounded_caption_batch([0],generate,lambda:'normal',partial=True)
 
     def test_batch_isolation_never_retries_under_pressure(self):
         from caption_provider import bounded_caption_batch
