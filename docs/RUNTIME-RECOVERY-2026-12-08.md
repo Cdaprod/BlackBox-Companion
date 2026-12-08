@@ -163,3 +163,57 @@ assets, inspect historical attempt provenance before any recovery of blocked
 rows, and measure durable publication over sustained intervals. Preserve the
 existing commissioned runtime and unrelated dirty changes; no new Photos
 permissions, source mutations, or speculative whole-catalog resets.
+
+## Milestone 5: native acquisition admission and bounded historical recovery
+
+User assigned PR #2 to a separate conversation; the main runtime track must
+not edit or merge its work. Initial audit 11fc0c48062e470b90ae066155f220a6:
+15,199/15,199 synced vectors, 384 inferred caption receipts. Current eligible
+native video coverage by distinct asset: L0 text 656, L1 text 467, L1 sampled
+sequence 62, L2 text 410, L3 visual 4,268, L3 text 673. Historical frame rows
+without retained job identity: 30 blocked, 188 retry_pending at one attempt,
+261 retry_pending at two attempts. Absence of retained job identity does not
+prove that historical failures were spurious; expired preview jobs may have
+been removed under the existing retention contract.
+
+Commit b27a313e0f42b86b12d7055ad56349deadfc6f3d adds owner-aware multi-page
+acquisition discovery (up to four pages of 128 references), exact expected
+owner/revision admission, preservation of an active queued acquisition past
+its retry deadline, and a durable one-time recovery ledger for ambiguous
+blocked legacy frames. Legacy recovery is bounded, excludes retained jobs,
+revocation, stale references, policy exclusions and stopped semantic work,
+preserves previous attempt counts, and grants only one additional attempt.
+The feature is default off (MEDIA_PREPARED_LEGACY_RECOVERY=1 opts in).
+Five new tests cover recovery once across restart, stale/revoked/retained
+source exclusion, sparse scanning, active job exhaustion and pinned owner.
+Focused regression f599fa03051f430f97464f50744e3151: 124 passed.
+
+Offline candidate job 02106de6ddc44798807045bd4e88c901 exited 0. Image
+sha256:2746dcb616e541f14edb194f0eddee22e38444da51756516b3d09f9051ae4305,
+tag blackbox-companion-bridge-candidate:acquisition-b27a313. Guarded
+bridge-only deployment 03466ef29586408cbc3c7278da93a995 exited 0; preserved
+15,318 vectors, 480 caption receipts, three queued identities, policy,
+mounts, other service identities, native encoder space and LaunchAgent.
+Persistent override updated; prior override backed up. Legacy recovery
+remains disabled: the inspected dirty Swift ProbeApp.execute implementation
+passes network:true when requesting video regardless of the job sampling
+network_access field. This is a source-level contract mismatch, not yet proof
+of the installed binary's exact behavior. Do not expand historical acquisition
+until the native acquisition contract is reconciled and verified. ProbeApp
+has unrelated pending changes; do not overwrite them or include them in a
+selected-file commit. Existing source acquisition behavior and grants are
+unchanged by the bridge deployment.
+
+Audit 2351dd71879a436189b9d04b9a77d725: historical short-interval projection
+already enabled with 160 active projections; no missing vectors for eligible
+completed native observations. Semantic enrichment 126 completed, 531
+review_required, one failed, two queued and five stale. Temporal understanding
+9,572 pending, 454 completed, four queued, four retry_pending, ten
+review_required, one failed. Recent 27 completed semantic jobs average 3.49 s
+sampling and 33.07 s inference wall time (not a full end-to-end latency).
+Lower-layer evidence creation, not embedding repair, is the principal gap.
+Read-only follow-up audit ed50765032d94d69bfaac664276eda67 is checking reverse
+short-scope eligibility and caption-derived summary opportunities. Do not
+claim coverage or throughput gains from unqualified projections, duplicate
+vectors, or artificial temporal events. Complete catalog hydration and
+7,000 sustained new canonical vectors/hour are still outstanding.
