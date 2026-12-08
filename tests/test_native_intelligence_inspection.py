@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from array import array
-from bridge.native_intelligence_inspection import selected_evidence
+from bridge.native_intelligence_inspection import selected_evidence, overview
 
 def fixture():
     db=sqlite3.connect(':memory:')
@@ -48,7 +48,26 @@ def test_inactive_invalid_and_incomplete():
     db.execute("UPDATE retrieval_records SET vector=? WHERE id='key1:visual:0'",(array('f',[float('nan'),0,0]).tobytes(),))
     assert selected_evidence(db,'owner','a','r1')['embedding'] is None
 
+def test_overview_scoped_projection_and_union():
+    db=fixture()
+    db.execute('CREATE TABLE indexing_policy(id,payload)')
+    db.execute('INSERT INTO indexing_policy VALUES(1,?)',(json.dumps({'include_screen_media':False}),))
+    db.execute('UPDATE native_assets SET payload=json_set(payload,\'$.media_type\',\'video\')')
+    db.execute("INSERT INTO retrieval_records SELECT 'key1:1',asset_id,revision,provider,level,space,vector,json_set(payload,'$.predicate','visible_frame_description') FROM retrieval_records WHERE id='key1:visual:0'")
+    result=overview(db,'owner')
+    assert result['eligibleVideos']==1
+    counts={v['layer']:v['present'] for v in result['coverage']}
+    assert counts['L3 visual']==counts['L3 text']==counts['L3 union']==1
+    assert len(result['projection']['points'])==1
+    assert result['projection']['population']==1
+    assert result['projection']['points'][0]['id']!='key1:visual:0'
+    assert result['projection']['points']==overview(db,'owner')['projection']['points']
+    db.execute("UPDATE media_agents SET revoked=1 WHERE id='owner'")
+    result=overview(db,'owner')
+    assert result['eligibleVideos']==0 and result['projection'] is None
+
 if __name__ == '__main__':
     test_scoped_current_revision()
     test_inactive_invalid_and_incomplete()
-    print('2 scoped inspection suites passed')
+    test_overview_scoped_projection_and_union()
+    print('3 scoped inspection suites passed')
