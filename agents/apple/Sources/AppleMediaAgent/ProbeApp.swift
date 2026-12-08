@@ -551,21 +551,28 @@ import Darwin
                 agentStatus="Local image representation indexed · no network retrieval or media exports"
                 return
             }
+            guard let rawSampling=job["sampling"] as? [String:Any] else {throw AnalysisSamplingPolicy.Invalid.sampling}
+            let sampling=try AnalysisSamplingPolicy.parse(rawSampling)
             let before=await MediaAccess.resourceAvailability(asset)
-            let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false)
+            let (item,_)=await MediaAccess.requestVideo(asset,network:sampling.networkAllowed,original:false)
             guard let item else {throw MediaAccess.AccessError.noFrame}
+            if !sampling.networkAllowed {
+                // A local-only request must not fall back to an unverified remote player source.
+                guard let url=(item.asset as? AVURLAsset)?.url,url.isFileURL,
+                      url.host == nil || url.host == "" || url.host == "localhost" else {throw MediaAccess.AccessError.noFrame}
+            }
             let generator=AVAssetImageGenerator(asset:item.asset)
-            generator.appliesPreferredTrackTransform=true;generator.maximumSize=CGSize(width:768,height:768)
+            generator.appliesPreferredTrackTransform=true;generator.maximumSize=CGSize(width:sampling.maxEdge,height:sampling.maxEdge)
             generator.requestedTimeToleranceBefore=CMTime(seconds:0.15,preferredTimescale:600)
             generator.requestedTimeToleranceAfter=CMTime(seconds:0.15,preferredTimescale:600)
             var frames:[[String:Any]]=[]
-            for fraction in (job["sampling"] as? [String:Any])?["fractions"] as? [Double] ?? [0.14,0.50,0.84] {
+            for fraction in sampling.fractions {
                 try Task.checkCancellation()
                 let requested=asset.duration*fraction
                 let image:CGImage;let actual:Double
                 do {let frame=try await MediaAccess.generatedFrame(generator,at:CMTime(seconds:requested,preferredTimescale:600));image=frame.image;actual=frame.actualTime.seconds}
                 catch {let frame=try await MediaAccess.playbackFrame(item,at:requested);image=frame.0;actual=frame.1}
-                let data=try await MediaAccess.jpeg(image)
+                let data=try await MediaAccess.jpeg(image,maxEdge:sampling.maxEdge)
                 frames.append(["requested_seconds":requested,"actual_seconds":actual,"jpeg":data.base64EncodedString()])
             }
             guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
