@@ -22,8 +22,16 @@ def probe():
         space=Space()
         max_batch=12
         def query(self,text):return [1.]+[0.]*255
-    samples=current_samples()
-    if len(samples)!=24:raise RuntimeError('24 current qualification frames required')
+    if '--launch-context' in sys.argv:
+        from benchmark_mvge_semantics import fixtures
+        samples=[]
+        for sheet,expected in fixtures(4):
+            for j in range(3):
+                stream=io.BytesIO();sheet.crop((j*256,0,(j+1)*256,256)).save(stream,'JPEG',quality=86)
+                samples.append(({'candidate':None},base64.b64encode(stream.getvalue()).decode()))
+    else:
+        samples=current_samples()
+        if len(samples)!=24:raise RuntimeError('24 current qualification frames required')
     provider=CaptionProvider(CHECKPOINT,OUTPUT,pressure)
     credential='synthetic-caption-test-'+os.urandom(24).hex()
     server=make_server(FixtureVisual(),credential,0,captioner=provider)
@@ -39,10 +47,10 @@ def probe():
         began=time.perf_counter();result=call('/captions',{'frames':frames});elapsed=time.perf_counter()-began
         assert result['frame_sha256']==[hashlib.sha256(base64.b64decode(f,validate=True)).hexdigest() for f in frames]
         valid=sum(isinstance(x,str) for x in result['captions'])
-        assert len(result['captions'])==24 and valid==24 and pressure()=='normal'
+        assert len(result['captions'])==len(samples) and valid==len(samples) and pressure()=='normal'
         assert call('/health')['state']=='ready'
         assert local_encoder('/health')['state']=='ready'
-        print(json.dumps({'frames':24,'valid':valid,'seconds':elapsed,'inference_seconds':result['inference_seconds'],
+        print(json.dumps({'frames':len(samples),'valid':valid,'seconds':elapsed,'inference_seconds':result['inference_seconds'],
             'caption_rate':round(valid*3600/elapsed),'exact_repeat':sum(x==item['candidate'] for x,(item,_) in zip(result['captions'],samples)),
             'pressure':pressure(),'qualification_digest':result['qualification_digest'],'published':0}),flush=True)
     finally:server.shutdown();server.server_close();thread.join(3)
@@ -75,7 +83,22 @@ def main():
 if __name__=='__main__':
     # Match the installed service's actual interpreter, not a mixed sys.path.
     runtime=SITE.parents[2]
-    if __import__('pathlib').Path(sys.prefix).resolve()!=runtime.resolve():
+    from pathlib import Path
+    if '--launch-context' in sys.argv and '--context-ready' not in sys.argv:
+        import plistlib
+        from commission_mvge import PLIST
+        j=plistlib.loads(PLIST.read_bytes())
+        allowed={'HOME','PATH','TMPDIR','LANG','LC_ALL','HF_HOME','HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE','PYTHONUNBUFFERED'}
+        # Copy only non-secret configuration from the existing LaunchAgent.
+        # This reproduces interpreter/environment/cwd, not launchd QoS.
+        env={k:v for k,v in j.get('EnvironmentVariables',{}).items() if k in allowed}
+        env.setdefault('HOME',str(Path.home()))
+        env.setdefault('PATH','/usr/bin:/bin')
+        script=Path(__file__).resolve()
+        if j.get('WorkingDirectory'):os.chdir(j['WorkingDirectory'])
+        python=runtime/'bin/python'
+        os.execve(str(python),[str(python),str(script),*sys.argv[1:],'--context-ready'],env)
+    if Path(sys.prefix).resolve()!=runtime.resolve():
         python=runtime/'bin/python'
         os.execv(str(python),[str(python),__file__,*sys.argv[1:]])
     main()

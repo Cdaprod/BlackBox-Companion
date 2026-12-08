@@ -359,7 +359,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         url=os.getenv('NATIVE_OLLAMA_URL','http://host.docker.internal:11434').rstrip('/')+endpoint
         request=Request(url,data=json.dumps(body).encode() if body is not None else None,headers={'Content-Type':'application/json'})
         def request_model():
-            with urlopen(request,timeout=300) as response:raw=response.read(2_000_001)
+            with urlopen(request,timeout=8 if endpoint=='/api/ps' else 300) as response:raw=response.read(2_000_001)
             if len(raw)>2_000_000:raise ValueError('Inference response exceeded policy limit')
             return json.loads(raw)
         if endpoint!='/api/chat':return request_model()
