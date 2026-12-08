@@ -106,3 +106,39 @@ def test_presentation_storage_failure_does_not_prevent_semantic_vectors(native,m
         with native.r.db() as db:
             assert db.execute('SELECT count(*) FROM retrieval_records WHERE asset_id=? AND vector IS NOT NULL',(asset,)).fetchone()[0]>0
     asyncio.run(run())
+
+def test_preparation_backpressure_does_not_consume_attempt(native,monkeypatch):
+    from bridge.native_agents import Discovery
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    sample=reference().assets[0].model_dump()
+    items=[dict(sample,local_identifier=f'local{i}',cloud_identifier=f'cloud{i}') for i in range(4)]
+    ids=[a['asset_id'] for a in native.discover(agent,Discovery(assets=items))['assets']]
+    target=ids[-1]
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True,asset_ids=[target]).model_dump_json(),))
+    async def run():
+        for asset in ids[:3]:
+            await native.analyze(asset,purpose='perception',browser_only=True)
+        await native.prepared.frame_step()
+        with native.prepared.db() as db:
+            row=db.execute("SELECT state,attempts,job,next_retry FROM prepared WHERE owner=? AND asset=? AND kind='frames'",(agent,target)).fetchone()
+        assert row and row[0]=='retry_pending' and row[1]==0 and row[2] is None
+        assert row[3]>time.time()
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==3
+    asyncio.run(run())
+
+
+def test_duplicate_preparation_mark_does_not_consume_attempt(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    job=asyncio.run(native.analyze(asset,purpose='perception',browser_only=True))['key']
+    native.prepared.mark(agent,asset,'r1','frames',job)
+    native.prepared.mark(agent,asset,'r1','frames',job)
+    with native.prepared.db() as db:
+        assert db.execute("SELECT attempts FROM prepared WHERE owner=? AND asset=? AND kind='frames'",(agent,asset)).fetchone()[0]==1

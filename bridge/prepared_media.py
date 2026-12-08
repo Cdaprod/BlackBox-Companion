@@ -11,6 +11,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from PIL import Image
 
+class PreviewAdmissionDeferred(ValueError):
+    """A busy preview queue is not a failed media acquisition."""
+
+
 class PreparedMedia:
     def __init__(self,native):
         self.n=native;self.r=native.r
@@ -140,6 +144,15 @@ VALUES(?,?,?,?,'retry_pending',1,?) ON CONFLICT(owner,asset,revision,kind)
 DO UPDATE SET state=CASE WHEN prepared.state='ready' THEN 'ready' WHEN attempts>=3 THEN 'blocked' ELSE 'retry_pending' END,
 attempts=CASE WHEN prepared.state IN ('ready','queued') THEN attempts ELSE attempts+1 END,next_retry=excluded.next_retry""",(owner,asset,revision,kind,time.time()+120))
 
+    def defer(self,owner,asset,revision,kind):
+        # No media acquisition was admitted. Preserve the actual attempt budget.
+        with self.db() as db:
+            db.execute("""INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry)
+VALUES(?,?,?,?,'retry_pending',0,?) ON CONFLICT(owner,asset,revision,kind)
+DO UPDATE SET state=CASE WHEN prepared.state='queued' THEN 'queued' ELSE 'retry_pending' END,
+next_retry=excluded.next_retry WHERE prepared.state NOT IN ('ready','blocked')""",
+                (owner,asset,revision,kind,time.time()+30))
+
     def candidates(self,kind,agent=None,limit=8):
         # Stable-ID traversal; never depends on a card or a capture-date sort.
         policy=self.policy()
@@ -172,8 +185,8 @@ WHERE a.id>? AND json_extract(n.payload,'$.media_type')='video'"""
         with self.db() as db:
             db.execute("""INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry,job)
 VALUES(?,?,?,?,'queued',1,?,?) ON CONFLICT(owner,asset,revision,kind)
-DO UPDATE SET state='queued',attempts=attempts+1,next_retry=excluded.next_retry,job=excluded.job
-WHERE prepared.state!='ready'""",(owner,asset,revision,kind,time.time()+180,job))
+DO UPDATE SET state='queued',attempts=CASE WHEN prepared.state='queued' AND excluded.job IS NOT NULL AND prepared.job=excluded.job THEN attempts ELSE attempts+1 END,
+next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'""",(owner,asset,revision,kind,time.time()+180,job))
 
     def queue_posters(self,agent):
         for asset,revision,owner,local in self.candidates('poster',agent):
@@ -187,6 +200,8 @@ WHERE prepared.state!='ready'""",(owner,asset,revision,kind,time.time()+180,job)
             try:
                 job=await self.n.analyze(asset,purpose='perception',browser_only=True)
                 self.mark(owner,asset,revision,'frames',job['key'])
+            except PreviewAdmissionDeferred:
+                self.defer(owner,asset,revision,'frames');return False
             except (ValueError,OSError,RuntimeError):
                 self.mark(owner,asset,revision,'frames');self.miss(owner,asset,revision,'frames')
             return True

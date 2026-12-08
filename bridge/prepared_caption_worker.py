@@ -18,7 +18,7 @@ except ImportError:
 class PreparedCaptionWorker:
     def __init__(self,native):
         self.n=native
-        self.cursor=('','')
+        self.cursor=('','','')
         self.next_attempt=0.
         self.metrics={'runs':0,'published':0,'errors':0,'last':None}
 
@@ -47,50 +47,77 @@ class PreparedCaptionWorker:
         return {'enabled':True,'qualification_digest':q}
 
     def select(self,limit=24):
-        if not self.enabled() or not 1<=limit<=24:return [],[]
+        if not self.enabled() or type(limit) is not int or not 1<=limit<=24:return [],[]
         n=self.n
-        # Keyset traversal of a bounded page; do not copy the entire cache.
-        with n.prepared.db() as db:
-            db.execute('CREATE INDEX IF NOT EXISTS prepared_caption_scan ON prepared(kind,state,asset,owner)')
-            rows=db.execute("""SELECT owner,asset,revision,data FROM prepared
-                WHERE kind='frames' AND state='ready' AND bytes>0 AND (asset,owner)>(?,?)
-                ORDER BY asset,owner LIMIT 64""",self.cursor).fetchall()
-        if not rows:self.cursor=('','');return [],[]
         candidates=[];encoded=[];seen=set()
-        with n.r.db() as db:
-            for owner,asset,revision,raw in rows:
-                if len(candidates)>limit-3:break
-                self.cursor=(asset,owner)
-                if asset in seen:continue
-                # Defer an already queued deeper inference rather than duplicate it.
-                if db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
-                    WHERE m.asset_id=? AND m.revision=? AND m.state IN ('queued','sampling','running')
-                    AND json_extract(j.payload,'$.purpose')='understanding'""",(asset,revision)).fetchone():continue
-                try:
-                    frames=json.loads(raw)
-                    if not isinstance(frames,list) or len(frames)!=3:continue
-                    times=[f['seconds'] for f in frames]
-                    if any(type(t) not in (int,float) or not math.isfinite(t) or t<0 for t in times) or not times[0]<times[1]<times[2]:continue
-                    group=[]
-                    for f in frames:
-                        seconds=f['seconds']
-                        if db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
-                            WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
-                            AND json_extract(r.payload,'$.predicate')='visible_frame_description'
-                            AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001""",(asset,revision,seconds)).fetchone():continue
-                        data=base64.b64decode(f['jpeg'],validate=True)
-                        if not 0<len(data)<=300_000:raise ValueError('Prepared frame size')
-                        digest=hashlib.sha256(data).hexdigest()
-                        identity=hashlib.sha256(json.dumps([VERSION,owner,asset,revision,seconds,digest,PRODUCER,PROMPT_DIGEST],separators=(',',':'),allow_nan=False).encode()).hexdigest()
-                        c={'id':identity,'owner':owner,'asset':asset,'revision':revision,'seconds':seconds,
-                            'derivative_sha256':digest,'producer':PRODUCER,'prompt_digest':PROMPT_DIGEST}
-                        # Use the same source predicate as canonical publication.
-                        if not source(db,Candidate.parse({**c,'caption':'A temporary identity validation fixture'})):raise ValueError('Source changed')
-                        group.append((c,f['jpeg']))
-                    for c,jpeg in group:candidates.append(c);encoded.append(jpeg)
-                    if group:seen.add(asset)
-                except (ValueError,TypeError,KeyError):continue
-        return candidates,encoded
+        pages=scanned=0
+        # Traverse a bounded number of sparse pages without waiting for the
+        # next scheduler cooldown. Include revision in the cursor: multiple
+        # cache rows can share an asset/owner while only one is current.
+        try:
+            for _ in range(4):
+                with n.prepared.db() as db:
+                    db.execute('CREATE INDEX IF NOT EXISTS prepared_caption_scan_v2 ON prepared(kind,state,asset,owner,revision)')
+                    rows=db.execute("""SELECT asset,owner,revision,data FROM prepared
+                        WHERE kind='frames' AND state='ready' AND bytes>0 AND (asset,owner,revision)>(?,?,?)
+                        ORDER BY asset,owner,revision LIMIT 64""",self.cursor).fetchall()
+                pages+=1
+                if not rows:
+                    self.cursor=('','','');break
+                with n.r.db() as db:
+                    for asset,owner,revision,raw in rows:
+                        scanned+=1
+                        position=(asset,owner,revision)
+                        if asset in seen:
+                            self.cursor=position;continue
+                        # Avoid decoding stale or revoked derivatives and
+                        # competing with already queued deeper inference.
+                        current=db.execute("""SELECT 1 FROM media_assets a JOIN native_assets x
+                            ON x.asset_id=a.id AND x.agent_id=?
+                            JOIN media_agents g ON g.id=x.agent_id AND g.revoked=0
+                            WHERE a.id=? AND a.revision=? AND json_extract(x.payload,'$.revision')=a.revision""",
+                            (owner,asset,revision)).fetchone()
+                        deeper=db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                            WHERE m.asset_id=? AND m.revision=? AND m.state IN ('queued','sampling','running')
+                            AND json_extract(j.payload,'$.purpose')='understanding'""",(asset,revision)).fetchone() if current else None
+                        if not current or deeper:
+                            self.cursor=position;continue
+                        group=[]
+                        try:
+                            frames=json.loads(raw)
+                            if not isinstance(frames,list) or len(frames)!=3:raise ValueError('Prepared frame count')
+                            times=[f['seconds'] for f in frames]
+                            if any(type(t) not in (int,float) or not math.isfinite(t) or t<0 for t in times) or not times[0]<times[1]<times[2]:raise ValueError('Prepared frame timestamps')
+                            for f in frames:
+                                seconds=f['seconds']
+                                if db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                                    WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+                                    AND json_extract(r.payload,'$.predicate')='visible_frame_description'
+                                    AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001""",(asset,revision,seconds)).fetchone():continue
+                                data=base64.b64decode(f['jpeg'],validate=True)
+                                if not 0<len(data)<=300_000:raise ValueError('Prepared frame size')
+                                digest=hashlib.sha256(data).hexdigest()
+                                identity=hashlib.sha256(json.dumps([VERSION,owner,asset,revision,seconds,digest,PRODUCER,PROMPT_DIGEST],separators=(',',':'),allow_nan=False).encode()).hexdigest()
+                                c={'id':identity,'owner':owner,'asset':asset,'revision':revision,'seconds':seconds,
+                                    'derivative_sha256':digest,'producer':PRODUCER,'prompt_digest':PROMPT_DIGEST}
+                                if not source(db,Candidate.parse({**c,'caption':'A temporary identity validation fixture'})):raise ValueError('Source changed')
+                                group.append((c,f['jpeg']))
+                        except (ValueError,TypeError,KeyError):
+                            self.cursor=position;continue
+                        remaining=limit-len(candidates)
+                        if len(group)>remaining and candidates:
+                            # Leave this row unconsumed for the next batch.
+                            return candidates,encoded
+                        for c,jpeg in group[:remaining]:
+                            candidates.append(c);encoded.append(jpeg)
+                        if group:seen.add(asset)
+                        if len(group)<=remaining:self.cursor=position
+                        if len(candidates)==limit:return candidates,encoded
+                if len(rows)<64:
+                    self.cursor=('','','');break
+            return candidates,encoded
+        finally:
+            self.metrics['last_scan']={'pages':pages,'rows':scanned,'selected':len(candidates)}
 
     def run(self,selection=None):
         """Called off the event loop while the coordinator holds one lane."""

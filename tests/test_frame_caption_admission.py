@@ -158,7 +158,7 @@ def test_prepared_worker_selects_and_publishes_real_gap_contract(prepared,monkey
     assert worker.activate(True,result['qualification_digest'])['enabled']
     assert worker.run()
     assert worker.metrics['published']==3
-    worker.cursor=('','')
+    worker.cursor=('','','')
     assert worker.select()==([],[])
 
 
@@ -247,3 +247,20 @@ def test_reserved_caption_evidence_rechecked_before_host_request(prepared,monkey
     assert worker.metrics['errors']==1
     with n.r.db() as db:
         assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==0
+
+def test_caption_gap_scan_crosses_covered_page_and_revision_boundary(prepared,monkeypatch):
+    n,agent,asset,rows=prepared
+    worker=n.indexer.prepared_captions
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    # Place a full page of stale assets before the current asset. Neither its identity nor the prior page is eligible.
+    with n.prepared.db() as db:
+        raw=db.execute("SELECT data FROM prepared WHERE owner=? AND asset=? AND revision='r1' AND kind='frames'",(agent,asset)).fetchone()[0]
+        for i in range(64):
+            aid=f'{i:064x}'
+            assert aid<asset
+            db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,data,bytes) VALUES(?,?,?,'frames','ready',?,?)",(agent,aid,'r0',raw,len(raw)))
+        db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,data,bytes) VALUES(?,?,?,'frames','ready',?,?)",(agent,asset,'r0',raw,len(raw)))
+    selected,encoded=worker.select()
+    assert [x['id'] for x in selected]==[x['id'] for x in rows]
+    assert len(encoded)==3
+    assert all(x['revision']=='r1' for x in selected)

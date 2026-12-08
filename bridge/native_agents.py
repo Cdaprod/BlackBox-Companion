@@ -28,7 +28,7 @@ try:
     from .perception import Perception
     from .browser_previews import install as install_browser_previews
     from .photo_thumbnails import PhotoThumbnailBroker, poster_dimensions
-    from .prepared_media import PreparedMedia
+    from .prepared_media import PreparedMedia, PreviewAdmissionDeferred
     from .semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
 except ImportError:
     from frame_caption_admission import invalidate_owner as invalidate_prepared_caption_owner, supersede_inferred_frame
@@ -45,7 +45,7 @@ except ImportError:
     from perception import Perception
     from browser_previews import install as install_browser_previews
     from photo_thumbnails import PhotoThumbnailBroker, poster_dimensions
-    from prepared_media import PreparedMedia
+    from prepared_media import PreparedMedia, PreviewAdmissionDeferred
     from semantic_tags import SemanticTags, VERSION as SEMANTIC_VOCABULARY_VERSION
 
 VERSION='photos-chronological-v3'
@@ -490,7 +490,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             if browser_only:
                 active=db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]
                 recent=db.execute("SELECT count(*) FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE json_extract(j.payload,'$.sampling.browser_only')=1 AND m.updated>?",(time.time()-60,)).fetchone()[0]
-                if active>=3 or recent>=8:raise ValueError('Preview admission busy; retry later')
+                if active>=3 or recent>=8:raise PreviewAdmissionDeferred('Preview admission busy; retry later')
                 expired=[r[0] for r in db.execute("SELECT j.key FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE json_extract(j.payload,'$.sampling.browser_only')=1 AND m.state IN ('completed','error','cancelled') AND m.updated<? LIMIT 100",(time.time()-900,))]
                 for expired_key in expired:
                     db.execute('DELETE FROM native_jobs WHERE key=?',(expired_key,));db.execute('DELETE FROM media_analysis WHERE key=?',(expired_key,))
