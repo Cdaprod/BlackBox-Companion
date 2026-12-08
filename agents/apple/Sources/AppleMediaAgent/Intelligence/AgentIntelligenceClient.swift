@@ -19,6 +19,14 @@ struct AgentIntelligenceClient {
         return try decode(AgentEvidenceEnvelope.self, response).verified(for: reference)
     }
 
+    func selectedEvidence(_ reference: AgentAssetReference) async throws -> SelectedIntelligenceEvidence {
+        let result = try await client.post("api/media/agent/intelligence/v1/selected", [
+            "local_identifier": reference.localIdentifier, "revision": reference.revision
+        ], timeout: 8)
+        try Task.checkCancellation()
+        return try decode(SelectedEvidenceEnvelope.self, result).verified(for: reference)
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ response: [String: Any]) throws -> T {
         try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: response))
     }

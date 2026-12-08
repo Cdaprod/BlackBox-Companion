@@ -1081,8 +1081,7 @@ struct LibraryBrowser: View {
                     Button("Done") { showIntelligence = false }
                 }.padding(12)
                 Divider()
-                IntelligenceWorkspace(client: probe.studioClient, selection: probe.studioSelection,
-                                      selectedEvidence: nil, snapshot: nil, models: nil, projection: nil)
+                IntelligenceWorkspaceHost(client: probe.studioClient, selection: probe.studioSelection)
             }.frame(minWidth: 850, minHeight: 600)
         }
     }

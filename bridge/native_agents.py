@@ -1003,6 +1003,21 @@ def install(app,native,require_auth):
         agent=native.authenticate(req)
         body=json.dumps(native.inspect_page(agent,b),allow_nan=False,separators=(',',':'))
         return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store'})
+    # Candidate read-only extension; explicitly enabled only after scoped commissioning.
+    @app.post('/api/media/agent/intelligence/v1/selected')
+    def intelligence_selected(req:Request,b:InspectReference):
+        agent=native.authenticate(req)
+        if os.getenv('NATIVE_INTELLIGENCE_INSPECTION','0')!='1':
+            raise HTTPException(404,'Native intelligence inspection not commissioned')
+        try:
+            from .native_intelligence_inspection import selected_evidence
+        except ImportError:
+            from native_intelligence_inspection import selected_evidence
+        with native.r.db() as db:
+            result=selected_evidence(db,agent,b.local_identifier,b.revision)
+        if result is None:raise HTTPException(404,'Current agent reference unavailable')
+        return Response(json.dumps(result,allow_nan=False,separators=(',',':')),media_type='application/json',
+                        headers={'Cache-Control':'private, no-store'})
     @app.post('/api/media/agent/previews/{key}')
     def preview_result(req:Request,key:str,body:PreviewResult):
         agent=native.authenticate(req)
