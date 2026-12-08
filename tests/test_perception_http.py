@@ -274,5 +274,39 @@ class CommissionRollbackTests(unittest.TestCase):
                 self.assertEqual(launches,[b'ENABLE_SYNTHETIC_MULTIMODAL = True\n',originals['service.py']])
                 for name,content in originals.items():self.assertEqual((release/name).read_bytes(),content)
 
+class CaptionProcessIsolationTests(unittest.TestCase):
+    def test_worker_diagnostics_are_allowlisted(self):
+        from caption_provider import last_worker_phase
+        self.assertEqual(last_worker_phase(b'private text\nCAPTION_PHASE:load\nCAPTION_PHASE:batch\nprivate error'),'batch')
+        self.assertEqual(last_worker_phase(b'CAPTION_PHASE:private media\nsecret'),'unknown')
+        self.assertEqual(last_worker_phase(None),'unknown')
+
+    def test_child_contract_deadline_and_lossless_transfer(self):
+        import base64, tempfile, subprocess, os
+        from PIL import Image
+        from caption_provider import CaptionProvider,REVISION
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory);checkpoint=root/REVISION;checkpoint.mkdir()
+            receipt=root/'qualification.json';receipt.write_text(json.dumps({'report':{
+                'checkpoint':REVISION,'state':'review_required','sample_count':24,'valid':24,
+                'matched_top1':22,'mean_paired_cosine':.65,'mean_shuffled_cosine':.20}}))
+            provider=CaptionProvider(checkpoint,receipt,lambda:'normal')
+            image=Image.new('RGB',(32,16),(17,29,41))
+            expected={**provider.capabilities(),'captions':['A colored rectangle fills the image'],'inference_seconds':1.,'elapsed_seconds':2.}
+            with patch.dict(os.environ,{'BRIDGE_TOKEN':'fixture-secret'}),patch('caption_provider.subprocess.run',return_value=subprocess.CompletedProcess([],0,json.dumps(expected).encode())) as run:
+                result=provider.generate([image])
+                self.assertEqual(result['captions'],expected['captions'])
+                kw=run.call_args.kwargs
+                self.assertNotIn('BRIDGE_TOKEN',kw['env'])
+                self.assertEqual(kw['timeout'],75)
+                self.assertEqual(kw['env']['HF_HUB_OFFLINE'],'1')
+                raw=json.loads(kw['input'])['frames'][0]
+                self.assertEqual(base64.b64decode(raw['rgb']),image.tobytes())
+                self.assertEqual(raw['size'],[32,16])
+            with patch('caption_provider.subprocess.run',side_effect=subprocess.TimeoutExpired([],75)):
+                with self.assertRaisesRegex(RuntimeError,'deadline'):provider.generate([image])
+            with patch('caption_provider.subprocess.run',return_value=subprocess.CompletedProcess([],0,json.dumps({**expected,'producer':'wrong'}).encode())):
+                with self.assertRaisesRegex(ValueError,'identity'):provider.generate([image])
+
 if __name__ == "__main__":
     unittest.main()

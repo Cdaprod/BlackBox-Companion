@@ -72,4 +72,10 @@ def main():
                         print('Production admission restored',flush=True);break
                 except Exception:time.sleep(3)
             else:raise RuntimeError('Admission restoration unverified')
-if __name__=='__main__':main()
+if __name__=='__main__':
+    # Match the installed service's actual interpreter, not a mixed sys.path.
+    runtime=SITE.parents[2]
+    if __import__('pathlib').Path(sys.prefix).resolve()!=runtime.resolve():
+        python=runtime/'bin/python'
+        os.execv(str(python),[str(python),__file__,*sys.argv[1:]])
+    main()

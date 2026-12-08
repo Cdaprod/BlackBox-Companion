@@ -178,3 +178,19 @@ def test_later_deep_inference_supersedes_only_automatic_caption(prepared,monkeyp
         assert db.execute("select count(*) from prepared_caption_lineage where state='superseded'").fetchone()[0]==1
         assert db.execute("select count(*) from semantic_observations").fetchone()[0]==3
 
+
+
+def test_caption_lane_does_not_steal_existing_reservation(prepared,monkeypatch):
+    import asyncio
+    from bridge.progressive import IndexingPolicy
+    n,agent,asset,rows=prepared
+    worker=n.indexer.prepared_captions
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    def should_not_run():raise AssertionError('Another operation owns the lane')
+    monkeypatch.setattr(worker,'run',should_not_run)
+    n.keyword_busy=True
+    try:
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True,prepared_media=True)
+        assert asyncio.run(n.indexer.prepared_caption_step(policy)) is False
+        assert n.keyword_busy is True
+    finally:n.keyword_busy=False

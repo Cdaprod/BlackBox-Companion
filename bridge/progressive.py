@@ -713,7 +713,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if not (policy.enabled and policy.semantic_enrichment and policy.prepared_media and worker.enabled()):
             return False
         n=self.n
-        if n.maintenance or n.inflight or time.monotonic()<worker.next_attempt:return False
+        if n.maintenance or n.inflight or n.keyword_busy or time.monotonic()<worker.next_attempt:return False
         # Reserve one ordinary lane, not global maintenance. Keep the reservation
         # until any off-loop inference has actually returned.
         n.keyword_busy=True
