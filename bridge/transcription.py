@@ -9,8 +9,12 @@ import re
 import subprocess
 import threading
 import time
-from .render_plan import digest
-from .render_executor import probe, file_digest
+try:
+    from .render_plan import digest
+    from .render_executor import probe, file_digest
+except ImportError:
+    from render_plan import digest
+    from render_executor import probe, file_digest
 
 
 class Transcription:
@@ -72,7 +76,7 @@ class Transcription:
             flush()
             if self.r.get(asset)['revision']!=revision or not self.authorize(asset,revision) or file_digest(path)!=original:raise ValueError('Source or authorization changed during recognition')
             text=' '.join(s['text'] for s in segments)
-            record.update(state='completed',segments=segments,text=text,summary=text[:240],summary_kind='extractive_transcript_excerpt',speech_evidence='recognized_words' if words else 'no_words_recognized_not_proof_of_silence',source_sha256=original,cloud_used=False)
+            record.update(state='completed',words=words,segments=segments,text=text,summary=text[:240],summary_kind='extractive_transcript_excerpt',speech_evidence='recognized_words' if words else 'no_words_recognized_not_proof_of_silence',source_sha256=original,cloud_used=False)
             # Persist only current-revision machine text; never assign publication keywords.
             with self.r.db() as db:
                 for index,segment in enumerate(segments):
@@ -94,6 +98,13 @@ class Transcription:
             for segment in transcript['segments']:
                 start=max(interval['start'],segment['start_us']);end=min(interval['end'],segment['end_us'])
                 if start>=end:continue
-                cues.append({'start_us':(clip['timeline_start']+start-interval['start']+999)//1000*1000,'end_us':(clip['timeline_start']+end-interval['start'])//1000*1000,'text':segment['text'],'provenance':'machine_transcript','source_asset_id':clip['source']['asset_id'],'source_revision':clip['source']['revision']})
+                # Without aligned words a partial segment cannot prove which words
+                # survived the trim. Never present its full text as synchronized.
+                text=segment['text']
+                if start!=segment['start_us'] or end!=segment['end_us']:
+                    aligned=[w for w in transcript.get('words',[]) if start<=w['start_us']<w['end_us']<=end]
+                    if not aligned:continue
+                    start=aligned[0]['start_us'];end=aligned[-1]['end_us'];text=' '.join(w['text'] for w in aligned)
+                cues.append({'start_us':(clip['timeline_start']+start-interval['start']+999)//1000*1000,'end_us':(clip['timeline_start']+end-interval['start'])//1000*1000,'text':text,'provenance':'machine_transcript','source_asset_id':clip['source']['asset_id'],'source_revision':clip['source']['revision']})
         cues=[cue for cue in cues if cue['end_us']>cue['start_us']]
         return {'revision_id':revision,'cues':cues,'requires_operator_review':True,'saved':False}
