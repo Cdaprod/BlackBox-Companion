@@ -5,6 +5,8 @@ import hashlib
 import json
 import time
 import threading
+import math
+from itertools import product
 
 
 def canonical(value):
@@ -127,7 +129,7 @@ def capture_timestamp(payload):
         return round(date.timestamp()*1000), 'legacy_provider_display_prefix'
     except (ValueError, OverflowError, OSError):return None
 
-def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=False):
+def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=False, _geo=False):
     """Bounded, read-only temporal discovery without vector prerequisites."""
     if type(start_ms) is not int or type(end_ms) is not int or not -62135596800000 <= start_ms < end_ms <= 253402300799999 or end_ms-start_ms>366*86400000:
         raise ValueError('Require an explicit UTC range of at most 366 days')
@@ -158,20 +160,22 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=Fal
         try:
             payload=json.loads(raw);observed=capture_timestamp(payload);duration=payload.get('duration')
             if observed is None or type(duration) not in (int,float) or not 0<duration<=86400:continue
-            item.append((observed[0],observed[1],duration))
+            item.append((observed[0],observed[1],duration,location_value(payload) if _geo else None))
         except (TypeError,ValueError,AttributeError):continue
     dated=[];all_stamps=[];unknown=conflicting=0
     for (asset,revision),values in refs.items():
         if not values:unknown+=1;continue
-        if len({stamp//1000 for stamp,_,_ in values})!=1 or len({v[2] for v in values})!=1:
+        if len({v[0]//1000 for v in values})!=1 or len({v[2] for v in values})!=1:
             conflicting+=1;continue
         typed=[v for v in values if v[1]=='typed_provider_creation_date']
         if len({v[0] for v in typed})>1:conflicting+=1;continue
-        stamp,basis,duration=(typed or values)[0]
+        stamp,basis,duration,_=(typed or values)[0]
         all_stamps.append(stamp)
         if start_ms<=stamp<end_ms:
-            dated.append({'asset_id':asset,'revision':revision,'capture_time_ms':stamp,
-                          'time_basis':basis,'duration_seconds':duration})
+            entry={'asset_id':asset,'revision':revision,'capture_time_ms':stamp,
+                   'time_basis':basis,'duration_seconds':duration}
+            if _geo:entry['_location']=consistent_location([v[3] for v in values])
+            dated.append(entry)
     dated.sort(key=lambda v:(v['capture_time_ms'],v['asset_id']))
     groups=[];current=[]
     def flush():
@@ -188,7 +192,9 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=Fal
             flush();current=[]
         current.append(item)
     flush()
-    return {'schema_version':1,'range_start_ms':start_ms,'range_end_ms':end_ms,
+    geographic=geographic_groups(dated) if _geo else None
+    for item in dated:item.pop('_location',None)
+    return {**({'geographic':geographic} if _geo else {}),'schema_version':1,'range_start_ms':start_ms,'range_end_ms':end_ms,
             'eligible_videos':len(refs),'unknown_capture_time':unknown,'conflicting_capture_time':conflicting,
             'dated_in_range':len(dated),'session_count':len(groups),'sessions':groups[::-1] if _all else groups[-limit:][::-1],
             'truncated':len(groups)>limit,'scope':'current authorized video references in indexing scope; no vector prerequisite',
@@ -326,7 +332,7 @@ class RelationshipLedger:
         with self.r.db() as db:
             db.execute('BEGIN')
             policy=relationship_policy(db);scope=relationship_scope(policy)
-            report=capture_sessions(db,start,end,_all=True)
+            report=capture_sessions(db,start,end,_all=True,_geo=True)
         partition=scope+':'+str(year);now=time.time();keys=[]
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -338,6 +344,15 @@ class RelationshipLedger:
                          'basis':group['basis'],'requires_review':True,'event_verified':False}
                 keys.append(self._save(db,payload['kind'],partition,payload,now))
             db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind='recording_session_candidate' AND partition_key=? AND updated<? AND state='current'",(partition,now))
+            geographic=report['geographic']
+            for group in geographic['sessions']:
+                payload={'schema_version':1,'kind':'spatiotemporal_session_candidate','scope':scope,
+                         'sources':group['sources'],'start_ms':group['start_ms'],'end_ms':group['end_ms'],
+                         'radius_m':geographic['radius_m'],'gap_minutes':geographic['gap_minutes'],
+                         'basis':'capture time and rounded provider locations within anchor radius; accuracy may be unknown; not a verified event',
+                         'requires_review':True,'event_verified':False}
+                self._save(db,payload['kind'],partition,payload,now)
+            db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind='spatiotemporal_session_candidate' AND partition_key=? AND updated<? AND state='current'",(partition,now))
             if automatic:
                 earliest=report['earliest_capture_ms']
                 low=datetime.fromtimestamp(earliest/1000,timezone.utc).year if earliest is not None else year
@@ -346,6 +361,7 @@ class RelationshipLedger:
                 next_year=high if year<=low else year-1
                 db.execute('INSERT OR REPLACE INTO contextual_relationship_cursor VALUES(1,?,?)',(next_year,now))
         return {'year':year,'candidates':len(keys),'dated_in_range':report['dated_in_range'],
+                'geo_candidates':len(geographic['sessions']),'located_videos':geographic['located'],'usable_locations':geographic['usable'],
                 'scope':scope,'execution_authorized':False}
 
     def step(self):
@@ -392,15 +408,18 @@ class RelationshipLedger:
                 if not times or any(t[0]//1000!=stamp//1000 for t in times):return False
                 typed=[t[0] for t in times if t[1]=='typed_provider_creation_date']
                 if typed and (len(set(typed))!=1 or (item['time_basis']=='typed_provider_creation_date' and typed[0]!=stamp)):return False
-            if payload['kind']=='recording_session_candidate':
+            if payload['kind'] in ('recording_session_candidate','spatiotemporal_session_candidate'):
                 if stamp is None or any(ref.get('duration')!=item['duration_seconds'] for ref in refs):return False
+                if payload['kind']=='spatiotemporal_session_candidate':
+                    loc=consistent_location([location_value(ref) for ref in refs])
+                    if loc is None or identity(loc)!=item['location_fingerprint']:return False
             else:
                 for evidence in item['evidence']:
                     if evidence_fingerprint(db,asset,rev,evidence['record_id'])!=evidence['fingerprint']:return False
         return True
 
     def list(self,kind=None,limit=20):
-        if kind not in (None,'recording_session_candidate','contextual_collection_candidate') or not 1<=limit<=50:raise ValueError('Invalid relationship filter')
+        if kind not in (None,'recording_session_candidate','contextual_collection_candidate','spatiotemporal_session_candidate') or not 1<=limit<=50:raise ValueError('Invalid relationship filter')
         with self.r.db() as db:
             db.execute('BEGIN')
             policy=relationship_policy(db);scope=relationship_scope(policy)
@@ -413,7 +432,78 @@ class RelationshipLedger:
                 try:
                     payload=json.loads(raw)
                     if identity(payload)!=key or not self.valid(db,payload,policy):continue
+                    if payload['kind']=='spatiotemporal_session_candidate':
+                        for item in payload['sources']:item.pop('location_fingerprint',None)
                     result.append({'relationship_id':key,**payload,'execution_authorized':False,'render_authorized':False})
                     if len(result)>=limit:break
                 except (ValueError,KeyError,TypeError,AttributeError):continue
         return {'relationships':result,'scope':'current validated evidence; bounded page','execution_authorized':False}
+
+# Fixed-radius spatial buckets in Earth-centered coordinates handle the date line
+# and poles without a full pairwise scan or extra persistent coordinate store.
+GEO_RADIUS_M=500
+GEO_GAP_MS=5*60_000
+EARTH_RADIUS_M=6371008.8
+
+def location_value(payload):
+    value=payload.get('location_observation')
+    if not isinstance(value,dict) or value.get('state')!='observed':return None
+    lat,lon,accuracy=(value.get(k) for k in ('latitude','longitude','accuracy_m'))
+    if type(lat) not in (int,float) or type(lon) not in (int,float) or not -90<=lat<=90 or not -180<=lon<=180:return None
+    if accuracy is not None and (type(accuracy) is not int or not 0<=accuracy<=100000):return None
+    return (round(lat,4),round(lon,4),accuracy)
+
+def consistent_location(values):
+    observed=[v for v in values if v is not None]
+    if not observed or len({v[:2] for v in observed})!=1:return None
+    accuracy=None if any(v[2] is None for v in observed) else max(v[2] for v in observed)
+    return (*observed[0][:2],accuracy)
+
+def earth_point(loc):
+    lat,lon=map(math.radians,loc[:2])
+    return tuple(EARTH_RADIUS_M*v for v in (math.cos(lat)*math.cos(lon),math.cos(lat)*math.sin(lon),math.sin(lat)))
+
+def geographic_distance(a,b):
+    chord=math.dist(a,b)
+    return 2*EARTH_RADIUS_M*math.asin(min(1,chord/(2*EARTH_RADIUS_M)))
+
+def geographic_groups(dated):
+    from collections import defaultdict,deque
+    cells=defaultdict(deque);groups=[];located=0;usable=0
+    for item in dated:
+        loc=item.get('_location')
+        if loc is None:continue
+        located+=1
+        if loc[2] is not None and loc[2]>GEO_RADIUS_M:continue
+        usable+=1
+        stamp=item['capture_time_ms'];point=earth_point(loc)
+        cell=tuple(math.floor(v/GEO_RADIUS_M) for v in point)
+        best=None;best_distance=float('inf')
+        for delta in product((-1,0,1),repeat=3):
+            key=tuple(v+d for v,d in zip(cell,delta))
+            bucket=cells.get(key)
+            if not bucket:continue
+            # Each bucket is capped; stale candidates are ignored. This is a
+            # bounded candidate generator, not exhaustive DBSCAN.
+            for idx in reversed(bucket):
+                group=groups[idx]
+                if len(group['sources'])>=MAX_SESSION_MEMBERS or stamp-group['end_ms']>GEO_GAP_MS or stamp-group['start_ms']>12*3600000:continue
+                distance=geographic_distance(point,group['_anchor'])
+                # Rounded coordinates add up to about 16 m pairwise uncertainty.
+                margin=16+(loc[2] or 0)+(group['_accuracy'] or 0)
+                if distance+margin<=GEO_RADIUS_M and distance<best_distance:
+                    best,best_distance=idx,distance
+        source={k:v for k,v in item.items() if k!='_location'}
+        source['location_fingerprint']=identity(loc)
+        source['location_accuracy_known']=loc[2] is not None
+        if best is None:
+            groups.append({'start_ms':stamp,'end_ms':stamp,'_anchor':point,'_accuracy':loc[2],'sources':[source]})
+            cells[cell].append(len(groups)-1)
+            if len(cells[cell])>64:cells[cell].popleft()
+        else:
+            groups[best]['sources'].append(source);groups[best]['end_ms']=stamp
+    result=[]
+    for group in groups:
+        if len(group['sources'])<2:continue
+        result.append({k:v for k,v in group.items() if not k.startswith('_')})
+    return {'located':located,'usable':usable,'sessions':result,'radius_m':GEO_RADIUS_M,'gap_minutes':GEO_GAP_MS//60000}

@@ -57,12 +57,28 @@ class Strict(BaseModel):
 class Pair(Strict):
     name:str=Field(min_length=1,max_length=100)
 
+class LocationObservation(Strict):
+    state:str=Field(pattern='^(observed|unavailable)$')
+    latitude:float|None=Field(default=None,strict=True,ge=-90,le=90)
+    longitude:float|None=Field(default=None,strict=True,ge=-180,le=180)
+    accuracy_m:int|None=Field(default=None,strict=True,ge=0,le=100000)
+
+    @model_validator(mode='after')
+    def valid_location(self):
+        if self.state=='observed':
+            if self.latitude is None or self.longitude is None:raise ValueError('Coordinate pair required')
+            self.latitude=round(self.latitude,4);self.longitude=round(self.longitude,4)
+        elif any(x is not None for x in (self.latitude,self.longitude,self.accuracy_m)):
+            raise ValueError('Unavailable location cannot carry coordinates')
+        return self
+
 class NativeAsset(Strict):
     local_identifier:str=Field(min_length=1,max_length=500)
     cloud_identifier:str|None=Field(default=None,max_length=1000)
     revision:str=Field(min_length=1,max_length=200)
     filename:str=Field(min_length=1,max_length=300)
     creation_date_ms:int|None=Field(default=None,strict=True,ge=-62135596800000,le=253402300799999)
+    location_observation:LocationObservation|None=None
     media_type:str=Field(default='video',pattern='^(video|image)$')
     capture_kind:str=Field(default='unknown',pattern='^(camera|screenshot|screen_recording|unknown)$')
     classification_evidence:dict=Field(default_factory=dict)
@@ -74,6 +90,7 @@ class NativeAsset(Strict):
     def valid_duration(self):
         if self.media_type=='video' and self.duration<=0:raise ValueError('Video duration must be positive')
         if self.media_type=='image' and self.duration!=0:raise ValueError('Image duration must be zero')
+        if self.media_type=='image' and self.location_observation is not None:raise ValueError('Location discovery is video-only')
         return self
 
 class Discovery(Strict):

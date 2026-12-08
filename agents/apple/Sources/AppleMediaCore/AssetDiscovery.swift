@@ -1,5 +1,6 @@
 import Foundation
 import Photos
+import CoreLocation
 
 /// Metadata-only snapshot access. Pages retain at most 100 PHAsset handles, never media bytes.
 public enum AssetDiscovery {
@@ -13,18 +14,18 @@ public enum AssetDiscovery {
         let prefix=asset.mediaType == .video ? "photos-observation-v1" : "photos-image-observation-v1"
         return "\(prefix):\(asset.modificationDate?.timeIntervalSince1970 ?? 0):\(asset.duration):\(asset.pixelWidth):\(asset.pixelHeight)"
     }
-    public static func page(_ snapshot:PHFetchResult<PHAsset>,offset:Int) -> [[String:Any]] {
+    public static func page(_ snapshot:PHFetchResult<PHAsset>,offset:Int, includeLocation:Bool = false) -> [[String:Any]] {
         guard offset>=0,offset<snapshot.count else {return []}
         let assets=(offset..<min(offset+100,snapshot.count)).map {snapshot.object(at:$0)}
-        return records(assets)
+        return records(assets,includeLocation:includeLocation)
     }
-    public static func page(localIdentifiers:[String]) -> [[String:Any]] {
+    public static func page(localIdentifiers:[String],includeLocation:Bool = false) -> [[String:Any]] {
         let fetched=PHAsset.fetchAssets(withLocalIdentifiers:localIdentifiers,options:nil)
         var found:[String:PHAsset]=[:]
         fetched.enumerateObjects {asset,_,_ in found[asset.localIdentifier]=asset}
-        return records(localIdentifiers.compactMap {found[$0]})
+        return records(localIdentifiers.compactMap {found[$0]},includeLocation:includeLocation)
     }
-    private static func records(_ assets:[PHAsset]) -> [[String:Any]] {
+    private static func records(_ assets:[PHAsset],includeLocation:Bool) -> [[String:Any]] {
         let mapping=PHPhotoLibrary.shared().cloudIdentifierMappings(forLocalIdentifiers:assets.map(\.localIdentifier))
         return assets.compactMap {asset in
             guard asset.mediaType == .image || asset.mediaType == .video else {return nil}
@@ -38,6 +39,21 @@ public enum AssetDiscovery {
                 let milliseconds = (creation.timeIntervalSince1970 * 1000).rounded()
                 if milliseconds.isFinite && milliseconds >= -62135596800000 && milliseconds <= 253402300799999 {
                     record["creation_date_ms"] = Int64(milliseconds)
+                }
+            }
+            if includeLocation && asset.mediaType == .video {
+                if let location=asset.location, CLLocationCoordinate2DIsValid(location.coordinate) {
+                    let c=location.coordinate
+                    // Do not transport original precision, altitude, or address.
+                    var observation:[String:Any]=["state":"observed",
+                        "latitude":(c.latitude*10000).rounded()/10000,
+                        "longitude":(c.longitude*10000).rounded()/10000]
+                    if location.horizontalAccuracy.isFinite && location.horizontalAccuracy>=0 && location.horizontalAccuracy<=100000 {
+                        observation["accuracy_m"]=Int(ceil(location.horizontalAccuracy))
+                    }
+                    record["location_observation"]=observation
+                } else {
+                    record["location_observation"]=["state":"unavailable"]
                 }
             }
             let screenshot=asset.mediaSubtypes.contains(.photoScreenshot)

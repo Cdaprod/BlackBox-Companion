@@ -148,3 +148,57 @@ def test_context_collection_rejects_changed_evidence(tmp_path):
     with r.db() as db:
         db.execute("UPDATE retrieval_records SET vector=? WHERE id='old'",(b'changed',))
     assert ledger.list()['relationships']==[]
+
+
+def test_location_contract_rejects_invalid_or_nonvideo_metadata():
+    from bridge.native_agents import LocationObservation
+    loc=LocationObservation(state='observed',latitude=1.123456,longitude=2.987654,accuracy_m=10)
+    assert loc.latitude==1.1235 and loc.longitude==2.9877
+    for kwargs in ({'state':'observed','latitude':91,'longitude':0},
+                   {'state':'observed','latitude':True,'longitude':0},
+                   {'state':'observed','latitude':0},
+                   {'state':'observed','latitude':0,'longitude':0,'accuracy_m':-1},
+                   {'state':'unavailable','latitude':0,'longitude':0}):
+        with pytest.raises(ValueError):LocationObservation(**kwargs)
+    with pytest.raises(ValueError):
+        NativeAsset(local_identifier='x',revision='r1',filename='x',duration=0,width=1,height=1,
+                    media_type='image',location_observation=loc)
+
+def test_spatiotemporal_candidates_and_location_invalidation(tmp_path):
+    from contextlib import contextmanager
+    from bridge.discovery_plans import RelationshipLedger
+    path=tmp_path/'geo.sqlite'
+    class Runtime:
+        @contextmanager
+        def db(self):
+            db=sqlite3.connect(path)
+            try:
+                with db:yield db
+            finally:db.close()
+    r=Runtime()
+    with r.db() as db:
+        fixture=db_fixture();fixture.backup(db);fixture.close()
+        for asset,stamp,lat,lon,accuracy in (
+            ('a','2024-12-25T10:00:00Z',0,179.999,10),
+            ('b','2024-12-25T10:04:00Z',0,-179.999,10),
+            ('c','2024-12-25T10:05:00Z',1,1,10),
+            ('d','2024-12-25T10:06:00Z',0,179.999,600),
+            ('e','2024-12-25T11:00:00Z',0,179.999,10),
+            ('f','2024-12-25T10:01:00Z',None,None,None)):
+            add(db,asset,stamp)
+            if lat is not None:
+                obs={'state':'observed','latitude':lat,'longitude':lon,'accuracy_m':accuracy}
+                db.execute("UPDATE native_assets SET payload=json_set(payload,'$.location_observation',json(?)) WHERE asset_id=?",(json.dumps(obs),asset))
+    ledger=RelationshipLedger(r)
+    result=ledger.reconcile_capture_year(2024)
+    assert result['located_videos']==5 and result['usable_locations']==4 and result['geo_candidates']==1
+    group=ledger.list('spatiotemporal_session_candidate')['relationships'][0]
+    assert [x['asset_id'] for x in group['sources']]==['a','b']
+    assert group['radius_m']==500 and group['gap_minutes']==5
+    assert 'location_fingerprint' not in json.dumps(group) and 'latitude' not in json.dumps(group)
+    assert ledger.list('recording_session_candidate')['relationships']
+    with r.db() as db:
+        db.execute("UPDATE native_assets SET payload=json_remove(payload,'$.location_observation') WHERE asset_id='b'")
+    assert ledger.list('spatiotemporal_session_candidate')['relationships']==[]
+    assert ledger.reconcile_capture_year(2024)['geo_candidates']==0
+    assert ledger.list('recording_session_candidate')['relationships']

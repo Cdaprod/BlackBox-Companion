@@ -399,8 +399,9 @@ import Darwin
     func discoverLibrary(_ client:CompanionClient) async {
         // A stable identifier manifest and a small acknowledged cursor survive app/backend restarts.
         // Only references are stored; never thumbnails, frames, previews or originals.
-        struct Manifest:Codable {let scan:String;let identifiers:[String];let baselineToken:Data?}
+        struct Manifest:Codable {let scan:String;let identifiers:[String];let baselineToken:Data?;let locationEnabled:Bool?}
         struct Cursor:Codable {let scan:String;let offset:Int;var completedAt:Date?=nil}
+        let includeLocation=UserDefaults.standard.bool(forKey:"collectVideoLocations")
         let manifestURL=support.appendingPathComponent("discovery-manifest.json")
         let cursorURL=support.appendingPathComponent("discovery-cursor.json")
         let tokenURL=support.appendingPathComponent("discovery-change-token.json")
@@ -411,6 +412,7 @@ import Darwin
         do {
             try FileManager.default.createDirectory(at:support,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
             let stored=(try? Data(contentsOf:manifestURL)).flatMap {try? JSONDecoder().decode(Manifest.self,from:$0)}
+                .flatMap { ($0.locationEnabled ?? false)==includeLocation ? $0 : nil }
             let cursor=(try? Data(contentsOf:cursorURL)).flatMap {try? JSONDecoder().decode(Cursor.self,from:$0)}
             let saved=(try? Data(contentsOf:tokenURL)).flatMap {try? JSONDecoder().decode(Checkpoint.self,from:$0)}
             if let stored,let cursor,cursor.scan==stored.scan,cursor.offset==stored.identifiers.count,
@@ -453,7 +455,7 @@ import Darwin
                         for start in stride(from:0,to:delta.ids.count,by:100) {
                             try Task.checkCancellation()
                             let ids=Array(delta.ids[start..<min(start+100,delta.ids.count)])
-                            let records=AssetDiscovery.page(localIdentifiers:ids)
+                            let records=AssetDiscovery.page(localIdentifiers:ids,includeLocation:includeLocation)
                             _=try await client.post("api/media/agent/discover",["assets":records,"baseline_scan_id":stored.scan])
                             try await Task.sleep(nanoseconds:100_000_000)
                         }
@@ -481,7 +483,7 @@ import Darwin
                 // the token before fetching the snapshot so intervening edits replay.
                 let baseline=try NSKeyedArchiver.archivedData(withRootObject:PHPhotoLibrary.shared().currentChangeToken,requiringSecureCoding:true)
                 let fetched=AssetDiscovery.snapshot()
-                manifest=Manifest(scan:UUID().uuidString,identifiers:(0..<fetched.count).map {fetched.object(at:$0).localIdentifier},baselineToken:baseline)
+                manifest=Manifest(scan:UUID().uuidString,identifiers:(0..<fetched.count).map {fetched.object(at:$0).localIdentifier},baselineToken:baseline,locationEnabled:includeLocation)
                 try JSONEncoder().encode(manifest).write(to:manifestURL,options:[.atomic,.completeFileProtection])
                 try JSONEncoder().encode(Cursor(scan:manifest.scan,offset:0)).write(to:cursorURL,options:[.atomic,.completeFileProtection])
             }
@@ -490,7 +492,7 @@ import Darwin
             repeat {
                 try Task.checkCancellation()
                 let count=min(100,total-offset)
-                let records=AssetDiscovery.page(localIdentifiers:Array(manifest.identifiers[offset..<offset+count]))
+                let records=AssetDiscovery.page(localIdentifiers:Array(manifest.identifiers[offset..<offset+count]),includeLocation:includeLocation)
                 let payload:[String:Any]=["assets":records,"scan_id":manifest.scan,"offset":offset,"scanned_count":count,"total":total,"complete":offset+count==total]
                 // Retry the same page after transient failures. Replays are idempotent on the server.
                 var reply:[String:Any]?=nil
@@ -1095,10 +1097,17 @@ struct LibraryBrowser: View {
 }
 
 @main struct PhotosProbeApp: App {
+    @AppStorage("collectVideoLocations") private var collectVideoLocations=false
     @StateObject private var probe = Probe()
     var body: some Scene {
         WindowGroup("Companion — Library Agent") {
             LibraryBrowser(probe: probe)
+        }
+        Settings {
+            Form {
+                Toggle("Use video capture locations for discovery",isOn:$collectVideoLocations)
+                Text("Optional rounded coordinates from existing Photos metadata. No reverse geocoding or original media reads. Changing this setting refreshes the catalog metadata; previous observations are replaced as pages arrive.").font(.caption)
+            }.padding(20).frame(width:440)
         }
     }
 }
