@@ -32,7 +32,7 @@ def selected_evidence(db, agent, local_identifier, revision):
         AND coalesce(c.active,1)=1 ORDER BY r.id LIMIT ?""",
         (agent,source[0],revision,local_identifier,MAX_RECORDS)).fetchall()
     result = {'schemaVersion':1,'localIdentifier':local_identifier,'revision':revision,
-              'embedding':None,'temporal':None,'relationships':None}
+              'embedding':None,'temporal':None,'relationships':None,'inferenceHistory':[]}
     try:
         duration=json.loads(source[1]).get('duration')
     except (ValueError,TypeError,AttributeError):
@@ -60,10 +60,91 @@ def selected_evidence(db, agent, local_identifier, revision):
                                      'kind':'sampledFrame','label':'Persisted direct visual evidence'})
         except (ValueError,TypeError,OverflowError):
             continue
+    if duration is not None:
+        observations.extend(semantic_intervals(db,agent,source[0],local_identifier,revision,duration))
+    result['inferenceHistory']=inference_history(db,agent,source[0],local_identifier,revision)
     if duration is not None and observations:
         result['temporal']={'revision':revision,'duration':duration,'observations':observations}
     result['relationships']=related_evidence(db,agent,source[0],revision)
     return result
+
+def semantic_intervals(db,agent,asset,local,revision,duration):
+    # Current, active retrieval observations; embeddings are not required.
+    rows=db.execute("""SELECT r.id,r.payload,m.key FROM retrieval_records r
+        JOIN media_analysis m ON m.key=substr(r.id,1,instr(r.id,':')-1)
+            AND m.asset_id=r.asset_id AND m.revision=r.revision AND m.state='completed'
+        JOIN native_jobs j ON j.key=m.key AND j.agent_id=?
+        LEFT JOIN context_nodes c ON c.node_id=r.id
+        WHERE r.asset_id=? AND r.revision=? AND r.provider='apple_photos'
+        AND json_extract(j.payload,'$.local_identifier')=?
+        AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
+        AND coalesce(c.active,1)=1
+        AND json_extract(r.payload,'$.predicate') IN ('visible_frame_description','sampled_visual_change','sampled_interval_description')
+        ORDER BY r.id LIMIT 72""",(agent,asset,revision,local)).fetchall()
+    observations=[]
+    for identity,raw,key in rows:
+        try:
+            o=json.loads(raw)
+            if o.get('asset_id')!=asset or o.get('content_revision')!=revision or o.get('analysis_key')!=key:continue
+            if o.get('coverage')!='sampled_frames' or o.get('epistemic_state')!='inferred':continue
+            evidence=o.get('evidence_ids')
+            if not isinstance(evidence,list) or not 1<=len(evidence)<=32 or not all(isinstance(v,str) and v for v in evidence):continue
+            start=o.get('start_seconds');end=o.get('end_seconds');label=o.get('value')
+            if not all(type(v) in (float,int) and math.isfinite(v) for v in (start,end)) or not 0<=start<=end<=duration:continue
+            if not isinstance(label,str) or not label.strip():continue
+            predicate=o['predicate']
+            kind={'visible_frame_description':'inferredFrame','sampled_visual_change':'inferredChange','sampled_interval_description':'inferredInterval'}[predicate]
+            if kind=='inferredFrame' and start!=end:continue
+            observations.append({'id':identity,'revision':revision,'start':start,'end':end,'kind':kind,'label':label[:1000]})
+        except (ValueError,TypeError,AttributeError,KeyError):continue
+    return observations
+
+def inference_history(db,agent,asset,local,revision):
+    # Last completed own-source reports, not a live runtime probe or global batch count.
+    rows=db.execute("""SELECT m.key,m.updated,m.result FROM media_analysis m
+        JOIN native_jobs j ON j.key=m.key AND j.agent_id=?
+        WHERE m.asset_id=? AND m.revision=? AND m.state='completed'
+        AND json_extract(j.payload,'$.local_identifier')=?
+        AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
+        AND m.result IS NOT NULL ORDER BY m.updated DESC,m.key LIMIT 16""",
+        (agent,asset,revision,local)).fetchall()
+    observations=[]
+    def number(v):
+        return v if type(v) in (float,int) and math.isfinite(v) and 0<=v<=86400000 else None
+    for key,updated,raw in rows:
+        try:
+            report=json.loads(raw)
+            if report.get('asset_id')!=asset or report.get('revision')!=revision:continue
+            if type(updated) not in (float,int) or not math.isfinite(updated) or not 0<updated<=time.time()+5:continue
+            space=report.get('space'); metrics=report.get('metrics') or {}
+            if not isinstance(metrics,dict):continue
+            kind=None; elapsed=None; batch=None; runtime=None
+            if report.get('purpose')=='direct_perception' and isinstance(space,dict):
+                model=space.get('model'); version=space.get('revision') or space.get('digest')
+                runtime=space.get('runtime')
+                execution=report.get('encoder_execution')
+                if isinstance(execution,dict) and execution.get('checkpoint')==version:
+                    runtime=' / '.join(str(execution[k]) for k in ('engine','device','precision') if isinstance(execution.get(k),str)) or runtime
+                receipt=report.get('batch_receipt')
+                if isinstance(receipt,dict):
+                    timing=receipt.get('model_timing')
+                    if isinstance(timing,dict):elapsed=number(timing.get('service_ms'))
+                    if elapsed is not None:kind='encoderService'
+                    # A shared batch is not an own-agent batch; omit its size.
+                    if receipt.get('jobs')==1 and type(receipt.get('images')) is int and 1<=receipt['images']<=256:batch=receipt['images']
+                if elapsed is None:
+                    elapsed=number(metrics.get('encoding_and_transport_ms'));kind='encodingTransport'
+            else:
+                model=report.get('model');version=report.get('model_digest')
+                runtime=report.get('inference_profile')
+                seconds=number(metrics.get('inference_seconds'))
+                if seconds is not None:elapsed=number(seconds*1000);kind='semanticWall'
+            if not all(isinstance(v,str) and 0<len(v)<=512 for v in (model,version)):continue
+            if elapsed is None or kind is None:continue
+            observations.append({'id':key,'model':model,'revision':version,'runtime':runtime[:512] if isinstance(runtime,str) and runtime else None,
+                'completedAt':updated,'kind':kind,'elapsedMilliseconds':elapsed,'batchImages':batch})
+        except (ValueError,TypeError,AttributeError,OverflowError):continue
+    return observations
 
 def related_evidence(db,agent,asset,revision):
     row=db.execute("SELECT payload FROM media_relationships WHERE id=?",('visual-neighbors:'+asset,)).fetchone()

@@ -4,6 +4,7 @@ struct ModelRuntimeView: View {
     let snapshot: ModelRuntimeSnapshot?
     let now: Date
     let storedSpace: EmbeddingSpace?
+    let history: [HistoricalInferenceEvidence]
 
     var body: some View {
         ScrollView {
@@ -21,6 +22,26 @@ struct ModelRuntimeView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }
+                }
+                GroupBox("Completed selected-asset inference · historical measurements") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if history.isEmpty {
+                            Text("No measured completed-job timing supplied.").foregroundStyle(.secondary)
+                        }
+                        ForEach(history) { item in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(item.model).font(.headline)
+                                Text(Date(timeIntervalSince1970: item.completedAt).formatted()).font(.caption).foregroundStyle(.secondary)
+                                LabeledContent("Revision", value: item.revision)
+                                LabeledContent("Recorded runtime", value: item.runtime ?? "Unavailable")
+                                LabeledContent(item.kind.title, value: item.elapsedMilliseconds.formatted(.number.precision(.fractionLength(1))) + " ms")
+                                LabeledContent("Exclusive batch images", value: item.batchImages.map { $0.formatted() } ?? "Unavailable")
+                            }.textSelection(.enabled)
+                            Divider()
+                        }
+                        Text("Historical elapsed times describe different measurement boundaries; they are not interchangeable or proof of current residency.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if let snapshot, snapshot.valid {
                     Text("Observed " + snapshot.observedAt.formatted()).font(.caption).foregroundStyle(.secondary)

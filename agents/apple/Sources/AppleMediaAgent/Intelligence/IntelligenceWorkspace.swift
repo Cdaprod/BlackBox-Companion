@@ -64,7 +64,8 @@ struct IntelligenceWorkspace: View {
         case .models:
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 ModelRuntimeView(snapshot: models, now: context.date,
-                                 storedSpace: selectedEvidence?.currentEmbedding(for: selection)?.space)
+                                 storedSpace: selectedEvidence?.currentEmbedding(for: selection)?.space,
+                                 history: selectedEvidence?.matches(selection) == true ? selectedEvidence?.inferenceHistory ?? [] : [])
             }
         case .embedding:
             EmbeddingInspectorView(evidence: selectedEvidence?.currentEmbedding(for: selection))

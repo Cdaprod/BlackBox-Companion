@@ -9,7 +9,7 @@ def fixture():
     CREATE TABLE media_assets(id,source,revision);
     CREATE TABLE media_agents(id,revoked);
     CREATE TABLE native_assets(agent_id,local_id,asset_id,payload);
-    CREATE TABLE media_analysis(key,asset_id,revision,state);
+    CREATE TABLE media_analysis(key,asset_id,revision,state,updated REAL,result TEXT);
     CREATE TABLE native_jobs(key,agent_id,payload);
     CREATE TABLE retrieval_records(id,asset_id,revision,provider,level,space,vector,payload);
     CREATE TABLE context_nodes(node_id,active);
@@ -21,7 +21,7 @@ def fixture():
     payload=json.dumps({'coverage':'sampled_frames','epistemic_state':'observed','start_seconds':2})
     for agent,local,key in [('owner','a','key1'),('other','b','key2')]:
         db.execute('INSERT INTO native_assets VALUES(?,?,?,?)',(agent,local,'asset',json.dumps({'revision':'r1','duration':10})))
-        db.execute('INSERT INTO media_analysis VALUES(?,?,?,?)',(key,'asset','r1','completed'))
+        db.execute('INSERT INTO media_analysis(key,asset_id,revision,state) VALUES(?,?,?,?)',(key,'asset','r1','completed'))
         db.execute('INSERT INTO native_jobs VALUES(?,?,?)',(key,agent,json.dumps({'local_identifier':local})))
         db.execute('INSERT INTO retrieval_records VALUES(?,?,?,?,?,?,?,?)',(key+':visual:0','asset','r1','apple_photos','L3',space,array('f',[1,0,0]).tobytes(),payload))
     return db
@@ -71,7 +71,7 @@ def test_relationship_requires_both_current_owned_records():
     db=fixture()
     db.execute("INSERT INTO media_assets VALUES('target','apple_photos','r2')")
     db.execute("INSERT INTO native_assets VALUES('owner','c','target',?)",(json.dumps({'revision':'r2'}),))
-    db.execute("INSERT INTO media_analysis VALUES('key3','target','r2','completed')")
+    db.execute("INSERT INTO media_analysis(key,asset_id,revision,state) VALUES('key3','target','r2','completed')")
     db.execute("INSERT INTO native_jobs VALUES('key3','owner',?)",(json.dumps({'local_identifier':'c'}),))
     db.execute("INSERT INTO retrieval_records SELECT 'key3:visual:0','target','r2',provider,level,space,vector,payload FROM retrieval_records WHERE id='key1:visual:0'")
     space=db.execute("SELECT space FROM retrieval_records WHERE id='key1:visual:0'").fetchone()[0]
@@ -87,9 +87,32 @@ def test_relationship_requires_both_current_owned_records():
     db.execute("INSERT INTO context_nodes VALUES('key1:visual:0',0)")
     assert selected_evidence(db,'owner','a','r1')['relationships'] is None
 
+def test_temporal_and_historical_measurement_provenance():
+    import time
+    db=fixture()
+    report={'asset_id':'asset','revision':'r1','purpose':'direct_perception',
+            'space':{'model':'fixture','revision':'1','runtime':'test'},
+            'batch_receipt':{'jobs':2,'images':6,'model_timing':{'service_ms':42}}}
+    db.execute("UPDATE media_analysis SET updated=?,result=? WHERE key='key1'",(time.time(),json.dumps(report)))
+    o={'asset_id':'asset','content_revision':'r1','analysis_key':'key1','coverage':'sampled_frames',
+       'epistemic_state':'inferred','predicate':'sampled_visual_change','value':'Visible change between samples',
+       'start_seconds':1,'end_seconds':3,'evidence_ids':['proof']}
+    db.execute("INSERT INTO retrieval_records VALUES('key1:2','asset','r1','apple_photos','L2','',NULL,?)",(json.dumps(o),))
+    result=selected_evidence(db,'owner','a','r1')
+    assert result['inferenceHistory'][0]['elapsedMilliseconds']==42
+    assert result['inferenceHistory'][0]['kind']=='encoderService'
+    assert result['inferenceHistory'][0]['batchImages'] is None
+    assert any(x['kind']=='inferredChange' for x in result['temporal']['observations'])
+    o['content_revision']='r0'
+    db.execute("UPDATE retrieval_records SET payload=? WHERE id='key1:2'",(json.dumps(o),))
+    assert not any(x['kind']=='inferredChange' for x in selected_evidence(db,'owner','a','r1')['temporal']['observations'])
+    db.execute("UPDATE native_jobs SET agent_id='other' WHERE key='key1'")
+    assert selected_evidence(db,'owner','a','r1')['inferenceHistory']==[]
+
 if __name__ == '__main__':
     test_scoped_current_revision()
     test_inactive_invalid_and_incomplete()
     test_overview_scoped_projection_and_union()
     test_relationship_requires_both_current_owned_records()
-    print('4 scoped inspection suites passed')
+    test_temporal_and_historical_measurement_provenance()
+    print('5 scoped inspection suites passed')

@@ -46,6 +46,7 @@ struct SelectedIntelligenceEvidence: Equatable {
     let embedding: EmbeddingEvidence?
     let temporal: TemporalEvidence?
     let relationships: RelationshipSnapshot?
+    var inferenceHistory: [HistoricalInferenceEvidence] = []
 
     func matches(_ selection: AgentAssetReference?) -> Bool {
         selection == reference && !reference.localIdentifier.isEmpty && !reference.revision.isEmpty
@@ -63,5 +64,36 @@ struct SelectedIntelligenceEvidence: Equatable {
         guard matches(selection), let relationships, relationships.valid,
               relationships.sourceRevision == reference.revision else { return nil }
         return relationships
+    }
+}
+
+struct HistoricalInferenceEvidence: Codable, Equatable, Identifiable {
+    enum Kind: String, Codable {
+        case encoderService, encodingTransport, semanticWall
+        var title: String {
+            switch self {
+            case .encoderService: return "Encoder service time"
+            case .encodingTransport: return "Encoding + transport"
+            case .semanticWall: return "Semantic job wall time"
+            }
+        }
+    }
+    let id: String
+    let model: String
+    let revision: String
+    let runtime: String?
+    let completedAt: Double
+    let kind: Kind
+    let elapsedMilliseconds: Double
+    let batchImages: Int?
+
+    var valid: Bool {
+        !id.isEmpty && !model.isEmpty && !revision.isEmpty &&
+        completedAt.isFinite && completedAt > 0 &&
+        elapsedMilliseconds.isFinite && (0...86_400_000).contains(elapsedMilliseconds) &&
+        (batchImages.map { (1...256).contains($0) } ?? true)
+    }
+    static func validHistory(_ history: [Self]) -> Bool {
+        history.count <= 16 && Set(history.map(\.id)).count == history.count && history.allSatisfy(\.valid)
     }
 }
