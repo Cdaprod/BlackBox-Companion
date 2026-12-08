@@ -29,7 +29,8 @@ class Fingerprints(unittest.TestCase):
         self.assertEqual(self.changed("portfolio"), {"06-portfolio-desktop", "04c-comparison"})
 
     def test_library_grid_isolated(self):
-        self.assertEqual(self.changed("library"), {"02-library-desktop", "05-native-agent"})
+        self.assertEqual(self.changed("browser-library"), {"02-library-desktop"})
+        self.assertEqual(self.changed("native-library"), {"05-native-agent"})
 
     def test_shared_changes_propagate(self):
         self.assertEqual(len(self.changed("web-shared")), 12)

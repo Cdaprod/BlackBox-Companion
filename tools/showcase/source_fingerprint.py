@@ -10,6 +10,7 @@ SOURCE_ROOTS = ("blackbox-portable-dashboard.html", "bridge", "agents/apple", "a
 VERSION = 1
 # Reviewed top-level renderer boundaries; residual text and CSS remain shared.
 REGIONS = (
+    ("composition", r"^\.composition-review\{", r"^/\* V03: mobile-first", False),
     ("metadata", r"^// BEGIN native metadata inspector$", r"^// END native metadata inspector$", True),
     ("preview", r"^// BEGIN shared preview lifecycle$", r"^// END shared preview lifecycle$", True),
     ("media-shared", r"^// BEGIN immersive media surface:", r"^// END immersive media surface$", True),
@@ -22,7 +23,8 @@ REGIONS = (
     ("portfolio", r"^function portfolioMediaCard\(", r"^let companionAuthorized=", False),
 )
 MODULES = {
-    "library": ("bridge/library_grid.js", "agents/apple/Sources/AppleMediaAgent/PhotoLibraryGrid.swift"),
+    "browser-library": ("bridge/library_grid.js",),
+    "native-library": ("agents/apple/Sources/AppleMediaAgent/PhotoLibraryGrid.swift",),
     "preview": ("bridge/browser_previews.py", "bridge/photo_thumbnails.py", "bridge/preview_cache.py",
                 "agents/apple/Sources/AppleMediaAgent/BrowserPreviewWorker.swift",
                 "agents/apple/Sources/AppleMediaAgent/PhotoThumbnailProvider.swift"),
@@ -74,7 +76,7 @@ def dashboard_parts(text):
         if start < cursor:
             return {"web-shared": text}
         shared.extend((text[cursor:start], "\n[showcase region:" + name + "]\n"))
-        parts[name] = text[start:stop]
+        parts[name] = parts.get(name, "") + text[start:stop]
         cursor = stop
     shared.append(text[cursor:])
     parts["web-shared"] = "".join(shared)

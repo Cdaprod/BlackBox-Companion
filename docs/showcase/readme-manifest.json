@@ -46,7 +46,7 @@
       "dependencies": [
         "web-shared",
         "bridge-shared",
-        "library",
+        "browser-library",
         "preview",
         "native-shared",
         "media-shared"
@@ -200,7 +200,7 @@
         "native-shared",
         "bridge-shared",
         "native-ui",
-        "library",
+        "native-library",
         "preview",
         "intelligence",
         "metadata",

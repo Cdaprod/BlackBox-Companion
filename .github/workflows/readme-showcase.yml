@@ -11,6 +11,17 @@ on:
       - bridge/**
       - agents/apple/**
       - agents/perception/**
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - docs/showcase/**
+      - tools/showcase/**
+      - .github/workflows/readme-showcase.yml
+      - blackbox-portable-dashboard.html
+      - bridge/**
+      - agents/apple/**
+      - agents/perception/**
   workflow_dispatch:
     inputs:
       strict:
@@ -30,6 +41,8 @@ jobs:
         run: python3 tools/showcase/test_capture_owner_showcase.py
       - name: Test incremental dependency fingerprints
         run: python3 tools/showcase/test_source_fingerprint.py
+      - name: Test local browser recipe boundaries
+        run: python3 tools/showcase/test_capture_browser_showcase.py
       - name: Compute incremental refresh plan
         run: python3 tools/showcase/source_fingerprint.py --output "$RUNNER_TEMP/refresh-plan.json"
       - name: Validate provenance and build preview

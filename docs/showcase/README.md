@@ -42,6 +42,20 @@ Each screenshot has its own content-addressed dependency set. Documentation-only
 
 Run `python3 tools/showcase/source_fingerprint.py --source ~/Projects/BlackBox-Companion --output /tmp/companion-refresh-plan.json` to compute capture/reuse lists, reasons and hashes. The capture helper consumes this same plan by default. Unchanged images retain their original bytes, date and approval. Promotion records the per-slot source fingerprint and component hashes, and validates them against the committed revision and relevant working-tree content. The local operator still verifies the actual running build, captures real media and reviews before promotion. CI publishes the refresh plan; it cannot operate the authenticated Mac GUI or publish private media automatically.
 
+## Opt-in local browser rendering
+
+The browser renderer can regenerate only invalidated web views from owner-prepared signed-in Chromium tabs using Playwright and a loopback-only CDP endpoint. Use a dedicated private browser profile with debugging exposed only on localhost; do not enable debugging on a normal profile with unrelated accounts. The tool never navigates, clicks, logs in, accesses credentials, or pushes. Prepare the relevant actual application views and create a private mode-600 JSON recipe outside both checkouts. Each slot has the exact already-open tab URL, a unique element selector, a descendant readiness selector and a positive minimum loaded image count (zero is reserved for the canvas grid). This is a private configuration, not example media or a checked-in owner URL.
+
+```sh
+python3 tools/showcase/capture_browser_showcase.py \
+  --source ~/Projects/BlackBox-Companion \
+  --stage ~/CompanionShowcasePrivate/next-refresh \
+  --recipe ~/CompanionShowcasePrivate/browser-recipe.json \
+  --approve-local-capture
+```
+
+Requires Playwright in the local Python environment and an explicitly enabled loopback Chromium CDP session. No secrets are passed to CI. Only stale slots are rendered unless forced; missing/unready tabs report blocked. The native Swift app uses the interactive capture path. The running revision still requires operator attestation before promotion. This is a local executable capture step, not a commissioned unattended GUI service.
+
 ## CI contract
 
 GitHub-hosted CI never authenticates to Companion or Photos, downloads personal originals, starts inference, or captures fake production UI. It validates embedded PNG paths, exact order, blob integrity, capture metadata and relative README links, then builds a standalone HTML contact sheet with the already-published images. It reports missing and historical slots and flags current screenshots whose relevant source has changed. Strict mode requires every slot to be current, explicitly approved and matched to a source revision with no relevant drift. It is required by the showcase workflow on non-draft PRs that affect this surface; manual strict execution is also available. The draft may report incomplete slots without representing them as finished.
