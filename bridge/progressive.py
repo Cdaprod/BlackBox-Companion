@@ -41,7 +41,7 @@ class RetryIndexing(BaseModel):
 class ProgressiveIndexing:
     def __init__(self,native):
         self.n=native;self.r=native.r;self.checked_at=0.;self.configuration_error=None;self.lifecycle_checked_at=0.
-        self._semantic_hint_scope=None;self._semantic_hint_cursor=('','')
+        self._semantic_hint_scope=None;self._semantic_hint_cursor=('','');self._semantic_live_cursor=('','')
         self.prepared_captions=PreparedCaptionWorker(native)
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS indexing_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT);
@@ -399,7 +399,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             if row is None and prefer_manifest_gaps and policy.temporal_depth and os.getenv('MEDIA_SHARED_SHORT_SEMANTICS','0')=='1':
                 scope=self.lifecycle_scope(policy.model_dump())
                 if self._semantic_hint_scope!=scope:
-                    self._semantic_hint_scope=scope;self._semantic_hint_cursor=('','')
+                    self._semantic_hint_scope=scope;self._semantic_hint_cursor=('','');self._semantic_live_cursor=('','')
                 page=db.execute("""SELECT asset_id,revision,scope,payload FROM intelligence_manifest
                     WHERE (asset_id,revision)>(?,?) ORDER BY asset_id,revision LIMIT 64""",self._semantic_hint_cursor).fetchall()
                 self._semantic_hint_cursor=tuple(page[-1][:2]) if page else ('','')
@@ -413,9 +413,10 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     if type(duration) not in (int,float) or not 0<duration<=20:continue
                     if isinstance(l0,dict) and isinstance(l1,dict) and l0.get('vectors')==0 and l1.get('vectors')==0:
                         hints.append((candidate,rev))
-                if hints:
+                def find_short_gap(hints):
+                    if not hints:return None
                     marks=','.join('(?,?)' for _ in hints)
-                    row=db.execute(query+""" AND (a.id,a.revision) IN (VALUES """+marks+""")
+                    return db.execute(query+""" AND (a.id,a.revision) IN (VALUES """+marks+""")
                         AND CAST(json_extract(n.payload,'$.duration') AS REAL)>0
                         AND CAST(json_extract(n.payload,'$.duration') AS REAL)<=20
                         AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
@@ -427,6 +428,25 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                             WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state IN ('queued','sampling','running','completed')
                             AND json_extract(j.payload,'$.purpose')='understanding')
                         ORDER BY a.id LIMIT 1""",args+[value for pair in hints for value in pair]).fetchone()
+                row=find_short_gap(hints)
+                if row is None:
+                    # The manifest is deliberately eventual and can be empty,
+                    # stale, or between pages. Recover a bounded live cohort
+                    # instead of consuming a dual-gap turn on arbitrary work.
+                    # Keyset traversal prevents repeated scans of covered rows.
+                    live_sql=query+""" AND CAST(json_extract(n.payload,'$.duration') AS REAL)>0
+                        AND CAST(json_extract(n.payload,'$.duration') AS REAL)<=20
+                        AND (a.id,a.revision)>(?,?) ORDER BY a.id,a.revision LIMIT 128"""
+                    page=db.execute(live_sql,args+list(self._semantic_live_cursor)).fetchall()
+                    if not page and self._semantic_live_cursor!=('',''):
+                        self._semantic_live_cursor=('','')
+                        page=db.execute(live_sql,args+['','']).fetchall()
+                    # Advance only through candidates that were considered.
+                    # All earlier rows will be revisited on the next full sweep.
+                    row=find_short_gap(page)
+                    if row:self._semantic_live_cursor=tuple(row)
+                    elif page:self._semantic_live_cursor=tuple(page[-1])
+                    else:self._semantic_live_cursor=('','')
             # Preserve the original ordering on ordinary turns and when the
             # preferred scope has no candidates; long videos cannot be starved.
             if row is None:row=db.execute(query+""" ORDER BY CASE WHEN EXISTS(SELECT 1 FROM media_analysis h WHERE h.asset_id=a.id AND h.revision!=a.revision AND h.state='completed' AND json_extract(h.result,'$.observations[0].predicate')='sampled_video_description') THEN 0 ELSE 1 END, CASE WHEN s.state='completed' THEN 0 ELSE 1 END, CASE WHEN EXISTS(SELECT 1 FROM virtual_clips c

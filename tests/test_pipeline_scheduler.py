@@ -1039,3 +1039,34 @@ def test_mlx_provenance_preserves_canonical_space_and_validates_revision(native)
     assert native.perception.execution_provenance({'space':result['space']})=={}
     with pytest.raises(ValueError):native.perception.execution_provenance({**result,'execution':{**execution,'checkpoint':'other'}})
     with pytest.raises(ValueError):native.perception.execution_provenance({**result,'execution':{**execution,'visual_token_budget':'70'}})
+
+def test_live_dual_gap_priority_when_manifest_is_empty(native,monkeypatch):
+    import time
+    monkeypatch.setenv('MEDIA_SHARED_SHORT_SEMANTICS','1')
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(3):
+        data=reference().model_dump()
+        data['assets'][0].update(local_identifier=f'live-gap-local{i}',cloud_identifier=f'live-gap-cloud{i}')
+        ids.append(native.discover(agent,Discovery.model_validate(data))['assets'][0]['asset_id'])
+    long,stopped,short=sorted(ids)
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True)
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        db.execute("UPDATE native_assets SET payload=json_set(payload,'$.duration',60) WHERE asset_id=?",(long,))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','stopped',1,NULL,0)",(stopped,'r1'))
+        assert db.execute('SELECT count(*) FROM intelligence_manifest').fetchone()[0]==0
+    async def run():
+        assert await native.indexer.enrich(policy,prefer_manifest_gaps=True)
+        job=native.claim(agent)['job']
+        assert job['asset_id']==short
+        assert job['sampling']['shared_short_semantics']=='v1'
+        native.accept(agent,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            db.execute('UPDATE enrichment_admission SET updated=0')
+            assert db.execute("SELECT count(*) FROM retrieval_records WHERE asset_id=? AND level IN ('L0','L1') AND vector IS NOT NULL",(short,)).fetchone()[0]==2
+        assert await native.indexer.enrich(policy,prefer_manifest_gaps=True)
+        assert native.claim(agent)['job']['asset_id']==long
+    asyncio.run(run())
