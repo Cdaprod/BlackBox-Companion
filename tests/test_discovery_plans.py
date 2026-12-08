@@ -51,6 +51,25 @@ class DiscoveryTests(unittest.TestCase):
     def test_revoked_native_reference(self):
         self.s.reconcile();self.p.r.assets['a'].pop('media_type')
         self.assertEqual(self.s.list()['discoveries'],[])
+    def test_limited_discoveries_skip_stale_prefix_without_full_enrichment(self):
+        from unittest.mock import patch
+        from bridge.discovery_plans import canonical
+        for i in range(10):
+            r=relation();r['relationship_id']='rel'+str(i)
+            plan=candidate(r)
+            with self.p.r.db() as db:db.execute('INSERT INTO discovery_plans VALUES(?,?)',(identity(plan),canonical(plan)))
+        invalid={'rel9','rel8'}
+        original=self.p.relationships
+        def scoped(rows=None):
+            result=original(rows)
+            return {'relationships':[r for r in result['relationships'] if r['relationship_id'] not in invalid]}
+        with patch.object(self.p,'relationships',side_effect=scoped) as calls:
+            page=self.s.list(limit=2)['discoveries']
+            self.assertEqual([p['relationship_id'] for p in page],['rel7','rel6'])
+            self.assertEqual(calls.call_count,2)
+            self.assertTrue(all(len(call.args[0])<=2 for call in calls.call_args_list))
+        with self.assertRaises(ValueError):self.s.list(limit=0)
+
     def test_bad_source_and_generic_pair(self):
         r=relation();r['sources'][1]['asset_id']='b';self.assertIsNone(candidate(r))
         r=relation();r['shared_concepts']=['tools','tools'];self.assertIsNone(candidate(r))

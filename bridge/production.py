@@ -177,7 +177,8 @@ class EditorialFrontier:
     def __init__(self,runtime):
         self.r=runtime
         with runtime.db() as db:db.executescript("""CREATE TABLE IF NOT EXISTS editorial_frontier(id INTEGER PRIMARY KEY CHECK(id=1),scope TEXT,cursor TEXT,passes INTEGER);
-CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,profile TEXT,payload TEXT,PRIMARY KEY(asset_id,profile));""")
+CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,profile TEXT,payload TEXT,PRIMARY KEY(asset_id,profile));
+CREATE INDEX IF NOT EXISTS editorial_candidates_profile_asset ON editorial_candidates(profile,asset_id);""")
 
     def _policy(self,db):
         row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
@@ -748,7 +749,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 if fresh:recent.append(fresh)
                 if len(recent)>=3:break
             cuts=recent+cuts
-        for plan in (self.discoveries.list()['discoveries'][:6] if offset==0 else []):
+        for plan in (self.discoveries.list(limit=6)['discoveries'] if offset==0 else []):
             try:cuts.append(self._discovery_cut(plan))
             except (ValueError,KeyError):continue
         with self.r.db() as db:

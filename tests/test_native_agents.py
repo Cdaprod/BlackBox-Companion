@@ -1592,3 +1592,15 @@ def test_cut_preference_rank_and_replacement(native):
     assert not production.cut_alternatives(original['cut_id'],0)['alternatives']
     with pytest.raises(ValueError):production.replace_keep(request)
     assert all(native.retrieval.scope(asset)['visibility']=='private' for asset in ids)
+
+
+def test_scheduler_hot_path_uses_revision_and_active_state_indexes(native):
+    with native.r.db() as db:
+        queries=[
+            ("SELECT count(*) FROM media_analysis WHERE asset_id=? AND revision=? AND state='completed'",('fixture','r1'),'media_analysis_asset_revision_state'),
+            ("SELECT count(*) FROM media_analysis WHERE state IN ('queued','sampling','running') AND updated>?",(0,),'media_analysis_state_updated'),
+            ("SELECT count(*) FROM editorial_candidates WHERE profile='personal_story'",(),'editorial_candidates_profile_asset'),
+        ]
+        for query,args,index in queries:
+            plan=' '.join(str(r[3]) for r in db.execute('EXPLAIN QUERY PLAN '+query,args))
+            assert index in plan and 'SEARCH' in plan,plan

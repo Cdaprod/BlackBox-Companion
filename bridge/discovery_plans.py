@@ -71,7 +71,9 @@ class DiscoveryPlans:
             for key,plan in plans.items():
                 inserted+=db.execute('INSERT OR IGNORE INTO discovery_plans VALUES(?,?)',(key,canonical(plan))).rowcount
         return inserted
-    def list(self):
+    def list(self,limit=None):
+        if limit is not None and (type(limit) is not int or not 1<=limit<=200):
+            raise ValueError('Invalid discovery limit')
         with self.r.db() as db:
             rows=db.execute('SELECT id,payload FROM discovery_plans ORDER BY rowid DESC LIMIT 200').fetchall()
         stored=[]
@@ -82,25 +84,33 @@ class DiscoveryPlans:
                 stored.append((key,plan))
             except (TypeError,ValueError):continue
         result=[]
-        # One bounded snapshot validation; no repeated whole-library or model work.
-        snapshots={}
-        for key,plan in stored:
-            try:snapshots[plan['relationship_id']]=canonical(plan['relationship_evidence'])
-            except (KeyError,TypeError,ValueError):continue
-        valid={}
-        for relation in self.production.relationships(list(snapshots.items()))['relationships']:
-            try:
-                plan=candidate(relation)
-                if plan:valid[identity(plan)]=(plan,relation.get('assets',[]))
-            except (KeyError,TypeError,ValueError):continue
-        for key,plan in stored:
-            try:
-                if key not in valid or valid[key][0]!=plan:continue
-                for source in plan['sources']:
-                    a=self.r.get(source['asset_id'])
-                    if a['revision']!=source['revision'] or (a.get('source')=='apple_photos' and a.get('media_type')!='video'):break
-                else:result.append({'opportunity_id':key,**plan,'assets':valid[key][1]})
-            except (KeyError,TypeError,ValueError):continue
+        # Full views retain the previous bounded validation. Small consumer
+        # pages validate in batches, falling through stale entries without
+        # building enriched cards for all 200 saved plans.
+        batch_size=200 if limit is None else max(1,min(20,limit))
+        for offset in range(0,len(stored),batch_size):
+            batch=stored[offset:offset+batch_size]
+            snapshots={}
+            for key,plan in batch:
+                try:snapshots[plan['relationship_id']]=canonical(plan['relationship_evidence'])
+                except (KeyError,TypeError,ValueError):continue
+            if not snapshots:continue
+            valid={}
+            for relation in self.production.relationships(list(snapshots.items()))['relationships']:
+                try:
+                    plan=candidate(relation)
+                    if plan:valid[identity(plan)]=(plan,relation.get('assets',[]))
+                except (KeyError,TypeError,ValueError):continue
+            for key,plan in batch:
+                try:
+                    if key not in valid or valid[key][0]!=plan:continue
+                    for source in plan['sources']:
+                        a=self.r.get(source['asset_id'])
+                        if a['revision']!=source['revision'] or (a.get('source')=='apple_photos' and a.get('media_type')!='video'):break
+                    else:result.append({'opportunity_id':key,**plan,'assets':valid[key][1]})
+                except (KeyError,TypeError,ValueError):continue
+                if limit is not None and len(result)>=limit:break
+            if limit is not None and len(result)>=limit:break
         return {'discoveries':result,'scope':'current evidence in last 200 persisted plans','execution_authorized':False}
     def draft(self,key):
         # Reconcile again at use time; no grants or implicit rendering.
