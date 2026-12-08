@@ -217,3 +217,66 @@ short-scope eligibility and caption-derived summary opportunities. Do not
 claim coverage or throughput gains from unqualified projections, duplicate
 vectors, or artificial temporal events. Complete catalog hydration and
 7,000 sustained new canonical vectors/hour are still outstanding.
+
+## Caption fault isolation and native sampling contract
+
+PR #2 head 7116ce3607b49a6a4522c4a8460236658c8b4c53 addressed the
+caption-only inspection and runtime-overlay packaging omissions. It remained
+draft and reported unmergeable at review; no PR branch changes or merges.
+
+Caption recheck commit 77284614c4b99e33ab8ffbb929fb7226592bdbb8 passed
+126 focused regressions (ff2408d60b7040baa99d0fb5e70f28a7), with stale
+reserved samples filtered individually and sanitized failure-phase metrics.
+Its guarded deployment ba729de700ab4019bf799dc8c499ead2 preserved 15,466
+vectors, 558 inferred receipts and three queued identities.
+
+Live dual-gap fallback f37e792e4bb832a96587e260dbca21a91eae67f6 passed
+127 focused regressions (eea4399cd2bf49dd8ae426302e7972a0). Verified
+deployment 0206587b09b14ae7af729b5a6a079b10 exited 0; installed image
+sha256:e6bde6bde8060fc9dfdab9a2923a8a55d2521bea57bd5f5cb98957f12e2ad890,
+preserving 15,527 vectors, 606 receipts, three queued jobs and existing
+activation. Paired caption/L0 audit 9e24baee7c59443b887f8b90ae38259c found
+186 groups and only seven paired L0 descriptions; a new learned summary
+producer is not qualified by that sample.
+
+Audit d00c2fd5311f46a2b7d0a6bba26bc193 found the new bridge classified
+an intermittent HTTPError in host_inference. Audit b64b4259480e4800949063e989611372
+validated all 1,758 prepared JPEGs and found repeated nonzero caption
+subprocess exits with last phase cleanup. The root exception was not
+observable in old logs. Commit 12f832756f6ec2cd269ccdfcd9ecbe5fe61771d4
+retains the causal phase and allowlisted exception class before cleanup,
+and bounds recoverable physical-batch splitting to seven calls, preserving
+frame order and stopping under pressure. Five isolation tests passed
+(672c6efc0e404b0d82b43172376155f6). The underlying historical exception
+remains unknown; the new fallback was tested with injected errors, not
+observed triggering on a real failing cohort.
+
+Guarded installed provider-only upgrade c321d8212833433897e7a17da4a984d9
+exited 0. Backup prior-caption-provider-12f8327.py retained. Same existing
+LaunchAgent and bridge, canonical visual/query cosine >= .999, unchanged
+caption qualification and 12/12 mixed-geometry synthetic captions in
+11.87 s (one physical attempt, no fallback). Admission restored.
+Read-only audit 45d38dc59126431e9f2301f8b711ffee confirmed 15,621/15,621
+synced vectors, 654 inferred receipts, latest receipt age 15.86 s,
+heartbeat age 1.33 s, healthy host, normal pressure, maintenance false.
+Worker retained its earlier error count of one; fresh publication resumed.
+
+Native acquisition source contract corrected in
+8d197b6e9c641861eef14cb0193a979618b23fae. The background sampler now
+validates exact frame fractions, max_frames, max_edge and strictly typed
+network_access; missing access defaults to local only. Nonlocal or
+unverified player representations are rejected for local-only acquisition.
+User-selected preview route is unchanged. Ten pure Swift policy checks
+passed (b3ee1e350ea2427d96a15f508552c7d5), and isolated committed-source
+Mac build linked successfully in 50.51 s (852a3eabb4934d4ea44dfcc11c9681ac;
+post-build patch-export assertion failed, not the Swift build). Corrected
+selective staging job 8d66766aac9248f7b39a014eefa13d28 passed ten checks,
+committed only the sampler hunk and two new files, and verified unrelated
+dirty ProbeApp edits remained unchanged and unstaged. Main pushed.
+Existing SDK concurrency/deprecation warnings remain. The installed native
+app has not been replaced: coordinate with the parallel Swift integration
+track and verify the actual installed acquisition path, existing Photos
+authorization, local-only failures and no regression before enabling
+MEDIA_PREPARED_LEGACY_RECOVERY. The strict local-file rule may defer edited
+or cloud-only representations; no expanded source authorization is implied.
+Sustained 7,000/hour and complete catalog hydration remain unproven.
