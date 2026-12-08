@@ -296,6 +296,23 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             db.execute("INSERT OR REPLACE INTO retrieval_metadata VALUES('hydration_initial_checkpoint',?)",
                        (json.dumps({'scope':result['scope'],'completed_at':time.time(),'counts':result['counts']}),))
 
+    @staticmethod
+    def eligible_query(policy):
+        # Count distinct current references in the actual background policy, not the entire Photos catalog.
+        query="""SELECT COUNT(DISTINCT a.id) FROM media_assets a JOIN native_assets n ON n.asset_id=a.id JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 WHERE json_extract(n.payload,'$.revision')=a.revision AND json_type(n.payload,'$.capture_kind') IS NOT NULL"""
+        args=[]
+        if not policy.get('include_screen_media',False):query+=" AND json_extract(n.payload,'$.capture_kind') NOT IN ('screenshot','screen_recording')"
+        if policy.get('mode')=='understanding' or (not policy.get('include_images',False) and not policy.get('asset_ids')):query+=" AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'"
+        if policy.get('asset_ids'):
+            query+=' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')';args.extend(policy['asset_ids'])
+        return query,args
+
+    def eligible_count(self):
+        with self.r.db() as db:
+            policy=IndexingPolicy.model_validate_json(db.execute("SELECT payload FROM indexing_policy WHERE id=1").fetchone()[0]).model_dump()
+            query,args=self.eligible_query(policy)
+            return db.execute(query,args).fetchone()[0]
+
     def status(self):
         with self.r.db() as db:
             policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0]).model_dump()
@@ -303,13 +320,7 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             display_states=dict(db.execute("SELECT CASE WHEN p.state='indexed' THEN 'completed' WHEN p.state='queued' AND m.state IN ('sampling','running') THEN 'processing' WHEN p.state='queued' AND m.state='error' THEN 'failed' ELSE p.state END,count(*) FROM indexing_progress p JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision LEFT JOIN media_analysis m ON m.key=p.job_key GROUP BY 1"))
             enrichment_display=dict(db.execute("SELECT CASE WHEN s.state='queued' AND m.state IN ('sampling','running') THEN 'processing' WHEN s.state='queued' AND m.state='error' THEN 'failed' ELSE s.state END,count(*) FROM semantic_enrichment s JOIN media_assets a ON a.id=s.asset_id AND a.revision=s.revision LEFT JOIN media_analysis m ON m.key=s.job_key GROUP BY 1"))
             enrichment=dict(db.execute('SELECT state,count(*) FROM semantic_enrichment s JOIN media_assets a ON a.id=s.asset_id AND a.revision=s.revision GROUP BY state'))
-            # Count distinct current references in the actual background policy, not the entire Photos catalog.
-            query="""SELECT COUNT(DISTINCT a.id) FROM media_assets a JOIN native_assets n ON n.asset_id=a.id JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 WHERE json_extract(n.payload,'$.revision')=a.revision AND json_type(n.payload,'$.capture_kind') IS NOT NULL"""
-            args=[]
-            if not policy.get('include_screen_media',False):query+=" AND json_extract(n.payload,'$.capture_kind') NOT IN ('screenshot','screen_recording')"
-            if policy.get('mode')=='understanding' or (not policy.get('include_images',False) and not policy.get('asset_ids')):query+=" AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'"
-            if policy.get('asset_ids'):
-                query+=' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')';args.extend(policy['asset_ids'])
+            query,args=self.eligible_query(policy)
             eligible=db.execute(query,args).fetchone()[0]
             eligible_ids=query.replace('SELECT COUNT(DISTINCT a.id)','SELECT DISTINCT a.id')
             eligible_states=dict(db.execute("SELECT coalesce(p.state,'pending'),count(*) FROM ("+eligible_ids+") e JOIN media_assets a ON a.id=e.id LEFT JOIN indexing_progress p ON p.asset_id=e.id AND p.revision=a.revision GROUP BY 1",args))

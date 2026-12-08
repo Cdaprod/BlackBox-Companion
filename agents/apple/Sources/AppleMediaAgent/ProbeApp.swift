@@ -387,13 +387,16 @@ import Darwin
         busy = true
         defer { busy = false }
         let began = ContinuousClock.now
+        var claimed=false
         do {
             try Task.checkCancellation()
             let reply: [String: Any]
             do { reply = try await client.post("api/media/agent/metadata-observations/claim", timeout: 5) }
             catch CompanionClient.ClientError.response(404) { return false }
             if reply["job"] is NSNull { return false }
+            if reply["job"] == nil {return false}
             guard let raw = reply["job"] as? [String: Any] else { throw MetadataError.invalidJob }
+            claimed=true
             let job = try MetadataJob.parse(raw)
             try Task.checkCancellation()
             guard try await metadataActive(job, client: client),
@@ -438,6 +441,7 @@ import Darwin
             guard result["state"] as? String == "completed", result["writeback_allowed"] as? Bool == false else { throw MetadataError.inactive }
             agentStatus = "Selected metadata observation recorded · read only"
         } catch {
+            guard claimed else {return false}
             agentStatus = "Metadata observation unavailable, cancelled, or expired"
         }
         return true
@@ -457,13 +461,16 @@ import Darwin
         busy = true
         defer { busy = false }
         let began = ContinuousClock.now
+        var claimed=false
         do {
             try Task.checkCancellation()
             let reply: [String: Any]
             do { reply = try await client.post("api/media/agent/capability-inspections/claim", timeout: 5) }
             catch CompanionClient.ClientError.response(404) { return false }
             if reply["job"] is NSNull { return false }
+            if reply["job"] == nil {return false}
             guard let raw = reply["job"] as? [String: Any] else { throw CapabilityError.invalidJob }
+            claimed=true
             let job = try CapabilityJob.parse(raw)
             try Task.checkCancellation()
             guard try await capabilityActive(job, client: client) else { throw CapabilityError.inactive }
@@ -511,6 +518,7 @@ import Darwin
             guard result["state"] as? String == "completed" else { throw CapabilityError.inactive }
             agentStatus = "Local capability evidence recorded · rendering remains unauthorized"
         } catch {
+            guard claimed else {return false}
             // Never report provider errors, locators, credentials, or partial media.
             agentStatus = "Capability inspection unavailable, cancelled, or expired"
         }

@@ -1128,3 +1128,12 @@ def test_acquisition_cooldown_filters_temporal_semantic_and_prepared_admission(n
         assert len(db.execute(q,args).fetchall())==1
         db.execute('UPDATE source_acquisition_failures SET next_attempt=0')
     assert native.prepared.candidates('frames')
+
+
+def test_discovery_count_does_not_compute_full_intelligence_status(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id']
+    native.discover(agent,reference())
+    expected=native.indexer.status()['eligible_asset_count']
+    def fail():raise AssertionError('Full status should not be called for discovery')
+    monkeypatch.setattr(native.indexer,'status',fail)
+    assert native.discovery_status(agent)['eligible_asset_count']==expected

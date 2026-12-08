@@ -13,7 +13,7 @@ import AppleMediaCore
     private func options() -> PHImageRequestOptions {
         let settings = PHImageRequestOptions()
         settings.isNetworkAccessAllowed = false
-        settings.deliveryMode = .highQualityFormat
+        settings.deliveryMode = .opportunistic
         settings.resizeMode = .exact
         return settings
     }
@@ -88,18 +88,21 @@ import AppleMediaCore
                     guard !state.completed else {return}
                     if info?[PHImageCancelledKey] as? Bool == true ||
                        info?[PHImageErrorKey] != nil {
-                        state.finish(nil)
+                        state.finish(state.preview)
                         return
                     }
-                    if info?[PHImageResultIsDegradedKey] as? Bool == true { return }
-                    state.finish(preview)
+                    if info?[PHImageResultIsDegradedKey] as? Bool == true {
+                        if let preview {state.preview=preview}
+                        return
+                    }
+                    state.finish(preview ?? state.preview)
                 }
             }
             state.timer=Task { @MainActor in
                 try? await Task.sleep(nanoseconds:6_000_000_000)
                 guard !Task.isCancelled,!state.completed else {return}
                 if let request=state.request {manager.cancelImageRequest(request)}
-                state.finish(nil)
+                state.finish(state.preview)
             }
         }
     }

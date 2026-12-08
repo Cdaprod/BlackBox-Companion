@@ -206,11 +206,13 @@ class PhotoKitProvider(MediaProvider):
     def read(self,asset,runtime,admit=False):
         source=asset.get('_photo_source')
         if not source:return None,'authorization_required'
+        managed=False
         prepared=getattr(runtime.native,'prepared',None)
         if prepared:
             saved=prepared.lookup(asset['asset_id'],asset['revision'],'poster',source[0])
             if saved:return saved,'ready'
-            if prepared.managed(asset['asset_id'],asset['revision']):return None,prepared.state(asset['asset_id'],asset['revision'],'poster')
+            # A prepared poster miss must not hide an already validated transient poster.
+            managed=prepared.managed(asset['asset_id'],asset['revision'])
         broker=runtime.native.thumbnails
         key=(source[0],asset['asset_id'],asset['revision'])
         with broker.lock:
@@ -227,7 +229,8 @@ class PhotoKitProvider(MediaProvider):
         if disk:
             cached=disk.read(source[0],asset)
             if cached:return cached,'ready'
-        if not admit:return None,'missing'
+        if not admit:return None,prepared.state(asset['asset_id'],asset['revision'],'poster') if managed else 'missing'
+        if managed:return None,prepared.state(asset['asset_id'],asset['revision'],'poster')
         if time.time()-source[2]>120:return None,'agent_offline'
         result=broker.request(agent=source[0],asset_id=asset['asset_id'],revision=asset['revision'],local_id=source[1])
         if result.get('jpeg'):

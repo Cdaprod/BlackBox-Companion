@@ -13,6 +13,18 @@ public struct CompanionClient {
         self.base=url;self.token=token
     }
     public enum ClientError:Error {case configuration, response(Int), oversized}
+    // Bound the connection pool to the common control-plane deadlines.
+    // Variable sampling deadlines retain a dedicated session.
+    private static func makeSession(_ seconds:TimeInterval) -> URLSession {
+        let config=URLSessionConfiguration.ephemeral
+        config.urlCache=nil;config.httpCookieStorage=nil;config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.timeoutIntervalForRequest=seconds;config.timeoutIntervalForResource=seconds
+        config.httpMaximumConnectionsPerHost=4
+        return URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
+    }
+    private static let controlSessions:[TimeInterval:URLSession] =
+        Dictionary(uniqueKeysWithValues:[5.0,8.0,25.0,45.0].map {($0,makeSession($0))})
+
     public func post(_ path:String, _ body:[String:Any]=[:], timeout:TimeInterval?=nil) async throws -> [String:Any] {
         var request=URLRequest(url:base.appendingPathComponent(path))
         request.httpMethod="POST";request.timeoutInterval=timeout ?? 45
@@ -21,11 +33,10 @@ public struct CompanionClient {
         let data=try JSONSerialization.data(withJSONObject:body)
         guard data.count<=4_100_000 else {throw ClientError.oversized}
         request.httpBody=data
-        let config=URLSessionConfiguration.ephemeral
-        config.urlCache=nil;config.httpCookieStorage=nil;config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        if let timeout {config.timeoutIntervalForRequest=timeout;config.timeoutIntervalForResource=timeout}
-        let session=URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
-        defer {session.finishTasksAndInvalidate()}
+        let seconds=timeout ?? 45
+        let pooled=Self.controlSessions[seconds]
+        let session=pooled ?? Self.makeSession(seconds)
+        defer {if pooled == nil {session.finishTasksAndInvalidate()}}
         let (result,response)=try await session.data(for:request)
         guard let http=response as? HTTPURLResponse,(200..<300).contains(http.statusCode) else {
             throw ClientError.response((response as? HTTPURLResponse)?.statusCode ?? 0)

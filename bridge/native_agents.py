@@ -379,7 +379,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
     def discovery_status(self,agent):
         with self.r.db() as db:
             row=db.execute('SELECT scan_id,processed,total,complete FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
-        return {**(dict(row) if row else {}),'eligible_asset_count':self.indexer.status()['eligible_asset_count']}
+        return {**(dict(row) if row else {}),'eligible_asset_count':self.indexer.eligible_count()}
 
     def vision(self,profile,endpoint,body=None):
         if profile=='container':return self.r.ollama(endpoint,body)
