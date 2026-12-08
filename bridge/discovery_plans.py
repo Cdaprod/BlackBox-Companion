@@ -4,6 +4,7 @@ import re
 import hashlib
 import json
 import time
+import threading
 
 
 def canonical(value):
@@ -126,7 +127,7 @@ def capture_timestamp(payload):
         return round(date.timestamp()*1000), 'legacy_provider_display_prefix'
     except (ValueError, OverflowError, OSError):return None
 
-def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30):
+def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=False):
     """Bounded, read-only temporal discovery without vector prerequisites."""
     if type(start_ms) is not int or type(end_ms) is not int or not -62135596800000 <= start_ms < end_ms <= 253402300799999 or end_ms-start_ms>366*86400000:
         raise ValueError('Require an explicit UTC range of at most 366 days')
@@ -159,7 +160,7 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30):
             if observed is None or type(duration) not in (int,float) or not 0<duration<=86400:continue
             item.append((observed[0],observed[1],duration))
         except (TypeError,ValueError,AttributeError):continue
-    dated=[];unknown=conflicting=0
+    dated=[];all_stamps=[];unknown=conflicting=0
     for (asset,revision),values in refs.items():
         if not values:unknown+=1;continue
         if len({stamp//1000 for stamp,_,_ in values})!=1 or len({v[2] for v in values})!=1:
@@ -167,6 +168,7 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30):
         typed=[v for v in values if v[1]=='typed_provider_creation_date']
         if len({v[0] for v in typed})>1:conflicting+=1;continue
         stamp,basis,duration=(typed or values)[0]
+        all_stamps.append(stamp)
         if start_ms<=stamp<end_ms:
             dated.append({'asset_id':asset,'revision':revision,'capture_time_ms':stamp,
                           'time_basis':basis,'duration_seconds':duration})
@@ -188,9 +190,9 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30):
     flush()
     return {'schema_version':1,'range_start_ms':start_ms,'range_end_ms':end_ms,
             'eligible_videos':len(refs),'unknown_capture_time':unknown,'conflicting_capture_time':conflicting,
-            'dated_in_range':len(dated),'session_count':len(groups),'sessions':groups[-limit:][::-1],
+            'dated_in_range':len(dated),'session_count':len(groups),'sessions':groups[::-1] if _all else groups[-limit:][::-1],
             'truncated':len(groups)>limit,'scope':'current authorized video references in indexing scope; no vector prerequisite',
-            'time_zone':'UTC','execution_authorized':False}
+            'time_zone':'UTC','earliest_capture_ms':min(all_stamps,default=None),'latest_capture_ms':max(all_stamps,default=None),'execution_authorized':False}
 
 def contextual_candidates(db, channels, limit=20):
     """Fuse per-asset evidence from existing retrieval channels, not raw scores.
@@ -256,3 +258,162 @@ def contextual_candidates(db, channels, limit=20):
             'basis':'distinct current video assets with query-retrieved visual or textual evidence; chronology where known',
             'requires_review':True,'event_verified':False,'render_authorized':False,'execution_authorized':False,
             'coverage':'retrieved evidence only; unexplored assets are not ruled out'}
+
+RELATIONSHIP_SCHEMA = """
+CREATE TABLE IF NOT EXISTS contextual_relationships(
+ id TEXT PRIMARY KEY, kind TEXT NOT NULL, partition_key TEXT NOT NULL,
+ payload TEXT NOT NULL, state TEXT NOT NULL, updated REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS contextual_relationships_scope
+ ON contextual_relationships(kind,partition_key,state,id);
+CREATE TABLE IF NOT EXISTS contextual_relationship_cursor(
+ id INTEGER PRIMARY KEY CHECK(id=1), next_year INTEGER NOT NULL, checked REAL NOT NULL);
+"""
+
+def year_bounds(year):
+    if type(year) is not int or not 1<=year<=9998:raise ValueError('Invalid capture year')
+    return tuple(int(datetime(y,1,1,tzinfo=timezone.utc).timestamp()*1000) for y in (year,year+1))
+
+def current_source(db,asset,rev,policy):
+    if policy.get('asset_ids') and asset not in policy['asset_ids']:return None
+    rows=db.execute("""SELECT n.payload FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+        JOIN media_assets a ON a.id=n.asset_id AND a.revision=? AND a.source='apple_photos'
+        WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision
+        AND json_extract(n.payload,'$.local_identifier')=n.local_id AND json_extract(n.payload,'$.media_type')='video'
+        AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screen_recording','screenshot'))
+        AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)
+        ORDER BY n.agent_id LIMIT 65""",(rev,asset,int(policy.get('include_screen_media',False)))).fetchall()
+    if not rows or len(rows)>64:return None
+    return [json.loads(row[0]) for row in rows]
+
+def relationship_policy(db):
+    row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
+    return json.loads(row[0]) if row else {}
+
+def relationship_scope(policy):
+    return identity({'asset_ids':sorted(set(policy.get('asset_ids',[]))),
+                     'include_screen_media':bool(policy.get('include_screen_media',False))})
+
+def evidence_fingerprint(db,asset,rev,record_id):
+    row=db.execute("""SELECT r.payload,r.vector FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+        WHERE r.id=? AND r.asset_id=? AND r.revision=? AND r.provider='apple_photos' AND coalesce(c.active,1)=1""",
+        (record_id,asset,rev)).fetchone()
+    if not row:return None
+    if record_id.endswith(':prepared-caption-v1'):
+        try:from .frame_caption_admission import active_lineage
+        except ImportError:from frame_caption_admission import active_lineage
+        if not active_lineage(db,record_id):return None
+    if ':speech:' in record_id:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts'").fetchone():return None
+        if not db.execute("SELECT 1 FROM transcripts WHERE id=? AND asset_id=? AND revision=? AND state='completed'",(record_id.split(':speech:',1)[0],asset,rev)).fetchone():return None
+    return identity({'payload':json.loads(row[0]),'vector_sha256':hashlib.sha256(row[1]).hexdigest() if row[1] is not None else None})
+
+class RelationshipLedger:
+    """Durable candidate snapshots. Stored evidence never grants media access."""
+    def __init__(self,runtime):
+        self.r=runtime;self.lock=threading.Lock();self.next_scan=0.
+        with self.r.db() as db:db.executescript(RELATIONSHIP_SCHEMA)
+
+    def _save(self,db,kind,partition,payload,now):
+        key=identity(payload)
+        db.execute("""INSERT INTO contextual_relationships VALUES(?,?,?,?, 'current',?)
+            ON CONFLICT(id) DO UPDATE SET state='current',updated=excluded.updated""",
+            (key,kind,partition,canonical(payload),now))
+        return key
+
+    def reconcile_capture_year(self,year,automatic=False):
+        start,end=year_bounds(year)
+        # Read without a write lock; revalidate exact evidence before publication.
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            policy=relationship_policy(db);scope=relationship_scope(policy)
+            report=capture_sessions(db,start,end,_all=True)
+        partition=scope+':'+str(year);now=time.time();keys=[]
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if relationship_scope(relationship_policy(db))!=scope:raise ValueError('Discovery scope changed')
+            for group in report['sessions']:
+                # Revision-bound snapshot; current readers independently revalidate.
+                payload={'schema_version':1,'kind':'recording_session_candidate','scope':scope,
+                         'sources':group['sources'],'start_ms':group['start_ms'],'end_ms':group['end_ms'],
+                         'basis':group['basis'],'requires_review':True,'event_verified':False}
+                keys.append(self._save(db,payload['kind'],partition,payload,now))
+            db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind='recording_session_candidate' AND partition_key=? AND updated<? AND state='current'",(partition,now))
+            if automatic:
+                earliest=report['earliest_capture_ms']
+                low=datetime.fromtimestamp(earliest/1000,timezone.utc).year if earliest is not None else year
+                latest=report['latest_capture_ms']
+                high=min(9998,datetime.fromtimestamp(latest/1000,timezone.utc).year) if latest is not None else year
+                next_year=high if year<=low else year-1
+                db.execute('INSERT OR REPLACE INTO contextual_relationship_cursor VALUES(1,?,?)',(next_year,now))
+        return {'year':year,'candidates':len(keys),'dated_in_range':report['dated_in_range'],
+                'scope':scope,'execution_authorized':False}
+
+    def step(self):
+        if time.monotonic()<self.next_scan or not self.lock.acquire(False):return False
+        try:
+            self.next_scan=time.monotonic()+60
+            with self.r.db() as db:
+                row=db.execute('SELECT next_year FROM contextual_relationship_cursor WHERE id=1').fetchone()
+            year=row[0] if row else datetime.now(timezone.utc).year
+            self.reconcile_capture_year(year,automatic=True)
+            return True
+        finally:self.lock.release()
+
+    def save_context(self,db,result,query):
+        if len(result['sources'])<2:return None
+        policy=relationship_policy(db);scope=relationship_scope(policy)
+        sources=[]
+        for item in result['sources']:
+            evidence=[]
+            for entry in item['evidence']:
+                fp=evidence_fingerprint(db,item['asset_id'],item['revision'],entry['record_id'])
+                if fp is None:raise ValueError('Relationship evidence changed')
+                evidence.append({'record_id':entry['record_id'],'channel':entry['channel'],'fingerprint':fp})
+            if not evidence:raise ValueError('Missing contextual evidence')
+            sources.append({**{k:item[k] for k in ('asset_id','revision','capture_time_ms','time_basis')},'evidence':evidence})
+        query_hash=identity(query.strip().casefold())
+        payload={'schema_version':1,'kind':'contextual_collection_candidate','scope':scope,
+                 'query_digest':query_hash,'sources':sources,'basis':result['basis'],
+                 'requires_review':True,'event_verified':False}
+        now=time.time();partition=scope+':'+query_hash
+        key=self._save(db,payload['kind'],partition,payload,now)
+        db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind=? AND partition_key=? AND id!=? AND state='current'",(payload['kind'],partition,key))
+        return key
+
+    def valid(self,db,payload,policy):
+        if payload['scope']!=relationship_scope(policy):return False
+        for item in payload['sources']:
+            asset,rev=item['asset_id'],item['revision']
+            refs=current_source(db,asset,rev,policy)
+            if not refs:return False
+            times=[t for ref in refs if (t:=capture_timestamp(ref)) is not None]
+            stamp=item['capture_time_ms']
+            if stamp is not None:
+                if not times or any(t[0]//1000!=stamp//1000 for t in times):return False
+                typed=[t[0] for t in times if t[1]=='typed_provider_creation_date']
+                if typed and (len(set(typed))!=1 or (item['time_basis']=='typed_provider_creation_date' and typed[0]!=stamp)):return False
+            if payload['kind']=='recording_session_candidate':
+                if stamp is None or any(ref.get('duration')!=item['duration_seconds'] for ref in refs):return False
+            else:
+                for evidence in item['evidence']:
+                    if evidence_fingerprint(db,asset,rev,evidence['record_id'])!=evidence['fingerprint']:return False
+        return True
+
+    def list(self,kind=None,limit=20):
+        if kind not in (None,'recording_session_candidate','contextual_collection_candidate') or not 1<=limit<=50:raise ValueError('Invalid relationship filter')
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            policy=relationship_policy(db);scope=relationship_scope(policy)
+            sql="SELECT id,payload FROM contextual_relationships WHERE state='current' AND partition_key LIKE ?"
+            args=[scope+':%']
+            if kind:sql+=' AND kind=?';args.append(kind)
+            rows=db.execute(sql+' ORDER BY updated DESC,id LIMIT ?',args+[limit*2]).fetchall()
+            result=[]
+            for key,raw in rows:
+                try:
+                    payload=json.loads(raw)
+                    if identity(payload)!=key or not self.valid(db,payload,policy):continue
+                    result.append({'relationship_id':key,**payload,'execution_authorized':False,'render_authorized':False})
+                    if len(result)>=limit:break
+                except (ValueError,KeyError,TypeError,AttributeError):continue
+        return {'relationships':result,'scope':'current validated evidence; bounded page','execution_authorized':False}

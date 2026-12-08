@@ -9,7 +9,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -19,7 +19,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -158,6 +158,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         self.capabilities=CapabilityInspections(runtime,self._render_plan)
         self.playback=PlaybackSessions(runtime,self._playback_snapshot)
         self.discoveries=DiscoveryPlans(self)
+        self.relationship_ledger=RelationshipLedger(self.r)
 
     def interval_context(self,asset_id,revision,start,end):
         # Context is an inference, not a verified caption or rights assertion.
@@ -797,8 +798,27 @@ def install(app,production,require_auth):
         require_auth(req)
         production.discover_related()
         return production.relationships()
+    @app.get('/api/media/relationships/collections')
+    def relationship_collections(req:Request,kind:str|None=None,limit:int=20):
+        require_auth(req)
+        try:return production.relationship_ledger.list(kind,limit)
+        except ValueError as error:raise HTTPException(422,str(error)) from error
+
+    @app.post('/api/media/relationships/capture-year')
+    def reconcile_capture_year(req:Request,year:int):
+        require_auth(req)
+        try:return production.relationship_ledger.reconcile_capture_year(year)
+        except ValueError as error:raise HTTPException(422,str(error)) from error
+
     @app.get('/api/media/discoveries/context')
     def discovery_context(req:Request,query:str,limit:int=20,visual:bool=False):
+        return build_context(req,query,limit,visual,False)
+
+    @app.post('/api/media/relationships/context')
+    def persist_context(req:Request,query:str,limit:int=20,visual:bool=False):
+        return build_context(req,query,limit,visual,True)
+
+    def build_context(req,query,limit,visual,persist):
         require_auth(req)
         if not query.strip() or len(query)>1000 or not 2<=limit<=50:raise HTTPException(422,'Invalid contextual discovery query')
         native=production.r.native
@@ -807,9 +827,10 @@ def install(app,production,require_auth):
             try:channels['visual']=native.perception.search(query,'operator',None,'video')
             except (ValueError,OSError):pass
         with production.r.db() as db:
-            db.execute('BEGIN')
+            db.execute('BEGIN IMMEDIATE' if persist else 'BEGIN')
             result=contextual_candidates(db,channels,limit)
-        return {**result,'channels':list(channels),'query':query,'visual_requested':visual}
+            relationship_id=production.relationship_ledger.save_context(db,result,query) if persist else None
+        return {**result,'channels':list(channels),'query':query,'visual_requested':visual,'relationship_id':relationship_id}
 
     @app.get('/api/media/discoveries/capture-sessions')
     def discovery_capture_sessions(req:Request,start_ms:int,end_ms:int,limit:int=30,gap_minutes:int=30):

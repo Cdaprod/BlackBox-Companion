@@ -79,3 +79,72 @@ def test_context_fuses_distinct_current_assets_across_years():
     db.execute("INSERT INTO context_nodes VALUES('o1',0),('o:visual:0',0)")
     result=contextual_candidates(db,{'text':{'matches':hits},'visual':{'matches':[{'asset_id':'old','revision':'r1','node_id':'o:visual:0'}]}})
     assert [x['asset_id'] for x in result['sources']]==['new']
+
+def test_durable_capture_collections_revalidate_on_read(tmp_path):
+    from contextlib import contextmanager
+    from bridge.discovery_plans import RelationshipLedger
+    path=tmp_path/'relationships.sqlite'
+    class Runtime:
+        @contextmanager
+        def db(self):
+            db=sqlite3.connect(path)
+            try:
+                with db:yield db
+            finally:db.close()
+    r=Runtime()
+    with r.db() as db:
+        fixture=db_fixture()
+        fixture.backup(db);fixture.close()
+        add(db,'a','2024-12-25T10:00:00Z')
+        add(db,'b','2024-12-25T10:12:00Z')
+        add(db,'c','2024-12-25T10:15:00Z')
+    ledger=RelationshipLedger(r)
+    assert ledger.reconcile_capture_year(2024)['candidates']==1
+    first=ledger.list()['relationships'][0]
+    assert len(first['sources'])==3 and not first['event_verified']
+    assert ledger.reconcile_capture_year(2024)['candidates']==1
+    assert RelationshipLedger(r).list()['relationships'][0]['relationship_id']==first['relationship_id']
+    with r.db() as db:
+        db.execute("UPDATE media_assets SET revision='r2' WHERE id='c'")
+    assert ledger.list()['relationships']==[]
+    assert ledger.reconcile_capture_year(2024)['candidates']==1
+    updated=ledger.list()['relationships'][0]
+    assert len(updated['sources'])==2 and updated['relationship_id']!=first['relationship_id']
+    with r.db() as db:
+        assert db.execute("SELECT count(*) FROM contextual_relationships WHERE state='superseded'").fetchone()[0]==1
+        db.execute("UPDATE media_agents SET revoked=1 WHERE id='owner'")
+    assert ledger.list()['relationships']==[]
+
+def test_context_collection_rejects_changed_evidence(tmp_path):
+    from contextlib import contextmanager
+    from bridge.discovery_plans import RelationshipLedger,contextual_candidates
+    path=tmp_path/'context.sqlite'
+    class Runtime:
+        @contextmanager
+        def db(self):
+            db=sqlite3.connect(path)
+            try:
+                with db:yield db
+            finally:db.close()
+    r=Runtime()
+    with r.db() as db:
+        fixture=db_fixture();fixture.backup(db);fixture.close()
+        add(db,'old','2021-04-03T10:00:00Z')
+        add(db,'new','2026-04-03T10:00:00Z')
+        db.executescript("CREATE TABLE retrieval_records(id,asset_id,revision,provider,payload,vector);CREATE TABLE context_nodes(node_id,active);")
+        for asset in ('old','new'):
+            db.execute("INSERT INTO retrieval_records VALUES(?,?,'r1','apple_photos',?,?)",
+                       (asset,asset,json.dumps({'predicate':'sampled_video_description','value':'fixture project'}),b'fixture'))
+    ledger=RelationshipLedger(r)
+    with r.db() as db:
+        hits=[{'asset_id':asset,'revision':'r1','node_id':asset} for asset in ('new','old')]
+        result=contextual_candidates(db,{'text':{'matches':hits}})
+        key=ledger.save_context(db,result,'fixture project')
+        assert ledger.save_context(db,result,'fixture project')==key
+    group=RelationshipLedger(r).list('contextual_collection_candidate')['relationships'][0]
+    assert group['relationship_id']==key
+    assert [x['asset_id'] for x in group['sources']]==['old','new']
+    assert 'excerpt' not in group['sources'][0]['evidence'][0]
+    with r.db() as db:
+        db.execute("UPDATE retrieval_records SET vector=? WHERE id='old'",(b'changed',))
+    assert ledger.list()['relationships']==[]

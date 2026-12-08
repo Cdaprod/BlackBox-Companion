@@ -803,6 +803,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     if policy.semantic_enrichment and not self.n.inflight:
                         await asyncio.to_thread(self.n.repair_vectors,policy)
                     await asyncio.to_thread(self.n.production.hydrate_related,policy)
+                    await asyncio.to_thread(self.n.production.relationship_ledger.step)
             except asyncio.CancelledError:raise
             except Exception:logging.getLogger(__name__).warning('Relationship reconciliation pending',exc_info=True)
             await asyncio.sleep(5)
