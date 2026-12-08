@@ -22,7 +22,7 @@ python3 tools/showcase/capture_owner_showcase.py capture \
   --stage ~/CompanionShowcasePrivate/2026-12-08
 ```
 
-Use `--slot 03-interval-mobile` (repeatable) to capture a subset. The private directory is created mode 700; images/receipts stay local. The generated review.html is a private contact sheet. A dirty relevant runtime source is explicitly recorded and cannot be promoted as current. Recapture after commissioning a committed revision. This helper does not verify which revision is actually deployed; the operator must verify that separately, including the installed Swift executable and served dashboard.
+By default only missing, historical or source-invalidated slots are captured. Use `--slot 03-interval-mobile` (repeatable) to restrict refresh, or `--force` to refresh unchanged views for data-only changes. The private directory is created mode 700; images/receipts stay local. The generated review.html is a private contact sheet. A dirty relevant runtime source is explicitly recorded and cannot be promoted as current. Recapture after commissioning a committed revision. This helper does not verify which revision is actually deployed; the operator must verify that separately, including the installed Swift executable and served dashboard.
 
 After reviewing the image(s), create a private JSON file mapping selected slot IDs to accurate plain-text captions (distinguish sampled evidence from actual playback). In a review branch that contains the actual running revision, run:
 
@@ -35,6 +35,12 @@ python3 tools/showcase/capture_owner_showcase.py promote \
 ```
 
 Repeat `--slot` for each approved capture. The helper validates the capture receipt, image hash, clean relevant source, revision ancestry and source drift before copying the selected PNGs into the publication checkout, then updates the corresponding README marker and manifest. It neither commits nor pushes. Review the working-tree diff and run strict validation before publishing. Do not attest a running revision solely from Git HEAD.
+
+## Incremental screenshot regeneration
+
+Each screenshot has its own content-addressed dependency set. Documentation-only changes preserve existing images. A portfolio renderer change invalidates portfolio and comparison, not unrelated library tiles. Shared styling, navigation, unclassified code and unknown modules conservatively invalidate shared consumers. The monolithic dashboard has reviewed renderer boundaries; CSS and unclassified markup/event wiring remain shared. Missing or overlapping boundaries fail broad rather than silently missing a change.
+
+Run `python3 tools/showcase/source_fingerprint.py --source ~/Projects/BlackBox-Companion --output /tmp/companion-refresh-plan.json` to compute capture/reuse lists, reasons and hashes. The capture helper consumes this same plan by default. Unchanged images retain their original bytes, date and approval. Promotion records the per-slot source fingerprint and component hashes, and validates them against the committed revision and relevant working-tree content. The local operator still verifies the actual running build, captures real media and reviews before promotion. CI publishes the refresh plan; it cannot operate the authenticated Mac GUI or publish private media automatically.
 
 ## CI contract
 

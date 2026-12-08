@@ -3,6 +3,7 @@
 Never logs in, reads library databases, captures unattended, or pushes to Git.
 """
 import argparse
+from source_fingerprint import snapshot, identity, refresh_plan
 import datetime as dt
 import hashlib
 import html
@@ -53,10 +54,13 @@ def inspect_png(path):
             "width": w, "height": h}
 
 
-def record_revision(source, scope):
+def record_revision(source, slot):
     head = git(source, "rev-parse", "HEAD")
-    dirty = git(source, "status", "--porcelain", "--untracked-files=all", "--", *scope)
-    return {"revision": head, "scope_clean": not bool(dirty)}
+    committed = identity(slot, snapshot(source, head))
+    working = identity(slot, snapshot(source, None))
+    return {"revision": head, "scope_clean": committed == working,
+            "source_fingerprint": committed["fingerprint"],
+            "source_components": committed["components"]}
 
 
 def receipt_path(stage, slot):
@@ -70,25 +74,29 @@ def capture(args, manifest):
     source = args.source.expanduser().resolve()
     if stage.is_relative_to(source):
         raise ValueError("Capture staging must also be outside the live checkout")
-    slots = [s for s in manifest["slots"] if not args.slot or s["id"] in args.slot]
+    plan = refresh_plan(manifest, snapshot(source, "HEAD"))
+    selected = {r["id"] for r in plan if r["action"] == "capture" or args.force}
+    slots = [s for s in manifest["slots"] if s["id"] in selected and (not args.slot or s["id"] in args.slot)]
+    print(f"Capture {len(slots)} slot(s); reuse unchanged screenshots.")
+    if not slots:
+        return
     for slot in slots:
         name = slot["id"]
         destination = stage / (name + ".png")
         if destination.exists() or receipt_path(stage, slot).exists():
             raise ValueError(f"{name}: already staged; use a new private directory for recapture")
-        scope = manifest["scope_paths"][slot["scope"]]
         print(f"\n{name}: {slot['title']}")
         print("Open the real signed-in application, populate the view, and exclude secrets/private scenes.")
         print("Capture just the application using the interactive macOS window/region picker.")
         input("Press Return when ready (Escape cancels selection): ")
-        before = record_revision(source, scope)
+        before = record_revision(source, slot)
         result = subprocess.run(["/usr/sbin/screencapture", "-i", "-x", "-t", "png",
                                  str(destination)], check=False)
         if result.returncode or not destination.exists():
             print(f"{name}: capture canceled")
             continue
         os.chmod(destination, 0o600)
-        after = record_revision(source, scope)
+        after = record_revision(source, slot)
         info = inspect_png(destination)
         receipt = {"id": name, "captured": dt.date.today().isoformat(),
                    "source": slot["source_kind"], **after, **info,
@@ -162,17 +170,22 @@ def plan_promotion(stage, manifest, readme, selected, captions):
         if date > dt.date.today():
             raise ValueError(f"{name}: future capture date")
         git(ROOT, "merge-base", "--is-ancestor", revision, "HEAD")
-        scope = manifest["scope_paths"][slot["scope"]]
-        if git(ROOT, "diff", "--name-only", revision, "HEAD", "--", *scope):
+        baseline = identity(slot, snapshot(ROOT, revision))
+        current = identity(slot, snapshot(ROOT, "HEAD"))
+        working = identity(slot, snapshot(ROOT, None))
+        if receipt.get("source_fingerprint") != baseline["fingerprint"] or receipt.get("source_components") != baseline["components"]:
+            raise ValueError(f"{name}: capture receipt fingerprint does not match revision")
+        if baseline != current:
             raise ValueError(f"{name}: publication branch has relevant source drift")
-        if git(ROOT, "status", "--porcelain", "--untracked-files=all", "--", *scope):
-            raise ValueError(f"{name}: publication checkout has dirty application source")
+        if current != working:
+            raise ValueError(f"{name}: publication checkout has dirty relevant source")
         caption = captions.get(name, "").strip()
         if not caption:
             raise ValueError(f"{name}: an accurate reviewed caption is required")
         updated = dict(slot, path=f"docs/showcase/readme/{name}.png", status="current",
                        source=receipt["source"], captured=receipt["captured"],
-                       capture_revision=revision, approved=True, blob=info["blob"])
+                       capture_revision=revision, approved=True, blob=info["blob"],
+                       source_fingerprint=baseline["fingerprint"], source_components=baseline["components"])
         readme = replace_slot(readme, updated, caption)
         planned.append((slot, updated, image))
     return readme, planned
@@ -214,6 +227,7 @@ def main():
     cap.add_argument("--source", type=Path, required=True)
     cap.add_argument("--stage", type=Path, required=True)
     cap.add_argument("--slot", action="append", choices=choices)
+    cap.add_argument("--force", action="store_true", help="Recapture unchanged slots for a data-only refresh")
     rev = sub.add_parser("review")
     rev.add_argument("--stage", type=Path, required=True)
     pro = sub.add_parser("promote")

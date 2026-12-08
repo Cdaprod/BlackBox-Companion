@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "scope_paths": {
     "web": [
       "blackbox-portable-dashboard.html",
@@ -18,7 +18,23 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "discovery",
+        "interval",
+        "semantic",
+        "relationship",
+        "narrative",
+        "composition",
+        "stock"
+      ]
     },
     {
       "id": "02-library-desktop",
@@ -26,7 +42,15 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "library",
+        "preview",
+        "native-shared",
+        "media-shared"
+      ]
     },
     {
       "id": "02a-source-cards",
@@ -34,7 +58,17 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "interval"
+      ]
     },
     {
       "id": "03-interval-mobile",
@@ -45,7 +79,18 @@
       "captured": "2026-12-06",
       "source": "owner-library",
       "blob": "32a68f65545ebf88ea25bf1e7be78cd304085ef0",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "interval",
+        "metadata"
+      ]
     },
     {
       "id": "04-semantic-search",
@@ -53,7 +98,18 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "semantic",
+        "interval"
+      ]
     },
     {
       "id": "04a-related-recordings",
@@ -61,7 +117,19 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "relationship",
+        "discovery",
+        "interval"
+      ]
     },
     {
       "id": "04b-narrative",
@@ -69,7 +137,18 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "narrative",
+        "interval"
+      ]
     },
     {
       "id": "04c-comparison",
@@ -77,7 +156,20 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "comparison",
+        "interval",
+        "semantic",
+        "portfolio"
+      ]
     },
     {
       "id": "04d-metadata-inspector",
@@ -85,7 +177,17 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "metadata"
+      ]
     },
     {
       "id": "05-native-agent",
@@ -93,7 +195,17 @@
       "scope": "native",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "native-shared",
+        "bridge-shared",
+        "native-ui",
+        "library",
+        "preview",
+        "intelligence",
+        "metadata",
+        "composition"
+      ]
     },
     {
       "id": "06-portfolio-desktop",
@@ -104,7 +216,13 @@
       "captured": "2026-12-02",
       "source": "owner-portfolio",
       "blob": "6a282d77d6514d23298084876f289ee9573d6329",
-      "source_kind": "owner-portfolio"
+      "source_kind": "owner-portfolio",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "portfolio"
+      ]
     },
     {
       "id": "07-composition",
@@ -112,7 +230,19 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "composition",
+        "relationship",
+        "narrative"
+      ]
     },
     {
       "id": "08-stock-preparation",
@@ -120,7 +250,20 @@
       "scope": "web",
       "path": null,
       "status": "pending",
-      "source_kind": "owner-library"
+      "source_kind": "owner-library",
+      "dependencies": [
+        "web-shared",
+        "bridge-shared",
+        "media-shared",
+        "native-shared",
+        "source-cards",
+        "preview",
+        "intelligence",
+        "stock",
+        "interval",
+        "metadata",
+        "composition"
+      ]
     }
   ]
 }

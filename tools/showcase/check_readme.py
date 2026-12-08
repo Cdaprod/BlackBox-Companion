@@ -1,5 +1,6 @@
 """Validate the public, owner-approved README showcase; never connect to runtime."""
 import argparse
+from source_fingerprint import snapshot, identity, refresh_plan
 import datetime
 import html
 import json
@@ -40,7 +41,7 @@ def git(*args):
 def validate(manifest, readme):
     errors, incomplete = [], []
     slots = manifest["slots"]
-    if manifest.get("schema") != 1 or tuple(s["id"] for s in slots) != ORDER:
+    if manifest.get("schema") != 2 or tuple(s["id"] for s in slots) != ORDER:
         errors.append("Unexpected schema or showcase order")
     paths = [s["path"] for s in slots if s.get("path")]
     markers = re.findall(r"<!-- showcase:([^:]+):start -->", readme)
@@ -63,6 +64,8 @@ def validate(manifest, readme):
         target = ROOT / link.split("#", 1)[0]
         if not target.resolve().is_relative_to(ROOT) or not target.exists():
             errors.append(f"Broken or escaping README link: {link}")
+    target = snapshot(ROOT, "HEAD")
+    revision_cache = {"HEAD": target}
     for slot in slots:
         sid, status, path = slot["id"], slot["status"], slot.get("path")
         if status == "pending":
@@ -103,26 +106,32 @@ def validate(manifest, readme):
         if git("merge-base", "--is-ancestor", revision, "HEAD").returncode:
             errors.append(f"{sid}: capture revision must be a reachable ancestor")
             continue
-        scope = manifest["scope_paths"].get(slot.get("scope"))
-        if not scope:
-            errors.append(f"{sid}: missing source scope")
+        if not slot.get("source_fingerprint") or not isinstance(slot.get("source_components"), dict):
+            incomplete.append(f"{sid}: capture predates incremental fingerprints")
             continue
-        drift = git("diff", "--quiet", revision, "HEAD", "--", *scope)
-        if drift.returncode == 1:
-            incomplete.append(f"{sid}: source changed since capture")
-        elif drift.returncode:
-            errors.append(f"{sid}: cannot determine source drift")
+        if revision not in revision_cache:
+            revision_cache[revision] = snapshot(ROOT, revision)
+        recorded = identity(slot, revision_cache[revision])
+        if recorded["fingerprint"] != slot["source_fingerprint"] or recorded["components"] != slot["source_components"]:
+            # A changed dependency contract also requires a fresh capture.
+            incomplete.append(f"{sid}: capture fingerprint no longer matches revision or dependency contract")
+            continue
+        current = identity(slot, target)
+        if current["fingerprint"] != recorded["fingerprint"]:
+            groups = [g for g, v in current["components"].items() if recorded["components"].get(g) != v]
+            incomplete.append(f"{sid}: source changed since capture ({', '.join(groups)})")
     return errors, incomplete
 
 
-def preview(slots, output):
+def preview(slots, output, plan):
+    actions = {row["id"]: row for row in plan}
     output.mkdir(parents=True, exist_ok=True)
     images = output / "images"
     images.mkdir(exist_ok=True)
     cards = []
     for slot in slots:
         title = html.escape(slot["title"])
-        state = html.escape(slot["status"] + " · " + slot.get("captured", "awaiting capture"))
+        state = html.escape(slot["status"] + " · " + slot.get("captured", "awaiting capture") + " · " + actions[slot["id"]]["action"])
         if slot.get("path"):
             name = Path(slot["path"]).name
             shutil.copyfile(ROOT / slot["path"], images / name)
@@ -153,7 +162,9 @@ def main():
     for item in incomplete:
         print("INCOMPLETE:", item)
     if not errors and args.output:
-        preview(manifest["slots"], args.output)
+        plan = refresh_plan(manifest, snapshot(ROOT, "HEAD"))
+        preview(manifest["slots"], args.output, plan)
+        (args.output / "refresh-plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
     print(f"{len(errors)} integrity errors; {len(incomplete)} incomplete current captures")
     return 1 if errors or (args.strict and incomplete) else 0
 

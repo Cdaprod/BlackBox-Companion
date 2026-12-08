@@ -10,6 +10,7 @@ on:
       - blackbox-portable-dashboard.html
       - bridge/**
       - agents/apple/**
+      - agents/perception/**
   workflow_dispatch:
     inputs:
       strict:
@@ -27,6 +28,10 @@ jobs:
           fetch-depth: 0
       - name: Test capture and promotion contracts
         run: python3 tools/showcase/test_capture_owner_showcase.py
+      - name: Test incremental dependency fingerprints
+        run: python3 tools/showcase/test_source_fingerprint.py
+      - name: Compute incremental refresh plan
+        run: python3 tools/showcase/source_fingerprint.py --output "$RUNNER_TEMP/refresh-plan.json"
       - name: Validate provenance and build preview
         run: |
           set -o pipefail
@@ -39,6 +44,7 @@ jobs:
           path: |
             ${{ runner.temp }}/readme-showcase/
             ${{ runner.temp }}/showcase-report.txt
+            ${{ runner.temp }}/refresh-plan.json
           if-no-files-found: error
           retention-days: 14
       - name: Require current screenshots for review
