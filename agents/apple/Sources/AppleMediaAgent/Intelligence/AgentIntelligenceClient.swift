@@ -1,0 +1,25 @@
+import Foundation
+import AppleMediaCore
+
+/// Reuses the native agent's scoped bearer, without access to the operator token.
+struct AgentIntelligenceClient {
+    let client: CompanionClient
+
+    func discovery() async throws -> AgentDiscoveryEvidence {
+        let response = try await client.post("api/media/agent/discovery/status", timeout: 8)
+        try Task.checkCancellation()
+        return try decode(AgentDiscoveryEvidence.self, response)
+    }
+
+    func inspect(_ reference: AgentAssetReference) async throws -> AgentAssetEvidence {
+        let response = try await client.post("api/media/agent/inspect", [
+            "assets": [["local_identifier": reference.localIdentifier, "revision": reference.revision]]
+        ], timeout: 8)
+        try Task.checkCancellation()
+        return try decode(AgentEvidenceEnvelope.self, response).verified(for: reference)
+    }
+
+    private func decode<T: Decodable>(_ type: T.Type, _ response: [String: Any]) throws -> T {
+        try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: response))
+    }
+}
