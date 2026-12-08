@@ -7,6 +7,9 @@ struct IntelligenceWorkspaceHost: View {
     @State private var evidence: SelectedIntelligenceEvidence?
     @State private var status = "Select a registered asset to inspect."
     @State private var refresh = UUID()
+    @State private var overview: IntelligenceOverview?
+    @State private var overviewStatus = "Overview not requested."
+    @State private var overviewRefresh = UUID()
     private struct RequestKey: Equatable {
         let selection: AgentAssetReference?
         let refresh: UUID
@@ -20,11 +23,32 @@ struct IntelligenceWorkspaceHost: View {
                 Button("Refresh selected evidence", systemImage: "arrow.clockwise") { refresh = UUID() }
                     .disabled(client == nil || selection == nil)
             }.padding(10)
+            HStack {
+                Text(overviewStatus).font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button("Refresh scoped overview") { overviewRefresh = UUID() }.disabled(client == nil)
+            }.padding(.horizontal, 10).padding(.bottom, 10)
             Divider()
             IntelligenceWorkspace(client: client, selection: selection, selectedEvidence: evidence,
-                                  snapshot: nil, models: nil, projection: nil)
+                                  snapshot: overview?.snapshot, models: nil, projection: overview?.projection)
         }
         .task(id: RequestKey(selection: selection, refresh: refresh)) { await load() }
+        .task(id: overviewRefresh) { await loadOverview() }
+    }
+
+    @MainActor private func loadOverview() async {
+        overview = nil
+        guard let client else { overviewStatus = "No agent connection."; return }
+        overviewStatus = "Reading scoped persisted intelligence…"
+        do {
+            let value = try await client.overview()
+            guard !Task.isCancelled else { return }
+            overview = value
+            overviewStatus = "Own-agent current eligible videos · job-derived evidence · bounded sample"
+        } catch {
+            guard !Task.isCancelled else { return }
+            overviewStatus = "Scoped overview unavailable or not commissioned."
+        }
     }
 
     @MainActor private func load() async {

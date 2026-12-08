@@ -9,7 +9,7 @@ struct IntelligenceStudioView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Intelligence Studio").font(.largeTitle.bold())
-                Text("Inspect existing catalog intelligence and processing activity.")
+                Text("Own-agent policy-eligible videos and completed-job evidence. Derived records without direct job provenance are excluded.")
                     .foregroundStyle(.secondary)
                 if let snapshot {
                     if snapshot.isStale(at: now) {
@@ -33,7 +33,7 @@ struct IntelligenceStudioView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    GroupBox("Processing activity") {
+                    GroupBox("Reported job states · not measured utilization") {
                         VStack(alignment: .leading, spacing: 8) {
                             if snapshot.stages.isEmpty {
                                 Text("No stage measurements available.").foregroundStyle(.secondary)

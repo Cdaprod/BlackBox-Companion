@@ -1,0 +1,7 @@
+# Agent-scoped overview candidate
+
+The default-disabled v1 overview calculates distinct policy-eligible current video references for the requesting agent, not the global operator scope. Coverage uses completed job-derived current-revision active retrieval records only; unattached historical/derived projections are excluded. L3 union is measured by distinct asset, not addition. Job counts are persisted queue/sampling/running states, not proof of physical utilization or measured vector throughput. Committed vectors/hour remains unknown.
+
+Projection is a bounded sample of up to 256 direct visual records sorted by record ID, with one exact model-space signature and deterministic seeded orthonormal Gaussian axes. It is not a random or representative corpus sample, PCA, UMAP, or exact similarity. The largest sampled space is selected; other spaces are not combined. Opaque hashed point IDs contain no asset locator, raw source media, theme labels or original descriptions. Model runtime residency is not inferred from historic stored vectors. The request is on workspace open or explicit refresh only, with a two-second SQLite query budget. No inference, file writes, permissions or runtime configuration changes.
+
+The new backend code remains a draft proposal and is not enabled on production. Native model-runtime and full relationship delivery remain unavailable until authoritative scoped observations are supplied.

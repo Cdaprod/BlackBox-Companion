@@ -2,12 +2,12 @@ import Foundation
 
 /// A UI projection, not a catalog or an inference engine. Missing measurements stay unknown.
 struct IntelligenceSnapshot: Equatable {
-    enum Layer: String, CaseIterable, Identifiable {
+    enum Layer: String, CaseIterable, Identifiable, Decodable {
         case l0 = "L0", l1 = "L1", l2 = "L2", l3Visual = "L3 visual", l3Text = "L3 text", l3 = "L3 union"
         var id: String { rawValue }
     }
 
-    struct Coverage: Equatable, Identifiable {
+    struct Coverage: Equatable, Identifiable, Decodable {
         let layer: Layer
         let present: Int
         let eligible: Int
@@ -18,7 +18,7 @@ struct IntelligenceSnapshot: Equatable {
         }
     }
 
-    struct Stage: Equatable, Identifiable {
+    struct Stage: Equatable, Identifiable, Decodable {
         let id: String
         let title: String
         let active: Int?

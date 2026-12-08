@@ -4,6 +4,8 @@ from array import array
 import hashlib
 import json
 import math
+import random
+import time
 
 MAX_RECORDS = 24
 
@@ -61,3 +63,92 @@ def selected_evidence(db, agent, local_identifier, revision):
     if duration is not None and observations:
         result['temporal']={'revision':revision,'duration':duration,'observations':observations}
     return result
+
+# Every aggregate uses the same own-agent current video denominator. Job-derived
+# records are deliberately conservative: unattached/derived records are excluded.
+def overview(db, agent):
+    policy_row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
+    if policy_row is None:raise ValueError('Indexing policy unavailable')
+    policy=json.loads(policy_row[0])
+    eligible="""SELECT DISTINCT a.id,a.revision FROM native_assets n
+        JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+        JOIN media_assets a ON a.id=n.asset_id AND a.source='apple_photos'
+        WHERE n.agent_id=? AND json_extract(n.payload,'$.revision')=a.revision
+        AND json_extract(n.payload,'$.media_type')='video'
+        AND CAST(json_extract(n.payload,'$.duration') AS REAL)>0"""
+    args=[agent]
+    if not policy.get('include_screen_media',False):
+        eligible+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screen_recording','screenshot')"
+    if policy.get('asset_ids'):
+        eligible+=" AND a.id IN ("+",".join("?" for _ in policy['asset_ids'])+")"
+        args.extend(policy['asset_ids'])
+    cte="""WITH eligible AS ("""+eligible+"""), owned_jobs AS (
+        SELECT m.key,m.asset_id,m.revision,m.state FROM media_analysis m
+        JOIN eligible e ON e.id=m.asset_id AND e.revision=m.revision
+        JOIN native_jobs j ON j.key=m.key AND j.agent_id=?
+        WHERE EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=j.agent_id
+            AND n.asset_id=m.asset_id AND n.local_id=json_extract(j.payload,'$.local_identifier')
+            AND json_extract(n.payload,'$.revision')=m.revision)
+        AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
+    ), owned AS (
+        SELECT r.id,r.asset_id,r.space,r.vector,CASE
+            WHEN r.level='L3' AND r.id LIKE j.key||':visual:%' THEN 'L3 visual'
+            WHEN r.level='L3' AND json_extract(r.payload,'$.predicate')='visible_frame_description' THEN 'L3 text'
+            WHEN r.level='L0' AND json_extract(r.payload,'$.predicate')='sampled_video_description' THEN 'L0'
+            WHEN r.level='L1' AND json_extract(r.payload,'$.predicate')='sampled_interval_description' THEN 'L1'
+            WHEN r.level='L2' AND json_extract(r.payload,'$.predicate')='sampled_visual_change' THEN 'L2'
+            ELSE NULL END AS kind
+        FROM retrieval_records r JOIN owned_jobs j ON j.key=substr(r.id,1,instr(r.id,':')-1)
+        AND j.asset_id=r.asset_id AND j.revision=r.revision AND j.state='completed'
+        LEFT JOIN context_nodes c ON c.node_id=r.id
+        WHERE r.provider='apple_photos' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+    ) """
+    params=args+[agent]
+    total=db.execute(cte+"SELECT count(*) FROM eligible",params).fetchone()[0]
+    counts=dict(db.execute(cte+"SELECT kind,count(DISTINCT asset_id) FROM owned WHERE kind IS NOT NULL GROUP BY kind",params))
+    counts['L3 union']=db.execute(cte+"SELECT count(DISTINCT asset_id) FROM owned WHERE kind IN ('L3 visual','L3 text')",params).fetchone()[0]
+    jobs=dict(db.execute(cte+"SELECT state,count(*) FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY state",params))
+    sample=db.execute(cte+"SELECT id,space,vector FROM owned WHERE kind='L3 visual' AND length(vector) BETWEEN 4 AND 16384 ORDER BY id LIMIT 256",params).fetchall()
+    now=time.time()
+    return {'schemaVersion':1,'observedAt':now,'eligibleVideos':total,
+        'coverage':[{'layer':key,'present':counts.get(key,0),'eligible':total} for key in ('L0','L1','L2','L3 visual','L3 text','L3 union')],
+        'stages':[{'id':'sampling','title':'Reported sampling jobs','active':jobs.get('sampling',0),'queued':None},
+                  {'id':'running','title':'Reported running analysis jobs','active':jobs.get('running',0),'queued':jobs.get('queued',0)}],
+        'projection':project_sample(sample,now,agent)}
+
+def project_sample(rows,now,agent):
+    # Bounded deterministic sample, one exact stored space; no cross-space geometry.
+    groups={}
+    for identity,space_raw,blob in rows:
+        try:
+            space=json.loads(space_raw)
+            dim=space.get('dimensions');model=space.get('model');revision=space.get('revision') or space.get('digest')
+            if type(dim) is not int or not 3<=dim<=4096 or len(blob)!=4*dim:continue
+            if not isinstance(model,str) or not model or not isinstance(revision,str) or not revision:continue
+            values=array('f');values.frombytes(blob)
+            if not all(math.isfinite(v) for v in values):continue
+            signature=hashlib.sha256(json.dumps(space,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+            group=groups.setdefault(signature,({'model':model,'revision':revision,'signature':signature,'dimensions':dim},[]))
+            group[1].append((identity,values))
+        except (ValueError,TypeError,AttributeError,OverflowError):
+            continue
+    if not groups:return None
+    signature,(space,records)=max(groups.items(),key=lambda item:(len(item[1][1]),item[0]))
+    rng=random.Random(int(signature[:16],16));axes=[]
+    for _ in range(3):
+        axis=[rng.gauss(0,1) for _ in range(space['dimensions'])]
+        for previous in axes:
+            dot=sum(x*y for x,y in zip(axis,previous))
+            axis=[x-dot*y for x,y in zip(axis,previous)]
+        norm=math.sqrt(sum(x*x for x in axis))
+        if norm<=1e-12:return None
+        axes.append([x/norm for x in axis])
+    points=[]
+    for identity,values in records:
+        position=[sum(x*y for x,y in zip(axis,values)) for axis in axes]
+        if not all(math.isfinite(x) and abs(x)<=1_000_000 for x in position):continue
+        opaque=hashlib.sha256((agent+':'+identity).encode()).hexdigest()
+        points.append({'id':opaque,'position':position,'theme':None})
+    if not points:return None
+    return {'projectionID':'gaussian-v1:'+signature,'space':space,'method':'Seeded orthonormal Gaussian projection; bounded record-ID sample, not corpus population',
+            'observedAt':now,'population':len(records),'points':points}

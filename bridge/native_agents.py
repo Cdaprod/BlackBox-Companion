@@ -1014,8 +1014,30 @@ def install(app,native,require_auth):
         except ImportError:
             from native_intelligence_inspection import selected_evidence
         with native.r.db() as db:
+            db.execute('BEGIN')
             result=selected_evidence(db,agent,b.local_identifier,b.revision)
         if result is None:raise HTTPException(404,'Current agent reference unavailable')
+        return Response(json.dumps(result,allow_nan=False,separators=(',',':')),media_type='application/json',
+                        headers={'Cache-Control':'private, no-store'})
+    @app.post('/api/media/agent/intelligence/v1/overview')
+    def intelligence_overview(req:Request):
+        agent=native.authenticate(req)
+        if os.getenv('NATIVE_INTELLIGENCE_INSPECTION','0')!='1':
+            raise HTTPException(404,'Native intelligence inspection not commissioned')
+        try:
+            from .native_intelligence_inspection import overview
+        except ImportError:
+            from native_intelligence_inspection import overview
+        import sqlite3
+        with native.r.db() as db:
+            db.execute('BEGIN')
+            deadline=time.monotonic()+2.0
+            db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
+            try:result=overview(db,agent)
+            except sqlite3.OperationalError as error:
+                if 'interrupted' not in str(error).lower():raise
+                raise HTTPException(503,'Intelligence inspection exceeded query budget')
+            finally:db.set_progress_handler(None,0)
         return Response(json.dumps(result,allow_nan=False,separators=(',',':')),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'})
     @app.post('/api/media/agent/previews/{key}')
