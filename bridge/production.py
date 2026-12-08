@@ -295,6 +295,72 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             db.execute('INSERT OR REPLACE INTO editorial_frontier VALUES(1,?,?,?)',(scope,cursor,passes))
             return changed
 
+    def review_queue(self,profile='blackbox_stock',limit=12,offset=0):
+        """Review existing private evidence without changing scope or requesting media."""
+        if profile not in EDITORIAL_PROFILES or not EDITORIAL_PROFILES[profile]['requires_commercial_scope']:
+            raise ValueError('Choose a destination review profile')
+        if not 1<=limit<=30 or not 0<=offset<=1_000_000:
+            raise ValueError('Invalid review page')
+        config=EDITORIAL_PROFILES[profile]
+        preferred=config['preferred_seconds']
+        stock=profile=='blackbox_stock'
+        listed=set()
+        if stock:
+            try:from .blackbox_destination import get_policy
+            except ImportError:from blackbox_destination import get_policy
+            facts=get_policy()['guide_facts']
+            listed={tuple(x) for x in facts['horizontal_resolutions']+facts['vertical_resolutions']}
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            policy=self._policy(db)
+            # Separate from commercial projections; revalidate current evidence and scope.
+            rows=db.execute("""SELECT e.asset_id,e.revision,a.filename FROM editorial_candidates e
+                JOIN media_assets a ON a.id=e.asset_id AND a.revision=e.revision
+                LEFT JOIN asset_scopes s ON s.asset_id=a.id
+                WHERE e.profile='personal_story' AND coalesce(s.visibility,'private') IN ('private','personal')
+                ORDER BY CASE WHEN json_extract(e.payload,'$.duration_seconds') BETWEEN ? AND ? THEN 0 ELSE 1 END,
+                    json_extract(e.payload,'$.readiness_score') DESC,e.asset_id LIMIT 129 OFFSET ?""",
+                (preferred[0],preferred[1],offset)).fetchall()
+            items=[];examined=0
+            for asset,revision,filename in rows[:128]:
+                examined+=1
+                evidence=self._evidence(db,asset,revision,policy)
+                if not evidence:continue
+                ref,visibility,observations=evidence
+                if visibility not in ('private','personal'):continue
+                width,height=ref.get('width'),ref.get('height')
+                if type(width) is not int or type(height) is not int or min(width,height)<=0:continue
+                duration=ref['duration']
+                orientation='landscape' if width>height else 'portrait' if height>width else 'square'
+                text=' '.join(o['description'].casefold() for o in observations)
+                matches=[t for t in config['topics'] if re.search(r'(?<!\w)'+re.escape(t.casefold())+r'(?!\w)',text)]
+                if config['topics'] and not matches:continue
+                anchor=max(observations,key=lambda o:(o['end']-o['start'],len(o['description']),o['id']))
+                span=anchor['end']-anchor['start']
+                if stock and (ref.get('capture_kind') in ('screenshot','screen_recording') or (width,height) not in listed or not 10<=duration<=59 or span<5):continue
+                flags=[]
+                for label,pattern in (
+                    ('people_or_releases',r'\b(?:person|people|individuals?|man|woman|child(?:ren)?|face|boy|girl|family)\b'),
+                    ('branding_or_text',r'\b(?:logo|brand|trademark|text|signage|license plate|screen)\b'),
+                    ('possible_quality_issue',r'\b(?:blurr(?:y|ed)|out of focus|shaky|overexposed|underexposed)\b')):
+                    if re.search(pattern,text):flags.append(label)
+                items.append({'profile':profile,'review_scope':visibility,'review_state':'private_review_only',
+                    'asset':{'asset_id':asset,'revision':revision,'source':'apple_photos','filename':filename,
+                        'media_type':'video','duration':duration,'geometry':{'width':width,'height':height,'orientation':orientation},
+                        'context':{'description':anchor['description']},'coverage_label':'Sampled evidence · private review only'},
+                    'observed_subject':anchor['description'],'matched_topics':matches,
+                    'evidence_id':anchor['id'],'evidence_fingerprint':anchor['fingerprint'],
+                    'suggested_review_window':[anchor['start'],anchor['end']],
+                    'source_duration_preferred':preferred[0]<=duration<=preferred[1],
+                    'review_signals':flags,'rights_clearance':'unknown','continuity':'unverified_between_samples',
+                    'original_quality_validated':False,'scope_change_authorized':False,
+                    'submission_ready':False,'render_authorized':False,'publishing_allowed':False})
+                if len(items)>=limit:break
+            return {'profile':profile,'profiles':{k:{'name':v['name'],'objective':v['objective']}
+                    for k,v in EDITORIAL_PROFILES.items() if v['requires_commercial_scope']},
+                'items':items,'examined':examined,'next_offset':offset+examined if len(rows)>examined else None,
+                'basis':'Private review of existing sampled descriptions and reported source geometry; no scope changes or technical/rights clearance.'}
+
     def status(self):
         """Stored projection counts are progress, not rights or validity assertions."""
         with self.r.db() as db:
@@ -1156,6 +1222,11 @@ def install(app,production,require_auth):
     def editorial_opportunities(req:Request,profile:str='personal_story',limit:int=20):
         require_auth(req)
         try:return production.editorial.list(profile,limit)
+        except ValueError as error:raise HTTPException(400,str(error))
+    @app.get('/api/media/private-review-queue')
+    def private_review_queue(req:Request,profile:str='blackbox_stock',limit:int=12,offset:int=0):
+        require_auth(req)
+        try:return production.editorial.review_queue(profile,limit,offset)
         except ValueError as error:raise HTTPException(400,str(error))
     @app.post('/api/media/production-opportunities/from-refinement/{key}')
     def propose(req:Request,key:str):

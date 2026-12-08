@@ -1398,6 +1398,38 @@ def test_editorial_frontier_uses_current_evidence_and_separates_destination(nati
     assert not frontier.list()['candidates']
 
 
+def test_private_destination_review_never_designates_or_publishes(native):
+    from bridge.progressive import IndexingPolicy
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    evidence={'level':'L0','predicate':'sampled_video_description','coverage':'sampled_frames',
+              'value':'CNC milling aluminum in a workshop','start_seconds':0,'end_seconds':10}
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
+                   ('private-review-fixture',asset,'r1','fixture','L0','apple_photos',json.dumps(evidence)))
+    frontier=native.production.editorial
+    assert frontier.step()==1
+    stock=frontier.review_queue('blackbox_stock')['items'][0]
+    assert stock['asset']['asset_id']==asset and stock['review_scope']=='private'
+    assert stock['suggested_review_window']==[0,10]
+    assert stock['rights_clearance']=='unknown' and stock['continuity']=='unverified_between_samples'
+    assert all(stock[k] is False for k in ('scope_change_authorized','submission_ready','render_authorized','publishing_allowed','original_quality_validated'))
+    assert native.retrieval.scope(asset)['visibility']=='private'
+    assert frontier.list('blackbox_stock')['candidates']==[]
+    short=frontier.review_queue('cdaprod_youtube_shorts')['items'][0]
+    assert short['matched_topics']==['cnc','milling','workshop']
+    with native.r.db() as db:db.execute("INSERT INTO context_nodes VALUES('private-review-fixture',0)")
+    assert not frontier.review_queue('blackbox_stock')['items']
+    with native.r.db() as db:db.execute("DELETE FROM context_nodes WHERE node_id='private-review-fixture'")
+    native.retrieval.set_scope(asset,'commercial_candidate')
+    assert not frontier.review_queue('blackbox_stock')['items']
+    native.retrieval.set_scope(asset,'private')
+    native.discover(owner,reference('r2'))
+    assert not frontier.review_queue('blackbox_stock')['items']
+
+
+
 def test_creator_profiles_match_topics_without_granting_publication(native):
     from bridge.progressive import IndexingPolicy
     from bridge.production import EDITORIAL_PROFILES

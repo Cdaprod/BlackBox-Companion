@@ -911,6 +911,46 @@ async function refreshDiscoveries(){
  $('discovery-status').textContent=outcomes.some(x=>x.status==='rejected'||x.value===false)?'Some discovery evidence is unavailable. Review section messages or retry.':'Showing returned evidence and saved drafts. More discoveries may appear as indexing progresses.';
 }
 // END discovery workspace controls
+// Private destination review is separate from commercial designation and publishing.
+function initPrivateReview(){
+ const stock=$('assets-stock');if(!stock)return;
+ const section=document.createElement('section');section.className='notice';section.id='private-editorial-review';
+ const heading=document.createElement('strong');heading.textContent='Private creator opportunity review';
+ const intro=document.createElement('p');intro.className='muted';intro.textContent='Find useful footage from saved evidence. No commercial designation or publication clearance is implied.';
+ const label=document.createElement('label');label.textContent='Destination';label.htmlFor='private-review-profile';
+ const profile=document.createElement('select');profile.id='private-review-profile';
+ for(const [value,name] of [['blackbox_stock','BlackBox stock footage'],['cdaprod_youtube_shorts','YouTube Shorts'],['cdaprod_youtube_long_form','YouTube long-form'],['davidcannan_facebook_reels','Facebook Reels'],['davidcannan_facebook_stories','Facebook Stories'],['cdaprod_project_showcase','Project showcases']]){
+  const option=document.createElement('option');option.value=value;option.textContent=name;profile.append(option)
+ }
+ const load=document.createElement('button');load.type='button';load.className='btn primary';load.textContent='Find private review ideas';
+ const more=document.createElement('button');more.type='button';more.className='btn';more.textContent='Next review page';more.hidden=true;
+ const status=document.createElement('p');status.setAttribute('role','status');
+ const target=document.createElement('div');target.className='asset-shelf';
+ section.append(heading,intro,label,profile,load,more,status,target);stock.before(section);
+ let offset=0,generation=0;
+ async function review(next=false){
+  const request=++generation;if(!next){offset=0;resetMediaCollection(target)}
+  load.disabled=true;more.hidden=true;status.textContent='Reviewing existing sampled evidence…';
+  try{
+   const result=await requestBridge('/api/media/private-review-queue?profile='+encodeURIComponent(profile.value)+'&limit=12&offset='+offset);
+   if(request!==generation)return;
+   resetMediaCollection(target);
+   for(const item of result.items||[]){
+    if(item.review_state!=='private_review_only'||item.scope_change_authorized!==false||item.submission_ready!==false)continue;
+    const card=mediaAssetCard(item.asset),body=card.mediaBody;
+    const note=document.createElement('p');note.textContent='Private review · '+item.suggested_review_window.map(x=>Number(x).toFixed(2)+'s').join('–')+' · continuity and original quality unverified';
+    const flags=document.createElement('small');flags.textContent=item.review_signals.length?'Review signals: '+item.review_signals.join(', '):'Rights still unknown; sampled evidence cannot establish clearance.';
+    body.append(note,flags);target.append(card);
+   }
+   offset=result.next_offset;more.hidden=offset===null;
+   status.textContent=target.children.length+' private ideas on this page · '+result.examined+' saved projections examined. No commercial designation, export or publication.';
+  }catch(e){if(request===generation)status.textContent='Private review unavailable: '+e.message}
+  finally{if(request===generation)load.disabled=false}
+ }
+ load.onclick=()=>review(false);more.onclick=()=>review(true);
+ profile.onchange=()=>{generation++;offset=0;resetMediaCollection(target);more.hidden=true;load.disabled=false;status.textContent='Choose Find private review ideas to inspect this destination.'}
+}
+initPrivateReview();
 for(const link of document.querySelectorAll('#view-assets .asset-nav a')){link.removeAttribute('onclick');link.addEventListener('click',e=>{e.preventDefault();const id=link.hash.slice(1);selectAssetSection(id);if(id==='asset-library')void loadAssets(false,true);else if(id==='asset-discoveries')void refreshDiscoveries()})}
 selectAssetSection('asset-discoveries');
 $('discovery-refresh').onclick=refreshDiscoveries;$('discovery-save-plans').onclick=async()=>{const b=$('discovery-save-plans');b.disabled=true;try{await loadDiscoveryPlans(true)}finally{b.disabled=false}};$('discovery-interval-filter').onclick=()=>selectAssetSection('asset-intervals');
