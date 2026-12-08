@@ -436,7 +436,8 @@ def test_inspect_recovers_existing_current_revision_retrieval_without_rerunning_
         'analysis_key':key,'asset_id':asset,'content_revision':'r1',
         'value':'Existing indexed description','coverage':'sampled_frames',
         'epistemic_state':'inferred','level':'L0',
-        'predicate':'sampled_video_description'
+        'predicate':'sampled_video_description','representation':'fast','representation_revision':'r1',
+        'start_seconds':1,'end_seconds':2,'producer':'fixture:model','evidence_ids':['sha256:'+'a'*64]
     }
     # Synthetic persisted evidence, not a model or Photos invocation.
     with native.r.db() as db:
@@ -545,7 +546,7 @@ def test_quality_window_keeps_absolute_source_timestamps(native):
     asyncio.run(run())
 
 
-def test_enrichment_requires_perception_and_production_priority_and_is_rate_limited(native,monkeypatch):
+def test_enrichment_requires_perception_and_is_rate_limited(native,monkeypatch):
     from bridge.progressive import IndexingPolicy
     import time
     agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
@@ -557,10 +558,8 @@ def test_enrichment_requires_perception_and_production_priority_and_is_rate_limi
     async def run():
         assert not await native.indexer.enrich(policy)
         with native.r.db() as db:db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('visual',asset,'r1','completed',time.time(),json.dumps({'purpose':'direct_perception'}),None))
-        assert not await native.indexer.enrich(policy)
-        native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Production select'))
         assert await native.indexer.enrich(policy)
-        assert calls==[{'purpose':'understanding'}]
+        assert calls==[{'purpose':'understanding','hydrate':True}]
         assert not await native.indexer.enrich(policy)
     asyncio.run(run())
 
@@ -1199,7 +1198,9 @@ def test_photokit_broker_drops_invalid_jpegs_and_limits_memory():
     results=[{**claimed['items'][0],'jpeg':bad},{**claimed['items'][1],'jpeg':None}]
     assert broker.complete('native',results,lambda agent,pending: True)['accepted']==0
     assert not broker.images
-    assert broker.request(agent='native',asset_id=ids[1],revision='rev',local_id=ids[1])['state']=='not_local'
+    # Claim order is viewport-prioritized, not insertion order. Assert the actual missing identity.
+    missing=claimed['items'][1]['asset_id']
+    assert broker.request(agent='native',asset_id=missing,revision='rev',local_id=missing)['state']=='not_local'
     assert broker.request(agent='native',asset_id=ids[2],revision='rev',local_id=ids[2])['state']=='queued'
     claimed=broker.claim('native')['items']
     jpeg_io=io.BytesIO()
@@ -1210,3 +1211,54 @@ def test_photokit_broker_drops_invalid_jpegs_and_limits_memory():
     assert not broker.images
     broker.revoke('native')
     assert not broker.requests and not broker.images
+
+def test_temporal_depth_windows_and_revision_bound_completion(native,monkeypatch):
+    from bridge.temporal_depth import windows
+    from bridge.progressive import IndexingPolicy
+    import time
+    assert windows(61)==[(0.,15.25),(15.25,30.5),(30.5,45.75),(45.75,61.)]
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,include_screen_media=True,semantic_enrichment=True,temporal_depth=True)
+    depth=native.indexer.depth
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        db.execute("INSERT INTO indexing_progress VALUES(?,?,'indexed',1,0,NULL,NULL,?)",(asset,'r1',time.time()))
+        db.execute("INSERT INTO semantic_enrichment VALUES(?,?,'completed',1,NULL,-1)",(asset,'r1'))
+        assert depth.summary(db,policy)['expected_jobs']==2
+    async def run():
+        assert await depth.step(policy)
+        claimed=native.claim(agent)['job']
+        assert claimed['sampling']['window_start']==0
+        assert claimed['sampling']['window_end']==10
+        assert claimed['sampling']['temporal_depth']=='window-v1'
+        # A completed job without vectors cannot be marked hydrated.
+        with native.r.db() as db:
+            db.execute("UPDATE media_analysis SET state='completed' WHERE key=?",(claimed['key'],))
+            depth.reconcile(db)
+            assert depth.summary(db,policy)['blocked_jobs']==1
+            assert depth.summary(db,policy)['videos_complete']==0
+        assert not (await native.analyze(asset,purpose='understanding'))['key']==claimed['key']
+    # Mock local image encoder space, preserving actual durable job contracts.
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None: {'model':'visual-local','dimensions':2})
+    asyncio.run(run())
+    native.discover(agent,reference('r2'))
+    with native.r.db() as db:
+        assert depth.summary(db,policy)['completed_jobs']==0
+        assert depth.summary(db,policy)['blocked_jobs']==0
+        assert depth.summary(db,policy)['expected_jobs']==2
+
+def test_temporal_interval_descriptions_are_not_asset_captions(native):
+    from bridge.metadata_proposals import sampled_context
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    async def run():
+        job=await native.analyze(asset,depth_window=(0,10))
+        native.claim(agent);native.accept(agent,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        result=native.r.job(job['key'])['result']
+        assert result['observations'][0]['level']=='L1'
+        assert result['observations'][0]['predicate']=='sampled_interval_description'
+        assert result['retrieval']['state']=='indexed'
+        with native.r.db() as db:
+            assert not sampled_context(db,asset,'r1')['description']
+    asyncio.run(run())

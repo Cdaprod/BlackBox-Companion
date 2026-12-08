@@ -1,0 +1,1041 @@
+"""Bounded independent source and inference lanes, no actual Photos access."""
+import asyncio
+from dataclasses import replace
+from test_native_agents import native,reference,frames
+from bridge.native_agents import Discovery
+from bridge.progressive import IndexingPolicy
+
+def test_pipeline_overlaps_distinct_lanes_and_preserves_cancellation(native,monkeypatch):
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(3):
+        ref=reference().model_dump();ref['assets'][0]['local_identifier']=f'local{i}';ref['assets'][0]['cloud_identifier']=f'cloud{i}'
+        ids.append(native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id'])
+    entered=asyncio.Event();release=asyncio.Event()
+    async def hold(key,p,body):
+        try:
+            entered.set()
+            await release.wait()
+        finally:native.active_batches.pop(key,None)
+    monkeypatch.setattr(native,'infer',hold)
+    async def run():
+        first=await native.analyze(ids[0])
+        same=await native.analyze(ids[1])
+        other=await native.analyze(ids[2],purpose='perception',browser_only=True)
+        assert native.claim(agent)['job']['key']==first['key']
+        assert native.claim(agent)['job'] is None
+        native.accept(agent,first['key'],frames())
+        await entered.wait()
+        assert native.claim(agent)['job']['key']==other['key']
+        assert native.claim(agent)['job'] is None
+        native.accept(agent,other['key'],frames())
+        assert sorted(native.active_batches.values())==['preparation','semantic']
+        native.fail(first['key'],'cancelled','test cancellation')
+        assert native.claim(agent)['job'] is None
+        release.set()
+        await asyncio.gather(*native.r.tasks)
+        native.fail(other['key'],'completed','fixture completion')
+        assert native.claim(agent)['job']['key']==same['key']
+        assert not native.inflight
+    asyncio.run(run())
+
+def test_pipeline_prefetches_other_lanes_during_analysis(native,monkeypatch):
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    calls=[]
+    async def ready():return True
+    async def prep():calls.append('preparation');return True
+    async def enrich(policy):calls.append('semantic');return False
+    async def base(policy):calls.append('visual');return True
+    monkeypatch.setattr(native.indexer,'refresh_configuration',ready)
+    monkeypatch.setattr(native.prepared,'frame_step',prep)
+    monkeypatch.setattr(native.indexer,'enrich',enrich)
+    monkeypatch.setattr(native.indexer,'base_step',base)
+    native.active_batches['fixture']='visual'
+    async def run():
+        await native.indexer.pipeline_step(IndexingPolicy(enabled=True,prepared_media=True,semantic_enrichment=True))
+        assert 'preparation' in calls
+        assert 'visual' not in calls
+    asyncio.run(run())
+
+def test_shared_acquisition_matches_source_and_revision(native,monkeypatch):
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    seen=[];release=asyncio.Event()
+    async def hold(key,p,body):
+        try:
+            seen.append((key,body.sampling_seconds,len(body.frames)))
+            await release.wait()
+        finally:
+            body.frames.clear()
+            native.active_batches.pop(key,None)
+    monkeypatch.setattr(native,'infer',hold)
+    async def run():
+        first=await native.analyze(asset)
+        second=await native.analyze(asset,purpose='perception',browser_only=True)
+        native.claim(agent)
+        native.accept(agent,first['key'],frames())
+        assert native.reuse_ready()
+        assert native.shared_metrics['reuses']==1
+        assert not native.reuse_ready()
+        await asyncio.sleep(0)
+        assert len(seen)==2 and seen[1][1]==0 and seen[1][2]==3
+        release.set()
+        await asyncio.gather(*native.r.tasks)
+        native.discover(agent,reference('r2'))
+        new=await native.analyze(asset,purpose='perception',browser_only=True)
+        assert new['key']!=second['key']
+        assert not native.reuse_ready()
+    asyncio.run(run())
+
+def test_l2_sampled_change_vector_keeps_coverage_limit(native,monkeypatch):
+    import json
+    monkeypatch.setenv('MEDIA_SAMPLED_EVENTS','1')
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    original=native.r.ollama
+    def model(endpoint,body=None,**kwargs):
+        result=original(endpoint,body,**kwargs)
+        if endpoint=='/api/chat':
+            value=json.loads(result['message']['content'])
+            value['sampled_change']='Tool appears at different positions in the samples'
+            result['message']['content']=json.dumps(value)
+        return result
+    monkeypatch.setattr(native.r,'ollama',model)
+    async def run():
+        job=await native.analyze(asset)
+        native.claim(agent)
+        native.accept(agent,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        result=native.r.job(job['key'])['result']
+        assert result['retrieval']['state']=='indexed'
+        l2=[o for o in result['observations'] if o['level']=='L2']
+        assert len(l2)==1 and l2[0]['coverage']=='sampled_frames'
+        assert l2[0]['predicate']=='sampled_visual_change'
+        with native.r.db() as db:
+            assert db.execute("select count(*) from retrieval_records where level='L2' and vector is not null").fetchone()[0]==1
+        assert native.indexer.status()['hydration_lifecycle']['layer_coverage']['layers']['L2']['assets']==1
+    asyncio.run(run())
+
+def test_cross_asset_vector_repair_no_source_acquisition(native,monkeypatch):
+    import json
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    async def run():
+        for i in range(2):
+            ref=reference().model_dump()
+            ref['assets'][0]['local_identifier']=f'local{i}'
+            ref['assets'][0]['cloud_identifier']=f'cloud{i}'
+            asset=native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id']
+            ids.append(asset)
+            job=await native.analyze(asset);native.claim(agent)
+            native.accept(agent,job['key'],frames())
+            await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            db.execute("UPDATE retrieval_records SET vector=NULL WHERE level='L0'")
+        calls=[];original=native.r.ollama
+        def model(endpoint,body=None,**kwargs):
+            if endpoint=='/api/embed':calls.append(body['input'])
+            return original(endpoint,body,**kwargs)
+        monkeypatch.setattr(native.r,'ollama',model)
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True,include_screen_media=True)
+        assert native.repair_vectors(policy)==2
+        assert len(calls)==1 and len(calls[0])==2
+        assert native.repair_vectors(policy)==0
+        with native.r.db() as db:
+            assert db.execute("select count(*) from vector_repair where state='completed'").fetchone()[0]==2
+        native.discover(agent,reference('r2'))
+    asyncio.run(run())
+
+def test_semantic_frame_repair_completes_missing_evidence(native,monkeypatch):
+    import json,time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    original=native.r.ollama
+    partial=True
+    def model(endpoint,body=None,**kwargs):
+        result=original(endpoint,body,**kwargs)
+        if endpoint=='/api/chat' and partial:
+            value=json.loads(result['message']['content'])
+            value['frames']=[]
+            result['message']['content']=json.dumps(value)
+        return result
+    monkeypatch.setattr(native.r,'ollama',model)
+    async def run():
+        nonlocal partial
+        first=await native.analyze(asset,depth_window=(0,10))
+        native.claim(agent);native.accept(agent,first['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(first['key'])['result']['frame_observation_count']==0
+        with native.r.db() as db:
+            db.execute("UPDATE media_agents SET last_seen=?",(time.time(),))
+            db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','review_required',1,?,0)",(asset,'r1',first['key']))
+        partial=False
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True,include_screen_media=True)
+        assert await native.indexer.repair_frame_descriptions(policy)
+        job=native.claim(agent)['job']
+        assert job['sampling']['frame_repair']=='v1' and job['key']!=first['key']
+        native.accept(agent,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        assert not await native.indexer.repair_frame_descriptions(policy)
+        with native.r.db() as db:
+            assert db.execute("select state from semantic_frame_repairs").fetchone()[0]=='completed'
+            native.indexer.depth.reconcile(db)
+            assert db.execute("select state from temporal_depth_jobs").fetchone()[0]=='completed'
+        assert native.r.job(first['key'])['result']['frame_observation_count']==0
+    asyncio.run(run())
+
+def test_maintenance_gate_preserves_queued_analysis(native):
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    async def run():
+        job=await native.analyze(asset)
+        native.maintenance=True
+        assert native.claim(agent)['job'] is None
+        assert not native.reuse_ready()
+        assert native.r.job(job['key'])['state']=='queued'
+        native.maintenance=False
+        assert native.claim(agent)['job']['key']==job['key']
+    asyncio.run(run())
+
+def test_cross_asset_visual_coalescing_preserves_mapping(native,monkeypatch):
+    from bridge.retrieval import ResourcePolicy
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    native.perception.batch_capable=True
+    agent=native.pair('Mac')['agent_id'];ids=[]
+    space={'model':'fixture','dimensions':2}
+    calls=[]
+    def call(path,body=None):
+        if path=='/space':return space
+        assert path=='/images'
+        calls.append(body['frames'])
+        return {'space':space,'vectors':[[i+1,1] for i in range(len(body['frames']))],'batch':{'images':len(body['frames']),'forward_passes':1,'pressure':'normal'}}
+    monkeypatch.setattr(native.perception,'call',call)
+    async def run():
+        for i in range(2):
+            ref=reference().model_dump()
+            ref['assets'][0]['local_identifier']=f'local-batch{i}'
+            ref['assets'][0]['cloud_identifier']=f'cloud-batch{i}'
+            ids.append(native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id'])
+        a=await native.analyze(ids[0],purpose='perception')
+        b=await native.analyze(ids[1],purpose='perception')
+        with native.r.db() as db:
+            db.execute('UPDATE media_agents SET last_seen=?',(__import__('time').time(),))
+            db.execute("UPDATE media_analysis SET state='running' WHERE key IN (?,?)",(a['key'],b['key']))
+        one=asyncio.create_task(native.perception.encode_frames(a['key'],space,['a','b','c']))
+        await asyncio.sleep(0)
+        two=asyncio.create_task(native.perception.encode_frames(b['key'],space,['d','e','f']))
+        x,y=await asyncio.gather(one,two)
+        assert calls==[['a','b','c','d','e','f']]
+        assert x['vectors']==[[1,1],[2,1],[3,1]]
+        assert y['vectors']==[[4,1],[5,1],[6,1]]
+        assert native.perception.batch_metrics['coalesced_requests']==1
+        assert x['batch_receipt']==y['batch_receipt']
+        with native.r.db() as db:
+            assert [tuple(r) for r in db.execute('select images,jobs,forward_passes from visual_batch_receipts')]==[(6,2,1)]
+    asyncio.run(run())
+
+def test_host_pressure_admission_preserves_queued_work(native,monkeypatch):
+    import time
+    monkeypatch.setenv('MEDIA_ADAPTIVE_ADMISSION','1')
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    perception=native.perception
+    async def run():
+        job=await native.analyze(asset)
+        perception.host_health_at=time.monotonic()
+        perception.host_health={'state':'ready','memory_pressure':'critical'}
+        assert perception.admission_limit()==0
+        assert native.claim(agent)['job'] is None
+        assert not native.reuse_ready()
+        assert native.r.job(job['key'])['state']=='queued'
+        perception.host_health['memory_pressure']='warning'
+        assert perception.admission_limit()==1
+        perception.host_health['memory_pressure']='normal'
+        assert perception.admission_limit()==2
+        with native.retrieval.governor.interactive():
+            assert perception.admission_limit()==1
+        perception.last_batch_ms=91000
+        assert perception.admission_limit()==1
+        perception.last_batch_ms=20000
+        assert native.claim(agent)['job']['key']==job['key']
+    asyncio.run(run())
+
+def test_manifest_persistent_current_revision_and_scope(native):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,include_screen_media=True,semantic_enrichment=True,temporal_depth=True)
+    indexer=native.indexer
+    first=indexer.manifest_page(policy,limit=1)[0]
+    assert first['asset_id']==asset and first['revision']=='r1'
+    assert first['technical']['resolution']=='available'
+    assert first['layers']['L0']['vectors']==0
+    assert first['temporal']['understanding']['unregistered']==1
+    assert first['audio_transcript']=='separate_authorization_required'
+    assert first['continuous_motion']=='not_verified'
+    assert indexer.manifest_page(policy,limit=1)==[]
+    with native.r.db() as db:
+        assert db.execute('select cycles from manifest_cursor').fetchone()[0]==1
+        assert db.execute('select count(*) from intelligence_manifest').fetchone()[0]==1
+    native.discover(agent,reference('r2'))
+    assert indexer.manifest_page(policy,asset)[0]['revision']=='r2'
+    with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+    assert indexer.manifest_page(policy,asset)==[]
+
+def test_temporal_admission_independent_of_baselines(native):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    async def run():
+        assert await native.indexer.depth.step(IndexingPolicy(enabled=True,temporal_depth=True),'understanding')
+        job=native.claim(agent)['job']
+        assert job['asset_id']==asset and job['sampling']['temporal_depth']=='window-v1'
+    asyncio.run(run())
+
+def test_motion_probe_does_not_claim_continuous_or_unmeasured_motion(native):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    policy=IndexingPolicy(enabled=True,temporal_depth=True)
+    async def run():
+        assert await native.indexer.motion_step(policy)
+        job=native.claim(agent)['job']
+        assert job['sampling']['motion_probe']=='v1'
+        body=frames()
+        for f,t in zip(body.frames,job['sampling']['fractions']):
+            f.requested_seconds=f.actual_seconds=t*10
+        native.accept(agent,job['key'],body)
+        await asyncio.gather(*native.r.tasks)
+        report=native.r.job(job['key'])['result']
+        assert report['assessment']=='sampled_motion_proxy'
+        assert report['measured_pairs']==0
+        assert not await native.indexer.motion_step(policy)
+        assert native.indexer.manifest_page(policy,asset)[0]['sampled_motion_probe']=='insufficient_evidence'
+    asyncio.run(run())
+
+def test_independent_semantics_opt_in(native,monkeypatch):
+    import time
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    async def run():
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True)
+        assert await native.indexer.enrich(policy)
+        job=native.claim(agent)['job']
+        assert job['asset_id']==asset and job['purpose']=='understanding'
+    asyncio.run(run())
+
+def test_manifest_repair_admits_only_missing_completed_baseline(native,monkeypatch):
+    import time,json
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    indexer=native.indexer
+    policy=IndexingPolicy(enabled=True,include_screen_media=True)
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        db.execute("INSERT INTO indexing_progress VALUES(?,?,'indexed',1,0,?,NULL,?)",(asset,'r1','prior-visual',time.time()))
+    assert indexer.manifest_page(policy)[0]['layers']['L3_visual']['vectors']==0
+    with native.r.db() as db:
+        assert db.execute("SELECT state FROM manifest_repairs").fetchone()[0]=='pending'
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        assert await indexer.repair_manifest_visual(policy)
+        job=native.claim(agent)['job']
+        assert job['sampling']['visual_repair']=='v1'
+        assert job['asset_id']==asset and job['revision']=='r1'
+        native.fail(job['key'],'cancelled','fixture operator stop')
+        assert not await indexer.repair_manifest_visual(policy)
+        with native.r.db() as db:
+            assert db.execute("SELECT state FROM manifest_repairs").fetchone()[0]=='stopped'
+    asyncio.run(run())
+    indexer.manifest_page(policy,asset)
+    with native.r.db() as db:
+        assert db.execute("SELECT state FROM manifest_repairs").fetchone()[0]=='stopped'
+
+def test_lane_counters_are_independent(native):
+    indexer=native.indexer
+    assert [indexer.lane_turn('semantic') for _ in range(5)]==list(range(5))
+    assert indexer.lane_turn('preparation')==0
+    assert indexer.lane_turn('visual')==0
+    assert indexer.lane_turn('preparation')==1
+    assert indexer.lane_turn('semantic')==5
+
+def test_visual_rendezvous_skips_occupied_nonvisual_slot(native,monkeypatch):
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    native.perception.batch_capable=True
+    agent=native.pair('Mac')['agent_id']
+    space={'model':'fixture','dimensions':2}
+    calls=[]
+    def call(path,body=None):
+        if path=='/space':return space
+        assert path=='/images'
+        calls.append(body['frames'])
+        return {'space':space,'vectors':[[1,1] for _ in body['frames']]}
+    monkeypatch.setattr(native.perception,'call',call)
+    async def run():
+        ids=[]
+        for i in range(2):
+            ref=reference().model_dump();ref['assets'][0]['local_identifier']=f'occupied{i}';ref['assets'][0]['cloud_identifier']=f'occupied{i}'
+            ids.append(native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id'])
+        visual=await native.analyze(ids[0],purpose='perception')
+        semantic=await native.analyze(ids[1],purpose='understanding')
+        partner=await native.analyze(ids[1],purpose='perception')
+        with native.r.db() as db:
+            db.execute('UPDATE media_agents SET last_seen=?',(__import__('time').time(),))
+            db.execute("UPDATE media_analysis SET state='running' WHERE key IN (?,?)",(visual['key'],semantic['key']))
+        assert native.perception.compatible_partner(visual['key'],space,3)
+        assert not native.perception.partner_slot_available(visual['key'],space)
+        result=await asyncio.wait_for(native.perception.encode_frames(visual['key'],space,['a','b','c']),timeout=1)
+        assert calls==[['a','b','c']] and len(result['vectors'])==3
+        assert native.perception.batch_waiter is None
+        assert native.r.job(partner['key'])['state']=='queued'
+    asyncio.run(run())
+
+def test_video_sequence_is_independent_revision_bound_evidence(native,monkeypatch):
+    import time,json
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    space={'model':'fixture','dimensions':2,'modality':'shared_text_visual'}
+    expected={**space,'modality':'sampled_video_sequence','prompt_version':'ordered-three-frame-video-v1'}
+    monkeypatch.setenv('MEDIA_VIDEO_SEQUENCES','1')
+    def call(path,body=None):
+        if path=='/space':return space
+        assert path=='/video-sequence'
+        return {'space':expected,'vectors':[[1.,0.]],'coverage':'ordered_sampled_frames','timestamps':body['timestamps'],'elapsed_ms':10}
+    monkeypatch.setattr(native.perception,'call',call)
+    with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+    policy=IndexingPolicy(enabled=True,temporal_depth=True)
+    async def run():
+        assert not await native.indexer.video_sequence_step(policy)
+        native.perception.video_capable=True
+        assert await native.indexer.video_sequence_step(policy)
+        job=native.claim(agent)['job']
+        assert job['sampling']['video_sequence']=='v1'
+        body=frames()
+        for f,t in zip(body.frames,job['sampling']['fractions']):f.requested_seconds=f.actual_seconds=t*10
+        native.accept(agent,job['key'],body)
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(job['key'])['state']=='completed'
+        with native.r.db() as db:
+            row=db.execute("SELECT space,level,payload FROM retrieval_records WHERE id=?",(job['key']+':sequence',)).fetchone()
+            assert json.loads(row[0])==expected and row[1]=='L1'
+            assert json.loads(row[2])['coverage']=='ordered_sampled_frames'
+        assert not await native.indexer.video_sequence_step(policy)
+        manifest=native.indexer.manifest_page(policy,asset)[0]
+        assert manifest['video_sequence']['vectors']==1 and manifest['video_sequence']['state']=='completed'
+        assert manifest['layers']['L1']['vectors']==0
+        assert manifest['layers']['L3_visual']['vectors']==0
+        assert manifest['audio_transcript']=='separate_authorization_required'
+    asyncio.run(run())
+
+def test_sequence_search_exact_space_and_authorized_current_revision(native,monkeypatch):
+    import json,time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    query_space={'model':'fixture','dimensions':2,'modality':'shared_text_visual','prompt_version':'search-query-v1-media-unprefixed'}
+    sequence_space={**query_space,'modality':'sampled_video_sequence','prompt_version':'ordered-three-frame-video-v1'}
+    serialized=json.dumps(sequence_space,sort_keys=True)
+    payload={'predicate':'sampled_video_sequence_embedding','value':'Ordered samples','level':'L1','start_seconds':1,'end_seconds':3,'coverage':'ordered_sampled_frames'}
+    with native.r.db() as db:
+        native.retrieval._write(db,'sequence-fixture',asset,'r1',serialized,'L1','apple_photos',payload,[1.,0.])
+        native.retrieval._write(db,'wrong-space-fixture',asset,'r1',json.dumps(query_space,sort_keys=True),'L1','apple_photos',payload,[1.,0.])
+    monkeypatch.setenv('MEDIA_VIDEO_SEQUENCES','1')
+    native.perception.video_capable=True
+    monkeypatch.setattr(native.perception,'call',lambda *a,**k:{'space':query_space,'vectors':[[1.,0.]]})
+    def search(space,vector,query,limit,filters,audience):
+        assert space==serialized and vector==[1.,0.]
+        assert filters=={'provider':'apple_photos','level':'L1','media_type':'video','orientation':'landscape'}
+        assert audience=='operator' and query==''
+        return {'matches':[{'node_id':key,'asset_id':asset,'revision':'r1','observation':payload}
+            for key in ('sequence-fixture','wrong-space-fixture')]}
+    monkeypatch.setattr(native.retrieval,'search',search)
+    result=native.perception.search_sequences('sampled scene','landscape')
+    assert [m['node_id'] for m in result['matches']]==['sequence-fixture']
+    assert result['relevance_validated'] is False
+    with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+    assert native.perception.search_sequences('sampled scene','landscape')['matches']==[]
+
+def test_card_projection_distinguishes_sequence_and_frame_vectors(native):
+    import json
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    sequence={'predicate':'sampled_video_sequence_embedding','value':'Encoded evidence','level':'L1','coverage':'ordered_sampled_frames'}
+    space=json.dumps({'model':'fixture','dimensions':2,'modality':'sampled_video_sequence'},sort_keys=True)
+    with native.r.db() as db:
+        native.retrieval._write(db,'test:sequence',asset,'r1',space,'L1','apple_photos',sequence,[1.,0.])
+    card=native.perception.enrich_cards([native.r.get(asset)])[0]
+    evidence=card['context']['intelligence']
+    assert evidence['layers']['video_sequence']['vectors']==1
+    assert evidence['layers']['L1']['vectors']==0
+    assert evidence['layers']['L3_visual']['vectors']==0
+    assert evidence['sequence_state']=='available'
+    assert evidence['continuous_motion']=='not_verified'
+    native.discover(agent,reference('r2'))
+    card=native.perception.enrich_cards([native.r.get(asset)])[0]
+    assert card['context']['intelligence']['layers']['video_sequence']['vectors']==0
+    with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+    card=native.perception.enrich_cards([native.r.get(asset)])[0]
+    assert 'intelligence' not in card['context']
+
+def test_interactive_query_retries_only_explicit_busy_refusal(native,monkeypatch):
+    import io,json,pytest
+    from urllib.error import HTTPError
+    import bridge.perception as module
+    sleeps=[];calls=[]
+    monkeypatch.setattr(module.time,'sleep',lambda delay:sleeps.append(delay))
+    def busy_once(path,body):
+        calls.append((path,body))
+        if len(calls)==1:
+            raise HTTPError('http://fixture',503,'Busy',{},io.BytesIO(b'{"error":"Local encoder busy"}'))
+        return {'vectors':[[1.,0.]]}
+    monkeypatch.setattr(native.perception,'call',busy_once)
+    assert native.perception.interactive_query('test')['vectors']==[[1.,0.]]
+    assert len(calls)==2 and sleeps==[2]
+    def unavailable(path,body):
+        raise HTTPError('http://fixture',503,'Unavailable',{},io.BytesIO(b'{"error":"Local encoder unavailable"}'))
+    monkeypatch.setattr(native.perception,'call',unavailable)
+    with pytest.raises(HTTPError):native.perception.interactive_query('test')
+    assert len(sleeps)==1
+
+def test_encoder_admission_foreground_precedes_waiting_background():
+    from bridge.perception import EncoderAdmission
+    import threading
+    gate=EncoderAdmission();order=[];waiting=threading.Event()
+    def background():
+        with gate.acquire(timeout=3):order.append('background')
+    def foreground():
+        with gate.foreground():
+            waiting.set()
+            with gate.acquire(timeout=3):order.append('foreground')
+    with gate.acquire():
+        a=threading.Thread(target=background);a.start()
+        b=threading.Thread(target=foreground);b.start()
+        assert waiting.wait(2)
+        assert order==[]
+    a.join(4);b.join(4)
+    assert not a.is_alive() and not b.is_alive()
+    assert order==['foreground','background']
+    assert not gate.active and gate.foreground_waiters==0
+
+def test_query_cache_exact_space_and_bounded_memory(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_QUERY_CACHE','1')
+    space={'model':'fixture','dimensions':2,'modality':'shared_text_visual','prompt_version':'search-query-v1-media-unprefixed','revision':'r1'}
+    calls=[]
+    def call(path,body=None):
+        if path=='/space':return dict(space)
+        calls.append(body['query'])
+        return {'space':dict(space),'vectors':[[1.,0.]]}
+    monkeypatch.setattr(native.perception,'call',call)
+    p=native.perception
+    assert p.interactive_query('one')['vectors']==[[1.,0.]]
+    assert not p.query_metrics.value['cache_hit']
+    result=p.interactive_query('one')
+    assert p.query_metrics.value['cache_hit'] and calls==['one']
+    result['vectors'][0][0]=0
+    assert p.interactive_query('one')['vectors']==[[1.,0.]]
+    space['revision']='r2'
+    p.interactive_query('one')
+    assert not p.query_metrics.value['cache_hit'] and len(calls)==2
+    for i in range(70):p.interactive_query(str(i))
+    assert len(p.query_cache)==64
+    assert all(len(k[0])==64 for k in p.query_cache)
+    key=next(reversed(p.query_cache))
+    _,v=p.query_cache[key];p.query_cache[key]=(-1e9,v)
+    p.interactive_query('69')
+    assert not p.query_metrics.value['cache_hit']
+
+def test_query_cache_coalesces_concurrent_identical_misses(native,monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setenv('MEDIA_QUERY_CACHE','1')
+    p=native.perception
+    space={'model':'fixture','dimensions':2,'modality':'shared_text_visual','prompt_version':'search-query-v1-media-unprefixed','revision':'r1'}
+    first_started=threading.Event()
+    second_space=threading.Event()
+    duplicate=threading.Event()
+    release=threading.Event()
+    lock=threading.Lock();calls=[];lookups=[]
+    def call(path,body=None):
+        with lock:
+            if path=='/space':
+                lookups.append(1)
+                if len(lookups)>=2:second_space.set()
+                return dict(space)
+            calls.append(body['query'])
+            if len(calls)>1:duplicate.set()
+            first_started.set()
+        assert release.wait(5)
+        return {'space':dict(space),'vectors':[[1.,0.]]}
+    monkeypatch.setattr(p,'call',call)
+    def query():
+        return p.interactive_query('same'),dict(p.query_metrics.value)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first=executor.submit(query)
+        try:
+            assert first_started.wait(3)
+            second=executor.submit(query)
+            assert second_space.wait(3)
+            duplicate.wait(.5)
+        finally:release.set()
+        results=[first.result(5),second.result(5)]
+    assert calls==['same']
+    assert all(result['vectors']==[[1.,0.]] for result,_ in results)
+    assert sorted(metrics['cache_hit'] for _,metrics in results)==[False,True]
+
+
+def test_query_cache_reports_encoder_attempts_and_warm_hit(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_QUERY_CACHE','1')
+    p=native.perception
+    space={'model':'fixture','dimensions':2,'modality':'shared_text_visual','prompt_version':'search-query-v1-media-unprefixed','revision':'r1'}
+    calls=[]
+    def http(path,body=None):
+        calls.append(path)
+        if path=='/space':return dict(space)
+        assert path=='/query'
+        return {'space':dict(space),'vectors':[[1.,0.]]}
+    monkeypatch.setattr(p,'_call',http)
+    p.interactive_query('fixture')
+    cold=dict(p.query_metrics.value)
+    assert cold['encoder_attempts']==1
+    assert cold['admission_wait_ms']>=0 and cold['encoder_http_ms']>=0
+    assert cold['query_ms']>=cold['encoder_http_ms']
+    p.interactive_query('fixture')
+    warm=dict(p.query_metrics.value)
+    assert warm['cache_hit'] and warm['encoder_attempts']==0
+    assert warm['admission_wait_ms']==warm['encoder_http_ms']==0
+    assert calls==['/space','/query','/space']
+
+def test_new_semantic_contract_requires_complete_frames(native,monkeypatch):
+    import json
+    monkeypatch.setenv('MEDIA_STRICT_FRAME_EVIDENCE','1')
+    monkeypatch.setenv('MEDIA_SAMPLED_EVENTS','1')
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    original=native.r.ollama
+    attempts=[]
+    def model(endpoint,body=None,**kwargs):
+        result=original(endpoint,body,**kwargs)
+        if endpoint=='/api/chat':
+            value=json.loads(result['message']['content'])
+            attempts.append(1)
+            if len(attempts)==1:value['frames']=[]
+            value['sampled_change']=None
+            result['message']['content']=json.dumps(value)
+        return result
+    monkeypatch.setattr(native.r,'ollama',model)
+    async def run():
+        job=await native.analyze(asset)
+        claimed=native.claim(agent)['job']
+        assert claimed['sampling']['strict_frame_evidence']=='v1'
+        native.accept(agent,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        report=native.r.job(job['key'])['result']
+        assert len(attempts)==2
+        assert report['frame_observation_count']==3
+        assert report['sampled_change_assessment']=='no_supported_change'
+        assert not any(o['predicate']=='sampled_visual_change' for o in report['observations'])
+    asyncio.run(run())
+
+
+def test_short_visual_window_reuses_exact_baseline_without_inference(native,monkeypatch):
+    import json,time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    space={'model':'fixture','dimensions':2}
+    def encoder(path,body=None):
+        if path=='/space':return space
+        assert path=='/images'
+        return {'space':space,'vectors':[[1.,0.]]*len(body['frames'])}
+    monkeypatch.setattr(native.perception,'call',encoder)
+    policy=IndexingPolicy(enabled=True,temporal_depth=True,concept_tags=False)
+    async def run():
+        with native.r.db() as db:
+            db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+            db.execute('UPDATE indexing_policy SET payload=?',(policy.model_dump_json(),))
+        assert await native.indexer.base_step(policy)
+        job=native.claim(agent)['job']
+        key=job['key']
+        native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            assert db.execute('SELECT state FROM media_analysis WHERE key=?',(key,)).fetchone()[0]=='completed'
+            db.execute("UPDATE indexing_progress SET state='indexed' WHERE job_key=?",(key,))
+            db.execute("UPDATE retrieval_records SET vector=NULL WHERE id=?",(key+':visual:1',))
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+        with native.r.db() as db:
+            vector=db.execute("SELECT vector FROM retrieval_records WHERE id=?",(key+':visual:0',)).fetchone()[0]
+            db.execute("UPDATE retrieval_records SET vector=? WHERE id=?",(vector,key+':visual:1'))
+            db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'perception','stopped',1,NULL,0)",(asset,'r1'))
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+        with native.r.db() as db:
+            db.execute("UPDATE temporal_depth_jobs SET state='pending' WHERE asset_id=?",(asset,))
+            before=db.execute('SELECT count(*) FROM retrieval_records').fetchone()[0]
+        assert native.indexer.depth.reuse_full_window_visual(policy)==1
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM retrieval_records').fetchone()[0]==before
+            rows=db.execute("SELECT kind,state,job_key FROM temporal_depth_jobs ORDER BY kind").fetchall()
+            assert [tuple(r) for r in rows]==[('perception','completed',key),('understanding','pending',None)]
+            assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==1
+        native.discover(agent,reference('r2'))
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+    asyncio.run(run())
+
+
+def test_shared_short_semantics_one_inference_both_scopes(native,monkeypatch):
+    import json,time
+    monkeypatch.setenv('MEDIA_SHARED_SHORT_SEMANTICS','1')
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,temporal_depth=True,semantic_enrichment=True)
+    calls=[];original=native.r.ollama
+    def model(endpoint,body=None,**kwargs):
+        if endpoint in ('/api/chat','/api/embed'):calls.append((endpoint,body))
+        return original(endpoint,body,**kwargs)
+    monkeypatch.setattr(native.r,'ollama',model)
+    async def run():
+        with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        assert await native.indexer.enrich(policy)
+        job=native.claim(agent)['job'];key=job['key']
+        assert job['sampling']['shared_short_semantics']=='v1'
+        assert job['sampling']['strict_frame_evidence']=='v1'
+        assert 'temporal_depth' not in job['sampling']
+        assert (await native.analyze(asset,purpose='understanding',depth_window=(0,10),shared_semantics=True))['key']==key
+        native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        report=native.r.job(key)['result']
+        observations=report['observations']
+        l0=next(o for o in observations if o['level']=='L0')
+        l1=next(o for o in observations if o['level']=='L1')
+        assert l0['value']==l1['value'] and l0['evidence_ids']==l1['evidence_ids']
+        assert (l0['start_seconds'],l0['end_seconds'])==(l1['start_seconds'],l1['end_seconds'])
+        assert l1['predicate']=='sampled_interval_description' and l1['coverage']=='sampled_frames'
+        assert len([o for o in observations if o['level']=='L3'])==3
+        assert len([1 for endpoint,_ in calls if endpoint=='/api/chat'])==1
+        assert len([b for endpoint,b in calls if endpoint=='/api/embed'])==1
+        assert len(next(b['input'] for endpoint,b in calls if endpoint=='/api/embed'))==2
+        with native.r.db() as db:
+            native.indexer.depth.reconcile(db)
+            row=db.execute("SELECT state,job_key FROM temporal_depth_jobs WHERE kind='understanding'").fetchone()
+            assert tuple(row)==('completed',key)
+            assert db.execute("SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND level='L1'").fetchone()[0]==1
+            assert db.execute("SELECT count(*) FROM media_analysis").fetchone()[0]==1
+    asyncio.run(run())
+
+
+def test_shared_short_temporal_admission_links_baseline_and_respects_stops(native,monkeypatch):
+    import time
+    monkeypatch.setenv('MEDIA_SHARED_SHORT_SEMANTICS','1')
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,temporal_depth=True,semantic_enrichment=True)
+    async def run():
+        with native.r.db() as db:db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        assert await native.indexer.depth.step(policy,'understanding')
+        job=native.claim(agent)['job'];key=job['key']
+        assert job['sampling']['shared_short_semantics']=='v1'
+        with native.r.db() as db:
+            assert tuple(db.execute('SELECT state,job_key FROM semantic_enrichment').fetchone())==('queued',key)
+            db.execute("UPDATE semantic_enrichment SET state='stopped'")
+        other=await native.analyze(asset,purpose='understanding',depth_window=(0,10),shared_semantics=True)
+        assert other['key']!=key
+        with native.r.db() as db:
+            assert tuple(db.execute('SELECT state,job_key FROM semantic_enrichment').fetchone())==('stopped',key)
+            raw=db.execute('SELECT payload FROM native_jobs WHERE key=?',(other['key'],)).fetchone()[0]
+            assert 'shared_short_semantics' not in __import__('json').loads(raw)['sampling']
+    asyncio.run(run())
+
+
+def test_historical_short_semantic_projection_is_revision_bound_and_inference_free(native,monkeypatch):
+    import json,time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True)
+    async def run():
+        job=await native.analyze(asset)
+        key=job['key']
+        native.claim(agent)
+        native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        original=native.r.job(key)['result']
+        assert original['frame_observation_count']==3
+        def forbidden(*args,**kwargs):raise AssertionError('No inference permitted during historical projection')
+        monkeypatch.setattr(native.r,'ollama',forbidden)
+        monkeypatch.setattr(native,'analyze',forbidden)
+        identity=key+':short-interval-v1'
+        assert native.indexer.depth.reconcile_historical_semantics(policy)==1
+        assert native.r.job(key)['result']==original
+        with native.r.db() as db:
+            assert native.retrieval.short_projection_valid(db,identity)
+            root=db.execute('SELECT payload,vector,space FROM retrieval_records WHERE id=?',(key+':0',)).fetchone()
+            derived=db.execute('SELECT payload,vector,space FROM retrieval_records WHERE id=?',(identity,)).fetchone()
+            a,b=json.loads(root[0]),json.loads(derived[0])
+            assert b=={**a,'level':'L1','predicate':'sampled_interval_description'}
+            assert tuple(root[1:])==tuple(derived[1:])
+            assert tuple(db.execute("SELECT state,job_key FROM temporal_depth_jobs WHERE kind='understanding'").fetchone())==('completed',key)
+            assert db.execute('SELECT count(*) FROM semantic_observations').fetchone()[0]==4
+        assert native.indexer.depth.reconcile_historical_semantics(policy)==0
+        matches=native.retrieval.search(root[2],[1.,0.],'',20,{'level':'L1'})['matches']
+        match=next(m for m in matches if m['node_id']==identity)
+        assert match['projection']=={'version':'short-interval-v1','source_record_id':key+':0','independent_evidence':False}
+        with native.r.db() as db:
+            db.execute("INSERT OR REPLACE INTO context_nodes VALUES(?,0)",(key+':2',))
+            assert not native.retrieval.short_projection_valid(db,identity)
+        assert not any(m['node_id']==identity for m in native.retrieval.search(root[2],[1.,0.],'',20,{'level':'L1'})['matches'])
+        native.indexer.depth._projection_cursor=''
+        native.indexer.depth.reconcile_historical_semantics(policy)
+        with native.r.db() as db:
+            assert db.execute('SELECT 1 FROM retrieval_records WHERE id=?',(identity,)).fetchone() is None
+            assert db.execute('SELECT state FROM short_semantic_projections WHERE id=?',(identity,)).fetchone()[0]=='invalidated'
+            assert db.execute("SELECT state FROM temporal_depth_jobs WHERE kind='understanding'").fetchone()[0]=='review_required'
+    asyncio.run(run())
+
+
+def test_historical_projection_refuses_stopped_or_missing_evidence(native):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True)
+    async def run():
+        job=await native.analyze(asset);key=job['key']
+        native.claim(agent);native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','stopped',1,NULL,0)",(asset,'r1'))
+        assert native.indexer.depth.reconcile_historical_semantics(policy)==0
+        with native.r.db() as db:
+            db.execute("UPDATE temporal_depth_jobs SET state='pending'")
+            db.execute("UPDATE retrieval_records SET vector=NULL WHERE id=?",(key+':2',))
+        native.indexer.depth._semantic_after=0
+        native.indexer.depth._semantic_cursor=''
+        assert native.indexer.depth.reconcile_historical_semantics(policy)==0
+        with native.r.db() as db:
+            assert db.execute("SELECT count(*) FROM short_semantic_projections").fetchone()[0]==0
+            assert db.execute("SELECT state FROM temporal_depth_jobs").fetchone()[0]=='pending'
+    asyncio.run(run())
+
+
+def test_historical_semantic_activation_requires_explicit_owner_authorization(native,monkeypatch):
+    from fastapi import FastAPI,HTTPException
+    from fastapi.testclient import TestClient
+    from bridge.progressive import install
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install(app,native.indexer,auth)
+    path='/api/media/index/historical-semantics/activate'
+    monkeypatch.delenv('MEDIA_HISTORICAL_SHORT_SEMANTICS',raising=False)
+    with TestClient(app) as c:
+        assert c.post(path,headers={'x-owner':'yes'}).status_code==409
+        monkeypatch.setenv('MEDIA_HISTORICAL_SHORT_SEMANTICS','1')
+        assert c.post(path).status_code==401
+        with native.r.db() as db:
+            assert not db.execute("SELECT 1 FROM retrieval_metadata WHERE key='historical_short_semantics_v1'").fetchone()
+        assert c.post(path,headers={'x-owner':'yes'}).json()['enabled'] is True
+        with native.r.db() as db:
+            assert db.execute("SELECT value FROM retrieval_metadata WHERE key='historical_short_semantics_v1'").fetchone()[0]=='enabled'
+
+
+def test_manifest_semantic_priority_targets_dual_gaps_and_falls_back(native,monkeypatch):
+    import time
+    monkeypatch.setenv('MEDIA_SHARED_SHORT_SEMANTICS','1')
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(3):
+        data=reference().model_dump()
+        data['assets'][0].update(local_identifier=f'priority-local{i}',cloud_identifier=f'priority-cloud{i}')
+        ids.append(native.discover(agent,Discovery.model_validate(data))['assets'][0]['asset_id'])
+    long,stopped,short=sorted(ids)
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True)
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        db.execute("UPDATE native_assets SET payload=json_set(payload,'$.duration',60) WHERE asset_id=?",(long,))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','stopped',1,NULL,0)",(stopped,'r1'))
+    native.indexer.manifest_page(policy)
+    async def run():
+        assert await native.indexer.enrich(policy,prefer_manifest_gaps=True)
+        job=native.claim(agent)['job']
+        assert job['asset_id']==short and job['sampling']['shared_short_semantics']=='v1'
+        native.accept(agent,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            db.execute('UPDATE enrichment_admission SET updated=0')
+        assert await native.indexer.enrich(policy,prefer_manifest_gaps=True)
+        other=native.claim(agent)['job']
+        assert other['asset_id']==long
+        assert 'shared_short_semantics' not in other['sampling']
+        with native.r.db() as db:
+            assert db.execute("SELECT state FROM temporal_depth_jobs WHERE asset_id=? AND kind='understanding'",(stopped,)).fetchone()[0]=='stopped'
+    asyncio.run(run())
+
+
+def test_expired_native_work_recovery_preserves_live_and_stopped_jobs(native):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(4):
+        data=reference().model_dump()
+        data['assets'][0].update(local_identifier=f'recover-local{i}',cloud_identifier=f'recover-cloud{i}')
+        ids.append(native.discover(agent,Discovery.model_validate(data))['assets'][0]['asset_id'])
+    async def run():
+        keys=[(await native.analyze(a))['key'] for a in ids]
+        now=time.time()
+        with native.r.db() as db:
+            for key,state in zip(keys,['sampling','running','running','cancelled']):
+                db.execute('UPDATE media_analysis SET state=?,updated=? WHERE key=?',(state,now-1000,key))
+                db.execute('UPDATE native_jobs SET lease_until=? WHERE key=?',(now-1,key))
+        native.active_batches[keys[2]]='semantic'
+        assert native.recover_expired_work()=={'expired_leases':1,'orphaned_inference':1}
+        with native.r.db() as db:
+            assert [db.execute('SELECT state FROM media_analysis WHERE key=?',(key,)).fetchone()[0] for key in keys]==['queued','interrupted','running','cancelled']
+        assert native.recover_expired_work()=={'expired_leases':0,'orphaned_inference':0}
+    asyncio.run(run())
+
+
+def test_vector_repair_does_not_restore_deactivated_evidence(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    async def run():
+        job=await native.analyze(asset);key=job['key']
+        native.claim(agent);native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            db.execute("UPDATE retrieval_records SET vector=NULL WHERE id=?",(key+':0',))
+            db.execute("INSERT OR REPLACE INTO context_nodes VALUES(?,0)",(key+':0',))
+        assert native.repair_vectors(IndexingPolicy(enabled=True,semantic_enrichment=True))==0
+        with native.r.db() as db:
+            assert db.execute('SELECT vector FROM retrieval_records WHERE id=?',(key+':0',)).fetchone()[0] is None
+    asyncio.run(run())
+
+
+def test_due_visual_retry_and_partner_preference(native,monkeypatch):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(3):
+        data=reference().model_dump()
+        data['assets'][0].update(local_identifier=f'retry-local{i}',cloud_identifier=f'retry-cloud{i}')
+        ids.append(native.discover(agent,Discovery.model_validate(data))['assets'][0]['asset_id'])
+    fresh,partner,retry=sorted(ids)
+    policy=IndexingPolicy(enabled=True)
+    async def analyze(asset_id,**kwargs):
+        seen.append(asset_id)
+        return {'key':asset_id,'state':'queued'}
+    seen=[]
+    monkeypatch.setattr(native,'analyze',analyze)
+    async def run():
+        with native.r.db() as db:
+            db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+            db.execute("INSERT INTO indexing_progress VALUES(?,?,'retry_pending',1,0,NULL,NULL,?)",(retry,'r1',time.time()))
+        assert await native.indexer.base_step(policy,preferred_asset=partner,prefer_retry=True)
+        assert seen==[retry]
+        assert await native.indexer.base_step(policy,preferred_asset=partner)
+        assert seen==[retry,partner]
+        assert await native.indexer.base_step(policy)
+        assert seen==[retry,partner,fresh]
+    asyncio.run(run())
+
+
+def test_native_inference_timeout_is_classified(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    async def run():
+        job=await native.analyze(asset);key=job['key']
+        native.claim(agent)
+        def timeout(*args,**kwargs):raise TimeoutError('fixture')
+        monkeypatch.setattr(native,'vision',timeout)
+        native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            state,error=db.execute('SELECT state,error FROM media_analysis WHERE key=?',(key,)).fetchone()
+            assert state=='error' and error=='Transient local inference transport failure; retry eligible'
+    asyncio.run(run())
+
+
+def test_vector_priority_reserves_temporal_repair_retry_and_dual_gap_turns(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_VECTOR_GAP_PRIORITY','1')
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    events=[]
+    async def ready():return True
+    async def enrich(policy,**kwargs):events.append(('enrich',kwargs));return True
+    async def temporal(policy,kind):events.append(('temporal',kind));return True
+    async def repair(policy):events.append(('repair',None));return True
+    monkeypatch.setattr(native.indexer,'refresh_configuration',ready)
+    monkeypatch.setattr(native.indexer,'enrich',enrich)
+    monkeypatch.setattr(native.indexer.depth,'step',temporal)
+    monkeypatch.setattr(native.indexer,'repair_frame_descriptions',repair)
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True)
+    async def run():
+        for phase in range(8):
+            with native.r.db() as db:
+                db.execute('UPDATE indexing_lane SET turn=0 WHERE id=1')
+                db.execute("INSERT OR REPLACE INTO lane_admission VALUES('semantic',?)",(phase,))
+            await native.indexer.pipeline_step(policy)
+        assert [x[0] for x in events]==['enrich','temporal','enrich','repair','enrich','temporal','enrich','enrich']
+        assert events[0][1]['prefer_manifest_gaps'] and events[4][1]['prefer_manifest_gaps']
+        assert events[7][1]['prefer_retry']
+    asyncio.run(run())
+
+
+def test_host_model_gate_serializes_background_without_blocking_query(native,monkeypatch):
+    import json,threading,urllib.request
+    from concurrent.futures import ThreadPoolExecutor
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    semantic_started=threading.Event()
+    release_semantic=threading.Event()
+    visual_waiting=threading.Event()
+    visual_started=threading.Event()
+    class Reply:
+        def __enter__(self):return self
+        def __exit__(self,*args):return False
+        def read(self,n):return json.dumps({'message':{'content':'fixture'},'load_duration':2000000,'eval_count':12}).encode()
+    def vision(req,timeout):
+        semantic_started.set()
+        assert release_semantic.wait(5)
+        return Reply()
+    def encoder(path,body):
+        if path=='/images':visual_started.set()
+        return {'vectors':[[1.,0.]]}
+    monkeypatch.setattr(urllib.request,'urlopen',vision)
+    monkeypatch.setattr(native.perception,'_call',encoder)
+    def visual():
+        visual_waiting.set()
+        return native.perception.call('/images',{'frames':[]})
+    with ThreadPoolExecutor(max_workers=3) as executor:
+        semantic=executor.submit(native.vision,'host','/api/chat',{})
+        try:
+            assert semantic_started.wait(2)
+            waiting=executor.submit(visual)
+            assert visual_waiting.wait(2)
+            assert not visual_started.wait(.15)
+            query=executor.submit(native.perception.call,'/query',{'query':'fixture'})
+            assert query.result(2)['vectors']==[[1.,0.]]
+        finally:release_semantic.set()
+        assert semantic.result(2)['_bridge_model_timing']['load_duration_ms']==2.
+        assert visual_started.wait(2)
+        result=waiting.result(2)
+        assert result['_bridge_model_timing']['host_wait_ms']>0
+        assert result['_bridge_model_timing']['service_ms']>=0
+
+
+def test_mlx_provenance_preserves_canonical_space_and_validates_revision(native):
+    import pytest
+    execution={'engine':'mlx','mlx_version':'0.32.5','mlx_vlm_version':'0.8.4','precision':'bfloat16',
+        'device':'metal','checkpoint':'fixture-rev','visual_token_budget':'checkpoint_default',
+        'compatibility':'canonical-space-qualified-v1'}
+    result={'space':{'revision':'fixture-rev'},'execution':execution}
+    assert native.perception.execution_provenance(result)=={'encoder_execution':execution}
+    assert native.perception.execution_provenance({'space':result['space']})=={}
+    with pytest.raises(ValueError):native.perception.execution_provenance({**result,'execution':{**execution,'checkpoint':'other'}})
+    with pytest.raises(ValueError):native.perception.execution_provenance({**result,'execution':{**execution,'visual_token_budget':'70'}})

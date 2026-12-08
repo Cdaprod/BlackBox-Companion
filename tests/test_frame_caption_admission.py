@@ -1,0 +1,180 @@
+"""Canonical prepared-frame publication: no Photos access or real model calls."""
+import base64
+import hashlib
+import io
+import json
+import pytest
+from PIL import Image
+from test_native_agents import native,reference
+from bridge.prepared_media import PreparedMedia
+from bridge.progressive import IndexingPolicy
+from bridge.frame_caption_admission import Candidate,VERSION,PRODUCER,PROMPT_DIGEST,SPACE,publish_reviewed,active_lineage,invalidate_owner
+
+@pytest.fixture
+def prepared(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,semantic_enrichment=True,prepared_media=True,include_screen_media=True).model_dump_json(),))
+    stream=io.BytesIO();Image.new('RGB',(384,216),'blue').save(stream,'JPEG')
+    raw=stream.getvalue();digest=hashlib.sha256(raw).hexdigest()
+    timestamps=[1.4,5.,8.4]
+    assert native.prepared.save(agent,asset,'r1','frames',json.dumps([{'seconds':t,'jpeg':base64.b64encode(raw).decode()} for t in timestamps]).encode())
+    rows=[]
+    for stamp in timestamps:
+        key=hashlib.sha256(json.dumps([VERSION,agent,asset,'r1',stamp,digest,PRODUCER,PROMPT_DIGEST],separators=(',',':')).encode()).hexdigest()
+        rows.append(dict(id=key,owner=agent,asset=asset,revision='r1',seconds=stamp,derivative_sha256=digest,producer=PRODUCER,prompt_digest=PROMPT_DIGEST,caption='A blue rectangle fills the image'))
+    monkeypatch.setattr(native,'embedding_space',lambda:(SPACE['model'],SPACE['digest']))
+    def embed(endpoint,body=None,**kwargs):
+        assert endpoint=='/api/embed'
+        return {'embeddings':[[1.]+[0.]*383 for _ in body['input']]}
+    monkeypatch.setattr(native.r,'ollama',embed)
+    return native,agent,asset,rows
+
+def approvals(rows):return [Candidate.parse(r).review_digest for r in rows]
+
+def test_atomic_publication_and_replay(prepared):
+    n,agent,asset,rows=prepared
+    assert publish_reviewed(n,rows,approvals(rows),confirmed=True)['published']==3
+    assert publish_reviewed(n,rows,approvals(rows),confirmed=True)['already_present']==3
+    with n.r.db() as db:
+        records=db.execute("select id,payload,length(vector) from retrieval_records where level='L3'").fetchall()
+        assert len(records)==3
+        assert all(active_lineage(db,r[0]) and r[2]==1536 for r in records)
+        assert all(json.loads(r[1])['epistemic_state']=='inferred' for r in records)
+        assert db.execute("select count(*) from semantic_observations").fetchone()[0]==3
+        assert db.execute("select count(*) from media_analysis").fetchone()[0]==0
+    n.retrieval.reconcile()
+    assert len(n.retrieval.search('',[],'blue',filters={'level':'L3'})['matches'])==3
+
+def test_review_and_model_identity_rejected(prepared,monkeypatch):
+    n,_,_,rows=prepared
+    with pytest.raises(ValueError,match='Explicit'):publish_reviewed(n,rows,approvals(rows))
+    changed=[{**rows[0],'caption':'A red rectangle fills the image'},*rows[1:]]
+    with pytest.raises(ValueError,match='Review digest'):publish_reviewed(n,changed,approvals(rows),confirmed=True)
+    monkeypatch.setattr(n,'embedding_space',lambda:(SPACE['model'],'wrong'))
+    with pytest.raises(ValueError,match='model changed'):publish_reviewed(n,rows,approvals(rows),confirmed=True)
+
+def test_stopped_or_stale_source_fails_closed(prepared):
+    n,agent,asset,rows=prepared
+    with n.r.db() as db:
+        db.execute("INSERT INTO semantic_enrichment(asset_id,revision,state) VALUES(?,?,'stopped')",(asset,'r1'))
+    with pytest.raises(ValueError,match='authorization or policy'):publish_reviewed(n,rows,approvals(rows),confirmed=True)
+    with n.r.db() as db:
+        db.execute("DELETE FROM semantic_enrichment")
+    n.discover(agent,reference('r2'))
+    with pytest.raises(ValueError,match='authorization or policy'):publish_reviewed(n,rows,approvals(rows),confirmed=True)
+    with n.r.db() as db:assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==0
+
+def test_revocation_removes_index_authority(prepared):
+    n,agent,asset,rows=prepared
+    publish_reviewed(n,rows,approvals(rows),confirmed=True)
+    with n.r.db() as db:
+        db.execute("UPDATE media_agents SET revoked=1 WHERE id=?",(agent,))
+        assert not active_lineage(db,Candidate.parse(rows[0]).record_id)
+    assert not n.retrieval.search('',[],'blue',filters={'level':'L3'})['matches']
+    with n.r.db() as db:
+        invalidate_owner(db,n.retrieval,agent)
+        assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==0
+        assert db.execute("select count(*) from prepared_caption_lineage where state='source_changed'").fetchone()[0]==3
+
+def test_conflicting_frame_rejects_entire_batch(prepared):
+    n,agent,asset,rows=prepared
+    with n.r.db() as db:
+        c=Candidate.parse(rows[1])
+        n.retrieval._write(db,'prior',asset,'r1',json.dumps(SPACE,sort_keys=True),'L3','apple_photos',c.observation(),[1.]+[0.]*383)
+    with pytest.raises(ValueError,match='already covered'):publish_reviewed(n,rows,approvals(rows),confirmed=True)
+    with n.r.db() as db:
+        assert db.execute("select count(*) from prepared_caption_lineage").fetchone()[0]==0
+        assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==1
+
+
+def test_revocation_during_embedding_rejects_publication(prepared,monkeypatch):
+    n,agent,asset,rows=prepared
+    original=n.r.ollama
+    def changed(endpoint,body=None,**kwargs):
+        value=original(endpoint,body,**kwargs)
+        with n.r.db() as db:db.execute("UPDATE media_agents SET revoked=1 WHERE id=?",(agent,))
+        return value
+    monkeypatch.setattr(n.r,'ollama',changed)
+    with pytest.raises(ValueError,match='authorization or policy'):publish_reviewed(n,rows,approvals(rows),confirmed=True)
+    with n.r.db() as db:assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==0
+
+def test_derivative_change_during_embedding_rejects_publication(prepared,monkeypatch):
+    n,agent,asset,rows=prepared
+    original=n.r.ollama
+    def changed(endpoint,body=None,**kwargs):
+        value=original(endpoint,body,**kwargs)
+        with n.prepared.db() as db:db.execute("UPDATE prepared SET state='pending' WHERE owner=? AND asset=?",(agent,asset))
+        return value
+    monkeypatch.setattr(n.r,'ollama',changed)
+    with pytest.raises(ValueError,match='evidence changed'):publish_reviewed(n,rows,approvals(rows),confirmed=True)
+    with n.r.db() as db:assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==0
+
+
+def qualified_response(rows):
+    from bridge.frame_caption_admission import qualification_digest
+    report={'checkpoint':PRODUCER.rsplit(':',1)[1],'sample_count':24,'valid':24,
+        'matched_top1':22,'mean_paired_cosine':.6557,'mean_shuffled_cosine':.2083}
+    return {'contract':'independent-frame-caption-v1','producer':PRODUCER,'prompt_digest':PROMPT_DIGEST,
+        'qualification':report,'qualification_digest':qualification_digest(report),
+        'frame_sha256':[r['derivative_sha256'] for r in rows],'captions':[r['caption'] for r in rows]}
+
+def test_inferred_admission_is_separate_from_operator_review(prepared,monkeypatch):
+    from bridge.frame_caption_admission import publish_inferred
+    n,agent,asset,rows=prepared
+    candidates=[{k:v for k,v in r.items() if k!='caption'} for r in rows]
+    result=qualified_response(rows)
+    with pytest.raises(ValueError,match='disabled'):publish_inferred(n,candidates,result)
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    with pytest.raises(ValueError,match='activation absent'):publish_inferred(n,candidates,result)
+    with n.r.db() as db:db.execute("INSERT INTO retrieval_metadata VALUES('prepared_caption_inference_v1',?)",(result['qualification_digest'],))
+    with pytest.raises(ValueError,match='order'):publish_inferred(n,candidates,{**result,'frame_sha256':['f'*64]*3})
+    with pytest.raises(ValueError,match='identity'):publish_inferred(n,candidates,{**result,'producer':'other'})
+    assert publish_inferred(n,candidates,result)['published']==3
+    with n.r.db() as db:
+        assert db.execute("select count(*) from prepared_caption_admission_receipts where mode='model_inferred' and qualification_digest=?",(result['qualification_digest'],)).fetchone()[0]==3
+        assert all(json.loads(r[0])['epistemic_state']=='inferred' for r in db.execute("select payload from retrieval_records where level='L3'"))
+
+def test_prepared_worker_selects_and_publishes_real_gap_contract(prepared,monkeypatch):
+    n,agent,asset,rows=prepared
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    worker=n.indexer.prepared_captions
+    result=qualified_response(rows)
+    monkeypatch.setattr(n,'vision',lambda *a,**kw:{'models':[]})
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/capabilities':return {'captioning':{k:v for k,v in result.items() if k not in ('captions','frame_sha256')}|{'max_frames':24,'physical_batch':12}}
+        assert path=='/captions'
+        assert len(body['frames'])==3
+        assert [hashlib.sha256(base64.b64decode(x)).hexdigest() for x in body['frames']]==result['frame_sha256']
+        return result
+    monkeypatch.setattr(n.perception,'call',call)
+    assert not worker.enabled()
+    with pytest.raises(ValueError,match='Expected qualification'):worker.activate(True,'wrong')
+    assert worker.activate(True,result['qualification_digest'])['enabled']
+    assert worker.run()
+    assert worker.metrics['published']==3
+    worker.cursor=('','')
+    assert worker.select()==([],[])
+
+
+def test_later_deep_inference_supersedes_only_automatic_caption(prepared,monkeypatch):
+    from bridge.frame_caption_admission import publish_inferred,supersede_inferred_frame
+    n,agent,asset,rows=prepared
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    candidates=[{k:v for k,v in r.items() if k!='caption'} for r in rows]
+    result=qualified_response(rows)
+    with n.r.db() as db:db.execute("INSERT INTO retrieval_metadata VALUES('prepared_caption_inference_v1',?)",(result['qualification_digest'],))
+    publish_inferred(n,candidates,result)
+    with n.r.db() as db:
+        o={**Candidate.parse(rows[0]).observation(),'producer':'deep-model'}
+        n.retrieval._write(db,'deep',asset,'r1',json.dumps(SPACE,sort_keys=True),'L3','apple_photos',o,[1.]+[0.]*383)
+        supersede_inferred_frame(db,n.retrieval,asset,'r1',o)
+        assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==3
+        assert db.execute("select count(*) from prepared_caption_lineage where state='superseded'").fetchone()[0]==1
+        assert db.execute("select count(*) from semantic_observations").fetchone()[0]==3
+

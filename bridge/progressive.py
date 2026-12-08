@@ -1,11 +1,25 @@
 """Durable, opt-in global video indexing. Discovery never implicitly starts vision."""
 import asyncio
 import json
+import hashlib
+import logging
+import math
 import os
 import time
 from typing import Literal
+try:
+    from .temporal_depth import TemporalDepth
+    from .prepared_caption_worker import PreparedCaptionWorker
+except ImportError:
+    from temporal_depth import TemporalDepth
+    from prepared_caption_worker import PreparedCaptionWorker
 from fastapi import HTTPException,Request
 from pydantic import BaseModel,ConfigDict,Field
+
+try:
+    from .metadata_proposals import description_rows, reconcile_descriptions, decoded, sampled_context, understanding_gaps, HYDRATION_POLICY
+except ImportError:
+    from metadata_proposals import description_rows, reconcile_descriptions, decoded, sampled_context, understanding_gaps, HYDRATION_POLICY
 
 class IndexingPolicy(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -14,6 +28,8 @@ class IndexingPolicy(BaseModel):
     include_images:bool=False # Still images are opt-in for automatic perception.
     semantic_enrichment:bool=False
     concept_tags:bool=True
+    temporal_depth:bool=False
+    prepared_media:bool=False
     enrichment_interval_seconds:int=Field(default=60,ge=0,le=3600)
     mode:Literal['perception','understanding']='perception'
     # Explicit selection may opt into still images; otherwise videos are the default.
@@ -24,7 +40,9 @@ class RetryIndexing(BaseModel):
 
 class ProgressiveIndexing:
     def __init__(self,native):
-        self.n=native;self.r=native.r;self.checked_at=0.;self.configuration_error=None
+        self.n=native;self.r=native.r;self.checked_at=0.;self.configuration_error=None;self.lifecycle_checked_at=0.
+        self._semantic_hint_scope=None;self._semantic_hint_cursor=('','')
+        self.prepared_captions=PreparedCaptionWorker(native)
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS indexing_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT);
 CREATE TABLE IF NOT EXISTS indexing_progress(asset_id TEXT,revision TEXT,state TEXT,attempts INTEGER,next_attempt REAL,job_key TEXT,error TEXT,updated REAL,PRIMARY KEY(asset_id,revision));
@@ -34,12 +52,248 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             db.execute('CREATE TABLE IF NOT EXISTS indexing_configuration(id INTEGER PRIMARY KEY CHECK(id=1),signature TEXT)')
             db.execute('INSERT OR IGNORE INTO indexing_policy VALUES(1,?)',(IndexingPolicy().model_dump_json(),))
 
+        self.depth=TemporalDepth(native)
+        with self.r.db() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS semantic_frame_repairs(asset_id TEXT,revision TEXT,origin_key TEXT,state TEXT,attempts INTEGER,job_key TEXT,next_attempt REAL,PRIMARY KEY(asset_id,revision,origin_key))')
+            db.execute("UPDATE semantic_frame_repairs SET state='retry_pending' WHERE state='starting'")
+            db.executescript("""CREATE TABLE IF NOT EXISTS intelligence_manifest(asset_id TEXT,revision TEXT,scope TEXT,checked REAL,payload TEXT,PRIMARY KEY(asset_id,revision));
+                CREATE TABLE IF NOT EXISTS manifest_cursor(id INTEGER PRIMARY KEY CHECK(id=1),scope TEXT,cursor TEXT,cycles INTEGER);
+                INSERT OR IGNORE INTO manifest_cursor VALUES(1,'','',0);
+                CREATE TABLE IF NOT EXISTS lane_admission(lane TEXT PRIMARY KEY,turn INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS video_sequence_jobs(asset_id TEXT,revision TEXT,state TEXT,attempts INTEGER,job_key TEXT,next_attempt REAL,PRIMARY KEY(asset_id,revision));
+                CREATE TABLE IF NOT EXISTS manifest_repairs(asset_id TEXT,revision TEXT,kind TEXT,origin_key TEXT,state TEXT,attempts INTEGER,job_key TEXT,next_attempt REAL,PRIMARY KEY(asset_id,revision,kind,origin_key));
+                CREATE TABLE IF NOT EXISTS motion_probe_jobs(asset_id TEXT,revision TEXT,state TEXT,attempts INTEGER,job_key TEXT,next_attempt REAL,PRIMARY KEY(asset_id,revision));""")
+
+    async def motion_step(self,policy):
+        """Independent bounded three-frame motion probes; no continuous-action claims."""
+        with self.r.db() as db:
+            db.execute("UPDATE motion_probe_jobs SET state='retry_pending' WHERE state='starting' AND next_attempt<=?",(time.time(),))
+            for asset,rev,attempt,key,state,raw in db.execute("""SELECT p.asset_id,p.revision,p.attempts,p.job_key,m.state,m.result
+                FROM motion_probe_jobs p JOIN media_analysis m ON m.key=p.job_key WHERE p.state='queued'""").fetchall():
+                if key in self.n.active_batches:continue
+                if state=='completed':
+                    state='measured' if decoded(raw).get('measured_pairs',0)>0 else 'insufficient_evidence'
+                elif state in ('error','interrupted','cancelled'):
+                    state='stopped' if state=='cancelled' else 'failed' if attempt>=3 else 'retry_pending'
+                else:continue
+                db.execute('UPDATE motion_probe_jobs SET state=?,next_attempt=? WHERE asset_id=? AND revision=?',(state,time.time()+120,asset,rev))
+            query,args=self.depth.eligible(policy)
+            row=db.execute("""SELECT e.id,e.revision,e.duration FROM ("""+query+""") e LEFT JOIN motion_probe_jobs p ON p.asset_id=e.id AND p.revision=e.revision
+                WHERE e.duration>=0.3 AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_attempt<=?))
+                ORDER BY e.id LIMIT 1""",args+[time.time()]).fetchone()
+            if not row:return False
+            asset,rev,duration=row
+            db.execute("""INSERT INTO motion_probe_jobs VALUES(?,?,'starting',1,NULL,?)
+                ON CONFLICT(asset_id,revision) DO UPDATE SET state='starting',attempts=attempts+1,next_attempt=excluded.next_attempt""",(asset,rev,time.time()+180))
+        width=min(.9,duration);start=(duration-width)/2;end=start+width
+        try:
+            job=await self.n.analyze(asset,purpose='quality',quality_start=start,quality_end=end,motion_probe=True)
+            with self.r.db() as db:db.execute("UPDATE motion_probe_jobs SET state='queued',job_key=? WHERE asset_id=? AND revision=?",(job['key'],asset,rev))
+        except Exception:
+            with self.r.db() as db:db.execute("UPDATE motion_probe_jobs SET state=CASE WHEN attempts>=3 THEN 'failed' ELSE 'retry_pending' END,next_attempt=? WHERE asset_id=? AND revision=?",(time.time()+120,asset,rev))
+        return True
+
+    async def video_sequence_step(self,policy):
+        if os.getenv('MEDIA_VIDEO_SEQUENCES','0')!='1' or not self.n.perception.video_capable:return False
+        with self.r.db() as db:
+            db.execute("UPDATE video_sequence_jobs SET state='retry_pending' WHERE state='starting' AND next_attempt<=?",(time.time(),))
+            for asset,rev,attempt,key,state in db.execute("""SELECT p.asset_id,p.revision,p.attempts,p.job_key,m.state
+                FROM video_sequence_jobs p JOIN media_analysis m ON m.key=p.job_key WHERE p.state='queued'""").fetchall():
+                if key in self.n.active_batches:continue
+                if state=='completed':
+                    found=db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                        WHERE r.id=? AND r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",(key+':sequence',asset,rev)).fetchone()
+                    state='completed' if found else 'review_required'
+                elif state in ('error','interrupted','cancelled'):
+                    state='stopped' if state=='cancelled' else 'failed' if attempt>=2 else 'retry_pending'
+                else:continue
+                db.execute('UPDATE video_sequence_jobs SET state=?,next_attempt=? WHERE asset_id=? AND revision=?',(state,time.time()+120,asset,rev))
+            query,args=self.depth.eligible(policy)
+            row=db.execute("""SELECT e.id,e.revision,e.duration FROM ("""+query+""") e LEFT JOIN video_sequence_jobs p ON p.asset_id=e.id AND p.revision=e.revision
+                WHERE e.duration>=.3 AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<2 AND p.next_attempt<=?))
+                ORDER BY e.id LIMIT 1""",args+[time.time()]).fetchone()
+            if not row:return False
+            asset,rev,duration=row
+            db.execute("""INSERT INTO video_sequence_jobs VALUES(?,?,'starting',1,NULL,?)
+                ON CONFLICT(asset_id,revision) DO UPDATE SET state='starting',attempts=attempts+1,next_attempt=excluded.next_attempt""",(asset,rev,time.time()+180))
+        end=duration/math.ceil(duration/20)
+        try:
+            job=await self.n.analyze(asset,purpose='perception',depth_window=(0,end),video_sequence=True)
+            with self.r.db() as db:db.execute("UPDATE video_sequence_jobs SET state='queued',job_key=? WHERE asset_id=? AND revision=?",(job['key'],asset,rev))
+        except Exception:
+            with self.r.db() as db:db.execute("UPDATE video_sequence_jobs SET state=CASE WHEN attempts>=2 THEN 'failed' ELSE 'retry_pending' END,next_attempt=? WHERE asset_id=? AND revision=?",(time.time()+120,asset,rev))
+        return True
+
+    def manifest_page(self,policy,asset_id=None,limit=64):
+        """Reconcile evidence, not receipts. Scope and revision are explicit."""
+        scope=self.lifecycle_scope(policy.model_dump())
+        query,args=self.depth.eligible(policy,online=False)
+        with self.r.db() as db:
+            saved=db.execute('SELECT scope,cursor,cycles FROM manifest_cursor WHERE id=1').fetchone()
+            cursor,cycles=(saved[1],saved[2]) if saved[0]==scope else ('',0)
+            if asset_id is not None:
+                rows=db.execute("SELECT e.id,e.revision,e.duration FROM ("+query+") e WHERE e.id=?",args+[asset_id]).fetchall()
+            else:
+                rows=db.execute("SELECT e.id,e.revision,e.duration FROM ("+query+") e WHERE e.id>? ORDER BY e.id LIMIT ?",args+[cursor,limit]).fetchall()
+            if not rows:
+                if asset_id is None:
+                    db.execute('PRAGMA busy_timeout=10000')
+                    db.execute("UPDATE manifest_cursor SET scope=?,cursor='',cycles=? WHERE id=1 AND scope=? AND cursor=?",(scope,cycles+1,saved[0],saved[1]))
+                return []
+            ids=[r[0] for r in rows]
+            marks=','.join('?' for _ in ids)
+            counts={}
+            for a,r,kind,total,synced in db.execute("""SELECT r.asset_id,r.revision,CASE
+                WHEN r.level='L0' AND json_extract(r.payload,'$.predicate')='sampled_video_description' THEN 'L0'
+                WHEN r.level='L1' AND json_extract(r.payload,'$.predicate')='sampled_interval_description' THEN 'L1'
+                WHEN r.level='L1' AND json_extract(r.payload,'$.predicate')='sampled_video_sequence_embedding' THEN 'video_sequence'
+                WHEN r.level='L2' AND json_extract(r.payload,'$.predicate')='sampled_visual_change' THEN 'L2'
+                WHEN r.level='L3' AND r.id LIKE '%:visual:%' THEN 'L3_visual'
+                WHEN r.level='L3' AND json_extract(r.payload,'$.predicate')='visible_frame_description' THEN 'L3_text'
+                ELSE 'other' END,count(*),sum(CASE WHEN r.synced=1 THEN 1 ELSE 0 END)
+                FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision
+                LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.vector IS NOT NULL AND coalesce(c.active,1)=1
+                AND r.asset_id IN ("""+marks+") GROUP BY 1,2,3",ids):
+                counts.setdefault((a,r),{})[kind]={'vectors':total,'synced':synced}
+            jobs={}
+            for a,r,kind,state,n in db.execute("SELECT asset_id,revision,kind,state,count(*) FROM temporal_depth_jobs WHERE asset_id IN ("+marks+") GROUP BY 1,2,3,4",ids):
+                jobs.setdefault((a,r,kind),{})[state]=n
+            progress={}
+            for table,kind in [('indexing_progress','visual'),('semantic_enrichment','semantic')]:
+                for a,r,state in db.execute("SELECT asset_id,revision,state FROM "+table+" WHERE asset_id IN ("+marks+")",ids):
+                    progress.setdefault((a,r),{})[kind]=state
+            motion={(a,r):state for a,r,state in db.execute("SELECT asset_id,revision,state FROM motion_probe_jobs WHERE asset_id IN ("+marks+")",ids)}
+            sequences={(a,r):state for a,r,state in db.execute("SELECT asset_id,revision,state FROM video_sequence_jobs WHERE asset_id IN ("+marks+")",ids)}
+            metadata={}
+            for a,r,w,h in db.execute("""SELECT a.id,a.revision,max(CAST(json_extract(n.payload,'$.width') AS INTEGER)),max(CAST(json_extract(n.payload,'$.height') AS INTEGER))
+                FROM media_assets a JOIN native_assets n ON n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE a.id IN ("""+marks+") GROUP BY 1,2",ids):
+                metadata[(a,r)]=(w,h)
+            audio=set()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts'").fetchone():
+                audio={(a,r) for a,r in db.execute("SELECT asset_id,revision FROM transcripts WHERE state='completed' AND asset_id IN ("+marks+")",ids)}
+        prepared=self.n.prepared.states_for([{'asset_id':a,'revision':r,'source':'apple_photos','media_type':'video'} for a,r,_ in rows])
+        result=[]
+        for asset,rev,duration in rows:
+            key=(asset,rev);available=counts.get(key,{})
+            fields={}
+            for layer in ('L0','L1','L2','L3_visual','L3_text'):
+                evidence=available.get(layer,{'vectors':0,'synced':0})
+                fields[layer]={**evidence,'state':'available' if evidence['vectors'] else 'missing_or_unobserved' if layer=='L2' else 'missing'}
+            windows=math.ceil(duration/20)
+            temporal={}
+            for kind in ('perception','understanding'):
+                states=jobs.get((asset,rev,kind),{})
+                temporal[kind]={'expected':windows,'completed':states.get('completed',0),'states':states,
+                    'unregistered':max(0,windows-sum(states.values()))}
+            w,h=metadata.get(key,(0,0))
+            result.append({'asset_id':asset,'revision':rev,'scope':scope,'checked_at':time.time(),'layers':fields,
+                'temporal':temporal,'technical':{'resolution':'available' if w and h else 'missing','width':w,'height':h,'duration_seconds':duration,
+                    'stream_codec':'not_observed','audio_track':'not_observed'},
+                'presentation':prepared.get(asset,{'poster':'disabled','frames':'disabled'}),
+                'jobs':progress.get(key,{}),'audio_transcript':'available' if key in audio else 'separate_authorization_required',
+                'video_sequence':{**available.get('video_sequence',{'vectors':0,'synced':0}),'state':sequences.get(key,'pending' if self.n.perception.video_capable else 'encoder_not_commissioned')},
+                'sampled_motion_probe':motion.get(key,'pending'),'continuous_motion':'not_verified','rights':'operator_review_required'})
+        written=[]
+        with self.r.db() as db:
+            db.execute('PRAGMA busy_timeout=10000')
+            db.execute('BEGIN IMMEDIATE')
+            for item in result:
+                changed=db.execute("""INSERT INTO intelligence_manifest SELECT ?,?,?,?,?
+                    WHERE EXISTS(SELECT 1 FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+                    JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE a.id=? AND a.revision=? AND json_extract(n.payload,'$.revision')=a.revision)
+                    ON CONFLICT(asset_id,revision) DO UPDATE SET scope=excluded.scope,checked=excluded.checked,payload=excluded.payload""",
+                    (item['asset_id'],item['revision'],scope,item['checked_at'],json.dumps(item),item['asset_id'],item['revision'])).rowcount
+                if changed:
+                    written.append(item)
+                    if asset_id is None and policy.mode=='perception':
+                        # A completed baseline with no direct vectors is a repairable contradiction.
+                        # Never replace a valid vector, reset retries or reopen operator stops.
+                        if item['layers']['L3_visual']['vectors']==0 and item['jobs'].get('visual')=='indexed':
+                            prior=db.execute("SELECT job_key FROM indexing_progress WHERE asset_id=? AND revision=? AND state='indexed'",(item['asset_id'],item['revision'])).fetchone()
+                            if prior and prior[0]:
+                                db.execute("INSERT OR IGNORE INTO manifest_repairs VALUES(?,?, 'visual',?, 'pending',0,NULL,0)",(item['asset_id'],item['revision'],prior[0]))
+            if asset_id is None:db.execute('UPDATE manifest_cursor SET scope=?,cursor=?,cycles=? WHERE id=1 AND scope=? AND cursor=?',(scope,rows[-1][0],cycles,saved[0],saved[1]))
+        return written
+
     def configure(self,body):
         # Every scope remains private unless separately shared. This setting confers no rights.
         for asset in body.asset_ids:self.r.get(asset)
-        with self.r.db() as db:db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(body.model_dump_json(),))
+        with self.r.db() as db:
+            if 'prepared_media' not in body.model_fields_set:
+                old=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+                body=body.model_copy(update={'prepared_media':bool(old.get('prepared_media'))})
+            db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(body.model_dump_json(),))
         self.checked_at=0 # Policy changes must validate the new space before admitting work.
+        self.lifecycle_checked_at=0
         return self.status()
+
+    @staticmethod
+    def lifecycle_scope(policy):
+        fields={k:policy[k] for k in ('mode','include_screen_media','include_images','semantic_enrichment','concept_tags','temporal_depth','prepared_media','asset_ids')}
+        fields['asset_ids']=sorted(set(fields['asset_ids']))
+        fields['hydration_policy']=HYDRATION_POLICY
+        return hashlib.sha256(json.dumps(fields,sort_keys=True).encode()).hexdigest()
+
+    def lifecycle(self,db,policy,eligible_ids,args):
+        # Completion is scoped to current authorized revisions; do not conflate a
+        # missing observation with an exhausted retry or an operator review.
+        sql="""WITH eligible AS ("""+eligible_ids+"""), coverage AS (
+            SELECT a.id,p.state AS visual,s.state AS semantic,CASE WHEN s.next_attempt<0 THEN -1 ELSE 0 END AS assessed,
+            EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                WHERE r.asset_id=a.id AND r.revision=a.revision AND r.level='L3'
+                AND r.id LIKE '%:visual:%' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1) AS has_visual,
+            EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                WHERE r.asset_id=a.id AND r.revision=a.revision AND r.level='L0' AND r.vector IS NOT NULL
+                AND json_extract(r.payload,'$.predicate')='sampled_video_description' AND coalesce(c.active,1)=1) AS has_text,
+            EXISTS(SELECT 1 FROM retrieval_records r WHERE r.asset_id=a.id AND r.revision=a.revision
+                AND r.vector IS NOT NULL AND r.synced=0) AS sync_pending,
+            EXISTS(SELECT 1 FROM media_relationships m JOIN retrieval_records seed ON seed.id=json_extract(m.payload,'$.node_id')
+                LEFT JOIN context_nodes c ON c.node_id=seed.id WHERE m.id='visual-neighbors:'||a.id
+                AND json_extract(m.payload,'$.revision')=a.revision AND seed.asset_id=a.id AND seed.revision=a.revision
+                AND seed.vector IS NOT NULL AND coalesce(c.active,1)=1) AS has_relationship
+            FROM eligible e JOIN media_assets a ON a.id=e.id
+            LEFT JOIN indexing_progress p ON p.asset_id=a.id AND p.revision=a.revision
+            LEFT JOIN semantic_enrichment s ON s.asset_id=a.id AND s.revision=a.revision
+        ) SELECT visual,semantic,assessed,has_visual,has_text,sync_pending,has_relationship,COUNT(*)
+        FROM coverage GROUP BY 1,2,3,4,5,6,7"""
+        counts={'eligible':0,'ready':0,'pending':0,'exceptions':0,'visual_pending':0,
+                'semantic_pending':0,'relationship_pending':0,'text_vector_missing':0,'sync_pending':0}
+        full=policy['mode']=='perception' and policy['semantic_enrichment'] and not policy['include_images'] and not policy['asset_ids']
+        for visual,semantic,next_attempt,has_visual,has_text,sync_pending,related,n in db.execute(sql,args):
+            counts['eligible']+=n
+            visual_pending=visual not in ('indexed','failed','stopped')
+            visual_blocked=visual in ('failed','stopped') or (visual=='indexed' and not has_visual)
+            semantic_pending=bool(full and not visual_blocked and (semantic not in ('completed','review_required','failed','stopped') or semantic=='completed' and (next_attempt or 0)>=0))
+            semantic_blocked=bool(full and semantic in ('review_required','failed','stopped'))
+            relation_pending=bool(full and has_visual and not related)
+            text_missing=bool(full and semantic in ('completed','review_required') and not has_text)
+            pending=visual_pending or semantic_pending or relation_pending or bool(sync_pending)
+            blocked=visual_blocked or semantic_blocked or text_missing
+            for key,condition in (('visual_pending',visual_pending),('semantic_pending',semantic_pending),('relationship_pending',relation_pending),('text_vector_missing',text_missing),('sync_pending',sync_pending)):
+                if condition:counts[key]+=n
+            counts['pending' if pending else 'exceptions' if blocked else 'ready']+=n
+        scope=self.lifecycle_scope(policy)
+        row=db.execute("SELECT value FROM retrieval_metadata WHERE key='hydration_initial_checkpoint'").fetchone()
+        checkpoint=decoded(row[0]) if row else {}
+        if checkpoint.get('scope')!=scope:checkpoint={}
+        if not full:phase='partial_scope'
+        elif not policy['enabled']:phase='paused'
+        elif counts['pending']:phase='incremental_catchup' if checkpoint else 'initial_backfill'
+        elif counts['exceptions']:phase='caught_up_with_exceptions'
+        else:phase='incremental'
+        return {'phase':phase,'scope':scope,'counts':counts,'initial_checkpoint':checkpoint or None,
+                'completion_basis':'current video revisions; visual index, assessed semantic richness, text vector, sync and neighbor assessment; review exceptions are not completed',
+                'automatic_scope_complete':bool(full and not counts['pending'] and not counts['exceptions'])}
+
+    def checkpoint_if_drained(self):
+        if time.monotonic()-self.lifecycle_checked_at<60:return
+        self.lifecycle_checked_at=time.monotonic()
+        result=self.status()['hydration_lifecycle']
+        if result['phase'] not in ('incremental','caught_up_with_exceptions') or result['initial_checkpoint']:return
+        with self.r.db() as db:
+            db.execute("INSERT OR REPLACE INTO retrieval_metadata VALUES('hydration_initial_checkpoint',?)",
+                       (json.dumps({'scope':result['scope'],'completed_at':time.time(),'counts':result['counts']}),))
 
     def status(self):
         with self.r.db() as db:
@@ -58,7 +312,26 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             eligible=db.execute(query,args).fetchone()[0]
             eligible_ids=query.replace('SELECT COUNT(DISTINCT a.id)','SELECT DISTINCT a.id')
             eligible_states=dict(db.execute("SELECT coalesce(p.state,'pending'),count(*) FROM ("+eligible_ids+") e JOIN media_assets a ON a.id=e.id LEFT JOIN indexing_progress p ON p.asset_id=e.id AND p.revision=a.revision GROUP BY 1",args))
-        return {'eligible_asset_count':eligible,'eligible_states':eligible_states,'display_states':display_states,'semantic_enrichment':{'display_states':enrichment_display,'states':enrichment,'admission_interval_seconds':policy.get('enrichment_interval_seconds',60),'eligibility':'completed perception plus a production selection or explicit asset priority'},'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':2,'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
+            lifecycle=self.lifecycle(db,policy,eligible_ids,args)
+            depth=self.depth.summary(db,IndexingPolicy.model_validate(policy))
+            lifecycle['temporal_depth']=depth
+            layer_query,layer_args=self.depth.eligible(IndexingPolicy.model_validate(policy),online=False)
+            layer_rows=db.execute("WITH eligible AS ("+layer_query+") SELECT r.level,count(distinct r.asset_id),count(*) FROM retrieval_records r JOIN eligible e ON e.id=r.asset_id AND e.revision=r.revision WHERE r.vector IS NOT NULL GROUP BY r.level",layer_args).fetchall()
+            layer_counts={level:(assets,vectors) for level,assets,vectors in layer_rows}
+            target=(depth['videos']*80+99)//100
+            lifecycle['layer_coverage']={'target_percent':80,'eligible_videos':depth['videos'],'target_assets':target,
+                'basis':'current revision vector presence only; not full layer completeness',
+                'layers':{level:{'assets':layer_counts.get(level,(0,0))[0],'vectors':layer_counts.get(level,(0,0))[1],
+                    'target_met':bool(target and layer_counts.get(level,(0,0))[0]>=target)} for level in ('L0','L1','L2','L3')}}
+            if policy['temporal_depth'] and depth['videos_complete']<depth['videos']:
+                lifecycle['automatic_scope_complete']=False
+                if lifecycle['phase'] in ('incremental','caught_up_with_exceptions'):
+                    lifecycle['phase']='temporal_backfill' if depth['completed_jobs']+depth['blocked_jobs']<depth['expected_jobs'] else 'caught_up_with_exceptions'
+
+        lifecycle['prepared_media']=self.n.prepared.summary() if policy.get('prepared_media') else {'enabled':False}
+        if policy.get('prepared_media') and lifecycle['prepared_media'].get('both_ready',0)<eligible:
+            lifecycle['automatic_scope_complete']=False
+        return {'hydration_lifecycle':lifecycle,'eligible_asset_count':eligible,'eligible_states':eligible_states,'display_states':display_states,'semantic_enrichment':{'display_states':enrichment_display,'states':enrichment,'admission_interval_seconds':policy.get('enrichment_interval_seconds',60),'eligibility':'all eligible videos after completed perception; assessed gaps and production selections prioritized','hydration_policy':HYDRATION_POLICY,'review_required_meaning':'one bounded versioned hydration attempt or conflicting evidence; no automatic repeated inference'},'policy':policy,'states':states,'configuration_error':self.configuration_error,'stage':'direct_visual_indexing' if policy.get('mode','perception')=='perception' else 'sampled_global_video_understanding','max_queued_jobs':3 if self.n.pipeline_enabled else 1,'pipeline':self.n.pipeline_status(),'max_attempts':3,'pause_behavior':'stops new jobs; current jobs may finish','image_visual_indexing':'local_representation_requires_native_v4'}
 
     async def refresh_configuration(self):
         if time.monotonic()-self.checked_at<60:return not self.configuration_error
@@ -85,13 +358,19 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             self.configuration_error='Configured local encoder unavailable; indexing will retry'
             return False
 
-    async def enrich(self,policy):
+    async def enrich(self,policy,prefer_manifest_gaps=False,preferred_asset=None,prefer_retry=False):
         if not policy.semantic_enrichment or policy.mode!='perception':return False
         with self.r.db() as db:
-            rows=db.execute('SELECT s.asset_id,s.revision,m.state FROM semantic_enrichment s JOIN media_analysis m ON m.key=s.job_key WHERE s.state="queued"').fetchall()
-            for asset,revision,state in rows:
-                if state in ('completed','error','cancelled'):
-                    db.execute('UPDATE semantic_enrichment SET state=CASE WHEN ?="completed" THEN "completed" WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=? WHERE asset_id=? AND revision=?',(state,state,time.time()+60,asset,revision))
+            rows=db.execute('SELECT s.asset_id,s.revision,m.state,m.result,m.key FROM semantic_enrichment s JOIN media_analysis m ON m.key=s.job_key WHERE s.state="queued"').fetchall()
+            for asset,revision,state,raw,key in rows:
+                if state=='completed' and key not in self.n.active_batches:
+                    gaps=understanding_gaps(sampled_context(db,asset,revision))['gaps']
+                    upgraded=decoded(raw).get('hydration_policy')==HYDRATION_POLICY
+                    keyword_only=bool(gaps and all(g.startswith('keywords_') for g in gaps) and not decoded(raw).get('keyword_hydration'))
+                    state='review_required' if gaps and upgraded and not keyword_only else 'completed'
+                    db.execute('UPDATE semantic_enrichment SET state=?,next_attempt=? WHERE asset_id=? AND revision=?',(state,-1 if (upgraded and not keyword_only) or not gaps else 0,asset,revision))
+                elif state in ('error','cancelled','interrupted'):
+                    db.execute('UPDATE semantic_enrichment SET state=CASE WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=?+min(600,60*max(1,attempts)) WHERE asset_id=? AND revision=?',(state,time.time(),asset,revision))
             db.execute('UPDATE semantic_enrichment SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=semantic_enrichment.asset_id AND a.revision=semantic_enrichment.revision)')
             last=db.execute('SELECT updated FROM enrichment_admission WHERE id=1').fetchone()
             if last and time.time()-last[0]<policy.enrichment_interval_seconds:return False
@@ -101,23 +380,107 @@ LEFT JOIN semantic_enrichment s ON s.asset_id=a.id AND s.revision=a.revision
 WHERE json_extract(n.payload,'$.revision')=a.revision
 AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
 AND json_type(n.payload,'$.capture_kind') IS NOT NULL
-AND EXISTS(SELECT 1 FROM media_analysis m WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state='completed' AND json_extract(m.result,'$.purpose')='direct_perception')
-AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_attempt<=?))"""
+AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_attempt<=?) OR (s.state='completed' AND s.next_attempt>=0))"""
             args=[time.time()-45,time.time()]
+            if os.getenv('MEDIA_INDEPENDENT_SEMANTICS','0')!='1':
+                query+=" AND EXISTS(SELECT 1 FROM media_analysis m WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state='completed' AND json_extract(m.result,'$.purpose')='direct_perception')"
             if not policy.include_screen_media:query+=" AND json_extract(n.payload,'$.capture_kind') NOT IN ('screenshot','screen_recording')"
             if policy.asset_ids:
                 marks=','.join('?' for _ in policy.asset_ids)
                 query+=' AND a.id IN ('+marks+')';args.extend(policy.asset_ids)
-            else:
-                query+=" AND EXISTS(SELECT 1 FROM virtual_clips c WHERE json_extract(c.payload,'$.asset_id')=a.id AND json_extract(c.payload,'$.revision')=a.revision)"
-            row=db.execute(query+" ORDER BY CASE json_extract(n.payload,'$.capture_kind') WHEN 'camera' THEN 0 ELSE 1 END,a.filename LIMIT 1",args).fetchone()
+            # The manifest is a scheduling hint, not authority. Reserve only a
+            # bounded share of semantic turns for high-yield shared short jobs.
+            # Recheck live vectors, current revision, stops and concurrent work.
+            row=None
+            if prefer_retry:
+                row=db.execute(query+" AND s.state='retry_pending' ORDER BY s.next_attempt,a.id LIMIT 1",args).fetchone()
+            if row is None and preferred_asset:
+                row=db.execute(query+" AND a.id=? AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL AND coalesce(c.active,1)=1 AND json_extract(r.payload,'$.predicate')='sampled_video_description') LIMIT 1",args+[preferred_asset]).fetchone()
+            if row is None and prefer_manifest_gaps and policy.temporal_depth and os.getenv('MEDIA_SHARED_SHORT_SEMANTICS','0')=='1':
+                scope=self.lifecycle_scope(policy.model_dump())
+                if self._semantic_hint_scope!=scope:
+                    self._semantic_hint_scope=scope;self._semantic_hint_cursor=('','')
+                page=db.execute("""SELECT asset_id,revision,scope,payload FROM intelligence_manifest
+                    WHERE (asset_id,revision)>(?,?) ORDER BY asset_id,revision LIMIT 64""",self._semantic_hint_cursor).fetchall()
+                self._semantic_hint_cursor=tuple(page[-1][:2]) if page else ('','')
+                hints=[]
+                for candidate,rev,saved_scope,raw in page:
+                    if saved_scope!=scope:continue
+                    hint=decoded(raw);layers=hint.get('layers',{})
+                    if not isinstance(layers,dict):continue
+                    l0,l1=layers.get('L0',{}),layers.get('L1',{})
+                    duration=hint.get('technical',{}).get('duration_seconds') if isinstance(hint.get('technical'),dict) else None
+                    if type(duration) not in (int,float) or not 0<duration<=20:continue
+                    if isinstance(l0,dict) and isinstance(l1,dict) and l0.get('vectors')==0 and l1.get('vectors')==0:
+                        hints.append((candidate,rev))
+                if hints:
+                    marks=','.join('(?,?)' for _ in hints)
+                    row=db.execute(query+""" AND (a.id,a.revision) IN (VALUES """+marks+""")
+                        AND CAST(json_extract(n.payload,'$.duration') AS REAL)>0
+                        AND CAST(json_extract(n.payload,'$.duration') AS REAL)<=20
+                        AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                            WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+                            AND json_extract(r.payload,'$.predicate') IN ('sampled_video_description','sampled_interval_description'))
+                        AND NOT EXISTS(SELECT 1 FROM temporal_depth_jobs t WHERE t.asset_id=a.id AND t.revision=a.revision
+                            AND t.kind='understanding' AND t.slot=0 AND (t.state!='pending' OR t.job_key IS NOT NULL))
+                        AND NOT EXISTS(SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                            WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state IN ('queued','sampling','running','completed')
+                            AND json_extract(j.payload,'$.purpose')='understanding')
+                        ORDER BY a.id LIMIT 1""",args+[value for pair in hints for value in pair]).fetchone()
+            # Preserve the original ordering on ordinary turns and when the
+            # preferred scope has no candidates; long videos cannot be starved.
+            if row is None:row=db.execute(query+""" ORDER BY CASE WHEN EXISTS(SELECT 1 FROM media_analysis h WHERE h.asset_id=a.id AND h.revision!=a.revision AND h.state='completed' AND json_extract(h.result,'$.observations[0].predicate')='sampled_video_description') THEN 0 ELSE 1 END, CASE WHEN s.state='completed' THEN 0 ELSE 1 END, CASE WHEN EXISTS(SELECT 1 FROM virtual_clips c
+                WHERE json_extract(c.payload,'$.asset_id')=a.id AND json_extract(c.payload,'$.revision')=a.revision) THEN 0 ELSE 1 END,
+                a.id LIMIT 1""",args).fetchone()
             if not row:return False
             asset,revision=row
+            # Inspect actual evidence rather than treating a job receipt as completeness.
+            context=sampled_context(db,asset,revision)
+            gaps=understanding_gaps(context)['gaps']
+            evidence=description_rows(db,asset,revision)
+            prior_key=None;upgraded=False;keyword_attempted=False
+            for _,raw in evidence:
+                key=decoded(raw).get('analysis_key')
+                if not isinstance(key,str):continue
+                job=db.execute("""SELECT m.key,m.result FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                    JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
+                    JOIN native_assets n ON n.agent_id=j.agent_id AND n.asset_id=m.asset_id
+                    WHERE m.key=? AND m.asset_id=? AND m.revision=? AND m.state='completed'
+                    AND coalesce(json_extract(j.payload,'$.purpose'),'understanding')='understanding'
+                    AND json_extract(n.payload,'$.revision')=m.revision
+                    AND n.local_id=json_extract(j.payload,'$.local_identifier')""",(key,asset,revision)).fetchone()
+                if job:
+                    prior_key=job[0]
+                    saved=decoded(job[1])
+                    upgraded=upgraded or saved.get('hydration_policy')==HYDRATION_POLICY
+                    keyword_attempted=keyword_attempted or saved.get('keyword_hydration',{}).get('policy')==HYDRATION_POLICY
+            keyword_only=bool(prior_key and gaps and all(g.startswith('keywords_') for g in gaps) and not keyword_attempted)
+            if prior_key and not keyword_only and (not gaps or upgraded or 'description_conflict' in gaps):
+                state='review_required' if gaps else 'completed'
+                # -1 denotes assessed under this policy; no repeated scan of rich rows.
+                db.execute('INSERT INTO semantic_enrichment VALUES(?,?,?,0,?,-1) ON CONFLICT(asset_id,revision) DO UPDATE SET state=excluded.state,job_key=excluded.job_key,next_attempt=-1',(asset,revision,state,prior_key))
+                return True
+            if keyword_only and self.n.inflight:return False
+            upgrade=True
             db.execute('INSERT INTO semantic_enrichment VALUES(?,?,"starting",1,NULL,0) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1',(asset,revision))
             db.execute('INSERT OR REPLACE INTO enrichment_admission VALUES(1,?)',(time.time(),))
         try:
-            job=await self.n.analyze(asset,purpose='understanding')
-            with self.r.db() as db:db.execute('UPDATE semantic_enrichment SET state=?,job_key=? WHERE asset_id=? AND revision=?',('completed' if job['state']=='completed' else 'queued',job['key'],asset,revision))
+            if keyword_only:
+                await self.n.hydrate_keywords(asset,revision,prior_key)
+                with self.r.db() as db:
+                    remaining=understanding_gaps(sampled_context(db,asset,revision))['gaps']
+                    db.execute('UPDATE semantic_enrichment SET state=?,job_key=?,next_attempt=? WHERE asset_id=? AND revision=?',('review_required' if remaining and upgraded else 'completed',prior_key,-1 if not remaining or upgraded else 0,asset,revision))
+                return True
+            kwargs={'purpose':'understanding','hydrate':True}
+            if policy.temporal_depth and os.getenv('MEDIA_SHARED_SHORT_SEMANTICS','0')=='1':kwargs['shared_semantics']=True
+            job=await self.n.analyze(asset,**kwargs)
+            with self.r.db() as db:
+                if policy.temporal_depth:self.depth.link_shared_semantic(db,asset,revision,job['key'])
+                state='queued'
+                if job['state']=='completed':
+                    gaps=understanding_gaps(sampled_context(db,asset,revision))['gaps']
+                    state='review_required' if gaps and upgrade and not all(g.startswith('keywords_') for g in gaps) else 'completed'
+                db.execute('UPDATE semantic_enrichment SET state=?,job_key=?,next_attempt=? WHERE asset_id=? AND revision=?',(state,job['key'],-1 if state=='review_required' or state=='completed' and not gaps else 0,asset,revision))
         except Exception:
             with self.r.db() as db:db.execute('UPDATE semantic_enrichment SET state=CASE WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=? WHERE asset_id=? AND revision=?',(time.time()+60,asset,revision))
         return True
@@ -129,22 +492,264 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             rows=db.execute('SELECT p.asset_id,p.revision,m.state,m.error FROM indexing_progress p JOIN media_analysis m ON m.key=p.job_key WHERE p.state="queued"').fetchall()
             for asset,revision,state,error in rows:
                 if state=='completed':db.execute('UPDATE indexing_progress SET state="indexed",error=NULL,updated=? WHERE asset_id=? AND revision=?',(time.time(),asset,revision))
-                elif state in ('error','cancelled'):
-                    db.execute('UPDATE indexing_progress SET state=CASE WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,error=?,updated=? WHERE asset_id=? AND revision=?',(state,error,time.time(),asset,revision))
+                elif state in ('error','cancelled','interrupted'):
+                    db.execute('UPDATE indexing_progress SET state=CASE WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,error=?,next_attempt=?+min(600,60*max(1,attempts)),updated=? WHERE asset_id=? AND revision=?',(state,error,time.time(),time.time(),asset,revision))
             db.execute('UPDATE indexing_progress SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=indexing_progress.asset_id AND a.revision=indexing_progress.revision)')
             policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
             if not policy.enabled:return
-            if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]>=2:return
             if not self.n.retrieval.governor.background_allowed():return
+            if not self.n.pipeline_enabled:
+                if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]>=1:return
+                if self.n.inflight:return
             enrich_policy=policy
+        if self.n.pipeline_enabled:
+            await self.pipeline_step(policy);return
+        if policy.temporal_depth and policy.mode=='perception':
+            if not await self.refresh_configuration():return
+            with self.r.db() as db:
+                turn=db.execute('SELECT turn FROM indexing_lane WHERE id=1').fetchone()[0]
+                db.execute('UPDATE indexing_lane SET turn=turn+1 WHERE id=1')
+            lane=turn%6
+            if lane==5 and policy.prepared_media and await self.n.prepared.frame_step():return
+            if lane==2 and await self.enrich(policy):
+                self.n.retrieval.governor.background_started();return
+            if lane==3 and await self.depth.step(policy):
+                self.n.retrieval.governor.background_started();return
+            if lane==4:
+                if await self.n.perception.quality.advance() or self.n.production.propose_next() or (policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill)) or await asyncio.to_thread(self.n.production.hydrate_related,policy):
+                    self.n.retrieval.governor.background_started();return
+            if await self.base_step(policy):return
+            if await self.enrich(policy) or await self.depth.step(policy):
+                self.n.retrieval.governor.background_started();return
+            self.checkpoint_if_drained();return
         if await self.n.perception.quality.advance():
             self.n.retrieval.governor.background_started();return
         if self.n.production.propose_next():return
         if policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill):
             self.n.retrieval.governor.background_started();return
         if enabled and not await self.refresh_configuration():return
+        if await asyncio.to_thread(self.n.production.hydrate_related,policy):
+            self.n.retrieval.governor.background_started();return
         if await self.enrich(enrich_policy):
             self.n.retrieval.governor.background_started();return
+        if not await self.base_step(policy):self.checkpoint_if_drained()
+
+    async def repair_frame_descriptions(self,policy):
+        """One bounded versioned repair of incomplete saved semantic batches; preserve original evidence."""
+        with self.r.db() as db:
+            rows=db.execute("""SELECT f.asset_id,f.revision,f.origin_key,f.attempts,m.state,m.result,m.key
+                FROM semantic_frame_repairs f JOIN media_analysis m ON m.key=f.job_key
+                WHERE f.state='queued'""").fetchall()
+            for asset,rev,origin,attempt,state,raw,key in rows:
+                if key in self.n.active_batches:continue
+                if state=='completed':
+                    valid=db.execute("""SELECT count(*) FROM retrieval_records WHERE asset_id=? AND revision=? AND id LIKE ?
+                        AND vector IS NOT NULL AND json_extract(payload,'$.predicate')='visible_frame_description'""",(asset,rev,key+':%')).fetchone()[0]
+                    db.execute("UPDATE semantic_frame_repairs SET state=?,next_attempt=? WHERE asset_id=? AND revision=? AND origin_key=?",('completed' if valid>=3 else 'review_required',0,asset,rev,origin))
+                    if valid>=3:
+                        db.execute("UPDATE temporal_depth_jobs SET state='queued',job_key=? WHERE asset_id=? AND revision=? AND job_key=? AND kind='understanding' AND state='review_required'",(key,asset,rev,origin))
+                elif state in ('error','interrupted','cancelled'):
+                    db.execute("UPDATE semantic_frame_repairs SET state=?,next_attempt=? WHERE asset_id=? AND revision=? AND origin_key=?",('stopped' if state=='cancelled' else 'failed' if attempt>=2 else 'retry_pending',time.time()+120,asset,rev,origin))
+            scope,args=self.depth.eligible(policy)
+            # Only one existing incomplete job per asset/window. Never revisit verified complete evidence.
+            query="""WITH eligible AS ("""+scope+""")
+                SELECT e.id,e.revision,m.key,j.payload FROM eligible e
+                JOIN media_analysis m ON m.asset_id=e.id AND m.revision=e.revision
+                JOIN native_jobs j ON j.key=m.key
+                JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
+                LEFT JOIN semantic_frame_repairs f ON f.asset_id=e.id AND f.revision=e.revision AND f.origin_key=m.key
+                WHERE m.state='completed' AND json_extract(j.payload,'$.purpose')='understanding'
+                AND json_type(m.result,'$.observations')='array' AND coalesce(json_extract(m.result,'$.frame_observation_count'),0)<3
+                AND json_extract(j.payload,'$.sampling.frame_repair') IS NULL
+                AND NOT EXISTS(SELECT 1 FROM media_analysis other JOIN native_jobs nj ON nj.key=other.key
+                    WHERE other.asset_id=e.id AND other.revision=e.revision AND other.state='completed'
+                    AND json_extract(nj.payload,'$.purpose')='understanding'
+                    AND coalesce(json_extract(nj.payload,'$.sampling.window_start'),-1)=coalesce(json_extract(j.payload,'$.sampling.window_start'),-1)
+                    AND coalesce(json_extract(nj.payload,'$.sampling.window_end'),-1)=coalesce(json_extract(j.payload,'$.sampling.window_end'),-1)
+                    AND coalesce(json_extract(other.result,'$.frame_observation_count'),0)>=3)
+                AND (f.origin_key IS NULL OR (f.state='retry_pending' AND f.attempts<2 AND f.next_attempt<=?))
+                ORDER BY m.key LIMIT 1"""
+            row=db.execute(query,args+[time.time()]).fetchone()
+            if not row:return False
+            asset,rev,origin,raw=row
+            db.execute("""INSERT INTO semantic_frame_repairs VALUES(?,?,?,'starting',1,NULL,0)
+                ON CONFLICT(asset_id,revision,origin_key) DO UPDATE SET state='starting',attempts=attempts+1""",(asset,rev,origin))
+        try:
+            sampling=json.loads(raw)['sampling']
+            window=(sampling['window_start'],sampling['window_end']) if sampling.get('temporal_depth') else None
+            job=await self.n.analyze(asset,purpose='understanding',hydrate=window is None,depth_window=window,repair_frames=True)
+            with self.r.db() as db:
+                db.execute("UPDATE semantic_frame_repairs SET state='queued',job_key=? WHERE asset_id=? AND revision=? AND origin_key=?",(job['key'],asset,rev,origin))
+        except Exception:
+            with self.r.db() as db:
+                db.execute("UPDATE semantic_frame_repairs SET state=CASE WHEN attempts>=2 THEN 'failed' ELSE 'retry_pending' END,next_attempt=? WHERE asset_id=? AND revision=? AND origin_key=?",(time.time()+120,asset,rev,origin))
+        return True
+
+    async def repair_manifest_visual(self,policy):
+        """Bounded revision-safe reanalysis of a baseline that has lost its visual vectors."""
+        with self.r.db() as db:
+            db.execute("UPDATE manifest_repairs SET state='retry_pending' WHERE state='starting' AND next_attempt<=?",(time.time(),))
+            for asset,rev,origin,attempt,key,state in db.execute("""SELECT f.asset_id,f.revision,f.origin_key,f.attempts,f.job_key,m.state
+                FROM manifest_repairs f JOIN media_analysis m ON m.key=f.job_key WHERE f.kind='visual' AND f.state='queued'""").fetchall():
+                if key in self.n.active_batches:continue
+                if state=='completed':
+                    count=db.execute("""SELECT count(*) FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                        WHERE r.asset_id=? AND r.revision=? AND r.id LIKE ? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",(asset,rev,key+':visual:%')).fetchone()[0]
+                    state='completed' if count>=3 else 'review_required'
+                elif state in ('error','interrupted','cancelled'):
+                    state='stopped' if state=='cancelled' else 'failed' if attempt>=2 else 'retry_pending'
+                else:continue
+                db.execute("UPDATE manifest_repairs SET state=?,next_attempt=? WHERE asset_id=? AND revision=? AND kind='visual' AND origin_key=?",(state,time.time()+120,asset,rev,origin))
+            query,args=self.depth.eligible(policy)
+            row=db.execute("""SELECT e.id,e.revision,f.origin_key FROM ("""+query+""") e JOIN manifest_repairs f ON f.asset_id=e.id AND f.revision=e.revision
+                WHERE f.kind='visual' AND f.state IN ('pending','retry_pending') AND f.attempts<2 AND f.next_attempt<=?
+                AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                  WHERE r.asset_id=e.id AND r.revision=e.revision AND r.id LIKE '%:visual:%' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1)
+                ORDER BY f.next_attempt,e.id LIMIT 1""",args+[time.time()]).fetchone()
+            if not row:return False
+            asset,rev,origin=row
+            db.execute("UPDATE manifest_repairs SET state='starting',attempts=attempts+1,next_attempt=? WHERE asset_id=? AND revision=? AND kind='visual' AND origin_key=?",(time.time()+180,asset,rev,origin))
+        try:
+            job=await self.n.analyze(asset,purpose='perception',repair_visual=True)
+            with self.r.db() as db:db.execute("UPDATE manifest_repairs SET state='queued',job_key=? WHERE asset_id=? AND revision=? AND kind='visual' AND origin_key=?",(job['key'],asset,rev,origin))
+        except Exception:
+            with self.r.db() as db:db.execute("UPDATE manifest_repairs SET state=CASE WHEN attempts>=2 THEN 'failed' ELSE 'retry_pending' END,next_attempt=? WHERE asset_id=? AND revision=? AND kind='visual' AND origin_key=?",(time.time()+120,asset,rev,origin))
+        return True
+
+    def lane_turn(self,lane):
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('INSERT OR IGNORE INTO lane_admission VALUES(?,0)',(lane,))
+            turn=db.execute('SELECT turn FROM lane_admission WHERE lane=?',(lane,)).fetchone()[0]
+            db.execute('UPDATE lane_admission SET turn=turn+1 WHERE lane=?',(lane,))
+        return turn
+
+    async def pipeline_step(self,policy):
+        """Bounded queue prefetch; one lease at a time, distinct inference lanes."""
+        if self.n.maintenance or self.n.keyword_busy:return
+        if os.getenv('MEDIA_VECTOR_GAP_PRIORITY','0')=='1':self.n.recover_expired_work()
+        await self.n.perception.refresh_batch_capability()
+        if self.n.perception.admission_limit()==0:return
+        if self.n.reuse_ready():return
+        with self.r.db() as db:
+            pending=db.execute("""SELECT m.key,m.state,j.payload FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                WHERE m.state IN ('queued','sampling','running') AND m.updated>?""",(time.time()-900,)).fetchall()
+        if len(pending)>=5:return
+        queued=[self.n.batch_lane(json.loads(raw)) for _,state,raw in pending if state=='queued']
+        if len(queued)>=3:return
+        active=set(self.n.active_batches.values())|{self.n.batch_lane(json.loads(raw)) for _,state,raw in pending if state!='queued'}
+        # Permit a bounded second visual prefetch only for an actual rendezvous.
+        # Other lanes retain their queued slots and age priority.
+        with self.r.db() as db:
+            turn=db.execute('SELECT turn FROM indexing_lane WHERE id=1').fetchone()[0]
+            db.execute('UPDATE indexing_lane SET turn=turn+1 WHERE id=1')
+        ready=await self.refresh_configuration()
+        vector_priority=os.getenv('MEDIA_VECTOR_GAP_PRIORITY','0')=='1'
+        choices=['visual','semantic','preparation']
+        if vector_priority:
+            # Prefer the sparsest semantic layers; preserve a dedicated
+            # preparation turn per eight turns and an idle-capacity fallback.
+            first=('semantic','visual','semantic','visual','semantic','visual','semantic','preparation')[turn%8]
+            choices=[first]+[lane for lane in choices if lane!=first]
+            if first!='preparation':
+                choices.sort(key=lambda lane:(lane=='preparation',lane in active))
+        else:
+            choices=choices[turn%3:]+choices[:turn%3]
+            choices.sort(key=lambda lane: lane in active)
+        partners={}
+        if vector_priority:
+            for _,state,raw in pending:
+                p=json.loads(raw);sampling=p.get('sampling',{})
+                if (state in ('queued','sampling','running') and 0<p.get('duration',0)<=20
+                    and sampling.get('fractions')==[.14,.50,.84] and sampling.get('max_edge')==768
+                    and sampling.get('representation')=='fast' and not sampling.get('network_access')
+                    and not any(sampling.get(k) for k in ('browser_only','temporal_depth','video_sequence','window_start','frame_repair'))):
+                    lane=self.n.batch_lane(p)
+                    if lane in ('visual','semantic'):partners.setdefault(lane,p['asset_id'])
+        if self.n.perception.can_coalesce and self.n.perception.batch_waiter and queued.count('visual')==0 and len(active)==1 and 'visual' in active:
+            choices.remove('visual');choices.insert(0,'visual')
+        for lane in choices:
+            if lane in queued:continue
+            lane_turn=self.lane_turn(lane)
+            if lane=='preparation':
+                if vector_priority and 'preparation' in active:continue
+                if policy.temporal_depth and os.getenv('MEDIA_MOTION_PROBES','0')=='1' and lane_turn%(8 if vector_priority else 3)==0 and await self.motion_step(policy):return
+                if policy.prepared_media and await self.n.prepared.frame_step():return
+            elif lane=='visual' and ready and policy.mode=='perception':
+                if os.getenv('MEDIA_INTELLIGENCE_MANIFEST','0')=='1' and lane_turn%(4 if vector_priority else 8)==0 and await self.repair_manifest_visual(policy):return
+                if policy.temporal_depth and lane_turn%6==2 and await self.video_sequence_step(policy):return
+                if policy.temporal_depth and lane_turn%4==0 and await self.depth.step(policy,'perception'):return
+                if vector_priority:
+                    if await self.base_step(policy,preferred_asset=partners.get('semantic'),prefer_retry=lane_turn%4==1):return
+                elif await self.base_step(policy):return
+                if policy.temporal_depth and await self.depth.step(policy,'perception'):return
+            elif lane=='semantic':
+                if policy.mode=='understanding':
+                    if ready and await self.base_step(policy):return
+                elif policy.semantic_enrichment:
+                    if vector_priority:
+                        # Two dual-gap turns, two temporal turns, one explicit
+                        # repair, one due retry, and two partner/general turns.
+                        # Each unsuccessful special turn falls through.
+                        phase=lane_turn%8
+                        if phase==3 and await self.repair_frame_descriptions(policy):return
+                        if phase in (1,5) and policy.temporal_depth and await self.depth.step(policy,'understanding'):return
+                        if await self.enrich(policy,prefer_manifest_gaps=phase in (0,4),
+                                preferred_asset=partners.get('visual'),prefer_retry=phase==7):return
+                    else:
+                        repair_period=3 if os.getenv('MEDIA_STRICT_FRAME_EVIDENCE','0')=='1' else 8
+                        if lane_turn%repair_period==0 and await self.repair_frame_descriptions(policy):return
+                        if policy.temporal_depth and lane_turn%4==0 and await self.depth.step(policy,'understanding'):return
+                        if os.getenv('MEDIA_MANIFEST_SEMANTIC_PRIORITY','0')=='1' and lane_turn%4==1:
+                            if await self.enrich(policy,prefer_manifest_gaps=True):return
+                        elif await self.enrich(policy):return
+                    if policy.temporal_depth and await self.depth.step(policy,'understanding'):return
+        if not pending and not self.n.inflight:
+            if await self.n.perception.quality.advance() or self.n.production.propose_next() or (policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill)):return
+            self.checkpoint_if_drained()
+
+    async def prepared_caption_step(self,policy):
+        worker=self.prepared_captions
+        if not (policy.enabled and policy.semantic_enrichment and policy.prepared_media and worker.enabled()):
+            return False
+        n=self.n
+        if n.maintenance or n.inflight or time.monotonic()<worker.next_attempt:return False
+        # Reserve one ordinary lane, not global maintenance. Keep the reservation
+        # until any off-loop inference has actually returned.
+        n.keyword_busy=True
+        try:
+            with self.r.db() as db:
+                if db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                    WHERE m.state='running' OR (m.state='sampling' AND j.lease_until>?) LIMIT 1""",(time.time(),)).fetchone():return False
+            task=asyncio.create_task(asyncio.to_thread(worker.run))
+            try:return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        finally:n.keyword_busy=False
+
+    async def relationship_loop(self):
+        while True:
+            try:
+                with self.r.db() as db:policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+                if policy.enabled and not self.n.maintenance and self.n.retrieval.governor.background_allowed():
+                    await self.prepared_caption_step(policy)
+                    if policy.temporal_depth:
+                        await asyncio.to_thread(self.depth.reconcile_visual_reuse_page,policy)
+                    if os.getenv('MEDIA_HISTORICAL_SHORT_SEMANTICS','0')=='1':
+                        with self.r.db() as db:
+                            activated=db.execute("SELECT 1 FROM retrieval_metadata WHERE key='historical_short_semantics_v1' AND value='enabled'").fetchone()
+                        if activated:await asyncio.to_thread(self.depth.reconcile_historical_semantics,policy)
+                    if os.getenv('MEDIA_INTELLIGENCE_MANIFEST','0')=='1':
+                        await asyncio.to_thread(self.manifest_page,policy)
+                    if policy.semantic_enrichment and not self.n.inflight:
+                        await asyncio.to_thread(self.n.repair_vectors,policy)
+                    await asyncio.to_thread(self.n.production.hydrate_related,policy)
+            except asyncio.CancelledError:raise
+            except Exception:logging.getLogger(__name__).warning('Relationship reconciliation pending',exc_info=True)
+            await asyncio.sleep(5)
+
+    async def base_step(self,policy,preferred_asset=None,prefer_retry=False):
         with self.r.db() as db:
             # Page durable references. A disconnected source does not delete indexed knowledge.
             query='''SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
@@ -158,8 +763,12 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             if policy.mode=='understanding' or (not policy.include_images and not policy.asset_ids):query+=" AND COALESCE(json_extract(n.payload,'$.media_type'),'video')='video'"
             if policy.asset_ids:
                 query+=' AND a.id IN ('+','.join('?' for _ in policy.asset_ids)+')';args.extend(policy.asset_ids)
-            row=db.execute(query+" ORDER BY CASE json_extract(n.payload,'$.capture_kind') WHEN 'camera' THEN 0 WHEN 'unknown' THEN 1 ELSE 2 END,COALESCE(p.updated,0),a.filename DESC LIMIT 1",args).fetchone()
-            if not row:return
+            row=None
+            if prefer_retry:row=db.execute(query+" AND p.state='retry_pending' ORDER BY p.next_attempt,a.id LIMIT 1",args).fetchone()
+            if row is None and preferred_asset:
+                row=db.execute(query+" AND a.id=? LIMIT 1",args+[preferred_asset]).fetchone()
+            if row is None:row=db.execute(query+" ORDER BY COALESCE(p.updated,0),a.id LIMIT 1",args).fetchone()
+            if not row:return False
             asset,revision=row
             db.execute('INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated',(asset,revision,time.time()+60,time.time()))
         self.n.retrieval.governor.background_started()
@@ -170,17 +779,124 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
         except Exception:
             with self.r.db() as db:db.execute('UPDATE indexing_progress SET state=CASE WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,error="Source or local model unavailable",next_attempt=?,updated=? WHERE asset_id=? AND revision=?',(time.time()+60,time.time(),asset,revision))
 
+        return True
+
     async def run(self):
         with self.r.db() as db:
             db.execute('UPDATE indexing_progress SET state="retry_pending" WHERE state="starting"')
             db.execute('UPDATE semantic_enrichment SET state="retry_pending" WHERE state="starting"')
-        while True:
-            try:await self.step()
-            except asyncio.CancelledError:raise
-            except Exception:pass # durable state is retained; status exposes pending/retry records
-            await asyncio.sleep(2)
+        relationships=asyncio.create_task(self.relationship_loop()) if self.n.pipeline_enabled else None
+        try:
+            while True:
+                try:await self.step()
+                except asyncio.CancelledError:raise
+                except Exception:logging.getLogger(__name__).warning('Indexing admission pending',exc_info=True)
+                await asyncio.sleep(2)
+        finally:
+            if relationships:
+                relationships.cancel()
+                await asyncio.gather(relationships,return_exceptions=True)
 
 def install(app,indexer,require_auth):
+    @app.get('/api/media/index/manifest/{asset_id}')
+    def manifest(req:Request,asset_id:str):
+        require_auth(req)
+        with indexer.r.db() as db:policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+        rows=indexer.manifest_page(policy,asset_id)
+        if not rows:raise HTTPException(404,'Current scoped video not found')
+        return rows[0]
+
+    @app.get('/api/media/index/manifest')
+    def manifest_summary(req:Request):
+        require_auth(req)
+        with indexer.r.db() as db:
+            policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+            scope=indexer.lifecycle_scope(policy.model_dump())
+            q,args=indexer.depth.eligible(policy,online=False)
+            total=db.execute("SELECT count(*) FROM ("+q+")",args).fetchone()[0]
+            row=db.execute("SELECT count(*),min(m.checked),max(m.checked) FROM ("+q+") e JOIN intelligence_manifest m ON m.asset_id=e.id AND m.revision=e.revision AND m.scope=?",args+[scope]).fetchone()
+            cursor=db.execute('SELECT scope,cycles FROM manifest_cursor WHERE id=1').fetchone()
+        return {'eligible':total,'reconciled':row[0],'oldest_check':row[1],'newest_check':row[2],
+            'cycles':cursor[1] if cursor[0]==scope else 0,'basis':'revision-bound snapshots; not complete intelligence'}
+
+    @app.get('/api/media/index/performance')
+    def performance(req:Request):
+        require_auth(req)
+        with indexer.r.db() as db:
+            rows=db.execute("SELECT images,jobs,forward_passes,elapsed_ms FROM visual_batch_receipts WHERE created>? ORDER BY created DESC LIMIT 1000",(time.time()-3600,)).fetchall()
+        return {'window_seconds':3600,'receipts':len(rows),'images':sum(r[0] for r in rows),'jobs':sum(r[1] for r in rows),
+            'coalesced_requests':sum(r[1]>1 for r in rows),'forward_passes':sum(r[2] for r in rows),
+            'mean_request_ms':sum(r[3] for r in rows)/len(rows) if rows else None,
+            'host_health':indexer.n.perception.host_health,'active_batch_limit':indexer.n.perception.admission_limit(),
+            'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics)}
+
+    @app.post('/api/media/index/prepared-captions/activation')
+    def prepared_caption_activation(req:Request,enabled:bool,qualification:str|None=None):
+        require_auth(req)
+        try:return indexer.prepared_captions.activate(enabled,qualification)
+        except (ValueError,OSError,RuntimeError):raise HTTPException(409,'Prepared caption activation unavailable')
+
+    @app.post('/api/media/index/maintenance')
+    def maintenance(req:Request,enabled:bool):
+        require_auth(req)
+        indexer.n.maintenance=enabled
+        return {'maintenance':enabled,'active_batches':len(indexer.n.active_batches),'keyword_busy':indexer.n.keyword_busy,
+            'note':'Only native analysis admission paused; explicit playback and other independent operations have separate lifecycle checks.'}
+
+    @app.post('/api/media/index/historical-semantics/activate')
+    def activate_historical_semantics(req:Request):
+        require_auth(req)
+        if os.getenv('MEDIA_HISTORICAL_SHORT_SEMANTICS','0')!='1':raise HTTPException(409,'Historical semantic projection is not configured')
+        with indexer.r.db() as db:
+            db.execute("INSERT OR REPLACE INTO retrieval_metadata VALUES('historical_short_semantics_v1','enabled')")
+        return {'enabled':True,'basis':'validated historical sampled evidence; no new model inference'}
+
+    @app.get('/api/media/index/layers')
+    def layers(req:Request):
+        require_auth(req)
+        with indexer.r.db() as db:
+            policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+            query,args=indexer.depth.eligible(policy,online=False)
+            total=db.execute('SELECT count(*) FROM ('+query+')',args).fetchone()[0]
+            rows=db.execute("""WITH eligible AS ("""+query+""")
+                SELECT CASE
+                    WHEN r.level='L0' AND json_extract(r.payload,'$.predicate')='sampled_video_description' THEN 'L0'
+                    WHEN r.level='L1' AND json_extract(r.payload,'$.predicate')='sampled_interval_description' THEN 'L1'
+                    WHEN r.level='L2' AND json_extract(r.payload,'$.predicate')='sampled_visual_change' THEN 'L2'
+                    WHEN r.level='L3' AND r.id LIKE '%:visual:%' THEN 'L3_visual'
+                    WHEN r.level='L3' AND json_extract(r.payload,'$.predicate')='visible_frame_description' THEN 'L3_text'
+                    ELSE 'other' END AS kind,count(distinct r.asset_id),count(*)
+                FROM retrieval_records r JOIN eligible e ON e.id=r.asset_id AND e.revision=r.revision
+                WHERE r.vector IS NOT NULL GROUP BY kind""",args).fetchall()
+            counts={k:(a,v) for k,a,v in rows}
+            target=(total*80+99)//100
+            return {'eligible_videos':total,'target_assets':target,'target_percent':80,
+                'basis':'current revision evidence presence, not continuous action or complete interval coverage',
+                'layers':{k:{'assets':counts.get(k,(0,0))[0],'vectors':counts.get(k,(0,0))[1],
+                    'remaining_to_target':max(0,target-counts.get(k,(0,0))[0])}
+                    for k in ('L0','L1','L2','L3_visual','L3_text')}}
+
+    @app.get('/api/media/index/hydration/{asset_id}')
+    def hydrate_detail(req:Request,asset_id:str):
+        require_auth(req)
+        try:
+            from .metadata_proposals import hydration_status
+        except ImportError:
+            from metadata_proposals import hydration_status
+        with indexer.r.db() as db:
+            row=db.execute("""SELECT a.revision,n.payload FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE a.id=? AND json_extract(n.payload,'$.revision')=a.revision
+                AND json_extract(n.payload,'$.media_type')='video' ORDER BY g.last_seen DESC LIMIT 1""",(asset_id,)).fetchone()
+            if not row:raise HTTPException(404,'Current authorized video not found')
+            revision,raw=row
+            source=json.loads(raw)
+            context=sampled_context(db,asset_id,revision)
+            fields=hydration_status(db,asset_id,revision,context)
+            timeline=indexer.depth.detail(db,asset_id,revision,float(source.get('duration') or 0))
+            fields['fields']['temporal_window_vectors']='available' if timeline and all(w[k]['state']=='completed' for w in timeline for k in ('perception','understanding')) else 'pending_or_blocked'
+            fields['field_gaps']=[k for k,v in fields['fields'].items() if v not in ('available','sampled','no_pending_vectors')]
+            return {'asset_id':asset_id,'revision':revision,'duration':source.get('duration'),'context':context,'hydration':fields,'windows':timeline,'coverage':'sampled evidence only; no fabricated missing values'}
     @app.post('/api/media/index/retry')
     def retry(req:Request,body:RetryIndexing):
         require_auth(req)
@@ -189,7 +905,7 @@ def install(app,indexer,require_auth):
         except ValueError:raise HTTPException(422,'Unknown asset')
         marks=','.join('?' for _ in body.asset_ids)
         with indexer.r.db() as db:
-            for table in ('indexing_progress','semantic_enrichment'):
+            for table in ('indexing_progress','semantic_enrichment','temporal_depth_jobs'):
                 db.execute('UPDATE '+table+' SET state="retry_pending",attempts=0,next_attempt=0 WHERE asset_id IN ('+marks+') AND state IN ("failed","retry_pending")',body.asset_ids)
         return indexer.status()
     @app.post('/api/media/index/policy')
