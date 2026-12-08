@@ -1,3 +1,7 @@
+## Intelligence Engine integration — 2026-12-07
+
+Deployed and verified persistent narrative discovery, source-bound composition drafting and contextual metadata/trim-aware captions on the active local bridge. Full Python regression: 298 passed, 172 subtests; ten JavaScript suites and four isolated Chromium viewports passed. See [Intelligence Engine integration](INTELLIGENCE-ENGINE-INTEGRATION-2026-12-07.md) for implementation, cutover counts and limits. Actual source-specific commissioning remains separate; no personal original export or publication.
+
 ## Product execution milestone — active, 2026-12-06
 
 The corrected mission authorizes implementation and isolated synthetic rendering, while personal Photos operations and production execution remain default-denied.

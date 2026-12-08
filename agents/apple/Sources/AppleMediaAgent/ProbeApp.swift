@@ -22,6 +22,13 @@ import Darwin
     @Published private(set) var browsingImages = false
     @Published private(set) var oldestFirst = false
     private var library: PHFetchResult<PHAsset>?
+    var gridSnapshot: PHFetchResult<PHAsset>? { library }
+    func selectGridAsset(_ index: Int) {
+        guard let library, index >= 0, index < library.count, !compositionPlayback else { return }
+        let page = (index / Self.pageSize) * Self.pageSize
+        if page != pageOffset { loadPage(page) }
+        select(library.object(at: index).localIdentifier)
+    }
     private var contextTask: Task<Void,Never>?
     private var contextGeneration = UUID()
     private var previewGeneration = UUID()
@@ -37,6 +44,69 @@ import Darwin
     private var client: CompanionClient?
     private var poller: Task<Void,Never>?
     private var thumbnailPoller: Task<Void,Never>?
+    @Published private(set) var updateRequested = false
+    private var discoveryRunning = false
+    private var thumbnailRunning = false
+
+    func requestUpdate() {
+        guard !updateRequested else { return }
+        let receipt = support.appendingPathComponent("update-helper-path")
+        guard let raw = try? String(contentsOf: receipt, encoding: .utf8) else {
+            agentStatus = "Run the repository commissioning helper once to register updates."
+            return
+        }
+        let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let helper = URL(fileURLWithPath: path)
+        guard path.hasPrefix("/"), helper.lastPathComponent == "Commission PhotoKit Agent.command",
+              FileManager.default.isExecutableFile(atPath: path) else {
+            agentStatus = "Registered update helper unavailable; use the repository helper."
+            return
+        }
+        updateRequested = true
+        agentStatus = "Update requested · draining active native work"
+        Task { [weak self] in
+            guard let self else { return }
+            let deadline = Date().addingTimeInterval(120)
+            while self.updateRequested && (self.busy || self.previewLoading || self.discoveryRunning || self.thumbnailRunning || self.contextLoading) {
+                if Date() >= deadline {
+                    self.updateRequested = false
+                    self.agentStatus = "Update deferred · native work still active; retry later."
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            guard self.updateRequested else { return }
+            self.player?.pause()
+            self.player = nil
+            if NSWorkspace.shared.open(helper) {
+                self.agentStatus = "Updater opened · native intake paused until relaunch"
+                let lock = self.support.appendingPathComponent(".agent-upgrade-lock")
+                let startupDeadline = Date().addingTimeInterval(30)
+                var sawLock = false
+                while self.updateRequested {
+                    if FileManager.default.fileExists(atPath: lock.path) {
+                        sawLock = true
+                    } else if sawLock || Date() >= startupDeadline {
+                        self.resumeAfterUpdate()
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                }
+            } else {
+                self.updateRequested = false
+                self.agentStatus = "Could not open update helper."
+            }
+        }
+    }
+
+    func resumeAfterUpdate() {
+        guard !FileManager.default.fileExists(atPath: support.appendingPathComponent(".agent-upgrade-lock").path) else {
+            agentStatus = "Updater still active · native intake remains paused"
+            return
+        }
+        updateRequested = false
+        agentStatus = "Native intake resumed · see updater output for installation status"
+    }
     private var discoveryTask: Task<Void,Never>?
     private var contextRefreshTask: Task<Void,Never>?
     private var contextLoading = false
@@ -55,7 +125,11 @@ import Darwin
             discoveryTask=Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else {return}
-                    await self.discoverLibrary(client)
+                    if !self.updateRequested {
+                        self.discoveryRunning = true
+                        await self.discoverLibrary(client)
+                        self.discoveryRunning = false
+                    }
                     try? await Task.sleep(nanoseconds:60_000_000_000)
                 }
             }
@@ -63,7 +137,7 @@ import Darwin
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds:30_000_000_000)
                     guard !Task.isCancelled, let self else {return}
-                    if !self.contextLoading && self.photosAuthorized && NSApp.isActive {self.refreshContext()}
+                    if !self.updateRequested && !self.contextLoading && self.photosAuthorized && NSApp.isActive {self.refreshContext()}
                 }
             }
             // Independent lightweight PhotoKit thumbnail lane. Source posters
@@ -71,31 +145,68 @@ import Darwin
             thumbnailPoller=Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else {return}
-                    if self.photosAuthorized {
+                    if self.photosAuthorized && !self.updateRequested {
+                        self.thumbnailRunning = true
                         await self.pollThumbnails(client)
+                        self.thumbnailRunning = false
                     }
                     try? await Task.sleep(nanoseconds:2_000_000_000)
                 }
             }
             poller=Task { [weak self] in
+                var idleDelay: UInt64 = 1_000_000_000
+                var errorDelay: UInt64 = 2_000_000_000
                 while !Task.isCancelled {
                     guard let self else {return}
+                    var delay = idleDelay
                     do {
-                        if !self.busy && !self.previewLoading {
+                        if !self.updateRequested && !self.busy && !self.previewLoading {
                             let playbackHandled = await self.pollPlayback(client)
-                            let capabilityHandled = playbackHandled || Task.isCancelled ? true : await self.pollCapability(client)
-                            let handled = capabilityHandled || Task.isCancelled ? true : await self.pollMetadata(client)
-                            if !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
+                            let browserHandled = playbackHandled || Task.isCancelled || self.updateRequested ? true : await self.pollBrowserPreview(client)
+                            let capabilityHandled = browserHandled || Task.isCancelled || self.updateRequested ? true : await self.pollCapability(client)
+                            let handled = capabilityHandled || Task.isCancelled || self.updateRequested ? true : await self.pollMetadata(client)
+                            if !self.updateRequested && !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
                                 self.busy=true
                                 defer {self.busy=false}
                                 let reply=try await client.post("api/media/agent/claim")
-                                if let job=reply["job"] as? [String:Any] {await self.execute(job,client:client)}
+                                if let job=reply["job"] as? [String:Any] {
+                                    await self.execute(job,client:client)
+                                    // A completed lease must not impose a fixed ten-second delay.
+                                    idleDelay=500_000_000
+                                    delay=100_000_000
+                                } else {
+                                    idleDelay=min(4_000_000_000,max(500_000_000,idleDelay*2))
+                                    delay=idleDelay
+                                }
+                            } else if handled {
+                                idleDelay=500_000_000
+                                delay=500_000_000
                             }
                         }
-                    } catch {self.agentStatus="Companion unavailable; retrying securely"}
-                    try? await Task.sleep(nanoseconds:10_000_000_000)
+                        errorDelay=2_000_000_000
+                    } catch {
+                        self.agentStatus="Companion unavailable; retrying securely"
+                        delay=errorDelay
+                        errorDelay=min(10_000_000_000,errorDelay*2)
+                    }
+                    try? await Task.sleep(nanoseconds:delay)
                 }
             }
+    }
+    private func pollBrowserPreview(_ client: CompanionClient) async -> Bool {
+        guard photosAuthorized, !updateRequested, !busy, !previewLoading else {return false}
+        busy=true;defer {busy=false}
+        do {
+            let reply=try await client.post("api/media/agent/browser-previews/claim",timeout:5)
+            guard let job=reply["job"] as? [String:Any] else {return false}
+            do {try await BrowserPreviewWorker.process(job,client:client)}
+            catch {
+                if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({ "0123456789abcdef".contains($0) }) {
+                    _=try? await client.post("api/media/agent/browser-previews/"+key+"/fail",timeout:5)
+                }
+            }
+            return true
+        } catch {return false}
     }
     private func pollThumbnails(_ client: CompanionClient) async {
         do {
@@ -601,7 +712,7 @@ import Darwin
     }
 
     func preview() {
-        guard photosAuthorized, !busy, !previewLoading, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
+        guard !updateRequested, photosAuthorized, !busy, !previewLoading, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
         previewLoading = true
         let generation = UUID()
         previewGeneration = generation
@@ -664,6 +775,7 @@ import Darwin
     }
 
     func refreshContext() {
+        guard !updateRequested else { return }
         contextTask?.cancel()
         contextLoading = false
         let generation = UUID()
@@ -734,7 +846,7 @@ import Darwin
     }
 
     func run() {
-        guard photosAuthorized, !busy, !previewLoading, let asset = videos.first(where: {$0.localIdentifier == selected}), asset.mediaType == .video else {return}
+        guard !updateRequested, photosAuthorized, !busy, !previewLoading, let asset = videos.first(where: {$0.localIdentifier == selected}), asset.mediaType == .video else {return}
         busy = true
         Task {
             var usageBefore = rusage(); getrusage(RUSAGE_SELF, &usageBefore)
@@ -929,6 +1041,8 @@ private func durationLabel(_ duration: Double) -> String {
 
 struct LibraryBrowser: View {
     @ObservedObject var probe: Probe
+    @State private var gridMode = true
+    @State private var gridSize: CGFloat = 72
     private var selectedAsset: PHAsset? { probe.videos.first { $0.localIdentifier == probe.selected } ?? AssetDiscovery.asset(localIdentifier:probe.selected) }
 
     var body: some View {
@@ -964,7 +1078,17 @@ struct LibraryBrowser: View {
             Divider()
             HSplitView {
                 VStack(alignment: .leading, spacing: 8) {
-                    if probe.videos.isEmpty {
+                    HStack {
+                        Toggle("Library grid", isOn: $gridMode).toggleStyle(.switch)
+                        if gridMode {
+                            Slider(value: $gridSize, in: 12...200).accessibilityLabel("Grid zoom")
+                            Text("\(Int(gridSize)) px").font(.caption.monospacedDigit())
+                        }
+                    }
+                    if gridMode, let snapshot = probe.gridSnapshot {
+                        PhotoLibraryGrid(snapshot: snapshot, size: gridSize, selected: probe.selected,
+                                         onSelect: probe.selectGridAsset, onZoom: { gridSize = $0 })
+                    } else if probe.videos.isEmpty {
                         ContentUnavailableView("No media on this page", systemImage: "photo.on.rectangle",
                                                description: Text("Grant Photos access or refresh the library."))
                     } else {
@@ -999,13 +1123,13 @@ struct LibraryBrowser: View {
                     }
                     HStack {
                         Button("Previous") { probe.loadPage(probe.pageOffset - Probe.pageSize) }
-                            .disabled(probe.pageOffset == 0)
+                            .disabled(gridMode || probe.pageOffset == 0)
                         Spacer()
                         Text(probe.libraryCount == 0 ? "0 assets" : "\(probe.pageOffset + 1)–\(min(probe.pageOffset + Probe.pageSize, probe.libraryCount)) of \(probe.libraryCount)")
                             .font(.caption.monospacedDigit())
                         Spacer()
                         Button("Next") { probe.loadPage(probe.pageOffset + Probe.pageSize) }
-                            .disabled(probe.pageOffset + Probe.pageSize >= probe.libraryCount)
+                            .disabled(gridMode || probe.pageOffset + Probe.pageSize >= probe.libraryCount)
                     }
                 }.frame(minWidth: 370)
                 ScrollView {
@@ -1081,6 +1205,14 @@ struct LibraryBrowser: View {
     var body: some Scene {
         WindowGroup("Companion — Library Agent") {
             LibraryBrowser(probe: probe)
+        }
+        .commands {
+            CommandMenu("Agent") {
+                Button("Install Local Update…") { probe.requestUpdate() }
+                    .disabled(probe.updateRequested)
+                Button("Resume After Cancelled Update") { probe.resumeAfterUpdate() }
+                    .disabled(!probe.updateRequested)
+            }
         }
     }
 }
