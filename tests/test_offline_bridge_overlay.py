@@ -1,0 +1,44 @@
+"""Offline tests of the recovery builder's trust boundaries."""
+import importlib.util
+import io
+import tarfile
+import unittest
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location(
+    "offline_bridge_overlay", Path(__file__).resolve().parents[1]
+    / "agents/perception/build_bridge_offline_overlay.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+class OverlayTests(unittest.TestCase):
+    def test_contract(self):
+        prefix = b"ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY --chown=10001:10001 "
+        self.assertEqual(module.overlay_files(prefix + b"a.py b.js /app/\n"), ["a.py", "b.js"])
+        for bad in (b"../a.py", b"a.py a.py", b".env", b"sub/a.py", b"a.py *"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                module.overlay_files(prefix + bad + b" /app/\n")
+        with self.assertRaises(ValueError):
+            module.overlay_files(prefix + b"a.py /app/\nRUN echo no\n")
+
+    def test_tar(self):
+        with tarfile.open(fileobj=io.BytesIO(module.archive({"a.py": b"hello"}))) as tar:
+            m = tar.getmembers()[0]
+            self.assertEqual((m.name, m.uid, m.gid, m.mode), ("a.py", 10001, 10001, 0o644))
+            self.assertEqual(tar.extractfile(m).read(), b"hello")
+
+    def test_image_identity(self):
+        base = {"Os": "linux", "Architecture": "arm64", "RootFS": {"Layers": ["x"]},
+                "Config": {"Env": ["X=1"], "ArgsEscaped": False}}
+        candidate = {"Os": "linux", "Architecture": "arm64", "RootFS": {"Layers": ["x", "y"]},
+                     "Config": {"Env": ["X=1"]}}
+        module.verify_config(base, candidate)
+        for key, value in (("Architecture", "amd64"), ("RootFS", {"Layers": ["z", "y"]}),
+                           ("Config", {"Env": ["X=2"]})):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                module.verify_config(base, dict(candidate, **{key: value}))
+
+
+if __name__ == "__main__":
+    unittest.main()
