@@ -308,5 +308,38 @@ class CaptionProcessIsolationTests(unittest.TestCase):
             with patch('caption_provider.subprocess.run',return_value=subprocess.CompletedProcess([],0,json.dumps({**expected,'producer':'wrong'}).encode())):
                 with self.assertRaisesRegex(ValueError,'identity'):provider.generate([image])
 
+
+    def test_worker_causal_failure_survives_cleanup(self):
+        from caption_provider import last_worker_failure
+        self.assertEqual(last_worker_failure(b'CAPTION_PHASE:batch\nCAPTION_FAILURE:batch:IndexError\nCAPTION_PHASE:cleanup\nCAPTION_FAILURE:cleanup:RuntimeError'),('batch','IndexError'))
+        self.assertEqual(last_worker_failure(b'CAPTION_FAILURE:batch:private secret'),('unknown','unknown'))
+
+    def test_batch_isolation_preserves_order_and_bounds_attempts(self):
+        from caption_provider import bounded_caption_batch
+        calls=[]
+        def generate(items):
+            calls.append(list(items))
+            if len(items)>3:raise IndexError('mixed batch fixture')
+            return ['caption '+str(x) for x in items]
+        values,stats=bounded_caption_batch(list(range(12)),generate,lambda:'normal')
+        self.assertEqual(values,['caption '+str(x) for x in range(12)])
+        self.assertEqual(stats,{'attempts':7,'splits':3})
+        self.assertEqual(len(calls),7)
+        calls.clear()
+        with self.assertRaises(IndexError):
+            bounded_caption_batch(list(range(12)),generate,lambda:'normal',max_attempts=1)
+        self.assertEqual(len(calls),1)
+
+    def test_batch_isolation_never_retries_under_pressure(self):
+        from caption_provider import bounded_caption_batch
+        calls=[]
+        def generate(items):
+            calls.append(list(items))
+            raise RuntimeError('fixture')
+        def pressure():return 'normal' if not calls else 'critical'
+        with self.assertRaises(RuntimeError):
+            bounded_caption_batch([1,2,3],generate,pressure)
+        self.assertEqual(calls,[[1,2,3]])
+
 if __name__ == "__main__":
     unittest.main()

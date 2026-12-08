@@ -49,6 +49,48 @@ def last_worker_phase(output):
         if line in {b'CAPTION_PHASE:'+p.encode('ascii') for p in WORKER_PHASES}]
     return phases[-1] if phases else 'unknown'
 
+# Diagnostic markers are fixed categories only, never exception messages.
+WORKER_FAILURE_TYPES=('RuntimeError','ValueError','TypeError','IndexError','MemoryError','OSError','Other')
+def worker_failure(phase,error):
+    kind=type(error).__name__
+    if phase not in WORKER_PHASES:phase='entry'
+    if kind not in WORKER_FAILURE_TYPES:kind='Other'
+    print('CAPTION_FAILURE:'+phase+':'+kind,file=sys.stderr,flush=True)
+
+def last_worker_failure(output):
+    if not isinstance(output,bytes):return ('unknown','unknown')
+    allowed={('CAPTION_FAILURE:'+phase+':'+kind).encode('ascii'):(phase,kind)
+        for phase in WORKER_PHASES for kind in WORKER_FAILURE_TYPES}
+    # Preserve the first causal failure even if cleanup subsequently fails.
+    return next((allowed[line] for line in output.splitlines() if line in allowed),('unknown','unknown'))
+
+def bounded_caption_batch(images,generate,pressure,*,max_attempts=7):
+    """Recover shape/batch failures in the same loaded model, in input order.
+
+    Never retry under elevated memory pressure; never substitute captions.
+    The outer worker deadline still bounds all attempts and model cleanup.
+    """
+    if not 1<=len(images)<=12 or not 1<=max_attempts<=7:raise ValueError('Invalid physical caption batch')
+    attempts=0
+    splits=0
+    def run(part):
+        nonlocal attempts,splits
+        if pressure()!='normal':raise RuntimeError('Host pressure increased')
+        attempts+=1
+        try:
+            values=generate(part)
+            if len(values)!=len(part):raise ValueError('Incomplete caption batch')
+            return list(values)
+        except (RuntimeError,ValueError,IndexError):
+            if len(part)<2 or attempts+2>max_attempts or pressure()!='normal':raise
+            splits+=1
+            middle=len(part)//2
+            left=run(part[:middle])
+            if attempts>=max_attempts:raise RuntimeError('Caption split budget exhausted')
+            return left+run(part[middle:])
+    values=run(images)
+    return values,{'attempts':attempts,'splits':splits}
+
 class CaptionProvider:
     max_frames=24
     def __init__(self,checkpoint,qualification,pressure):
@@ -91,7 +133,8 @@ class CaptionProvider:
             raise RuntimeError('Caption subprocess exceeded deadline') from None
         if process.returncode!=0 or len(process.stdout)>100_000:
             import logging
-            logging.warning('Caption worker failure: status=%d phase=%s',process.returncode,last_worker_phase(process.stderr))
+            phase,kind=last_worker_failure(process.stderr)
+            logging.warning('Caption worker failure: status=%d phase=%s cause_phase=%s cause_type=%s',process.returncode,last_worker_phase(process.stderr),phase,kind)
             raise RuntimeError('Caption subprocess failed')
         result=json.loads(process.stdout)
         if not isinstance(result,dict) or any(result.get(k)!=v for k,v in self.capabilities().items()):
@@ -120,30 +163,40 @@ class CaptionProvider:
         previous_limit=mx.set_memory_limit(5*1024**3)
         model=processor=result=None
         started=time.perf_counter()
+        phase='load'
         try:
-            worker_phase('load')
+            worker_phase(phase)
             model,processor=load(str(self.checkpoint),trust_remote_code=False)
             if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
-            worker_phase('warmup')
+            phase='warmup';worker_phase(phase)
             prompt=apply_chat_template(processor,model.config,PROMPT,num_images=1,enable_thinking=False)
             generate(model,processor,prompt,image=[Image.new('RGB',(256,256),'gray')],max_tokens=32,temperature=0)
-            captions=[];inference=0.
+            captions=[];inference=0.;attempts=splits=0
             for offset in range(0,len(images),12):
                 if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
-                worker_phase('batch')
+                phase='batch';worker_phase(phase)
                 part=images[offset:offset+12];begin=time.perf_counter()
-                result=batch_generate(model,processor,images=part,prompts=[PROMPT]*len(part),
-                    max_tokens=64,greedy_sampling=True,group_by_shape=True)
+                def generate_part(items):
+                    return batch_generate(model,processor,images=items,prompts=[PROMPT]*len(items),
+                        max_tokens=64,greedy_sampling=True,group_by_shape=True).texts
+                values,stats=bounded_caption_batch(part,generate_part,self.pressure)
+                attempts+=stats['attempts'];splits+=stats['splits']
                 inference+=time.perf_counter()-begin
-                if len(result.texts)!=len(part):raise ValueError('Incomplete caption batch')
-                captions.extend(v.strip() if isinstance(v,str) and valid_caption(v.strip()) else None for v in result.texts)
+                captions.extend(v.strip() if isinstance(v,str) and valid_caption(v.strip()) else None for v in values)
             if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
             return {'captions':captions,'inference_seconds':inference,'elapsed_seconds':time.perf_counter()-started,
-                    **self.capabilities()}
+                    'physical_attempts':attempts,'fallback_splits':splits,**self.capabilities()}
+        except Exception as error:
+            worker_failure(phase,error)
+            raise
         finally:
             worker_phase('cleanup')
             del model,processor,result
-            gc.collect();mx.clear_cache();mx.set_memory_limit(previous_limit)
+            try:
+                gc.collect();mx.clear_cache();mx.set_memory_limit(previous_limit)
+            except Exception as error:
+                worker_failure('cleanup',error)
+                raise
 
 
 def worker_main():
