@@ -21,6 +21,21 @@ try:
 except ImportError:
     from metadata_proposals import description_rows, reconcile_descriptions, decoded, sampled_context, understanding_gaps, HYDRATION_POLICY
 
+def acquisition_retry_at(db,key,error,now):
+    """Distinguish source availability from inference retry exhaustion."""
+    shared=error=='Source acquisition deferred by shared cooldown'
+    reasons=('source_network_required','source_unavailable','source_locality_unverified')
+    reason=next((r for r in reasons if error=='Photos sampling: '+r+'; previous observations preserved'),None)
+    if not shared and not reason:return None
+    row=db.execute("""SELECT f.reason,f.next_attempt FROM native_jobs j
+        JOIN media_analysis m ON m.key=j.key
+        JOIN source_acquisition_failures f ON f.agent_id=j.agent_id AND f.asset_id=m.asset_id AND f.revision=m.revision
+        WHERE j.key=? AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0""",(key,)).fetchone()
+    if shared:return max(now+60,row[1] if row else 0)
+    if row and row[0]==reason:return max(now+60,row[1])
+    return None
+
+
 class IndexingPolicy(BaseModel):
     model_config=ConfigDict(extra='forbid')
     enabled:bool=False
@@ -382,8 +397,8 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
                     keyword_only=bool(gaps and all(g.startswith('keywords_') for g in gaps) and not decoded(raw).get('keyword_hydration'))
                     state='review_required' if gaps and upgraded and not keyword_only else 'completed'
                     db.execute('UPDATE semantic_enrichment SET state=?,next_attempt=? WHERE asset_id=? AND revision=?',(state,-1 if (upgraded and not keyword_only) or not gaps else 0,asset,revision))
-                elif state=='error' and error=='Source acquisition deferred by shared cooldown':
-                    db.execute("UPDATE semantic_enrichment SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=? WHERE asset_id=? AND revision=?",(time.time()+60,asset,revision))
+                elif state=='error' and (retry_at:=acquisition_retry_at(db,key,error,time.time())) is not None:
+                    db.execute("UPDATE semantic_enrichment SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=? WHERE asset_id=? AND revision=?",(retry_at,asset,revision))
                 elif state in ('error','cancelled','interrupted'):
                     db.execute('UPDATE semantic_enrichment SET state=CASE WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=?+min(600,60*max(1,attempts)) WHERE asset_id=? AND revision=?',(state,time.time(),asset,revision))
             db.execute('UPDATE semantic_enrichment SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=semantic_enrichment.asset_id AND a.revision=semantic_enrichment.revision)')
@@ -525,11 +540,11 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         # Progress records are independent from discovery checkpoints and immutable observations.
         with self.r.db() as db:enabled=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])['enabled']
         with self.r.db() as db:
-            rows=db.execute('SELECT p.asset_id,p.revision,m.state,m.error FROM indexing_progress p JOIN media_analysis m ON m.key=p.job_key WHERE p.state="queued"').fetchall()
-            for asset,revision,state,error in rows:
+            rows=db.execute('SELECT p.asset_id,p.revision,m.state,m.error,m.key FROM indexing_progress p JOIN media_analysis m ON m.key=p.job_key WHERE p.state="queued"').fetchall()
+            for asset,revision,state,error,key in rows:
                 if state=='completed':db.execute('UPDATE indexing_progress SET state="indexed",error=NULL,updated=? WHERE asset_id=? AND revision=?',(time.time(),asset,revision))
-                elif state=='error' and error=='Source acquisition deferred by shared cooldown':
-                    db.execute("UPDATE indexing_progress SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=?,error=?,updated=? WHERE asset_id=? AND revision=?",(time.time()+60,error,time.time(),asset,revision))
+                elif state=='error' and (retry_at:=acquisition_retry_at(db,key,error,time.time())) is not None:
+                    db.execute("UPDATE indexing_progress SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=?,error=?,updated=? WHERE asset_id=? AND revision=?",(retry_at,error,time.time(),asset,revision))
                 elif state in ('error','cancelled','interrupted'):
                     db.execute('UPDATE indexing_progress SET state=CASE WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,error=?,next_attempt=?+min(600,60*max(1,attempts)),updated=? WHERE asset_id=? AND revision=?',(state,error,time.time(),time.time(),asset,revision))
             db.execute('UPDATE indexing_progress SET state="stale" WHERE state!="stale" AND NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=indexing_progress.asset_id AND a.revision=indexing_progress.revision)')

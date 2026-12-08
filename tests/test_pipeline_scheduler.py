@@ -1155,3 +1155,29 @@ def test_inspection_distinguishes_network_deferred_from_eligible(native):
         db.execute('DELETE FROM source_acquisition_failures')
         db.execute('INSERT INTO source_local_observations VALUES(?,?,?,?)',(agent,asset,'r1',time.time()))
     assert native.inspect_page(agent,page)['assets'][0]['acquisition_state']=='local access previously verified'
+
+
+def test_source_deferral_preserves_base_and_semantic_retry_budgets(native,monkeypatch):
+    import time
+    from bridge.progressive import acquisition_retry_at
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    job=asyncio.run(native.analyze(asset))
+    key=job['key'];now=time.time();deadline=now+3600
+    error='Photos sampling: source_network_required; previous observations preserved'
+    with native.r.db() as db:
+        db.execute("UPDATE media_analysis SET state='error',error=? WHERE key=?",(error,key))
+        db.execute('INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)',(agent,asset,'r1','source_network_required',3,deadline))
+        db.execute('INSERT INTO indexing_progress VALUES(?,?,?,?,?,?,?,?)',(asset,'r1','queued',3,0,key,None,now))
+        db.execute('INSERT INTO semantic_enrichment VALUES(?,?,?,?,?,?)',(asset,'r1','queued',3,key,0))
+        assert acquisition_retry_at(db,key,error,now)==deadline
+        assert acquisition_retry_at(db,key,'Unrelated model failure',now) is None
+    asyncio.run(native.indexer.step())
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    assert not asyncio.run(native.indexer.enrich(IndexingPolicy(enabled=True,semantic_enrichment=True)))
+    with native.r.db() as db:
+        for table in ('indexing_progress','semantic_enrichment'):
+            assert tuple(db.execute('SELECT state,attempts,next_attempt FROM '+table+' WHERE asset_id=?',(asset,)).fetchone())==('retry_pending',2,deadline)
+        assert db.execute('SELECT attempts FROM source_acquisition_failures').fetchone()[0]==3
+        db.execute('DELETE FROM source_acquisition_failures')
+        assert acquisition_retry_at(db,key,error,now) is None

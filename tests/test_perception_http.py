@@ -357,6 +357,22 @@ class CaptionProcessIsolationTests(unittest.TestCase):
             bounded_caption_batch(list(range(12)),generate,lambda:'normal',max_attempts=1)
         self.assertEqual(len(calls),1)
 
+    def test_missing_captions_recover_individually_without_overwriting(self):
+        from caption_provider import recover_missing_captions
+        calls=[]
+        def single(image):
+            calls.append(image)
+            return 'A blue rectangle on white background' if image==1 else 'invalid'
+        valid='A red square on white background'
+        values,count=recover_missing_captions([0,1,2,3],[valid,None,'bad',None],single,lambda:'normal',lambda:True,limit=2)
+        self.assertEqual(values,[valid,'A blue rectangle on white background',None,None])
+        self.assertEqual(calls,[1,2])
+        self.assertEqual(count,2)
+        values,count=recover_missing_captions([0],[None],single,lambda:'normal',lambda:False)
+        self.assertEqual((values,count),([None],0))
+        with self.assertRaisesRegex(RuntimeError,'pressure'):
+            recover_missing_captions([0],[None],single,lambda:'warning',lambda:True)
+
     def test_pressure_recovery_waits_only_for_warning(self):
         from caption_provider import recover_load_pressure
         states=iter(['warning','warning','normal'])

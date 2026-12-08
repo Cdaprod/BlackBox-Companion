@@ -99,6 +99,28 @@ def bounded_caption_batch(images,generate,pressure,*,max_attempts=7,partial=Fals
     if partial and all(value is None for value in values):raise RuntimeError('No recoverable caption results')
     return values,{'attempts':attempts,'splits':splits}
 
+def recover_missing_captions(images,values,single,pressure,within_budget,*,limit=6):
+    """Fill only missing slots with bounded independent generation.
+
+    Never overwrite valid output, invent observations, or continue under
+    elevated pressure. The caller's deadline includes model loading.
+    """
+    if len(images)!=len(values) or not 0<=limit<=6:raise ValueError('Invalid recovery batch')
+    result=[v.strip() if isinstance(v,str) and valid_caption(v.strip()) else None for v in values]
+    attempts=0
+    for index,image in enumerate(images):
+        if result[index] is not None:continue
+        if attempts>=limit or not within_budget():break
+        if pressure()!='normal':raise RuntimeError('Host pressure increased')
+        attempts+=1
+        try:
+            value=single(image)
+            if isinstance(value,str) and valid_caption(value.strip()):result[index]=value.strip()
+        except (RuntimeError,ValueError,IndexError,TypeError) as error:
+            worker_failure('batch',error)
+        if pressure()!='normal':raise RuntimeError('Host pressure increased')
+    return result,attempts
+
 def recover_load_pressure(pressure,release,*,seconds=8,clock=time.monotonic,sleep=time.sleep):
     """Wait only for transient warning pressure after allocating weights.
     Do not run inference under warning, critical or unknown pressure.
@@ -194,7 +216,7 @@ class CaptionProvider:
             recover_load_pressure(self.pressure,release)
             # The first actual batch initializes the graph. Avoid a separate
             # autoregressive warmup and its discarded KV cache.
-            captions=[];inference=0.;attempts=splits=0
+            captions=[];inference=0.;attempts=splits=direct_attempts=0
             for offset in range(0,len(images),6):
                 if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
                 phase='batch';worker_phase(phase)
@@ -209,13 +231,20 @@ class CaptionProvider:
                     # A failed physical group cannot discard another group's
                     # completed captions. A wholly failed request still fails.
                     values=[None]*len(part);stats={'attempts':0,'splits':0}
+                def generate_single(image):
+                    prompt=apply_chat_template(processor,model.config,PROMPT,num_images=1,enable_thinking=False)
+                    reply=generate(model,processor,prompt,image=[image],max_tokens=64,temperature=0)
+                    return getattr(reply,'text',reply)
+                values,used=recover_missing_captions(part,values,generate_single,self.pressure,
+                    lambda:time.perf_counter()-started<60,limit=max(0,6-direct_attempts))
+                direct_attempts+=used
                 attempts+=stats['attempts'];splits+=stats['splits']
                 inference+=time.perf_counter()-begin
-                captions.extend(v.strip() if isinstance(v,str) and valid_caption(v.strip()) else None for v in values)
+                captions.extend(values)
             if self.pressure()!='normal':raise RuntimeError('Host pressure increased')
             if not any(c is not None for c in captions):raise RuntimeError('No valid caption results')
             return {'captions':captions,'inference_seconds':inference,'elapsed_seconds':time.perf_counter()-started,
-                    'physical_attempts':attempts,'fallback_splits':splits,**self.capabilities()}
+                    'physical_attempts':attempts,'fallback_splits':splits,'direct_attempts':direct_attempts,**self.capabilities()}
         except Exception as error:
             worker_failure(phase,error)
             raise
