@@ -362,14 +362,16 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
     async def enrich(self,policy,prefer_manifest_gaps=False,preferred_asset=None,prefer_retry=False):
         if not policy.semantic_enrichment or policy.mode!='perception':return False
         with self.r.db() as db:
-            rows=db.execute('SELECT s.asset_id,s.revision,m.state,m.result,m.key FROM semantic_enrichment s JOIN media_analysis m ON m.key=s.job_key WHERE s.state="queued"').fetchall()
-            for asset,revision,state,raw,key in rows:
+            rows=db.execute('SELECT s.asset_id,s.revision,m.state,m.result,m.key,m.error FROM semantic_enrichment s JOIN media_analysis m ON m.key=s.job_key WHERE s.state="queued"').fetchall()
+            for asset,revision,state,raw,key,error in rows:
                 if state=='completed' and key not in self.n.active_batches:
                     gaps=understanding_gaps(sampled_context(db,asset,revision))['gaps']
                     upgraded=decoded(raw).get('hydration_policy')==HYDRATION_POLICY
                     keyword_only=bool(gaps and all(g.startswith('keywords_') for g in gaps) and not decoded(raw).get('keyword_hydration'))
                     state='review_required' if gaps and upgraded and not keyword_only else 'completed'
                     db.execute('UPDATE semantic_enrichment SET state=?,next_attempt=? WHERE asset_id=? AND revision=?',(state,-1 if (upgraded and not keyword_only) or not gaps else 0,asset,revision))
+                elif state=='error' and error=='Source acquisition deferred by shared cooldown':
+                    db.execute("UPDATE semantic_enrichment SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=? WHERE asset_id=? AND revision=?",(time.time()+60,asset,revision))
                 elif state in ('error','cancelled','interrupted'):
                     db.execute('UPDATE semantic_enrichment SET state=CASE WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=?+min(600,60*max(1,attempts)) WHERE asset_id=? AND revision=?',(state,time.time(),asset,revision))
             db.execute('UPDATE semantic_enrichment SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=semantic_enrichment.asset_id AND a.revision=semantic_enrichment.revision)')
@@ -381,8 +383,9 @@ LEFT JOIN semantic_enrichment s ON s.asset_id=a.id AND s.revision=a.revision
 WHERE json_extract(n.payload,'$.revision')=a.revision
 AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
 AND json_type(n.payload,'$.capture_kind') IS NOT NULL
+AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f WHERE f.agent_id=n.agent_id AND f.asset_id=a.id AND f.revision=a.revision AND f.next_attempt>?)
 AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_attempt<=?) OR (s.state='completed' AND s.next_attempt>=0))"""
-            args=[time.time()-45,time.time()]
+            args=[time.time()-45,time.time(),time.time()]
             if os.getenv('MEDIA_INDEPENDENT_SEMANTICS','0')!='1':
                 query+=" AND EXISTS(SELECT 1 FROM media_analysis m WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state='completed' AND json_extract(m.result,'$.purpose')='direct_perception')"
             if not policy.include_screen_media:query+=" AND json_extract(n.payload,'$.capture_kind') NOT IN ('screenshot','screen_recording')"

@@ -459,7 +459,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             if expected_owner is not None:
                 sql+=" AND n.agent_id=?"
                 args.append(expected_owner)
-            node=db.execute(sql+" ORDER BY a.last_seen DESC LIMIT 1",args).fetchone()
+            # If an asset has multiple authorized owners, prefer one with no
+            # active source cooldown. Explicit owner requests remain scoped.
+            node=db.execute(sql+" ORDER BY EXISTS(SELECT 1 FROM source_acquisition_failures f WHERE f.agent_id=n.agent_id AND f.asset_id=n.asset_id AND f.revision=json_extract(n.payload,'$.revision') AND f.next_attempt>?),a.last_seen DESC LIMIT 1",args+[time.time()]).fetchone()
         if not node:raise ValueError('No authorized Photos agent')
         if json.loads(node[2]).get('media_type','video')!='video' and purpose!='perception':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')

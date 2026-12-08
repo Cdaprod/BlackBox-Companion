@@ -42,7 +42,10 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
         WHERE json_extract(n.payload,'$.revision')=a.revision AND json_extract(n.payload,'$.media_type')='video'
         AND CAST(json_extract(n.payload,'$.duration') AS REAL)>0"""
         args=[]
-        if online:query+=' AND g.last_seen>?';args.append(time.time()-45)
+        if online:
+            now=time.time()
+            query+=" AND g.last_seen>? AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f WHERE f.agent_id=n.agent_id AND f.asset_id=a.id AND f.revision=a.revision AND f.next_attempt>?)"
+            args.extend((now-45,now))
         if not policy.include_screen_media:query+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')"
         if policy.asset_ids:query+=' AND a.id IN ('+','.join('?' for _ in policy.asset_ids)+')';args.extend(policy.asset_ids)
         return query,args
@@ -78,14 +81,16 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
         return result
 
     def reconcile(self,db):
-        rows=db.execute("""SELECT d.asset_id,d.revision,d.slot,d.kind,m.state,m.key FROM temporal_depth_jobs d JOIN media_analysis m ON m.key=d.job_key WHERE d.state IN ('queued','review_required')""").fetchall()
-        for asset,rev,slot,kind,state,key in rows:
+        rows=db.execute("""SELECT d.asset_id,d.revision,d.slot,d.kind,m.state,m.key,m.error FROM temporal_depth_jobs d JOIN media_analysis m ON m.key=d.job_key WHERE d.state IN ('queued','review_required')""").fetchall()
+        for asset,rev,slot,kind,state,key,error in rows:
             if state=='completed' and key not in self.n.active_batches:
                 counts=dict(db.execute("""SELECT CASE WHEN r.id LIKE ? THEN 'visual' ELSE json_extract(r.payload,'$.predicate') END,count(*)
                     FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
                     AND substr(r.id,1,65)=? GROUP BY 1""",(key+':visual:%',asset,rev,key+':')).fetchall())
                 complete=counts.get('visual',0)>=3 if kind=='perception' else counts.get('sampled_interval_description',0)>=1 and counts.get('visible_frame_description',0)>=3
                 db.execute("UPDATE temporal_depth_jobs SET state=? WHERE asset_id=? AND revision=? AND slot=? AND kind=? AND state!=?",('completed' if complete else 'review_required',asset,rev,slot,kind,'completed' if complete else 'review_required'))
+            elif state=='error' and error=='Source acquisition deferred by shared cooldown':
+                db.execute("UPDATE temporal_depth_jobs SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=? WHERE asset_id=? AND revision=? AND slot=? AND kind=?",(time.time()+60,asset,rev,slot,kind))
             elif state in ('error','cancelled','interrupted'):
                 db.execute("UPDATE temporal_depth_jobs SET state=CASE WHEN ?='cancelled' THEN 'stopped' WHEN attempts>=3 THEN 'failed' ELSE 'retry_pending' END,next_attempt=? WHERE asset_id=? AND revision=? AND slot=? AND kind=?",(state,time.time()+60,asset,rev,slot,kind))
 

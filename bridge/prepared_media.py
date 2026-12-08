@@ -171,6 +171,9 @@ JOIN native_assets n ON n.asset_id=a.id AND json_extract(n.payload,'$.revision')
 JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 AND g.last_seen>?
 WHERE (a.id,n.agent_id)>(?,?) AND json_extract(n.payload,'$.media_type')='video'"""
         suffix=[];args=[]
+        if kind=='frames':
+            suffix.append(" AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f WHERE f.agent_id=n.agent_id AND f.asset_id=a.id AND f.revision=a.revision AND f.next_attempt>?)")
+            args.append(time.time())
         if agent:suffix.append(' AND n.agent_id=?');args.append(agent)
         if not policy.get('include_screen_media'):suffix.append(" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')")
         if policy.get('asset_ids'):
@@ -268,9 +271,13 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                     prior=db.execute("SELECT state,attempts,job FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='frames'",(owner,asset,revision)).fetchone()
                 if prior and prior[0]=='queued' and prior[2]:
                     with self.r.db() as db:
-                        state=db.execute("SELECT state FROM media_analysis WHERE key=?",(prior[2],)).fetchone()
+                        state=db.execute("SELECT state,error FROM media_analysis WHERE key=?",(prior[2],)).fetchone()
                     if state and state[0] in ('queued','sampling','running'):
                         self.defer(owner,asset,revision,'frames');return False
+                    if state and state[0]=='error' and state[1]=='Source acquisition deferred by shared cooldown':
+                        with self.db() as db:
+                            db.execute("UPDATE prepared SET state='retry_pending',attempts=max(0,attempts-1),job=NULL,next_retry=? WHERE owner=? AND asset=? AND revision=? AND kind='frames' AND job=?",(time.time()+30,owner,asset,revision,prior[2]))
+                        return False
                     if prior[1]>=3:
                         with self.db() as db:
                             db.execute("UPDATE prepared SET state='blocked' WHERE owner=? AND asset=? AND revision=? AND kind='frames' AND state='queued' AND job=?",(owner,asset,revision,prior[2]))

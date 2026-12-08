@@ -1100,3 +1100,31 @@ def test_frontier_skips_existing_evidence_and_stopped_or_active_sources(native,m
             assert {r[0] for r in db.execute('SELECT asset_id FROM indexing_progress')}=={stale,unseen}
         assert not await native.indexer.base_step(policy,frontier_only=True)
     asyncio.run(run())
+
+
+def test_acquisition_cooldown_filters_temporal_semantic_and_prepared_admission(native,monkeypatch):
+    import time,asyncio
+    from bridge.prepared_media import PreparedMedia
+    from bridge.progressive import IndexingPolicy
+    from test_native_agents import reference
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    native.prepared=PreparedMedia(native)
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,temporal_depth=True,semantic_enrichment=True,prepared_media=True,include_screen_media=True)
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),owner))
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute('INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)',(owner,asset,'r1','source_network_required',1,time.time()+3600))
+    indexer=native.indexer
+    q,args=indexer.depth.eligible(policy)
+    with native.r.db() as db:assert not db.execute(q,args).fetchall()
+    assert not native.prepared.candidates('frames')
+    assert len(native.prepared.candidates('poster',owner))==1
+    assert not asyncio.run(indexer.enrich(policy))
+    with native.r.db() as db:
+        q,args=indexer.depth.eligible(policy,online=False)
+        assert len(db.execute(q,args).fetchall())==1
+        db.execute('UPDATE source_acquisition_failures SET next_attempt=0')
+    assert native.prepared.candidates('frames')
