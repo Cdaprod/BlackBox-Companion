@@ -127,7 +127,8 @@ import Darwin
     private var contextRefreshTask: Task<Void,Never>?
     private var contextLoading = false
     private var previewLoading = false
-    @Published var agentStatus = "Agent not paired"
+    @Published var agentStatus = "Awaiting native work"
+    @Published private(set) var connectionStatus = "Checking local pairing"
     @Published private(set) var thumbnailStatus = "Thumbnail service awaiting first observation"
     @Published private(set) var playbackStatus = "No active native sequence"
     @Published private(set) var discoveryStatus = "Catalog status awaiting first observation"
@@ -135,7 +136,13 @@ import Darwin
     private let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BlackBoxCompanion")
 
     init() {
-        client=try? CompanionClient(configuration:support.appendingPathComponent("apple-agent.json"))
+        do {
+            client = try CompanionClient(configuration:support.appendingPathComponent("apple-agent.json"))
+            connectionStatus = "Pairing loaded · awaiting bridge connection"
+        } catch {
+            let exists = FileManager.default.fileExists(atPath: support.appendingPathComponent("apple-agent.json").path)
+            connectionStatus = exists ? "Pairing configuration unreadable · review existing configuration" : "Agent not paired"
+        }
         if PHPhotoLibrary.authorizationStatus(for:.readWrite) == .authorized || PHPhotoLibrary.authorizationStatus(for:.readWrite) == .limited {authorize()}
     }
     func startAgent() async {
@@ -201,6 +208,7 @@ import Darwin
                                     } catch { /* optional lane must not block local work */ }
                                 }
                                 let reply=try await client.post("api/media/agent/claim")
+                                self.connectionStatus = "Paired · bridge connected"
                                 if let job=reply["job"] as? [String:Any] {
                                     await self.execute(job,client:client)
                                     // A completed lease must not impose a fixed ten-second delay.
@@ -217,7 +225,7 @@ import Darwin
                         }
                         errorDelay=2_000_000_000
                     } catch {
-                        self.agentStatus="Companion unavailable; retrying securely"
+                        self.connectionStatus="Bridge connection unavailable · retrying securely"
                         delay=errorDelay
                         errorDelay=min(10_000_000_000,errorDelay*2)
                     }
@@ -1206,6 +1214,7 @@ struct LibraryBrowser: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Companion Library Agent").font(.title2.bold())
                     Text(probe.status).font(.caption).foregroundStyle(.secondary)
+                    Text(probe.connectionStatus).font(.caption).accessibilityIdentifier("native-connection-status")
                     Text(probe.agentStatus).font(.caption)
                     if !probe.updateStatus.isEmpty { Text(probe.updateStatus).font(.caption).accessibilityIdentifier("native-update-status") }
                     DisclosureGroup("Service status") {
