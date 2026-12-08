@@ -33,7 +33,7 @@ struct IntelligenceStudioView: View {
                                 .font(.caption).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    GroupBox("Reported job states · not measured utilization") {
+                    GroupBox("Reported job states · shared queue, not throughput") {
                         VStack(alignment: .leading, spacing: 8) {
                             if snapshot.stages.isEmpty {
                                 Text("No stage measurements available.").foregroundStyle(.secondary)
@@ -42,8 +42,12 @@ struct IntelligenceStudioView: View {
                                 HStack {
                                     Text(stage.title)
                                     Spacer()
-                                    Text("Active: " + count(stage.active))
-                                    Text("Queued: " + count(stage.queued))
+                                    if let active = stage.active {
+                                        Text("Active: " + count(active))
+                                    }
+                                    if let queued = stage.queued {
+                                        Text("Queued: " + count(queued))
+                                    }
                                 }.font(.callout)
                             }
                         }.frame(maxWidth: .infinity, alignment: .leading)

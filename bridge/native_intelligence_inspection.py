@@ -340,7 +340,7 @@ def overview(db, agent):
     # Materialize the eligible references and authoritative jobs once.
     # Keep only lightweight identities until the bounded vector sample is read.
     cte="""WITH eligible AS MATERIALIZED ("""+eligible+"""), owned_jobs AS MATERIALIZED (
-        SELECT m.key,m.asset_id,m.revision,m.state FROM native_jobs j
+        SELECT m.key,m.asset_id,m.revision,m.state,m.updated,j.lease_until FROM native_jobs j
         CROSS JOIN media_analysis m ON m.key=j.key
         WHERE j.agent_id=? AND (m.asset_id,m.revision) IN (SELECT id,revision FROM eligible)
         AND EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=j.agent_id
@@ -376,12 +376,13 @@ def overview(db, agent):
         SELECT 'eligible',NULL,count(*) FROM eligible
         UNION ALL SELECT 'coverage',kind,count(DISTINCT asset_id) FROM combined WHERE kind IS NOT NULL GROUP BY kind
         UNION ALL SELECT 'coverage','L3 union',count(DISTINCT asset_id) FROM combined WHERE kind IN ('L3 visual','L3 text')
-        UNION ALL SELECT 'jobs',state,count(*) FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY state
+        UNION ALL SELECT 'jobs',CASE WHEN state='sampling' AND coalesce(lease_until,0)<=? THEN 'expired_sampling' ELSE state END,count(*)
+            FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY 2
         UNION ALL SELECT 'visual',id,NULL FROM (
             SELECT o.id FROM owned o JOIN retrieval_records r ON r.id=o.id
             WHERE o.kind='L3 visual' AND length(r.vector) BETWEEN 4 AND 16384 ORDER BY o.id LIMIT 256)
         UNION ALL SELECT 'caption',id,NULL FROM (SELECT id FROM prepared ORDER BY id LIMIT 256)
-        """,params).fetchall()
+        """,params+[time.time()]).fetchall()
     total=0;counts={};jobs={};visual_ids=[];caption_ids=[]
     for category,key,value in rows:
         if category=='eligible':total=value
@@ -396,8 +397,10 @@ def overview(db, agent):
     now=time.time()
     return {'schemaVersion':1,'observedAt':now,'eligibleVideos':total,
         'coverage':[{'layer':key,'present':counts.get(key,0),'eligible':total} for key in ('L0','L1','L2','L3 visual','L3 text','L3 union')],
-        'stages':[{'id':'sampling','title':'Reported sampling jobs','active':jobs.get('sampling',0),'queued':None},
-                  {'id':'running','title':'Reported running analysis jobs','active':jobs.get('running',0),'queued':jobs.get('queued',0)}],
+        'stages':[{'id':'queue','title':'Shared waiting queue (source or inference admission)','active':None,'queued':jobs.get('queued',0)},
+                  {'id':'sampling','title':'Native source sampling (one lease at a time)','active':jobs.get('sampling',0),'queued':None},
+                  {'id':'running','title':'Bridge analysis (reported running)','active':jobs.get('running',0),'queued':None},
+                  {'id':'expired_sampling','title':'Expired source leases awaiting recovery','active':None,'queued':jobs.get('expired_sampling',0)}],
         'projection':project_sample(sample,now,agent),'captionProjection':project_sample(caption_sample,now,agent)}
 
 def project_sample(rows,now,agent):

@@ -8,9 +8,11 @@ import os
 import time
 from typing import Literal
 try:
+    from .native_reference import acquisition_retry_at
     from .temporal_depth import TemporalDepth
     from .prepared_caption_worker import PreparedCaptionWorker
 except ImportError:
+    from native_reference import acquisition_retry_at
     from temporal_depth import TemporalDepth
     from prepared_caption_worker import PreparedCaptionWorker
 from fastapi import HTTPException,Request
@@ -20,21 +22,6 @@ try:
     from .metadata_proposals import description_rows, reconcile_descriptions, decoded, sampled_context, understanding_gaps, HYDRATION_POLICY
 except ImportError:
     from metadata_proposals import description_rows, reconcile_descriptions, decoded, sampled_context, understanding_gaps, HYDRATION_POLICY
-
-def acquisition_retry_at(db,key,error,now):
-    """Distinguish source availability from inference retry exhaustion."""
-    shared=error=='Source acquisition deferred by shared cooldown'
-    reasons=('source_network_required','source_unavailable','source_locality_unverified')
-    reason=next((r for r in reasons if error=='Photos sampling: '+r+'; previous observations preserved'),None)
-    if not shared and not reason:return None
-    row=db.execute("""SELECT f.reason,f.next_attempt FROM native_jobs j
-        JOIN media_analysis m ON m.key=j.key
-        JOIN source_acquisition_failures f ON f.agent_id=j.agent_id AND f.asset_id=m.asset_id AND f.revision=m.revision
-        WHERE j.key=? AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0""",(key,)).fetchone()
-    if shared:return max(now+60,row[1] if row else 0)
-    if row and row[0]==reason:return max(now+60,row[1])
-    return None
-
 
 class IndexingPolicy(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -389,6 +376,14 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
     async def enrich(self,policy,prefer_manifest_gaps=False,preferred_asset=None,prefer_retry=False):
         if not policy.semantic_enrichment or policy.mode!='perception':return False
         with self.r.db() as db:
+            # Recover exhausted legacy acquisition-only attempts once; current owner/revision evidence is required.
+            for asset,revision,key,error in db.execute("""SELECT p.asset_id,p.revision,m.key,m.error FROM semantic_enrichment p
+                JOIN media_analysis m ON m.key=p.job_key AND m.asset_id=p.asset_id AND m.revision=p.revision
+                JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision
+                WHERE p.state='failed' AND m.state='error' LIMIT 64""").fetchall():
+                retry_at=acquisition_retry_at(db,key,error,time.time())
+                if retry_at is not None:
+                    db.execute("UPDATE semantic_enrichment SET state='retry_pending',attempts=min(2,max(0,attempts-1)),next_attempt=? WHERE asset_id=? AND revision=? AND state='failed'",(retry_at,asset,revision))
             rows=db.execute('SELECT s.asset_id,s.revision,m.state,m.result,m.key,m.error FROM semantic_enrichment s JOIN media_analysis m ON m.key=s.job_key WHERE s.state="queued"').fetchall()
             for asset,revision,state,raw,key,error in rows:
                 if state=='completed' and key not in self.n.active_batches:
@@ -540,6 +535,14 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         # Progress records are independent from discovery checkpoints and immutable observations.
         with self.r.db() as db:enabled=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])['enabled']
         with self.r.db() as db:
+            # Recover exhausted legacy acquisition-only attempts once; current owner/revision evidence is required.
+            for asset,revision,key,error in db.execute("""SELECT p.asset_id,p.revision,m.key,m.error FROM indexing_progress p
+                JOIN media_analysis m ON m.key=p.job_key AND m.asset_id=p.asset_id AND m.revision=p.revision
+                JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision
+                WHERE p.state='failed' AND m.state='error' LIMIT 64""").fetchall():
+                retry_at=acquisition_retry_at(db,key,error,time.time())
+                if retry_at is not None:
+                    db.execute("UPDATE indexing_progress SET state='retry_pending',attempts=min(2,max(0,attempts-1)),next_attempt=? WHERE asset_id=? AND revision=? AND state='failed'",(retry_at,asset,revision))
             rows=db.execute('SELECT p.asset_id,p.revision,m.state,m.error,m.key FROM indexing_progress p JOIN media_analysis m ON m.key=p.job_key WHERE p.state="queued"').fetchall()
             for asset,revision,state,error,key in rows:
                 if state=='completed':db.execute('UPDATE indexing_progress SET state="indexed",error=NULL,updated=? WHERE asset_id=? AND revision=?',(time.time(),asset,revision))

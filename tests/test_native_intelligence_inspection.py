@@ -10,7 +10,7 @@ def fixture():
     CREATE TABLE media_agents(id,revoked);
     CREATE TABLE native_assets(agent_id,local_id,asset_id,payload);
     CREATE TABLE media_analysis(key,asset_id,revision,state,updated REAL,result TEXT);
-    CREATE TABLE native_jobs(key,agent_id,payload);
+    CREATE TABLE native_jobs(key,agent_id,payload,lease_until REAL DEFAULT 0);
     CREATE TABLE retrieval_records(id,asset_id,revision,provider,level,space,vector,payload);
     CREATE TABLE context_nodes(node_id,active);
     CREATE TABLE media_relationships(id,payload);
@@ -22,7 +22,7 @@ def fixture():
     for agent,local,key in [('owner','a','key1'),('other','b','key2')]:
         db.execute('INSERT INTO native_assets VALUES(?,?,?,?)',(agent,local,'asset',json.dumps({'revision':'r1','duration':10})))
         db.execute('INSERT INTO media_analysis(key,asset_id,revision,state) VALUES(?,?,?,?)',(key,'asset','r1','completed'))
-        db.execute('INSERT INTO native_jobs VALUES(?,?,?)',(key,agent,json.dumps({'local_identifier':local})))
+        db.execute('INSERT INTO native_jobs(key,agent_id,payload) VALUES(?,?,?)',(key,agent,json.dumps({'local_identifier':local})))
         db.execute('INSERT INTO retrieval_records VALUES(?,?,?,?,?,?,?,?)',(key+':visual:0','asset','r1','apple_photos','L3',space,array('f',[1,0,0]).tobytes(),payload))
     return db
 
@@ -72,7 +72,7 @@ def test_relationship_requires_both_current_owned_records():
     db.execute("INSERT INTO media_assets VALUES('target','apple_photos','r2')")
     db.execute("INSERT INTO native_assets VALUES('owner','c','target',?)",(json.dumps({'revision':'r2'}),))
     db.execute("INSERT INTO media_analysis(key,asset_id,revision,state) VALUES('key3','target','r2','completed')")
-    db.execute("INSERT INTO native_jobs VALUES('key3','owner',?)",(json.dumps({'local_identifier':'c'}),))
+    db.execute("INSERT INTO native_jobs(key,agent_id,payload) VALUES('key3','owner',?)",(json.dumps({'local_identifier':'c'}),))
     db.execute("INSERT INTO retrieval_records SELECT 'key3:visual:0','target','r2',provider,level,space,vector,payload FROM retrieval_records WHERE id='key1:visual:0'")
     space=db.execute("SELECT space FROM retrieval_records WHERE id='key1:visual:0'").fetchone()[0]
     relation={'kind':'visual_neighbors','asset_id':'asset','revision':'r1','space':space,'node_id':'key1:visual:0',
@@ -200,3 +200,19 @@ if __name__ == '__main__':
     test_prepared_publication_without_native_jobs()
     test_prepared_lineage_rejects_stale_revoked_tampered_and_unreceipted()
     print('8 scoped inspection suites passed')
+
+
+def test_overview_shared_queue_and_expired_source_lease_are_not_active():
+    import time
+    db=fixture()
+    db.execute('CREATE TABLE indexing_policy(id,payload)')
+    db.execute("INSERT INTO indexing_policy VALUES(1,'{}')")
+    db.execute("UPDATE native_assets SET payload=json_set(payload,'$.media_type','video')")
+    for key,state,lease in [('waiting','queued',0),('active','sampling',time.time()+120),('expired','sampling',time.time()-5),('inference','running',0)]:
+        db.execute('INSERT INTO media_analysis(key,asset_id,revision,state) VALUES(?,?,?,?)',(key,'asset','r1',state))
+        db.execute('INSERT INTO native_jobs(key,agent_id,payload,lease_until) VALUES(?,?,?,?)',(key,'owner',json.dumps({'local_identifier':'a'}),lease))
+    stages={r['id']:r for r in overview(db,'owner')['stages']}
+    assert stages['queue']['queued']==1 and stages['queue']['active'] is None
+    assert stages['sampling']['active']==1 and stages['sampling']['queued'] is None
+    assert stages['running']['active']==1 and stages['running']['queued'] is None
+    assert stages['expired_sampling']['queued']==1 and stages['expired_sampling']['active'] is None

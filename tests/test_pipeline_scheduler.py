@@ -1178,6 +1178,15 @@ def test_source_deferral_preserves_base_and_semantic_retry_budgets(native,monkey
     with native.r.db() as db:
         for table in ('indexing_progress','semantic_enrichment'):
             assert tuple(db.execute('SELECT state,attempts,next_attempt FROM '+table+' WHERE asset_id=?',(asset,)).fetchone())==('retry_pending',2,deadline)
+        db.execute("UPDATE indexing_progress SET state='failed',attempts=3 WHERE asset_id=?",(asset,))
+        db.execute("UPDATE semantic_enrichment SET state='failed',attempts=3 WHERE asset_id=?",(asset,))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,?,?,?,?,?,?)",(asset,'r1',0,'perception','failed',3,key,0))
+    asyncio.run(native.indexer.step())
+    asyncio.run(native.indexer.enrich(IndexingPolicy(enabled=True,semantic_enrichment=True)))
+    with native.r.db() as db:
+        native.indexer.depth.reconcile(db)
+        for table in ('indexing_progress','semantic_enrichment','temporal_depth_jobs'):
+            assert tuple(db.execute('SELECT state,attempts,next_attempt FROM '+table+' WHERE asset_id=?',(asset,)).fetchone())==('retry_pending',2,deadline)
         assert db.execute('SELECT attempts FROM source_acquisition_failures').fetchone()[0]==3
         db.execute('DELETE FROM source_acquisition_failures')
         assert acquisition_retry_at(db,key,error,now) is None

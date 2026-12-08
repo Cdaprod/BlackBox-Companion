@@ -7,8 +7,10 @@ import json
 from array import array
 try:
     from .media_intelligence import Observation
+    from .native_reference import acquisition_retry_at
 except ImportError:
     from media_intelligence import Observation
+    from native_reference import acquisition_retry_at
 
 def windows(duration):
     if not math.isfinite(duration) or duration<=0:return []
@@ -81,6 +83,13 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
         return result
 
     def reconcile(self,db):
+        for asset,rev,slot,kind,key,error in db.execute("""SELECT d.asset_id,d.revision,d.slot,d.kind,m.key,m.error
+            FROM temporal_depth_jobs d JOIN media_analysis m ON m.key=d.job_key AND m.asset_id=d.asset_id AND m.revision=d.revision
+            JOIN media_assets a ON a.id=d.asset_id AND a.revision=d.revision
+            WHERE d.state='failed' AND m.state='error' LIMIT 64""").fetchall():
+            retry_at=acquisition_retry_at(db,key,error,time.time())
+            if retry_at is not None:
+                db.execute("UPDATE temporal_depth_jobs SET state='retry_pending',attempts=min(2,max(0,attempts-1)),next_attempt=? WHERE asset_id=? AND revision=? AND slot=? AND kind=? AND state='failed'",(retry_at,asset,rev,slot,kind))
         rows=db.execute("""SELECT d.asset_id,d.revision,d.slot,d.kind,m.state,m.key,m.error FROM temporal_depth_jobs d JOIN media_analysis m ON m.key=d.job_key WHERE d.state IN ('queued','review_required')""").fetchall()
         for asset,rev,slot,kind,state,key,error in rows:
             if state=='completed' and key not in self.n.active_batches:
@@ -89,8 +98,8 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
                     AND substr(r.id,1,65)=? GROUP BY 1""",(key+':visual:%',asset,rev,key+':')).fetchall())
                 complete=counts.get('visual',0)>=3 if kind=='perception' else counts.get('sampled_interval_description',0)>=1 and counts.get('visible_frame_description',0)>=3
                 db.execute("UPDATE temporal_depth_jobs SET state=? WHERE asset_id=? AND revision=? AND slot=? AND kind=? AND state!=?",('completed' if complete else 'review_required',asset,rev,slot,kind,'completed' if complete else 'review_required'))
-            elif state=='error' and error=='Source acquisition deferred by shared cooldown':
-                db.execute("UPDATE temporal_depth_jobs SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=? WHERE asset_id=? AND revision=? AND slot=? AND kind=?",(time.time()+60,asset,rev,slot,kind))
+            elif state=='error' and (retry_at:=acquisition_retry_at(db,key,error,time.time())) is not None:
+                db.execute("UPDATE temporal_depth_jobs SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=? WHERE asset_id=? AND revision=? AND slot=? AND kind=?",(retry_at,asset,rev,slot,kind))
             elif state in ('error','cancelled','interrupted'):
                 db.execute("UPDATE temporal_depth_jobs SET state=CASE WHEN ?='cancelled' THEN 'stopped' WHEN attempts>=3 THEN 'failed' ELSE 'retry_pending' END,next_attempt=? WHERE asset_id=? AND revision=? AND slot=? AND kind=?",(state,time.time()+60,asset,rev,slot,kind))
 
