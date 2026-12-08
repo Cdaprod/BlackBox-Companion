@@ -188,6 +188,33 @@ public enum MediaAccess {
         }
         let value=try result.get();return (value.0,value.1)
     }
+    public struct GeneratedSample {
+        public let image: CGImage
+        public let actualTime: CMTime
+    }
+
+    /// Submit all requested times to a single generator, preserve request
+    /// ordering despite callbacks completing out of order, and retain valid
+    /// samples when only part of the batch times out or fails.
+    public static func generatedFrames(_ generator: AVAssetImageGenerator,
+                                       at times: [CMTime], timeout: Double) async throws -> [GeneratedSample?] {
+        guard !times.isEmpty, times.count <= 3, timeout.isFinite, timeout > 0 else {throw AccessError.noFrame}
+        for i in times.indices {
+            guard times[i].seconds.isFinite, times[i].seconds >= 0 else {throw AccessError.noFrame}
+            if i>0 && CMTimeCompare(times[i-1],times[i])>=0 {throw AccessError.noFrame}
+        }
+        let gate=InspectionGate<[GeneratedSample?]>()
+        let collector=FrameBatchCollector(times:times,gate:gate)
+        return try await gate.wait(seconds:timeout+1) {
+            generator.generateCGImagesAsynchronously(forTimes:times.map {NSValue(time:$0)}) {requested,image,actual,result,_ in
+                let sample:GeneratedSample? = result == .succeeded ? image.map {GeneratedSample(image:$0,actualTime:actual)} : nil
+                collector.receive(requested,sample)
+            }
+            DispatchQueue.global().asyncAfter(deadline:.now()+timeout) {collector.finish(abort:true)}
+            return {generator.cancelAllCGImageGeneration()}
+        }
+    }
+
     public enum AccessError: Error {case encoding, timedOut, noFrame}
 
     // Resource-prefix probe does not export or aggregate the video. A successful prefix
@@ -266,5 +293,35 @@ private final class CompletionGate<T>: @unchecked Sendable {
         continuation=nil;let action=cancel;lock.unlock()
         saved?.resume(returning:result)
         if saved != nil && cancelRequest {action?()}
+    }
+}
+
+// Holds at most three bounded images. Completion releases its own copies
+// immediately, including on timeout. Duplicate/late callbacks are ignored.
+private final class FrameBatchCollector: @unchecked Sendable {
+    private let lock=NSLock()
+    private let times:[CMTime]
+    private let gate:InspectionGate<[MediaAccess.GeneratedSample?]>
+    private var values:[MediaAccess.GeneratedSample?]
+    private var received=Set<Int>()
+    private var finished=false
+    init(times:[CMTime],gate:InspectionGate<[MediaAccess.GeneratedSample?]>) {
+        self.times=times;self.gate=gate;values=Array(repeating:nil,count:times.count)
+    }
+    func receive(_ requested:CMTime,_ value:MediaAccess.GeneratedSample?) {
+        lock.lock()
+        guard !finished,let i=times.firstIndex(where:{CMTimeCompare($0,requested)==0}),received.insert(i).inserted else {lock.unlock();return}
+        values[i]=value
+        let complete=received.count==times.count
+        lock.unlock()
+        if complete {finish(abort:false)}
+    }
+    func finish(abort:Bool) {
+        lock.lock()
+        guard !finished else {lock.unlock();return}
+        finished=true
+        let result=values;values.removeAll()
+        lock.unlock()
+        gate.finish(.success(result),abort:abort)
     }
 }

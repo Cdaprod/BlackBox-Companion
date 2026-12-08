@@ -237,3 +237,26 @@ def test_preparation_admission_pins_owner_and_revision(native,monkeypatch):
         asyncio.run(native.analyze(asset,purpose='perception',browser_only=True,expected_owner=second,expected_revision='r1'))
     with pytest.raises(ValueError,match='revision changed'):
         asyncio.run(native.analyze(asset,purpose='perception',browser_only=True,expected_owner=first,expected_revision='r0'))
+
+
+def test_failed_inference_retains_validated_local_frames(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+    async def failure(*args):
+        raise RuntimeError('fixture inference failure')
+    monkeypatch.setattr(native.perception,'encode',failure)
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        job=await native.analyze(asset,purpose='perception')
+        key=job['key']
+        native.claim(agent);native.accept(agent,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(key)['state']=='error'
+        assert len(native.prepared.read_frames(asset,'r1',0,10))==3
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM retrieval_records WHERE asset_id=? AND vector IS NOT NULL',(asset,)).fetchone()[0]==0
+    asyncio.run(run())

@@ -715,19 +715,48 @@ import Darwin
             guard let item else {throw MediaAccess.AccessError.noFrame}
             let generator=AVAssetImageGenerator(asset:item.asset)
             generator.appliesPreferredTrackTransform=true;generator.maximumSize=CGSize(width:sampling.maxEdge,height:sampling.maxEdge)
-            generator.requestedTimeToleranceBefore=CMTime(seconds:0.15,preferredTimescale:600)
-            generator.requestedTimeToleranceAfter=CMTime(seconds:0.15,preferredTimescale:600)
+            // Narrow tolerance for short motion windows; use one batched
+            // generator for the normal path and retry only missing samples.
+            let requested=sampling.fractions.map {asset.duration*$0}
+            let times=requested.map {CMTime(seconds:$0,preferredTimescale:600)}
+            let gap=zip(requested.dropFirst(),requested).map {$0.0-$0.1}.min() ?? 0.45
+            let tolerance=CMTime(seconds:max(0,min(0.15,gap/3)),preferredTimescale:600)
+            generator.requestedTimeToleranceBefore=tolerance
+            generator.requestedTimeToleranceAfter=tolerance
+            failure="frame_extraction"
+            var samples:[MediaAccess.GeneratedSample?]=Array(repeating:nil,count:times.count)
+            if zip(times.dropFirst(),times).allSatisfy({CMTimeCompare($0.0,$0.1)>0}) {
+                samples=try await MediaAccess.generatedFrames(generator,at:times,timeout:try budget(20))
+            }
             var frames:[[String:Any]]=[]
-            for fraction in sampling.fractions {
+            var previous = -1.0
+            for i in times.indices {
                 try Task.checkCancellation()
-                let requested=asset.duration*fraction
                 failure="frame_extraction"
-                let image:CGImage;let actual:Double
-                do {let frame=try await MediaAccess.generatedFrame(generator,at:CMTime(seconds:requested,preferredTimescale:600),timeout:try budget(20));image=frame.image;actual=frame.actualTime.seconds}
-                catch {let frame=try await MediaAccess.playbackFrame(item,at:requested,timeout:try budget(8));image=frame.0;actual=frame.1}
+                func valid(_ actual:Double) -> Bool {
+                    actual.isFinite && actual>=previous && actual>=0 && actual<=asset.duration+0.2 && abs(actual-requested[i])<=1
+                }
+                var image:CGImage
+                var actual:Double
+                if let sample=samples[i],valid(sample.actualTime.seconds) {
+                    image=sample.image;actual=sample.actualTime.seconds
+                } else {
+                    do {
+                        let frame=try await MediaAccess.generatedFrame(generator,at:times[i],timeout:try budget(10))
+                        guard valid(frame.actualTime.seconds) else {throw MediaAccess.AccessError.noFrame}
+                        image=frame.image;actual=frame.actualTime.seconds
+                    } catch {
+                        try Task.checkCancellation()
+                        let frame=try await MediaAccess.playbackFrame(item,at:requested[i],timeout:try budget(8))
+                        guard valid(frame.1) else {throw MediaAccess.AccessError.noFrame}
+                        image=frame.0;actual=frame.1
+                    }
+                }
+                samples[i]=nil
                 failure="frame_encoding"
                 let data=try await MediaAccess.jpeg(image,maxEdge:sampling.maxEdge)
-                frames.append(["requested_seconds":requested,"actual_seconds":actual,"jpeg":data.base64EncodedString()])
+                frames.append(["requested_seconds":requested[i],"actual_seconds":actual,"jpeg":data.base64EncodedString()])
+                previous=actual
             }
             failure="revision_changed"
             guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}

@@ -312,8 +312,6 @@ class Perception:
             db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
         if not p['sampling'].get('temporal_depth'):
             self.previews.put(p['asset_id'],p['revision'],body.frames)
-            try:await asyncio.to_thread(self.n.prepared.frames,key,p,body)
-            except (ValueError,OSError):pass
         with self.r.db() as db:policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
         if policy.get('concept_tags',True):
             try:

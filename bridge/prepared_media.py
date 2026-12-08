@@ -115,7 +115,12 @@ DO UPDATE SET state='ready',data=excluded.data,bytes=excluded.bytes,job=NULL,nex
             self.miss(owner,asset,revision,'poster');return False
 
     def frames(self,key,p,body):
-        if not self.budget or not self.policy().get('prepared_media') or (p['sampling'].get('temporal_depth') or 'window_start' in p['sampling']):return False
+        policy=self.policy()
+        if not self.budget or not policy.get('prepared_media') or (p['sampling'].get('temporal_depth') or 'window_start' in p['sampling'] or p['sampling'].get('network_access')):return False
+        if policy.get('asset_ids') and p['asset_id'] not in policy['asset_ids']:return False
+        if len(body.frames)!=3:return False
+        stamps=[f.actual_seconds for f in body.frames]
+        if not stamps[0]<stamps[1]<stamps[2]:return False
         with self.r.db() as db:
             row=db.execute("""SELECT j.agent_id FROM native_jobs j JOIN media_analysis m ON m.key=j.key
                 JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0

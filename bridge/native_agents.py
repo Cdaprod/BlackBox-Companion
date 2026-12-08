@@ -667,12 +667,23 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             from PIL import Image
             import io
             with Image.open(io.BytesIO(raw)) as image:
-                if image.format!='JPEG' or max(image.size)>768:raise ValueError('Frame exceeds resolution policy')
+                if image.format!='JPEG' or max(image.size)>p['sampling']['max_edge']:raise ValueError('Frame exceeds resolution policy')
                 image.verify()
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            changed=db.execute('UPDATE media_analysis SET state="running",updated=? WHERE key=? AND state="sampling"',(time.time(),key)).rowcount
-            if changed!=1:raise ValueError('Frame batch already accepted')
+            # The lease and source may have changed during JPEG verification.
+            # Recheck the exact job, owner and revision in the publication transaction.
+            now=time.time()
+            changed=db.execute("""UPDATE media_analysis SET state='running',updated=?
+                WHERE key=? AND state='sampling' AND revision=? AND EXISTS(
+                    SELECT 1 FROM native_jobs j JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
+                    JOIN native_assets n ON n.agent_id=j.agent_id AND n.asset_id=media_analysis.asset_id
+                    JOIN media_assets a ON a.id=n.asset_id AND a.revision=media_analysis.revision
+                    WHERE j.key=media_analysis.key AND j.agent_id=? AND j.lease_until>=? AND j.payload=?
+                    AND n.local_id=json_extract(j.payload,'$.local_identifier')
+                    AND json_extract(n.payload,'$.revision')=a.revision)""",
+                (now,key,p['revision'],agent,now,row[0])).rowcount
+            if changed!=1:raise ValueError('Sampling lease or source authorization changed')
             db.execute('DELETE FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,p['asset_id'],p['revision']))
         self.remember_frames(agent,p,body)
         self.active_batches[key]=self.batch_lane(p)
@@ -682,7 +693,16 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
 
     async def infer(self,key,p,body):
         started=time.monotonic()
+        preparation=None
         try:
+            # Cache only authorized, validated whole-source derivatives before
+            # invoking any model. Inference failure must not force reacquisition.
+            try:
+                if await asyncio.to_thread(self.prepared.frames,key,p,body):
+                    preparation='frames_ready_from_shared_samples'
+            except Exception as error:
+                logging.getLogger(__name__).warning('Presentation preparation deferred: %s',type(error).__name__)
+                preparation='deferred'
             async with self.r.worker:
                 if p['sampling'].get('browser_only'):
                     with self.r.db() as db:
@@ -690,7 +710,6 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         if not valid:raise ValueError('Preview authorization changed')
                         self.perception.previews.put(p['asset_id'],p['revision'],body.frames)
                         db.execute('UPDATE media_analysis SET state="completed",result=?,updated=? WHERE key=?',(json.dumps({'purpose':'browser_preview','persistent_media_bytes':0,'qwen_invoked':False}),time.time(),key))
-                    await asyncio.to_thread(self.prepared.frames,key,p,body)
                     return
                 if p.get('purpose')=='quality':
                     await asyncio.to_thread(self.perception.quality.complete,key,p,body)
@@ -754,17 +773,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         node=root if i==0 else key+':'+o.level+':'+str(i)
                         db.execute('INSERT OR REPLACE INTO media_nodes VALUES(?,?,?,?,?,?,?,?)',(node,o.asset_id,key,None if i==0 else root,o.level,o.start_seconds,o.end_seconds,encoded))
                     db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
-                # The same authorized whole-source samples can populate the
-                # persistent presentation cache without another native lease.
-                try:
-                    if await asyncio.to_thread(self.prepared.frames,key,p,body):
-                        report['presentation_preparation']='frames_ready_from_shared_samples'
-                except Exception as error:
-                    # A derived presentation-cache failure must not suppress
-                    # publication of already validated semantic observations.
-                    # CancelledError remains outside Exception on supported Python.
-                    logging.getLogger(__name__).warning('Presentation preparation deferred: %s',type(error).__name__)
-                    report['presentation_preparation']='deferred'
+                if preparation:report['presentation_preparation']=preparation
                 try:
                     report['retrieval']=await asyncio.to_thread(self.index,report,key)
                 except Exception:
