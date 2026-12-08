@@ -1019,6 +1019,7 @@ struct LibraryContext {
     let cachedEvidence: Bool
     let perception: String
     let understanding: String
+    let acquisition: String
     let description: String?
     let keywords: [String]
     init(_ value: [String:Any]) {
@@ -1029,6 +1030,7 @@ struct LibraryContext {
         cachedEvidence = value["cached_evidence"] as? Bool ?? false
         perception = value["perception_state"] as? String ?? "not requested"
         understanding = value["understanding_state"] as? String ?? "not requested"
+        acquisition = value["acquisition_state"] as? String ?? "local availability unknown"
         description = value["description"] as? String
         keywords = value["keywords"] as? [String] ?? []
     }
@@ -1049,6 +1051,7 @@ struct LibraryContext {
             "evidence_asset_id": originalAssetID,
             "perception_state": perception,
             "understanding_state": understanding,
+            "acquisition_state": acquisition,
             "cached_evidence": true,
             "description": carryDescription ? oldDescription : currentDescription,
             "keywords": carryKeywords ? prior.keywords : keywords
@@ -1264,6 +1267,7 @@ struct LibraryBrowser: View {
                                     Text(context.keywords.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                                 }
                                 LabeledContent("Catalog", value: context.discovered ? "Registered" : "Pending")
+                                LabeledContent("Source acquisition", value: context.acquisition)
                                 LabeledContent("Visual indexing", value: context.perception)
                                 LabeledContent("Semantic understanding", value: context.understanding)
                             } else {

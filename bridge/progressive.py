@@ -43,6 +43,7 @@ class ProgressiveIndexing:
         self.n=native;self.r=native.r;self.checked_at=0.;self.configuration_error=None;self.lifecycle_checked_at=0.
         self._semantic_hint_scope=None;self._semantic_hint_cursor=('','');self._semantic_live_cursor=('','')
         self.frontier_metrics={'attempted':0,'empty':0}
+        self._local_preference_turn=0
         self.prepared_captions=PreparedCaptionWorker(native)
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS indexing_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT);
@@ -855,7 +856,13 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             if prefer_retry:row=db.execute(query+" AND p.state='retry_pending' ORDER BY p.next_attempt,a.id LIMIT 1",args).fetchone()
             if row is None and preferred_asset:
                 row=db.execute(query+" AND a.id=? LIMIT 1",args+[preferred_asset]).fetchone()
-            if row is None:row=db.execute(query+" ORDER BY COALESCE(p.updated,0),a.id LIMIT 1",args).fetchone()
+            if row is None:
+                self._local_preference_turn+=1
+                if self._local_preference_turn%2==0:
+                    row=db.execute(query+""" AND EXISTS(SELECT 1 FROM source_local_observations o
+                        WHERE o.agent_id=n.agent_id AND o.asset_id=a.id AND o.revision=a.revision
+                        AND o.observed>?) ORDER BY COALESCE(p.updated,0),a.id LIMIT 1""",args+[time.time()-86400]).fetchone()
+                if row is None:row=db.execute(query+" ORDER BY COALESCE(p.updated,0),a.id LIMIT 1",args).fetchone()
             if not row:return False
             asset,revision=row
             db.execute('INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated',(asset,revision,time.time()+60,time.time()))

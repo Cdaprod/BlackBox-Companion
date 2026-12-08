@@ -1137,3 +1137,21 @@ def test_discovery_count_does_not_compute_full_intelligence_status(native,monkey
     def fail():raise AssertionError('Full status should not be called for discovery')
     monkeypatch.setattr(native.indexer,'status',fail)
     assert native.discovery_status(agent)['eligible_asset_count']==expected
+
+
+def test_inspection_distinguishes_network_deferred_from_eligible(native):
+    import time
+    from bridge.native_agents import InspectPage
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,include_screen_media=True)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        local=db.execute('SELECT local_id FROM native_assets WHERE agent_id=? AND asset_id=?',(agent,asset)).fetchone()[0]
+        db.execute('INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)',(agent,asset,'r1','source_network_required',1,time.time()+3600))
+    page=InspectPage.model_validate({'assets':[{'local_identifier':local,'revision':'r1'}]})
+    assert native.inspect_page(agent,page)['assets'][0]['acquisition_state']=='network required · deferred'
+    with native.r.db() as db:
+        db.execute('DELETE FROM source_acquisition_failures')
+        db.execute('INSERT INTO source_local_observations VALUES(?,?,?,?)',(agent,asset,'r1',time.time()))
+    assert native.inspect_page(agent,page)['assets'][0]['acquisition_state']=='local access previously verified'

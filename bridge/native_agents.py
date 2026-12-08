@@ -202,6 +202,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
                 reason TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt REAL NOT NULL,
                 PRIMARY KEY(agent_id,asset_id,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS source_local_observations(
+                agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
+                observed REAL NOT NULL,PRIMARY KEY(agent_id,asset_id,revision))""")
             db.execute('CREATE TABLE IF NOT EXISTS native_discovery(agent_id TEXT PRIMARY KEY,scan_id TEXT,processed INTEGER,total INTEGER,complete INTEGER,updated REAL)')
             # A crashed bridge cannot finish transient frame inference. Reconcile
             # expired running jobs on startup without touching completed evidence.
@@ -318,6 +321,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         """Read only this agent's own current-revision sampling results; never operator context."""
         results=[]
         with self.r.db() as db:
+            policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
             for ref in body.assets:
                 item={'local_identifier':ref.local_identifier,'revision':ref.revision,
                       'perception_state':'not requested','understanding_state':'not requested'}
@@ -330,7 +334,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     item['asset_id']=source[0]
                     metadata=db.execute('SELECT payload FROM native_assets WHERE asset_id=? AND agent_id=?',(source[0],agent)).fetchone()
                     metadata=json.loads(metadata[0])
-                    policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+
                     deferred=metadata.get('capture_kind') in ('screenshot','screen_recording') and not policy.get('include_screen_media',False)
                     explicit=policy.get('asset_ids',[])
                     image=metadata.get('media_type')=='image'
@@ -339,6 +343,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     item['perception_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'outside selected scope' if outside else 'still image deferred' if image_deferred else 'eligible'
                     item['understanding_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'outside selected scope' if outside else 'deep reasoning off' if policy.get('mode','perception')=='perception' and not policy.get('semantic_enrichment',False) else 'awaiting detailed understanding'
                     if image:item['understanding_state']='visual indexing only' if not image_deferred else 'still image deferred'
+                    excluded=deferred or outside or image_deferred or not policy.get('enabled')
+                    failure=db.execute('SELECT reason,next_attempt FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,source[0],ref.revision)).fetchone()
+                    recent=db.execute('SELECT observed FROM source_local_observations WHERE agent_id=? AND asset_id=? AND revision=?',(agent,source[0],ref.revision)).fetchone()
+                    item['acquisition_state']='outside automatic policy' if excluded else 'local access previously verified' if recent and recent[0]>time.time()-86400 else 'local availability unknown'
+                    if not excluded and failure and failure[1]>time.time():
+                        item['acquisition_state']='network required · deferred' if failure[0]=='source_network_required' else 'local acquisition deferred'
+                        item['acquisition_retry_at']=failure[1]
                     for purpose,field in [('perception','perception_state'),('understanding','understanding_state')]:
                         row=db.execute("""SELECT m.state,m.error FROM media_analysis m JOIN native_jobs j ON j.key=m.key
                             WHERE j.agent_id=? AND m.asset_id=? AND m.revision=?
@@ -346,7 +357,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                             AND coalesce(json_extract(j.payload,'$.purpose'),'understanding')=?
                             ORDER BY m.updated DESC LIMIT 1""",
                             (agent,source[0],ref.revision,ref.local_identifier,purpose)).fetchone()
-                        if row:item[field]='processing' if row[0] in ('sampling','running') else ('unavailable' if 'Photos sampling unavailable' in (row[1] or '') else 'failed') if row[0]=='error' else row[0]
+                        if row and (not excluded or row[0]=='completed'):
+                            if row[0]=='error' and failure and failure[1]>time.time():item[field]='source deferred'
+                            else:item[field]='processing' if row[0] in ('sampling','running') else ('unavailable' if 'Photos sampling unavailable' in (row[1] or '') else 'failed') if row[0]=='error' else row[0]
                     context=display_context(db,source[0],ref.revision,agent,ref.local_identifier)
                     if context['description']:
                         item['description']=context['description']
@@ -687,6 +700,10 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 (now,key,p['revision'],agent,now,row[0])).rowcount
             if changed!=1:raise ValueError('Sampling lease or source authorization changed')
             db.execute('DELETE FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,p['asset_id'],p['revision']))
+            if not p['sampling'].get('network_access') and p['duration']>0:
+                db.execute("""INSERT INTO source_local_observations VALUES(?,?,?,?)
+                    ON CONFLICT(agent_id,asset_id,revision) DO UPDATE SET observed=excluded.observed""",
+                    (agent,p['asset_id'],p['revision'],now))
         self.remember_frames(agent,p,body)
         self.active_batches[key]=self.batch_lane(p)
         task=asyncio.create_task(self.infer(key,p,body))
@@ -810,6 +827,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             changed=db.execute("""UPDATE media_analysis SET state='error',error=?,updated=?
                 WHERE key=? AND state='sampling'""",(message,now,key)).rowcount
             if changed and reason in ('unknown','source_missing','source_network_required','source_unavailable','source_locality_unverified') and not json.loads(row[4])['sampling'].get('network_access'):
+                db.execute('DELETE FROM source_local_observations WHERE agent_id=? AND asset_id=? AND revision=?',(agent,row[2],row[3]))
                 prior=db.execute("SELECT attempts FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?",(agent,row[2],row[3])).fetchone()
                 attempts=1+(prior[0] if prior else 0)
                 delay=(300 if reason=='unknown' else (3600,14400,86400)[min(attempts-1,2)])
