@@ -281,3 +281,78 @@ def test_preparation_network_deferral_preserves_attempt_budget(native,monkeypatc
         state,attempts,job,retry=db.execute("SELECT state,attempts,job,next_retry FROM prepared").fetchone()
         assert (state,attempts,job)==('retry_pending',2,None)
         assert retry>time.time()
+
+
+def test_cached_poster_vectors_are_private_timestamp_free_and_revision_bound(native,monkeypatch):
+    from bridge.prepared_poster_worker import SPACE,SPACE_JSON,active_lineage
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,include_screen_media=True,prepared_media=True).model_dump_json(),))
+    image=io.BytesIO();Image.new('RGB',(768,432),'blue').save(image,'JPEG')
+    assert native.prepared.poster(agent,asset,'r1',image.getvalue())
+    from bridge.prepared_poster_worker import ACTIVATION,SPACE_DIGEST
+    worker=native.indexer.prepared_posters
+    assert not worker.select()
+    with native.r.db() as db:db.execute('INSERT INTO retrieval_metadata VALUES(?,?)',(ACTIVATION,SPACE_DIGEST))
+    selected=worker.select()
+    assert len(selected)==1
+    vector=[1.0]+[0.0]*255
+    execution={'engine':'mlx','mlx_version':'fixture','mlx_vlm_version':'fixture','precision':'bfloat16','device':'metal',
+               'checkpoint':SPACE['revision'],'visual_token_budget':'checkpoint_default','compatibility':'canonical-space-qualified-v1'}
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/space':return SPACE
+        assert path=='/images' and len(body['frames'])==1
+        return {'space':SPACE,'vectors':[vector],'execution':execution}
+    monkeypatch.setattr(native.perception,'call',call)
+    assert worker.run(selected)
+    key=selected[0][0]
+    with native.r.db() as db:
+        assert active_lineage(db,key)
+        row=db.execute('SELECT level,payload FROM retrieval_records WHERE id=?',(key,)).fetchone()
+        payload=json.loads(row[1])
+        assert row[0]=='L0' and payload['coverage']=='poster_only'
+        assert 'start_seconds' not in payload and 'end_seconds' not in payload
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM semantic_observations').fetchone()[0]==0
+    assert native.retrieval.scope(asset)['visibility']=='private'
+    matches=native.retrieval.search(SPACE_JSON,vector,'')['matches']
+    assert [m['node_id'] for m in matches]==[key]
+    assert not native.retrieval.search(SPACE_JSON,vector,'',audience='personal_mcp')['matches']
+    worker.cursor=('','','');worker.next_attempt=0
+    assert not worker.select()
+    native.discover(agent,reference('r2'))
+    with native.r.db() as db:
+        assert not active_lineage(db,key)
+        assert db.execute('SELECT state FROM prepared_poster_lineage WHERE id=?',(key,)).fetchone()[0]=='source_changed'
+
+
+def test_cached_poster_withdrawn_during_inference_cannot_publish(native,monkeypatch):
+    from bridge.prepared_poster_worker import SPACE
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,include_screen_media=True,prepared_media=True).model_dump_json(),))
+    image=io.BytesIO();Image.new('RGB',(768,432),'blue').save(image,'JPEG')
+    assert native.prepared.poster(agent,asset,'r1',image.getvalue())
+    from bridge.prepared_poster_worker import ACTIVATION,SPACE_DIGEST
+    worker=native.indexer.prepared_posters
+    assert not worker.select()
+    with native.r.db() as db:db.execute('INSERT INTO retrieval_metadata VALUES(?,?)',(ACTIVATION,SPACE_DIGEST))
+    selected=worker.select()
+    assert len(selected)==1
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/space':return SPACE
+        with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+        return {'space':SPACE,'vectors':[[1.0]+[0.0]*255],'execution':{'engine':'mlx','mlx_version':'fixture','mlx_vlm_version':'fixture','precision':'bfloat16','device':'metal','checkpoint':SPACE['revision'],'visual_token_budget':'checkpoint_default','compatibility':'canonical-space-qualified-v1'}}
+    monkeypatch.setattr(native.perception,'call',call)
+    assert not worker.run(selected)
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM prepared_poster_lineage').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]==0

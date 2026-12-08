@@ -327,15 +327,14 @@ def test_caption_adaptive_batch_recovers_from_host_failure(prepared,monkeypatch)
         return qualified_response(selected[:1])
     monkeypatch.setattr(n.perception,'call',call)
     worker.activate(True,original['qualification_digest'])
-    for expected in (12,6,3,1):
-        worker.cursor=('','','')
-        worker.next_attempt=0
-        assert not worker.run()
-        assert worker.batch_limit==expected
+    assert not worker.run()
+    assert worker.batch_limit==1
+    assert worker.metrics['last_failed_frames']==3
+    assert worker.metrics['retry_delay_seconds']==15
     worker.cursor=('','','')
     worker.next_attempt=0
     assert worker.run()
-    assert requested==[3,3,3,3,1]
+    assert requested==[3,1]
     assert worker.metrics['published']==1
     assert worker.consecutive_host_failures==0
     assert worker.batch_limit==1

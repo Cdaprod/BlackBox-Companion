@@ -130,7 +130,7 @@ class PreparedCaptionWorker:
         self.next_attempt=time.monotonic()+10
         n=self.n
         if os.getenv('MEDIA_SERIAL_BACKGROUND_MODELS','0')!='1':return False
-        phase='health'
+        phase='health';submitted=0
         try:
             health=n.perception.call('/health')
             if health.get('state')!='ready' or health.get('memory_pressure')!='normal':return False
@@ -179,6 +179,8 @@ class PreparedCaptionWorker:
             if n.vision('host','/api/ps').get('models'):self.next_attempt=time.monotonic()+10;return False
             began=time.perf_counter()
             phase='host_inference'
+            submitted=len(frames)
+            self.metrics['last_requested_frames']=submitted
             result=n.perception.call('/captions',{'frames':frames})
             phase='response_identity'
             if result.get('qualification_digest')!=caps['qualification_digest']:raise ValueError('Caption qualification changed')
@@ -205,9 +207,18 @@ class PreparedCaptionWorker:
                 self.consecutive_host_failures+=1
                 if phase=='host_inference':
                     self.successful_batches=0
-                    self.batch_limit=max(v for v in (1,3,6,12,24) if v<=max(1,self.batch_limit//2))
+                    # Shrink relative to the actual submitted cohort, not
+                    # its configured ceiling: a sparse three-frame request
+                    # must not be retried at limits 12, 6 and 3 unchanged.
+                    previous=self.batch_limit
+                    self.batch_limit=max(v for v in (1,3,6,12,24) if v<=max(1,min(previous,submitted)//2))
                     self.metrics['batch_limit']=self.batch_limit
+                    self.metrics['last_failed_frames']=submitted
                 delay=min(600,30*2**min(5,self.consecutive_host_failures-1))
+                if phase=='host_inference' and submitted>1 and self.batch_limit<submitted:
+                    # Only one earlier retry at a strictly smaller size.
+                    # Single-frame failures retain exponential backoff.
+                    delay=min(delay,15)
             else:delay=30
             self.next_attempt=time.monotonic()+delay
             self.metrics['host_failure_streak']=self.consecutive_host_failures

@@ -388,7 +388,7 @@ class Perception:
         for asset,state in jobs:states.setdefault(asset,state)
         for asset,payload in rows:
             value=json.loads(payload);c=context.setdefault(asset,{'description':None,'concept_candidates':[]})
-            if 'description_state' not in c and value.get('level')=='L0' and value.get('coverage') not in ('metadata_only','source_metadata') and not c['description']:c['description']=value.get('value')
+            if 'description_state' not in c and value.get('level')=='L0' and value.get('coverage') not in ('metadata_only','source_metadata','poster_only') and not c['description']:c['description']=value.get('value')
             for candidate in value.get('candidates',[])[:3]:
                 if candidate['label'] not in c['concept_candidates']:c['concept_candidates'].append(candidate['label'])
         metadata={a:json.loads(p) for a,p in metadata}

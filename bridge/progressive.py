@@ -11,10 +11,12 @@ try:
     from .native_reference import acquisition_retry_at
     from .temporal_depth import TemporalDepth
     from .prepared_caption_worker import PreparedCaptionWorker
+    from .prepared_poster_worker import PreparedPosterWorker
 except ImportError:
     from native_reference import acquisition_retry_at
     from temporal_depth import TemporalDepth
     from prepared_caption_worker import PreparedCaptionWorker
+    from prepared_poster_worker import PreparedPosterWorker
 from fastapi import HTTPException,Request
 from pydantic import BaseModel,ConfigDict,Field
 
@@ -47,6 +49,7 @@ class ProgressiveIndexing:
         self.frontier_metrics={'attempted':0,'empty':0}
         self._local_preference_turn=0
         self.prepared_captions=PreparedCaptionWorker(native)
+        self.prepared_posters=PreparedPosterWorker(native)
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS indexing_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT);
 CREATE TABLE IF NOT EXISTS indexing_progress(asset_id TEXT,revision TEXT,state TEXT,attempts INTEGER,next_attempt REAL,job_key TEXT,error TEXT,updated REAL,PRIMARY KEY(asset_id,revision));
@@ -820,6 +823,37 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 raise
         finally:n.keyword_busy=False
 
+    async def prepared_poster_step(self,policy):
+        """Bounded private poster indexing; no native source job is created."""
+        worker=self.prepared_posters;n=self.n
+        if not (policy.enabled and policy.prepared_media and policy.mode=='perception' and worker.enabled()):return False
+        if n.maintenance or n.keyword_busy or time.monotonic()<worker.next_attempt:return False
+        selection=await asyncio.to_thread(worker.select)
+        if not selection:
+            worker.next_attempt=time.monotonic()+20
+            return False
+        if n.maintenance or n.keyword_busy:return False
+        n.keyword_busy=True
+        try:
+            deadline=time.monotonic()+15
+            while True:
+                if n.maintenance:return False
+                with self.r.db() as db:
+                    active=db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                        WHERE m.state='running' OR (m.state='sampling' AND j.lease_until>?) LIMIT 1""",(time.time(),)).fetchone()
+                if not active and not n.active_batches:break
+                if time.monotonic()>=deadline:
+                    worker.next_attempt=time.monotonic()+5
+                    worker.metrics['reservation_deferrals']=worker.metrics.get('reservation_deferrals',0)+1
+                    return False
+                await asyncio.sleep(.25)
+            task=asyncio.create_task(asyncio.to_thread(worker.run,selection))
+            try:return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        finally:n.keyword_busy=False
+
     async def editorial_loop(self):
         while True:
             try:
@@ -835,6 +869,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 with self.r.db() as db:policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
                 if policy.enabled and not self.n.maintenance and self.n.retrieval.governor.background_allowed():
                     await self.prepared_caption_step(policy)
+                    await self.prepared_poster_step(policy)
                     if policy.temporal_depth:
                         await asyncio.to_thread(self.depth.reconcile_visual_reuse_page,policy)
                     if os.getenv('MEDIA_HISTORICAL_SHORT_SEMANTICS','0')=='1':
@@ -952,6 +987,7 @@ def install(app,indexer,require_auth):
             'mean_request_ms':sum(r[3] for r in rows)/len(rows) if rows else None,
             'host_health':indexer.n.perception.host_health,'active_batch_limit':indexer.n.perception.admission_limit(),
             'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics),
+            'prepared_posters':dict(indexer.prepared_posters.metrics),
             'discovery_frontier':dict(indexer.frontier_metrics)}
 
     @app.post('/api/media/index/prepared-captions/activation')
@@ -959,6 +995,12 @@ def install(app,indexer,require_auth):
         require_auth(req)
         try:return indexer.prepared_captions.activate(enabled,qualification)
         except (ValueError,OSError,RuntimeError):raise HTTPException(409,'Prepared caption activation unavailable')
+
+    @app.post('/api/media/index/prepared-posters/activation')
+    def prepared_poster_activation(req:Request,enabled:bool,space_digest:str|None=None):
+        require_auth(req)
+        try:return indexer.prepared_posters.activate(enabled,space_digest)
+        except (ValueError,OSError,RuntimeError):raise HTTPException(409,'Prepared poster activation unavailable')
 
     @app.post('/api/media/index/maintenance')
     def maintenance(req:Request,enabled:bool):
