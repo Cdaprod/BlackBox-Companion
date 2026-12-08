@@ -126,27 +126,60 @@ class PreparedCaptionWorker:
         self.next_attempt=time.monotonic()+10
         n=self.n
         if os.getenv('MEDIA_SERIAL_BACKGROUND_MODELS','0')!='1':return False
+        phase='health'
         try:
             health=n.perception.call('/health')
             if health.get('state')!='ready' or health.get('memory_pressure')!='normal':return False
+            phase='capabilities'
             caps=n.perception.call('/capabilities').get('captioning')
             if not isinstance(caps,dict) or caps.get('contract')!='independent-frame-caption-v1' or caps.get('producer')!=PRODUCER or caps.get('prompt_digest')!=PROMPT_DIGEST or caps.get('qualification_digest')!=qualification_digest(caps.get('qualification')):return False
             if caps.get('max_frames')!=24 or caps.get('physical_batch')!=12:return False
+            phase='selection'
             candidates,frames=self.select() if selection is None else selection
             if not candidates:return False
             # The reservation may have waited for an existing native job.
             # Reject source/evidence changes before sending frames to the host.
+            phase='reserved_evidence'
+            if len(candidates)!=len(frames):raise ValueError('Reserved cohort mismatch')
+            valid=[];encoded=[];discarded=0
             with n.r.db() as db:
-                for item in candidates:
+                if active_qualification(db)!=caps['qualification_digest']:
+                    raise ValueError('Caption activation changed')
+                for item,frame in zip(candidates,frames):
                     c=Candidate.parse({**item,'caption':'A temporary identity validation fixture'})
-                    if not source(db,c) or not matches_prepared(n,c):raise ValueError('Reserved evidence changed')
+                    # A stale individual sample must not poison unrelated
+                    # valid evidence in the same reservation. Never send it
+                    # to the host; the publisher still revalidates atomically.
+                    try:
+                        current=source(db,c) and matches_prepared(n,c)
+                        if current:
+                            current=hashlib.sha256(base64.b64decode(frame,validate=True)).hexdigest()==c.derivative_sha256
+                    except (ValueError,TypeError,KeyError,AttributeError):
+                        current=False
+                    if not current:
+                        discarded+=1;continue
+                    covered=db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes x ON x.node_id=r.id
+                        WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(x.active,1)=1
+                        AND json_extract(r.payload,'$.predicate')='visible_frame_description'
+                        AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001""",(c.asset,c.revision,c.seconds)).fetchone()
+                    if covered:
+                        discarded+=1;continue
+                    valid.append(item);encoded.append(frame)
+            if discarded:
+                self.metrics['reserved_frames_discarded']=self.metrics.get('reserved_frames_discarded',0)+discarded
+            if not valid:raise ValueError('Reserved evidence changed or already covered')
+            candidates,frames=valid,encoded
             # No global drain. The caller reserves the ordinary background lane.
             # Legacy host models must have naturally expired; never unload one.
+            phase='host_residency'
             if n.vision('host','/api/ps').get('models'):self.next_attempt=time.monotonic()+10;return False
             began=time.perf_counter()
+            phase='host_inference'
             result=n.perception.call('/captions',{'frames':frames})
+            phase='response_identity'
             if result.get('qualification_digest')!=caps['qualification_digest']:raise ValueError('Caption qualification changed')
             if n.maintenance:raise ValueError('Index maintenance started')
+            phase='publication'
             written=publish_inferred(n,candidates,result)
             self.metrics['runs']+=1;self.metrics['published']+=written['published']
             self.metrics['last']={'requested':len(candidates),'published':written['published'],'seconds':time.perf_counter()-began,'inference_seconds':result.get('inference_seconds')}
@@ -154,5 +187,11 @@ class PreparedCaptionWorker:
             return bool(written['published'])
         except Exception as error:
             self.metrics['errors']+=1;self.next_attempt=time.monotonic()+30
-            logging.getLogger(__name__).warning('Prepared caption batch deferred: %s',type(error).__name__)
+            # Only fixed stage and exception-class categories: no source IDs,
+            # captions, HTTP bodies or exception messages in telemetry.
+            kind=type(error).__name__
+            self.metrics['last_error']={'phase':phase,'type':kind}
+            failures=self.metrics.setdefault('errors_by_phase',{})
+            failures[phase]=failures.get(phase,0)+1
+            logging.getLogger(__name__).warning('Prepared caption batch deferred: phase=%s type=%s',phase,kind)
             return False

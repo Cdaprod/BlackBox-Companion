@@ -264,3 +264,47 @@ def test_caption_gap_scan_crosses_covered_page_and_revision_boundary(prepared,mo
     assert [x['id'] for x in selected]==[x['id'] for x in rows]
     assert len(encoded)==3
     assert all(x['revision']=='r1' for x in selected)
+
+def test_reserved_caption_cohort_keeps_valid_frames_after_partial_coverage(prepared,monkeypatch):
+    n,agent,asset,rows=prepared
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    worker=n.indexer.prepared_captions
+    original=qualified_response(rows)
+    monkeypatch.setattr(n,'vision',lambda *a,**kw:{'models':[]})
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/capabilities':return {'captioning':{k:v for k,v in original.items() if k not in ('captions','frame_sha256')}|{'max_frames':24,'physical_batch':12}}
+        assert path=='/captions'
+        assert len(body['frames'])==2
+        return qualified_response(rows[1:])
+    monkeypatch.setattr(n.perception,'call',call)
+    worker.activate(True,original['qualification_digest'])
+    selection=worker.select()
+    assert len(selection[0])==3
+    with n.r.db() as db:
+        o={**Candidate.parse(rows[0]).observation(),'producer':'deep-model'}
+        n.retrieval._write(db,'deep',asset,'r1',json.dumps(SPACE,sort_keys=True),'L3','apple_photos',o,[1.]+[0.]*383)
+    assert worker.run(selection)
+    assert worker.metrics['reserved_frames_discarded']==1
+    assert worker.metrics['published']==2
+    assert worker.metrics['errors']==0
+
+
+def test_worker_failure_phase_does_not_expose_exception_content(prepared,monkeypatch):
+    n,_,_,rows=prepared
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    worker=n.indexer.prepared_captions
+    original=qualified_response(rows)
+    monkeypatch.setattr(n,'vision',lambda *a,**kw:{'models':[]})
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/capabilities':return {'captioning':{k:v for k,v in original.items() if k not in ('captions','frame_sha256')}|{'max_frames':24,'physical_batch':12}}
+        raise ValueError('Private fixture text')
+    monkeypatch.setattr(n.perception,'call',call)
+    worker.activate(True,original['qualification_digest'])
+    assert not worker.run()
+    assert worker.metrics['last_error']=={'phase':'host_inference','type':'ValueError'}
+    assert worker.metrics['errors_by_phase']=={'host_inference':1}
+    assert 'Private fixture text' not in json.dumps(worker.metrics)
