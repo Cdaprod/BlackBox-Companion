@@ -53,6 +53,8 @@ import Darwin
     private var poller: Task<Void,Never>?
     private var thumbnailPoller: Task<Void,Never>?
     @Published private(set) var updateRequested = false
+    @Published private(set) var updateStatus = ""
+    private var updateGeneration = UUID()
     private var discoveryRunning = false
     private var thumbnailRunning = false
 
@@ -60,41 +62,46 @@ import Darwin
         guard !updateRequested else { return }
         let receipt = support.appendingPathComponent("update-helper-path")
         guard let raw = try? String(contentsOf: receipt, encoding: .utf8) else {
-            agentStatus = "Run the repository commissioning helper once to register updates."
+            updateStatus = "Run the repository commissioning helper once to register updates."
             return
         }
         let path = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let helper = URL(fileURLWithPath: path)
         guard path.hasPrefix("/"), helper.lastPathComponent == "Commission PhotoKit Agent.command",
               FileManager.default.isExecutableFile(atPath: path) else {
-            agentStatus = "Registered update helper unavailable; use the repository helper."
+            updateStatus = "Registered update helper unavailable; use the repository helper."
             return
         }
         updateRequested = true
-        agentStatus = "Update requested · draining active native work"
+        let generation = UUID()
+        updateGeneration = generation
+        updateStatus = "Update requested · draining active native work"
         Task { [weak self] in
             guard let self else { return }
-            let deadline = Date().addingTimeInterval(120)
-            while self.updateRequested && (self.busy || self.previewLoading || self.discoveryRunning || self.thumbnailRunning || self.contextLoading) {
-                if Date() >= deadline {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(120))
+            while self.updateRequested && self.updateGeneration == generation {
+                let pending = [(self.busy, "native job"), (self.previewLoading, "preview"), (self.discoveryRunning, "discovery checkpoint"), (self.thumbnailRunning, "thumbnail batch"), (self.contextLoading, "context refresh")].filter { $0.0 }.map { $0.1 }
+                if pending.isEmpty { break }
+                self.updateStatus = "Update draining · " + pending.joined(separator: ", ")
+                if ContinuousClock.now >= deadline {
                     self.updateRequested = false
-                    self.agentStatus = "Update deferred · native work still active; retry later."
+                    self.updateStatus = "Update deferred · still active: " + pending.joined(separator: ", ")
                     return
                 }
                 try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            guard self.updateRequested else { return }
+            guard self.updateRequested, self.updateGeneration == generation else { return }
             self.player?.pause()
             self.player = nil
             if NSWorkspace.shared.open(helper) {
-                self.agentStatus = "Updater opened · native intake paused until relaunch"
+                self.updateStatus = "Updater opened · native intake paused until relaunch"
                 let lock = self.support.appendingPathComponent(".agent-upgrade-lock")
-                let startupDeadline = Date().addingTimeInterval(30)
+                let startupDeadline = ContinuousClock.now.advanced(by: .seconds(30))
                 var sawLock = false
-                while self.updateRequested {
+                while self.updateRequested && self.updateGeneration == generation {
                     if FileManager.default.fileExists(atPath: lock.path) {
                         sawLock = true
-                    } else if sawLock || Date() >= startupDeadline {
+                    } else if sawLock || ContinuousClock.now >= startupDeadline {
                         self.resumeAfterUpdate()
                         return
                     }
@@ -102,18 +109,19 @@ import Darwin
                 }
             } else {
                 self.updateRequested = false
-                self.agentStatus = "Could not open update helper."
+                self.updateStatus = "Could not open update helper."
             }
         }
     }
 
     func resumeAfterUpdate() {
         guard !FileManager.default.fileExists(atPath: support.appendingPathComponent(".agent-upgrade-lock").path) else {
-            agentStatus = "Updater still active · native intake remains paused"
+            updateStatus = "Updater still active · native intake remains paused"
             return
         }
+        updateGeneration = UUID()
         updateRequested = false
-        agentStatus = "Native intake resumed · see updater output for installation status"
+        updateStatus = "Native intake resumed · see updater output for installation status"
     }
     private var discoveryTask: Task<Void,Never>?
     private var contextRefreshTask: Task<Void,Never>?
@@ -598,6 +606,7 @@ import Darwin
                         let count=delta.ids.count+delta.removed.count
                         if count>0 {discoveryStatus="Photos changes · \(count) references"}
                         for start in stride(from:0,to:delta.ids.count,by:100) {
+                            guard !updateRequested else { discoveryStatus="Discovery paused · uncommitted change token retained for replay"; return }
                             try Task.checkCancellation()
                             let ids=Array(delta.ids[start..<min(start+100,delta.ids.count)])
                             let records=AssetDiscovery.page(localIdentifiers:ids,includeLocation:includeLocation)
@@ -605,6 +614,7 @@ import Darwin
                             try await Task.sleep(nanoseconds:100_000_000)
                         }
                         for start in stride(from:0,to:delta.removed.count,by:100) {
+                            guard !updateRequested else { discoveryStatus="Discovery paused · uncommitted change token retained for replay"; return }
                             try Task.checkCancellation()
                             _=try await client.post("api/media/agent/discover",["assets":[],"baseline_scan_id":stored.scan,"removed_local_identifiers":Array(delta.removed[start..<min(start+100,delta.removed.count)])])
                         }
@@ -635,6 +645,7 @@ import Darwin
             let total=manifest.identifiers.count
 
             repeat {
+                guard !updateRequested else { discoveryStatus="Discovery paused at \(offset) / \(total) · checkpoint retained"; return }
                 try Task.checkCancellation()
                 let count=min(100,total-offset)
                 let records=AssetDiscovery.page(localIdentifiers:Array(manifest.identifiers[offset..<offset+count]),includeLocation:includeLocation)
@@ -642,6 +653,7 @@ import Darwin
                 // Retry the same page after transient failures. Replays are idempotent on the server.
                 var reply:[String:Any]?=nil
                 for attempt in 0..<3 {
+                    guard !updateRequested else { discoveryStatus="Discovery paused at \(offset) / \(total) · page replayable"; return }
                     do {reply=try await client.post("api/media/agent/discover",payload);break}
                     catch {
                         if case CompanionClient.ClientError.response(422)=error {
@@ -1195,6 +1207,7 @@ struct LibraryBrowser: View {
                     Text("Companion Library Agent").font(.title2.bold())
                     Text(probe.status).font(.caption).foregroundStyle(.secondary)
                     Text(probe.agentStatus).font(.caption)
+                    if !probe.updateStatus.isEmpty { Text(probe.updateStatus).font(.caption).accessibilityIdentifier("native-update-status") }
                     DisclosureGroup("Service status") {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(probe.discoveryStatus)
