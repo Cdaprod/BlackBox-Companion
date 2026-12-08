@@ -52,11 +52,11 @@ def prepared_caption_query(db,agent):
     sql="""SELECT r.id,r.asset_id,r.revision,r.space,r.vector,r.payload,
         p.local_id,p.seconds,p.derivative_sha256,p.review_digest,a.mode,a.qualification_digest
         FROM prepared_caption_lineage p
-        JOIN prepared_caption_admission_receipts a ON a.id=p.id
-        JOIN retrieval_records r ON r.id=p.id AND r.asset_id=p.asset_id AND r.revision=p.revision
-        JOIN media_assets m ON m.id=p.asset_id AND m.revision=p.revision AND m.source='apple_photos'
-        JOIN media_agents g ON g.id=p.owner AND g.revoked=0
-        JOIN native_assets n ON n.agent_id=p.owner AND n.asset_id=p.asset_id AND n.local_id=p.local_id
+        CROSS JOIN prepared_caption_admission_receipts a ON a.id=p.id
+        CROSS JOIN retrieval_records r ON r.id=p.id AND r.asset_id=p.asset_id AND r.revision=p.revision
+        CROSS JOIN media_assets m ON m.id=p.asset_id AND m.revision=p.revision AND m.source='apple_photos'
+        CROSS JOIN media_agents g ON g.id=p.owner AND g.revoked=0
+        CROSS JOIN native_assets n ON n.agent_id=p.owner AND n.asset_id=p.asset_id AND n.local_id=p.local_id
         LEFT JOIN context_nodes c ON c.node_id=r.id
         WHERE p.owner=? AND p.state='active' AND coalesce(c.active,1)=1
         AND json_extract(n.payload,'$.revision')=p.revision
@@ -337,23 +337,26 @@ def overview(db, agent):
     if policy.get('asset_ids'):
         eligible+=" AND a.id IN ("+",".join("?" for _ in policy['asset_ids'])+")"
         args.extend(policy['asset_ids'])
-    cte="""WITH eligible AS ("""+eligible+"""), owned_jobs AS (
-        SELECT m.key,m.asset_id,m.revision,m.state FROM media_analysis m
-        JOIN eligible e ON e.id=m.asset_id AND e.revision=m.revision
-        JOIN native_jobs j ON j.key=m.key AND j.agent_id=?
-        WHERE EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=j.agent_id
+    # Materialize the eligible references and authoritative jobs once.
+    # Keep only lightweight identities until the bounded vector sample is read.
+    cte="""WITH eligible AS MATERIALIZED ("""+eligible+"""), owned_jobs AS MATERIALIZED (
+        SELECT m.key,m.asset_id,m.revision,m.state FROM native_jobs j
+        CROSS JOIN media_analysis m ON m.key=j.key
+        WHERE j.agent_id=? AND (m.asset_id,m.revision) IN (SELECT id,revision FROM eligible)
+        AND EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=j.agent_id
             AND n.asset_id=m.asset_id AND n.local_id=json_extract(j.payload,'$.local_identifier')
             AND json_extract(n.payload,'$.revision')=m.revision)
         AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
-    ), owned AS (
-        SELECT r.id,r.asset_id,r.space,r.vector,CASE
+    ), owned AS MATERIALIZED (
+        SELECT r.id,r.asset_id,CASE
             WHEN r.level='L3' AND r.id LIKE j.key||':visual:%' THEN 'L3 visual'
             WHEN r.level='L3' AND json_extract(r.payload,'$.predicate')='visible_frame_description' THEN 'L3 text'
             WHEN r.level='L0' AND json_extract(r.payload,'$.predicate')='sampled_video_description' THEN 'L0'
             WHEN r.level='L1' AND json_extract(r.payload,'$.predicate')='sampled_interval_description' THEN 'L1'
             WHEN r.level='L2' AND json_extract(r.payload,'$.predicate')='sampled_visual_change' THEN 'L2'
             ELSE NULL END AS kind
-        FROM retrieval_records r JOIN owned_jobs j ON j.key=substr(r.id,1,instr(r.id,':')-1)
+        FROM eligible e CROSS JOIN retrieval_records r ON r.asset_id=e.id AND r.revision=e.revision
+        JOIN owned_jobs j ON j.key=substr(r.id,1,instr(r.id,':')-1)
         AND j.asset_id=r.asset_id AND j.revision=r.revision AND j.state='completed'
         LEFT JOIN context_nodes c ON c.node_id=r.id
         WHERE r.provider='apple_photos' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
@@ -362,20 +365,34 @@ def overview(db, agent):
     params=args+[agent]
     prepared_sql,prepared_args=prepared_caption_query(db,agent)
     if prepared_sql is None:
-        cte+=", prepared AS (SELECT id,asset_id,space,vector FROM owned WHERE 0)"
+        cte+=", prepared AS MATERIALIZED (SELECT id,asset_id FROM owned WHERE 0)"
     else:
-        cte+=", prepared AS (SELECT p.id,p.asset_id,p.space,p.vector FROM ("+prepared_sql+") p JOIN eligible e ON e.id=p.asset_id AND e.revision=p.revision)"
+        cte+=", prepared AS MATERIALIZED (SELECT p.id,p.asset_id FROM ("+prepared_sql+") p WHERE (p.asset_id,p.revision) IN (SELECT id,revision FROM eligible))"
         params+=prepared_args
-    cte+=", combined AS (SELECT id,asset_id,space,vector,kind FROM owned UNION ALL SELECT id,asset_id,space,vector,'L3 text' FROM prepared) "
-    total=db.execute(cte+"SELECT count(*) FROM eligible",params).fetchone()[0]
-    keys=('L0','L1','L2','L3 visual','L3 text','L3 union')
-    # Aggregate once rather than evaluating the ownership join twice.
-    expressions=["count(DISTINCT CASE WHEN kind='"+k+"' THEN asset_id END)" for k in keys[:-1]]
-    expressions.append("count(DISTINCT CASE WHEN kind IN ('L3 visual','L3 text') THEN asset_id END)")
-    counts=dict(zip(keys,db.execute(cte+"SELECT "+",".join(expressions)+" FROM combined",params).fetchone()))
-    jobs=dict(db.execute(cte+"SELECT state,count(*) FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY state",params))
-    sample=db.execute(cte+"SELECT id,space,vector FROM owned WHERE kind='L3 visual' AND length(vector) BETWEEN 4 AND 16384 ORDER BY id LIMIT 256",params).fetchall()
-    caption_sample=db.execute(cte+"SELECT id,space,vector FROM prepared ORDER BY id LIMIT 256",params).fetchall()
+    cte+=", combined AS MATERIALIZED (SELECT id,asset_id,kind FROM owned UNION ALL SELECT id,asset_id,'L3 text' FROM prepared) "
+    # One statement shares the materialized cohorts across all aggregate
+    # and sample queries; do not rebuild the full catalog on each subquery.
+    rows=db.execute(cte+"""
+        SELECT 'eligible',NULL,count(*) FROM eligible
+        UNION ALL SELECT 'coverage',kind,count(DISTINCT asset_id) FROM combined WHERE kind IS NOT NULL GROUP BY kind
+        UNION ALL SELECT 'coverage','L3 union',count(DISTINCT asset_id) FROM combined WHERE kind IN ('L3 visual','L3 text')
+        UNION ALL SELECT 'jobs',state,count(*) FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY state
+        UNION ALL SELECT 'visual',id,NULL FROM (
+            SELECT o.id FROM owned o JOIN retrieval_records r ON r.id=o.id
+            WHERE o.kind='L3 visual' AND length(r.vector) BETWEEN 4 AND 16384 ORDER BY o.id LIMIT 256)
+        UNION ALL SELECT 'caption',id,NULL FROM (SELECT id FROM prepared ORDER BY id LIMIT 256)
+        """,params).fetchall()
+    total=0;counts={};jobs={};visual_ids=[];caption_ids=[]
+    for category,key,value in rows:
+        if category=='eligible':total=value
+        elif category=='coverage':counts[key]=value
+        elif category=='jobs':jobs[key]=value
+        elif category=='visual':visual_ids.append(key)
+        elif category=='caption':caption_ids.append(key)
+    def vectors(ids):
+        if not ids:return []
+        return db.execute("SELECT id,space,vector FROM retrieval_records WHERE id IN ("+",".join("?" for _ in ids)+") ORDER BY id",ids).fetchall()
+    sample=vectors(visual_ids);caption_sample=vectors(caption_ids)
     now=time.time()
     return {'schemaVersion':1,'observedAt':now,'eligibleVideos':total,
         'coverage':[{'layer':key,'present':counts.get(key,0),'eligible':total} for key in ('L0','L1','L2','L3 visual','L3 text','L3 union')],
