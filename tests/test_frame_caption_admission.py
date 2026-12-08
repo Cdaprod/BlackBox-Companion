@@ -194,3 +194,56 @@ def test_caption_lane_does_not_steal_existing_reservation(prepared,monkeypatch):
         assert asyncio.run(n.indexer.prepared_caption_step(policy)) is False
         assert n.keyword_busy is True
     finally:n.keyword_busy=False
+
+
+def test_caption_reservation_drains_existing_lane_and_releases(prepared,monkeypatch):
+    import asyncio
+    from bridge.progressive import IndexingPolicy
+    n,agent,asset,rows=prepared
+    worker=n.indexer.prepared_captions
+    selection=([{'id':'fixture'}],['fixture'])
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    monkeypatch.setattr(worker,'select',lambda:selection)
+    monkeypatch.setattr(n,'vision',lambda *a,**kw:{'models':[]})
+    n.active_batches['existing']='visual'
+    seen=[]
+    def run(selected):
+        assert selected is selection
+        assert n.keyword_busy and not n.maintenance and not n.active_batches
+        seen.append(True)
+        return True
+    monkeypatch.setattr(worker,'run',run)
+    async def exercise():
+        policy=IndexingPolicy(enabled=True,semantic_enrichment=True,prepared_media=True)
+        task=asyncio.create_task(n.indexer.prepared_caption_step(policy))
+        for _ in range(100):
+            if n.keyword_busy:break
+            await asyncio.sleep(.01)
+        assert n.keyword_busy and not task.done()
+        assert n.active_batches=={'existing':'visual'}
+        n.active_batches.pop('existing')
+        assert await task is True
+        assert not n.keyword_busy and not n.maintenance
+    asyncio.run(exercise())
+    assert seen==[True]
+
+def test_reserved_caption_evidence_rechecked_before_host_request(prepared,monkeypatch):
+    n,agent,asset,rows=prepared
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    worker=n.indexer.prepared_captions
+    result=qualified_response(rows)
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/capabilities':return {'captioning':{k:v for k,v in result.items() if k not in ('captions','frame_sha256')}|{'max_frames':24,'physical_batch':12}}
+        raise AssertionError('Stale evidence must not reach the caption endpoint')
+    monkeypatch.setattr(n.perception,'call',call)
+    worker.activate(True,result['qualification_digest'])
+    selection=worker.select()
+    assert len(selection[0])==3
+    with n.prepared.db() as db:
+        db.execute("UPDATE prepared SET state='pending' WHERE owner=? AND asset=?",(agent,asset))
+    assert worker.run(selection) is False
+    assert worker.metrics['errors']==1
+    with n.r.db() as db:
+        assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==0

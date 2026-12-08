@@ -11,9 +11,9 @@ import math
 import os
 import time
 try:
-    from .frame_caption_admission import Candidate,VERSION,PRODUCER,PROMPT_DIGEST,source,qualification_digest,publish_inferred,active_qualification,ACTIVATION_KEY
+    from .frame_caption_admission import Candidate,VERSION,PRODUCER,PROMPT_DIGEST,source,qualification_digest,publish_inferred,active_qualification,ACTIVATION_KEY,matches_prepared
 except ImportError:
-    from frame_caption_admission import Candidate,VERSION,PRODUCER,PROMPT_DIGEST,source,qualification_digest,publish_inferred,active_qualification,ACTIVATION_KEY
+    from frame_caption_admission import Candidate,VERSION,PRODUCER,PROMPT_DIGEST,source,qualification_digest,publish_inferred,active_qualification,ACTIVATION_KEY,matches_prepared
 
 class PreparedCaptionWorker:
     def __init__(self,native):
@@ -92,7 +92,7 @@ class PreparedCaptionWorker:
                 except (ValueError,TypeError,KeyError):continue
         return candidates,encoded
 
-    def run(self):
+    def run(self,selection=None):
         """Called off the event loop while the coordinator holds one lane."""
         if not self.enabled() or self.n.maintenance:return False
         if time.monotonic()<self.next_attempt:return False
@@ -105,8 +105,14 @@ class PreparedCaptionWorker:
             caps=n.perception.call('/capabilities').get('captioning')
             if not isinstance(caps,dict) or caps.get('contract')!='independent-frame-caption-v1' or caps.get('producer')!=PRODUCER or caps.get('prompt_digest')!=PROMPT_DIGEST or caps.get('qualification_digest')!=qualification_digest(caps.get('qualification')):return False
             if caps.get('max_frames')!=24 or caps.get('physical_batch')!=12:return False
-            candidates,frames=self.select()
+            candidates,frames=self.select() if selection is None else selection
             if not candidates:return False
+            # The reservation may have waited for an existing native job.
+            # Reject source/evidence changes before sending frames to the host.
+            with n.r.db() as db:
+                for item in candidates:
+                    c=Candidate.parse({**item,'caption':'A temporary identity validation fixture'})
+                    if not source(db,c) or not matches_prepared(n,c):raise ValueError('Reserved evidence changed')
             # No global drain. The caller reserves the ordinary background lane.
             # Legacy host models must have naturally expired; never unload one.
             if n.vision('host','/api/ps').get('models'):self.next_attempt=time.monotonic()+10;return False

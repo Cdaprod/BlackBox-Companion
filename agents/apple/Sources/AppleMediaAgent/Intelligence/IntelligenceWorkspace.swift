@@ -27,7 +27,7 @@ struct IntelligenceWorkspace: View {
             }
         }
     }
-    @State private var page: Page = .activity
+    @State private var page: Page = .catalog
 
     var body: some View {
         HStack(spacing: 0) {

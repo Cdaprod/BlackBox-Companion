@@ -713,15 +713,44 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if not (policy.enabled and policy.semantic_enrichment and policy.prepared_media and worker.enabled()):
             return False
         n=self.n
-        if n.maintenance or n.inflight or n.keyword_busy or time.monotonic()<worker.next_attempt:return False
-        # Reserve one ordinary lane, not global maintenance. Keep the reservation
-        # until any off-loop inference has actually returned.
+        if n.maintenance or n.keyword_busy or time.monotonic()<worker.next_attempt:return False
+        # Only reserve capacity for an actual bounded gap. The cursor advances
+        # outside the reservation and source/evidence is rechecked before inference.
+        selection=await asyncio.to_thread(worker.select)
+        if not selection[0]:
+            worker.next_attempt=time.monotonic()+20
+            return False
+        if n.maintenance or n.keyword_busy or not worker.enabled():return False
+        # Stop new background claims, not operator previews or existing leases.
+        # A bounded reservation removes idle-pipeline starvation without forcing
+        # cancellation or an unbounded stop of the other indexing lanes.
         n.keyword_busy=True
+        began=time.monotonic()
         try:
-            with self.r.db() as db:
-                if db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
-                    WHERE m.state='running' OR (m.state='sampling' AND j.lease_until>?) LIMIT 1""",(time.time(),)).fetchone():return False
-            task=asyncio.create_task(asyncio.to_thread(worker.run))
+            deadline=began+45
+            while True:
+                if n.maintenance or not worker.enabled():return False
+                with self.r.db() as db:
+                    active=db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                        WHERE m.state='running' OR (m.state='sampling' AND j.lease_until>?) LIMIT 1""",(time.time(),)).fetchone()
+                if not active and not n.active_batches:break
+                if time.monotonic()>=deadline:
+                    worker.next_attempt=time.monotonic()+30
+                    worker.metrics['reservation_deferrals']=worker.metrics.get('reservation_deferrals',0)+1
+                    return False
+                await asyncio.sleep(1)
+            # The ordinary host model keep-alive may still be active. Give it
+            # bounded time to expire naturally; never force-unload a model.
+            while True:
+                if n.maintenance or not worker.enabled():return False
+                resident=await asyncio.to_thread(n.vision,'host','/api/ps')
+                if not resident.get('models'):break
+                if time.monotonic()>=deadline:
+                    worker.next_attempt=time.monotonic()+30
+                    return False
+                await asyncio.sleep(2)
+            worker.metrics['last_reservation_seconds']=time.monotonic()-began
+            task=asyncio.create_task(asyncio.to_thread(worker.run,selection))
             try:return await asyncio.shield(task)
             except asyncio.CancelledError:
                 await task

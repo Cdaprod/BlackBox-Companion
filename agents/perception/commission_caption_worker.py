@@ -10,9 +10,9 @@ from benchmark_mvge_semantics import CHECKPOINT,bridge_residency,fixtures
 from qualify_frame_captioner import OUTPUT
 from commission_mvge import PLIST,LABEL,LAUNCHCTL,NEW as BASE,run,inspect,env,mounts,others,ready,snap,drain,atomic,local_encoder
 
-TAG='blackbox-companion-bridge-candidate:mvge-caption-20261207'
+TAG='blackbox-companion-bridge-candidate:mvge-caption-20261208'
 OLD='sha256:fa4291b0920366480ff003fb1a0fd8baf4ee2e10adf289bf538cc71d875d586f'
-BACKUP=ROOT/'.runtime/mvge-caption-20261207'
+BACKUP=ROOT/'.runtime/mvge-caption-20261208'
 OVERRIDE=BACKUP/'candidate.yaml'
 NEW=BASE+['-f',str(OVERRIDE)]
 KEY='prepared_caption_inference_v1'
@@ -26,6 +26,20 @@ print(json.dumps(r[0] if r else None))""")
 
 def restart():
     subprocess.run([LAUNCHCTL,'kickstart','-k',f'gui/{os.getuid()}/{LABEL}'],check=True,timeout=30)
+
+def reload_job():
+    # Only the already-authorized, existing LaunchAgent is replaced.
+    domain=f'gui/{os.getuid()}'
+    target=domain+'/'+LABEL
+    subprocess.run([LAUNCHCTL,'bootout',target],check=True,timeout=30)
+    subprocess.run([LAUNCHCTL,'bootstrap',domain,str(PLIST)],check=True,timeout=30)
+
+def restore_job(plist):
+    domain=f'gui/{os.getuid()}'
+    target=domain+'/'+LABEL
+    subprocess.run([LAUNCHCTL,'bootout',target],timeout=30,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    atomic(PLIST,plist)
+    subprocess.run([LAUNCHCTL,'bootstrap',domain,str(PLIST)],check=True,timeout=30)
 
 def resume():
     for _ in range(3):
@@ -41,7 +55,11 @@ def main():
     assert 'MEDIA_SERIAL_BACKGROUND_MODELS=1' in env(before)
     expected=local_encoder('/space');old_caps=local_encoder('/capabilities')
     assert old_caps.get('execution',{}).get('engine')=='mlx' and 'captioning' not in old_caps
-    old_plist=PLIST.read_bytes();args=plistlib.loads(old_plist)['ProgramArguments']
+    old_plist=PLIST.read_bytes();configuration=plistlib.loads(old_plist);args=configuration['ProgramArguments']
+    assert configuration.get('ProcessType')=='Background'
+    qualified=dict(configuration,ProcessType='Standard')
+    candidate_plist=plistlib.dumps(qualified)
+    assert {k:v for k,v in qualified.items() if k!='ProcessType'}=={k:v for k,v in configuration.items() if k!='ProcessType'}
     service=Path(args[1]);assert service==ROOT/'.runtime/releases/encoder.nhCnP2Og/src/service.py'
     marker=service.with_name('caption-runtime.json');provider=service.with_name('caption_provider.py')
     assert not marker.exists() and not provider.exists()
@@ -61,10 +79,10 @@ def main():
     assert new['services']['blackbox-bridge']['environment'].pop('MEDIA_PREPARED_CAPTION_INFERENCE')=='1'
     assert old==new
     candidate_id=run([DOCKER,'image','inspect','--format','{{.Id}}',TAG]).strip()
-    assert candidate_id.startswith('sha256:61336df3f88d')
+    assert candidate_id==os.environ['CAPTION_CANDIDATE_IMAGE_ID']
     other=others();start=snap()
     assert start['activated']==['enabled'] and start['policy']['enabled'] and start['policy']['semantic_enrichment']
-    paused=changed=bridge_attempt=activation_attempt=success=False
+    paused=changed=bridge_attempt=activation_attempt=success=plist_changed=False
     try:
         paused=True;drain(240);retained=snap()
         for _ in range(15):
@@ -75,7 +93,11 @@ def main():
         atomic(provider,(ROOT/'agents/perception/caption_provider.py').read_bytes())
         atomic(marker,json.dumps({'checkpoint':str(CHECKPOINT),'qualification':str(OUTPUT)}).encode())
         atomic(service,candidate.encode())
-        restart();caps=ready(expected,True,timeout=240)
+        # Standard was the only tested launchd process type that completed
+        # the synthetic caption workload within its bounded deadline.
+        plist_changed=True
+        atomic(PLIST,candidate_plist)
+        reload_job();caps=ready(expected,True,timeout=240)
         cap=caps.get('captioning')
         assert cap and cap['qualification_digest']==QUALIFICATION and cap['max_frames']==24
         # Test actual installed route using generated images only.
@@ -97,7 +119,7 @@ def main():
         assert min(sum(x*y for x,y in zip(a,b)) for a,b in zip(test['vectors'],oldref['vectors']))>=.999
         assert sum(x*y for x,y in zip(test['query'],oldref['query']))>=.999
         assert local_encoder('/health')['memory_pressure']=='normal'
-        assert PLIST.read_bytes()==old_plist
+        assert plistlib.loads(PLIST.read_bytes())==qualified
         bridge_attempt=True
         subprocess.run(NEW+['up','-d','--no-deps','--no-build','--pull','never','blackbox-bridge'],cwd=ROOT,check=True,timeout=90,stdout=subprocess.DEVNULL)
         for _ in range(10):
@@ -136,7 +158,9 @@ print(json.dumps(all(d.execute('SELECT 1 FROM media_analysis WHERE key=?',(x,)).
                     if bridge_attempt:drain(180)
                     if changed:
                         atomic(service,prior);marker.unlink(missing_ok=True);provider.unlink(missing_ok=True)
-                        restart();ready(expected,True,timeout=240)
+                        if plist_changed:restore_job(old_plist)
+                        else:restart()
+                        ready(expected,True,timeout=240)
                     if bridge_attempt:subprocess.run(BASE+['up','-d','--no-deps','--no-build','--pull','never','blackbox-bridge'],cwd=ROOT,check=True,timeout=90,stdout=subprocess.DEVNULL)
                 finally:
                     if paused:resume()

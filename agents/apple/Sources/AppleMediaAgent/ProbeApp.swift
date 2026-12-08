@@ -35,6 +35,11 @@ import Darwin
     private var playbackWorker: Task<Void,Error>?
     private var requests: [PHImageRequestID] = []
     private var client: CompanionClient?
+    var studioClient: AgentIntelligenceClient? { client.map { AgentIntelligenceClient(client: $0) } }
+    var studioSelection: AgentAssetReference? {
+        guard photosAuthorized, let asset = videos.first(where: { $0.localIdentifier == selected }) else { return nil }
+        return AgentAssetReference(localIdentifier: asset.localIdentifier, revision: AssetDiscovery.revision(asset))
+    }
     private var poller: Task<Void,Never>?
     private var thumbnailPoller: Task<Void,Never>?
     private var discoveryTask: Task<Void,Never>?
@@ -922,6 +927,7 @@ private func durationLabel(_ duration: Double) -> String {
 
 struct LibraryBrowser: View {
     @ObservedObject var probe: Probe
+    @State private var showIntelligence = false
     private var selectedAsset: PHAsset? { probe.videos.first { $0.localIdentifier == probe.selected } ?? AssetDiscovery.asset(localIdentifier:probe.selected) }
 
     var body: some View {
@@ -938,6 +944,7 @@ struct LibraryBrowser: View {
                 Spacer()
                 Button("Allow Photos access", action: probe.authorize)
                 Button("Refresh library") { probe.refreshLibrary() }
+                Button("Intelligence Studio", systemImage: "cpu") { showIntelligence = true }
             }
             HStack {
                 Picker("Media", selection: Binding(get: { probe.browsingImages }, set: { probe.refreshLibrary(images: $0) })) {
@@ -1066,6 +1073,18 @@ struct LibraryBrowser: View {
                 }.frame(minWidth: 300)
             }
         }.padding(16).frame(minWidth: 850, minHeight: 600)
+        .sheet(isPresented: $showIntelligence) {
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Companion — Intelligence Studio").font(.headline)
+                    Spacer()
+                    Button("Done") { showIntelligence = false }
+                }.padding(12)
+                Divider()
+                IntelligenceWorkspace(client: probe.studioClient, selection: probe.studioSelection,
+                                      selectedEvidence: nil, snapshot: nil, models: nil, projection: nil)
+            }.frame(minWidth: 850, minHeight: 600)
+        }
     }
 }
 
