@@ -9,6 +9,7 @@ import os
 import secrets
 import time
 import uuid
+from typing import Literal
 from urllib.error import URLError, HTTPError
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
@@ -124,6 +125,12 @@ class Frame(Strict):
     requested_seconds:float=Field(ge=0)
     actual_seconds:float=Field(ge=0)
     jpeg:str=Field(max_length=1_333_336)
+
+class SamplingFailure(Strict):
+    reason:Literal['unknown','source_missing','revision_changed','invalid_sampling',
+        'source_network_required','source_unavailable','source_locality_unverified',
+        'frame_extraction','frame_encoding','frame_delivery_rejected','frame_delivery_transport',
+        'cancelled']='unknown'
 
 class Frames(Strict):
     revision:str=Field(min_length=1,max_length=200)
@@ -764,6 +771,23 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             body.frames.clear()
             self.active_batches.pop(key,None)
 
+    def fail_sampling(self,agent,key,reason='unknown'):
+        # A late failed acknowledgement cannot invalidate accepted inference.
+        reason=SamplingFailure(reason=reason).reason
+        now=time.time()
+        message=('Photos sampling unavailable or timed out; previous observations preserved'
+                 if reason=='unknown' else 'Photos sampling: '+reason+'; previous observations preserved')
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute("""SELECT m.state,j.lease_until FROM native_jobs j
+                JOIN media_analysis m ON m.key=j.key JOIN media_agents a ON a.id=j.agent_id AND a.revoked=0
+                WHERE j.key=? AND j.agent_id=?""",(key,agent)).fetchone()
+            if not row:raise KeyError('Job not found')
+            if row[0]!='sampling' or row[1]<now:return {'state':row[0],'failure_recorded':False}
+            changed=db.execute("""UPDATE media_analysis SET state='error',error=?,updated=?
+                WHERE key=? AND state='sampling'""",(message,now,key)).rowcount
+            return {'state':'error','failure_recorded':bool(changed)}
+
     def fail(self,key,state,message):
         with self.r.db() as db:db.execute('UPDATE media_analysis SET state=?,error=?,updated=? WHERE key=? AND state IN ("queued","sampling","running")',(state,message,time.time(),key))
 
@@ -1129,12 +1153,10 @@ def install(app,native,require_auth):
         try:return native.accept(agent,key,Frames.model_validate_json(data))
         except (ValueError,TypeError,KeyError,OSError):raise HTTPException(422,'Invalid, expired or already accepted frame batch')
     @app.post('/api/media/agent/jobs/{key}/fail')
-    def fail(req:Request,key:str):
+    def fail(req:Request,key:str,b:SamplingFailure|None=None):
         agent=native.authenticate(req)
-        with native.r.db() as db:row=db.execute('SELECT 1 FROM native_jobs WHERE key=? AND agent_id=?',(key,agent)).fetchone()
-        if not row:raise HTTPException(404,'Job not found')
-        native.fail(key,'error','Photos sampling unavailable or timed out; previous observations preserved')
-        return {'state':'error'}
+        try:return native.fail_sampling(agent,key,b.reason if b else 'unknown')
+        except KeyError:raise HTTPException(404,'Job not found')
     @app.post('/api/assets/analysis/{key}/cancel')
     def cancel(req:Request,key:str):require_auth(req);native.fail(key,'cancelled','Operator cancelled');return native.r.job(key)
     @app.get('/api/media/index/status')

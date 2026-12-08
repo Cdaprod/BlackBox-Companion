@@ -23,6 +23,29 @@ public enum MediaAccess {
         }
     }
 
+    public static func verifiedLocalFile(_ asset:AVAsset) -> Bool {
+        guard let url=(asset as? AVURLAsset)?.url, url.isFileURL,
+              url.host == nil || url.host == "" || url.host == "localhost" else {return false}
+        return true
+    }
+
+    /// Resolve the current edit as a local AVAsset, never a network stream.
+    public static func localCurrentVideo(_ asset:PHAsset) async -> AVPlayerItem? {
+        let local:AVAsset? = await withCheckedContinuation { continuation in
+            let state=CompletionGate(continuation)
+            let options=PHVideoRequestOptions()
+            options.version = .current; options.deliveryMode = .highQualityFormat
+            options.isNetworkAccessAllowed=false
+            let manager=PHImageManager.default()
+            let id=manager.requestAVAsset(forVideo:asset,options:options) { source,_,_ in
+                state.finish(source.flatMap {verifiedLocalFile($0) ? $0 : nil})
+            }
+            state.setCancellation {manager.cancelImageRequest(id)}
+            DispatchQueue.global().asyncAfter(deadline:.now()+12) {state.finish(nil)}
+        }
+        return local.map {AVPlayerItem(asset:$0)}
+    }
+
     /// Request only the original AVAsset with PhotoKit network access disabled.
     /// Do not play, export, decode, or read the resource into application storage.
     static func localOriginal(_ asset: PHAsset, seconds: Double) async throws -> (AVAsset?, OriginalAccess) {

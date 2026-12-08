@@ -636,7 +636,7 @@ import Darwin
     func execute(_ job:[String:Any],client:CompanionClient) async {
         guard let key=job["key"] as? String,let local=job["local_identifier"] as? String,let revision=job["revision"] as? String,
               let asset=AssetDiscovery.asset(localIdentifier:local) else {
-            if let key=job["key"] as? String {_=try? await client.post("api/media/agent/jobs/"+key+"/fail")}
+            if let key=job["key"] as? String {_=try? await client.post("api/media/agent/jobs/"+key+"/fail",["reason":"source_missing"])}
             return
         }
         if job["purpose"] as? String == "preview" {
@@ -656,28 +656,41 @@ import Darwin
         busy=true;defer {busy=false}
         agentStatus="Sampling Photos frames for Companion"
         let began=ContinuousClock.now
+        var failure="revision_changed"
         do {
             guard AssetDiscovery.revision(asset) == revision else {throw MediaAccess.AccessError.noFrame}
             if asset.mediaType == .image {
                 guard job["purpose"] as? String == "perception" else {throw MediaAccess.AccessError.noFrame}
+                failure="frame_extraction"
                 let image=try await PhotoSampling.image(asset)
+                failure="frame_encoding"
                 let bytes=try await MediaAccess.jpeg(image)
+                failure="revision_changed"
                 guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
                 var usage=rusage();getrusage(RUSAGE_SELF,&usage)
                 let elapsed=began.duration(to:ContinuousClock.now)
+                failure="frame_delivery_transport"
                 _=try await client.post("api/media/agent/jobs/"+key+"/frames",["revision":revision,"frames":[["requested_seconds":0,"actual_seconds":0,"jpeg":bytes.base64EncodedString()]],"sampling_seconds":Double(elapsed.components.seconds)+Double(elapsed.components.attoseconds)/1e18,"native_peak_memory_bytes":usage.ru_maxrss])
                 agentStatus="Local image representation indexed · no network retrieval or media exports"
                 return
             }
+            failure="invalid_sampling"
             guard let rawSampling=job["sampling"] as? [String:Any] else {throw AnalysisSamplingPolicy.Invalid.sampling}
             let sampling=try AnalysisSamplingPolicy.parse(rawSampling)
+            failure="source_unavailable"
             let before=await MediaAccess.resourceAvailability(asset)
-            let (item,_)=await MediaAccess.requestVideo(asset,network:sampling.networkAllowed,original:false)
-            guard let item else {throw MediaAccess.AccessError.noFrame}
-            if !sampling.networkAllowed {
-                // A local-only request must not fall back to an unverified remote player source.
-                guard let url=(item.asset as? AVURLAsset)?.url,url.isFileURL,
-                      url.host == nil || url.host == "" || url.host == "localhost" else {throw MediaAccess.AccessError.noFrame}
+            let (fast,info)=await MediaAccess.requestVideo(asset,network:sampling.networkAllowed,original:false)
+            var resolved=fast
+            if !sampling.networkAllowed && !(fast.map {MediaAccess.verifiedLocalFile($0.asset)} ?? false) {
+                if fast == nil && (info?[PHImageResultIsInCloudKey] as? Bool == true) {
+                    failure="source_network_required";throw MediaAccess.AccessError.noFrame
+                }
+                failure=fast == nil ? "source_unavailable" : "source_locality_unverified"
+                resolved=await MediaAccess.localCurrentVideo(asset)
+            }
+            guard let item=resolved else {throw MediaAccess.AccessError.noFrame}
+            if !sampling.networkAllowed && !MediaAccess.verifiedLocalFile(item.asset) {
+                failure="source_locality_unverified";throw MediaAccess.AccessError.noFrame
             }
             let generator=AVAssetImageGenerator(asset:item.asset)
             generator.appliesPreferredTrackTransform=true;generator.maximumSize=CGSize(width:sampling.maxEdge,height:sampling.maxEdge)
@@ -687,12 +700,15 @@ import Darwin
             for fraction in sampling.fractions {
                 try Task.checkCancellation()
                 let requested=asset.duration*fraction
+                failure="frame_extraction"
                 let image:CGImage;let actual:Double
                 do {let frame=try await MediaAccess.generatedFrame(generator,at:CMTime(seconds:requested,preferredTimescale:600));image=frame.image;actual=frame.actualTime.seconds}
                 catch {let frame=try await MediaAccess.playbackFrame(item,at:requested);image=frame.0;actual=frame.1}
+                failure="frame_encoding"
                 let data=try await MediaAccess.jpeg(image,maxEdge:sampling.maxEdge)
                 frames.append(["requested_seconds":requested,"actual_seconds":actual,"jpeg":data.base64EncodedString()])
             }
+            failure="revision_changed"
             guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
             let after=await MediaAccess.resourceAvailability(asset)
             var usage=rusage();getrusage(RUSAGE_SELF,&usage)
@@ -703,12 +719,15 @@ import Darwin
                 return NSNull()
             }
             let payload:[String:Any]=["revision":revision,"frames":frames,"sampling_seconds":Double(elapsed.components.seconds)+Double(elapsed.components.attoseconds)/1e18,"native_peak_memory_bytes":usage.ru_maxrss,"original_network_required_before":networkRequired(before),"original_network_required_after":networkRequired(after)]
+            failure="frame_delivery_transport"
             _=try await client.post("api/media/agent/jobs/"+key+"/frames",payload)
             frames.removeAll()
             agentStatus="Frames delivered to local inference · no media files exported"
         } catch {
-            _=try? await client.post("api/media/agent/jobs/"+key+"/fail")
-            agentStatus="Sampling failed; saved knowledge remains available"
+            if error is CancellationError {failure="cancelled"}
+            else if failure=="frame_delivery_transport", case CompanionClient.ClientError.response(let code)=error, code>=400 && code<500 {failure="frame_delivery_rejected"}
+            _=try? await client.post("api/media/agent/jobs/"+key+"/fail",["reason":failure])
+            agentStatus="Sampling: "+failure.replacingOccurrences(of:"_",with:" ")+" · saved knowledge retained"
         }
     }
     func select(_ id: String) {

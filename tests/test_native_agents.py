@@ -1262,3 +1262,30 @@ def test_temporal_interval_descriptions_are_not_asset_captions(native):
         with native.r.db() as db:
             assert not sampled_context(db,asset,'r1')['description']
     asyncio.run(run())
+
+def test_sampling_failure_is_scoped_bounded_and_cannot_cancel_accepted_inference(native):
+    import time
+    app=FastAPI()
+    install(app,native,lambda req:None)
+    owner=native.pair('owner');other=native.pair('other')
+    agent=owner['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    key=asyncio.run(native.analyze(asset))['key']
+    auth={'Authorization':'Bearer '+owner['token']}
+    foreign={'Authorization':'Bearer '+other['token']}
+    with TestClient(app) as c:
+        path='/api/media/agent/jobs/'+key+'/fail'
+        assert c.post(path,headers=auth,json={'reason':'source_unavailable'}).json()=={'state':'queued','failure_recorded':False}
+        assert native.claim(agent)['job']['key']==key
+        assert c.post(path,headers=foreign,json={'reason':'source_unavailable'}).status_code==404
+        assert c.post(path,headers=auth,json={'reason':'arbitrary private error'}).status_code==422
+        assert c.post(path,headers=auth,json={'reason':'source_locality_unverified'}).json()=={'state':'error','failure_recorded':True}
+        assert 'source_locality_unverified' in native.r.job(key)['error']
+        with native.r.db() as db:
+            db.execute("UPDATE media_analysis SET state='sampling',error=NULL WHERE key=?",(key,))
+            db.execute("UPDATE native_jobs SET lease_until=? WHERE key=?",(time.time()-1,key))
+        assert c.post(path,headers=auth,json={'reason':'frame_extraction'}).json()=={'state':'sampling','failure_recorded':False}
+        with native.r.db() as db:
+            db.execute("UPDATE media_analysis SET state='running',error=NULL WHERE key=?",(key,))
+            db.execute("UPDATE native_jobs SET lease_until=? WHERE key=?",(time.time()+120,key))
+        assert c.post(path,headers=auth,json={'reason':'frame_delivery_transport'}).json()=={'state':'running','failure_recorded':False}
+        assert native.r.job(key)['error'] is None
