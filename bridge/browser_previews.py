@@ -1,0 +1,207 @@
+"""Explicit-open temporary previews; network retrieval only after scoped owner approval."""
+import base64
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from fastapi import HTTPException, Request
+from fastapi.responses import Response
+from pydantic import BaseModel, ConfigDict, Field
+
+MAX_BYTES=24*1024*1024
+CHUNK_BYTES=512*1024
+TTL=180
+HEADERS={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}
+
+class OpenPreview(BaseModel):
+    model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+    asset_id:str=Field(pattern=r'^[0-9a-f]{64}$')
+    revision:str=Field(min_length=1,max_length=200)
+    start:float=Field(default=0,ge=0,strict=True)
+    end:float|None=Field(default=None,gt=0,strict=True)
+
+class Chunk(BaseModel):
+    model_config=ConfigDict(extra='forbid',hide_input_in_errors=True)
+    offset:int=Field(ge=0,strict=True)
+    data:str=Field(min_length=1,max_length=699052)
+    final:bool=Field(strict=True)
+
+@dataclass
+class Session:
+    key:str
+    asset_id:str
+    revision:str
+    agent:str
+    local_id:str
+    start:float
+    end:float
+    duration:float
+    expiry:float
+    state:str='queued'
+    network_allowed:bool=False
+    data:bytearray=field(default_factory=bytearray)
+    timer:object=None
+
+class BrowserPreviews:
+    def __init__(self,runtime):
+        self.r=runtime
+        self.lock=threading.RLock()
+        self.sessions={}
+        self.workers={}
+    def remove(self,key):
+        with self.lock:
+            s=self.sessions.pop(key,None)
+            if s:
+                s.data.clear()
+                if s.timer:s.timer.cancel()
+    def source(self,asset,revision,agent=None,local=None):
+        sql="""SELECT n.agent_id,n.local_id,json_extract(n.payload,'$.duration') FROM native_assets n
+        JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+        JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+        WHERE n.asset_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.revision')=?
+        AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'"""
+        args=[revision,asset,revision]
+        if agent is not None:sql+=' AND n.agent_id=? AND n.local_id=?';args.extend([agent,local])
+        else:sql+=' AND g.last_seen>?';args.append(time.time()-120)
+        with self.r.db() as db:return db.execute(sql+' ORDER BY g.last_seen DESC LIMIT 1',args).fetchone()
+    def get(self,key,agent=None):
+        s=self.sessions.get(key)
+        if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
+        if time.monotonic()>=s.expiry or not self.source(s.asset_id,s.revision,s.agent,s.local_id):
+            self.remove(key);raise HTTPException(410,'Preview expired or source changed')
+        return s
+    def view(self,s):
+        return {'session_id':s.key,'asset_id':s.asset_id,'revision':s.revision,'state':s.state,
+                'start':s.start,'end':s.end,'source_duration':s.duration,
+                'expires_in':max(0,int(s.expiry-time.monotonic())),
+                'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
+                'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed}
+    def open(self,b):
+        with self.lock:
+            source=self.source(b.asset_id,b.revision)
+            if not source:raise HTTPException(409,'No current local native source is available')
+            agent,local,duration=source
+            if time.monotonic()-self.workers.get(agent,float('-inf'))>120:
+                raise HTTPException(409,'Browser preview worker not available; update the Mac Photos agent or try again shortly')
+            if not isinstance(duration,(float,int)) or not 0<=b.start<duration:raise HTTPException(422,'Invalid preview interval')
+            requested=duration if b.end is None else b.end
+            if requested<=b.start or requested>duration+0.001:raise HTTPException(422,'Invalid preview interval')
+            end=min(duration,requested,b.start+30)
+            if len(self.sessions)>=4 or sum(s.agent==agent for s in self.sessions.values())>=2:raise HTTPException(429,'Preview capacity reached; close another preview')
+            key=secrets.token_hex(24)
+            s=Session(key,b.asset_id,b.revision,agent,local,b.start,end,duration,time.monotonic()+TTL)
+            self.sessions[key]=s
+            s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
+            return self.view(s)
+    def claim(self,agent):
+        with self.lock:
+            self.workers={a:t for a,t in self.workers.items() if time.monotonic()-t<=120}
+            self.workers[agent]=time.monotonic()
+            for key in list(self.sessions):
+                try:s=self.get(key,agent)
+                except HTTPException:continue
+                if s.state!='queued':continue
+                s.state='claimed'
+                return {'job':{'session_id':key,'asset_id':s.asset_id,'revision':s.revision,'local_identifier':s.local_id,
+                        'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'network_allowed':s.network_allowed}}
+            return {'job':None}
+    def receive(self,agent,key,b):
+        with self.lock:
+            s=self.get(key,agent)
+            if s.state!='claimed' or b.offset!=len(s.data):raise HTTPException(409,'Preview offset or state changed')
+            try:raw=base64.b64decode(b.data,validate=True)
+            except ValueError:raise HTTPException(422,'Invalid preview chunk')
+            if not raw or len(raw)>CHUNK_BYTES or len(s.data)+len(raw)>MAX_BYTES:
+                self.remove(key);raise HTTPException(413,'Preview exceeds bounded size')
+            s.data.extend(raw)
+            if b.final:
+                if len(s.data)<24 or s.data[4:8]!=b'ftyp':
+                    self.remove(key);raise HTTPException(422,'Invalid MP4 preview')
+                s.state='ready'
+            return {'state':s.state,'offset':len(s.data)}
+    def revoke(self,agent):
+        with self.lock:
+            self.workers.pop(agent,None)
+            for key,s in list(self.sessions.items()):
+                if s.agent==agent:self.remove(key)
+    def network_required(self,agent,key):
+        with self.lock:
+            s=self.get(key,agent)
+            if s.state!='claimed' or s.network_allowed or s.data:
+                raise HTTPException(409,'Network approval not applicable')
+            s.state='network_required'
+            return self.view(s)
+    def approve_network(self,key):
+        with self.lock:
+            s=self.get(key)
+            if s.state!='network_required' or s.network_allowed:
+                raise HTTPException(409,'No pending network approval')
+            s.network_allowed=True
+            s.state='queued'
+            # Give this explicitly approved attempt a fresh bounded lifetime.
+            s.timer.cancel()
+            s.expiry=time.monotonic()+TTL
+            s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
+            return self.view(s)
+    def fail(self,agent,key):
+        with self.lock:
+            s=self.get(key,agent)
+            if s.state!='claimed':raise HTTPException(409,'Preview no longer claimed')
+            s.data.clear();s.state='unavailable'
+            return self.view(s)
+    def video(self,key,req):
+        with self.lock:
+            s=self.get(key)
+            if s.state!='ready':raise HTTPException(409,'Preview not ready')
+            length=len(s.data);lo=0;hi=length-1;status=200
+            headers={**HEADERS,'Accept-Ranges':'bytes'}
+            r=req.headers.get('range')
+            if r:
+                m=re.fullmatch(r'bytes=(\d{0,12})-(\d{0,12})',r)
+                if not m or not any(m.groups()):
+                    return Response(status_code=416,headers={**headers,'Content-Range':f'bytes */{length}'})
+                a,b=m.groups()
+                if a:lo=int(a);hi=min(hi,int(b)) if b else hi
+                else:lo=max(0,length-int(b))
+                if lo>=length or hi<lo:
+                    return Response(status_code=416,headers={**headers,'Content-Range':f'bytes */{length}'})
+                headers['Content-Range']=f'bytes {lo}-{hi}/{length}';status=206
+            headers['Content-Length']=str(hi-lo+1)
+            return Response(b'' if req.method=='HEAD' else bytes(memoryview(s.data)[lo:hi+1]),status_code=status,media_type='video/mp4',headers=headers)
+
+def install(app,native,require_auth):
+    broker=BrowserPreviews(native.r)
+    native.browser_previews=broker
+    @app.post('/api/media/browser-previews')
+    def open_preview(req:Request,b:OpenPreview):
+        require_auth(req);return broker.open(b)
+    @app.get('/api/media/browser-previews/{key}')
+    def status(req:Request,key:str):
+        require_auth(req)
+        with broker.lock:return broker.view(broker.get(key))
+    @app.delete('/api/media/browser-previews/{key}')
+    def close(req:Request,key:str):
+        require_auth(req);broker.remove(key);return {'closed':True}
+    @app.api_route('/api/media/browser-previews/{key}/video',methods=['GET','HEAD'])
+    def video(req:Request,key:str):
+        require_auth(req);return broker.video(key,req)
+    @app.post('/api/media/agent/browser-previews/claim')
+    def claim(req:Request):
+        return broker.claim(native.authenticate(req))
+    @app.post('/api/media/agent/browser-previews/{key}/active')
+    def active(req:Request,key:str):
+        agent=native.authenticate(req)
+        with broker.lock:return {'active':broker.get(key,agent).state=='claimed'}
+    @app.post('/api/media/agent/browser-previews/{key}/chunk')
+    def chunk(req:Request,key:str,b:Chunk):
+        return broker.receive(native.authenticate(req),key,b)
+    @app.post('/api/media/browser-previews/{key}/allow-network')
+    def allow_network(req:Request,key:str):
+        require_auth(req);return broker.approve_network(key)
+    @app.post('/api/media/agent/browser-previews/{key}/network-required')
+    def network_required(req:Request,key:str):
+        return broker.network_required(native.authenticate(req),key)
+    @app.post('/api/media/agent/browser-previews/{key}/fail')
+    def fail(req:Request,key:str):
+        return broker.fail(native.authenticate(req),key)

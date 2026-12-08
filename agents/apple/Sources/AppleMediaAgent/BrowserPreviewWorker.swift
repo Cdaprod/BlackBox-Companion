@@ -1,0 +1,86 @@
+import Foundation
+import Photos
+import AVFoundation
+import AppleMediaCore
+
+/// A user-opened, bounded preview derivative; cloud retrieval requires a scoped approval; no original-quality export grant.
+@MainActor enum BrowserPreviewWorker {
+    enum Failure: Error { case invalid, unavailable, inactive, export }
+    static func process(_ job:[String:Any], client:CompanionClient) async throws {
+        guard let key=job["session_id"] as? String, key.count==48,
+              key.allSatisfy({ "0123456789abcdef".contains($0) }),
+              let local=job["local_identifier"] as? String,
+              let revision=job["revision"] as? String,
+              let start=job["start"] as? Double, let end=job["end"] as? Double,
+              start.isFinite,end.isFinite,start>=0,end>start,end-start<=30.001,
+              job["max_bytes"] as? Int == 24*1024*1024,
+              let networkAllowed=job["network_allowed"] as? Bool else {throw Failure.invalid}
+        let route="api/media/agent/browser-previews/"+key
+        func current() -> PHAsset? {
+            guard let a=AssetDiscovery.asset(localIdentifier:local), a.mediaType == .video,
+                  AssetDiscovery.revision(a)==revision,end<=a.duration+0.001 else{return nil}
+            return a
+        }
+        func active() async throws {
+            try Task.checkCancellation()
+            guard current() != nil,
+                  try await client.post(route+"/active",timeout:5)["active"] as? Bool == true
+            else {throw Failure.inactive}
+        }
+        try await active()
+        guard let asset=current() else {throw Failure.unavailable}
+        let (item,info)=await MediaAccess.requestVideo(asset,network:networkAllowed,original:false,highQuality:true)
+        if item == nil && !networkAllowed {
+            let error=info?[PHImageErrorKey] as? NSError
+            if info?[PHImageResultIsInCloudKey] as? Bool == true ||
+                (error?.domain == PHPhotosErrorDomain && error?.code == PHPhotosError.Code.networkAccessRequired.rawValue) {
+                try await active()
+                let result=try await client.post(route+"/network-required",timeout:5)
+                guard result["state"] as? String == "network_required" else {throw Failure.inactive}
+                return
+            }
+        }
+        guard let item,let source=item.asset as? AVURLAsset,source.url.isFileURL,
+              source.url.host == nil || source.url.host == "" || source.url.host == "localhost"
+        else {throw Failure.unavailable}
+        try await active()
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionBrowserPreview-"+UUID().uuidString,isDirectory:true)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let output=dir.appendingPathComponent("preview.mp4")
+        guard let exporter=AVAssetExportSession(asset:source,presetName:AVAssetExportPreset1280x720),
+              exporter.supportedFileTypes.contains(.mp4) else {throw Failure.export}
+        exporter.outputURL=output;exporter.outputFileType = .mp4
+        exporter.timeRange=CMTimeRange(start:CMTime(seconds:start,preferredTimescale:600),
+                                       end:CMTime(seconds:end,preferredTimescale:600))
+        exporter.shouldOptimizeForNetworkUse=true
+        exporter.fileLengthLimit=24*1024*1024
+        let watchdog=Task {
+            for _ in 0..<30 {
+                do {try await Task.sleep(nanoseconds:2_000_000_000);try await active()}
+                catch {if !Task.isCancelled {exporter.cancelExport()};return}
+            }
+            if !Task.isCancelled {exporter.cancelExport()}
+        }
+        defer {watchdog.cancel()}
+        await withTaskCancellationHandler(operation:{
+            await withCheckedContinuation { (done:CheckedContinuation<Void,Never>) in
+                exporter.exportAsynchronously {done.resume()}
+            }
+        },onCancel:{exporter.cancelExport()})
+        watchdog.cancel()
+        guard exporter.status == .completed else {throw Failure.export}
+        try await active()
+        let size=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+        guard size>24,size<=24*1024*1024 else {throw Failure.export}
+        let file=try FileHandle(forReadingFrom:output);defer {try? file.close()}
+        var offset=0
+        while offset<size {
+            try await active()
+            guard let bytes=try file.read(upToCount:min(512*1024,size-offset)),!bytes.isEmpty else {throw Failure.export}
+            let reply=try await client.post(route+"/chunk",["offset":offset,"data":bytes.base64EncodedString(),"final":offset+bytes.count==size],timeout:15)
+            offset+=bytes.count
+            guard reply["offset"] as? Int == offset else {throw Failure.inactive}
+        }
+    }
+}
