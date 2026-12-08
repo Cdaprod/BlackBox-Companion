@@ -1,4 +1,4 @@
-"""Bounded, current-revision inspection of one agent's own completed visual jobs.
+"""Bounded, current-revision inspection of one agent's authoritative publication paths.
 No inference, writes, cross-agent evidence, global metrics or original media."""
 from array import array
 from contextlib import contextmanager
@@ -10,6 +10,90 @@ import random
 import time
 
 MAX_RECORDS = 24
+MAX_PREPARED_CAPTIONS = 24
+
+def prepared_caption_query(db,agent):
+    """One reusable authorization predicate for selected and aggregate reads.
+
+    Admission receipts are historical publication authority, not a request to
+    requalify a running model. Current activation/policy is not a revocation.
+    Old schemas without both tables supply no prepared evidence.
+    """
+    tables=db.execute("SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('prepared_caption_lineage','prepared_caption_admission_receipts')").fetchone()[0]
+    if tables!=2:return None,[]
+    try:
+        from .frame_caption_admission import SPACE,PRODUCER
+    except ImportError:
+        from frame_caption_admission import SPACE,PRODUCER
+    sql="""SELECT r.id,r.asset_id,r.revision,r.space,r.vector,r.payload,
+        p.local_id,p.seconds,p.derivative_sha256,p.review_digest,a.mode,a.qualification_digest
+        FROM prepared_caption_lineage p
+        JOIN prepared_caption_admission_receipts a ON a.id=p.id
+        JOIN retrieval_records r ON r.id=p.id AND r.asset_id=p.asset_id AND r.revision=p.revision
+        JOIN media_assets m ON m.id=p.asset_id AND m.revision=p.revision AND m.source='apple_photos'
+        JOIN media_agents g ON g.id=p.owner AND g.revoked=0
+        JOIN native_assets n ON n.agent_id=p.owner AND n.asset_id=p.asset_id AND n.local_id=p.local_id
+        LEFT JOIN context_nodes c ON c.node_id=r.id
+        WHERE p.owner=? AND p.state='active' AND coalesce(c.active,1)=1
+        AND json_extract(n.payload,'$.revision')=p.revision
+        AND json_extract(n.payload,'$.local_identifier')=p.local_id
+        AND json_extract(n.payload,'$.media_type')='video'
+        AND json_type(n.payload,'$.duration') IN ('integer','real')
+        AND p.seconds>=0 AND p.seconds<=json_extract(n.payload,'$.duration')
+        AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)
+        AND length(p.derivative_sha256)=64 AND p.derivative_sha256 NOT GLOB '*[^0-9a-f]*'
+        AND length(p.review_digest)=64 AND p.review_digest NOT GLOB '*[^0-9a-f]*'
+        AND ((a.mode='reviewed' AND a.qualification_digest IS NULL) OR
+             (a.mode='model_inferred' AND length(a.qualification_digest)=64 AND a.qualification_digest NOT GLOB '*[^0-9a-f]*'))
+        AND r.provider='apple_photos' AND r.level='L3' AND r.space=?
+        AND r.vector IS NOT NULL AND length(r.vector)=?
+        AND length(r.payload)<=65536 AND json_valid(r.payload)
+        AND length(r.id)=length(':prepared-caption-v1')+64
+        AND substr(r.id,1,64) NOT GLOB '*[^0-9a-f]*'
+        AND r.id=json_extract(r.payload,'$.analysis_key')||':prepared-caption-v1'
+        AND json_extract(r.payload,'$.asset_id')=p.asset_id
+        AND json_extract(r.payload,'$.content_revision')=p.revision
+        AND json_extract(r.payload,'$.level')='L3'
+        AND json_extract(r.payload,'$.predicate')='visible_frame_description'
+        AND json_extract(r.payload,'$.epistemic_state')='inferred'
+        AND json_extract(r.payload,'$.coverage')='sampled_frames'
+        AND json_extract(r.payload,'$.representation')='thumbnail'
+        AND json_extract(r.payload,'$.representation_revision')='prepared-sha256:'||p.derivative_sha256
+        AND json_extract(r.payload,'$.start_seconds')=p.seconds AND json_extract(r.payload,'$.end_seconds')=p.seconds
+        AND json_array_length(r.payload,'$.evidence_ids')=1
+        AND json_extract(r.payload,'$.evidence_ids[0]')='sha256:'||p.derivative_sha256
+        AND json_extract(r.payload,'$.producer')=?
+        AND json_type(r.payload,'$.value')='text' AND length(trim(json_extract(r.payload,'$.value'))) BETWEEN 1 AND 400"""
+    return sql,[agent,json.dumps(SPACE,sort_keys=True),4*SPACE['dimensions'],PRODUCER]
+
+def prepared_caption_evidence(db,agent,asset,local,revision):
+    sql,args=prepared_caption_query(db,agent)
+    if sql is None:return []
+    try:
+        from .frame_caption_admission import Candidate,PROMPT_DIGEST
+    except ImportError:
+        from frame_caption_admission import Candidate,PROMPT_DIGEST
+    rows=db.execute("SELECT * FROM ("+sql+") WHERE asset_id=? AND local_id=? AND revision=? ORDER BY seconds,id LIMIT ?",
+        args+[asset,local,revision,MAX_PREPARED_CAPTIONS]).fetchall()
+    result=[]
+    for identity,_,_,raw_space,blob,raw,_,stamp,derivative,review,mode,qualification in rows:
+        try:
+            payload=json.loads(raw);space=json.loads(raw_space)
+            candidate=Candidate.parse({'id':payload['analysis_key'],'owner':agent,'asset':asset,'revision':revision,
+                'seconds':stamp,'derivative_sha256':derivative,'producer':payload['producer'],
+                'prompt_digest':PROMPT_DIGEST,'caption':payload['value']})
+            if candidate.record_id!=identity or candidate.review_digest!=review:continue
+            values=array('f');values.frombytes(blob)
+            if len(values)!=space['dimensions'] or not all(math.isfinite(v) for v in values):continue
+            signature=hashlib.sha256(json.dumps(space,sort_keys=True,separators=(',',':')).encode()).hexdigest()
+            result.append({'id':identity,'seconds':stamp,'caption':candidate.caption,'producer':candidate.producer,
+                'admissionMode':mode,'qualificationDigest':qualification,
+                'embedding':{'recordID':identity,'assetRevision':revision,'space':{
+                    'model':space['model'],'revision':space['digest'],'signature':signature,'dimensions':space['dimensions']},
+                    'coordinates':list(values)}})
+        except (ValueError,TypeError,KeyError,OverflowError):continue
+    return result
+
 
 class InspectionBudgetExceeded(RuntimeError):
     pass
@@ -36,7 +120,8 @@ def selected_evidence(db, agent, local_identifier, revision):
         JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
         JOIN media_assets a ON a.id=n.asset_id AND a.source='apple_photos'
         WHERE n.agent_id=? AND n.local_id=? AND a.revision=?
-        AND json_extract(n.payload,'$.revision')=? LIMIT 1""",
+        AND json_extract(n.payload,'$.revision')=?
+        AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id) LIMIT 1""",
         (agent,local_identifier,revision,revision)).fetchone()
     if source is None:
         return None
@@ -56,7 +141,7 @@ def selected_evidence(db, agent, local_identifier, revision):
         AND coalesce(c.active,1)=1 ORDER BY r.id LIMIT ?""",
         (agent,source[0],revision,local_identifier,MAX_RECORDS)).fetchall()
     result = {'schemaVersion':1,'localIdentifier':local_identifier,'revision':revision,
-              'embedding':None,'temporal':None,'relationships':None,'inferenceHistory':[]}
+              'embedding':None,'temporal':None,'relationships':None,'inferenceHistory':[],'preparedCaptions':[]}
     try:
         duration=json.loads(source[1]).get('duration')
     except (ValueError,TypeError,AttributeError):
@@ -84,7 +169,12 @@ def selected_evidence(db, agent, local_identifier, revision):
                                      'kind':'sampledFrame','label':'Persisted direct visual evidence'})
         except (ValueError,TypeError,OverflowError):
             continue
+    result['preparedCaptions']=prepared_caption_evidence(db,agent,source[0],local_identifier,revision)
     if duration is not None:
+        for caption in result['preparedCaptions']:
+            if 0<=caption['seconds']<=duration:
+                observations.append({'id':caption['id'],'revision':revision,'start':caption['seconds'],'end':caption['seconds'],
+                    'kind':'preparedCaption','label':caption['caption']+' · '+caption['admissionMode']})
         observations.extend(semantic_intervals(db,agent,source[0],local_identifier,revision,duration))
     result['inferenceHistory']=inference_history(db,agent,source[0],local_identifier,revision)
     if duration is not None and observations:
@@ -103,6 +193,7 @@ def semantic_intervals(db,agent,asset,local,revision,duration):
         AND json_extract(j.payload,'$.local_identifier')=?
         AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
         AND coalesce(c.active,1)=1 AND length(r.payload)<=65536
+        AND r.id NOT LIKE '%:prepared-caption-v1'
         AND json_extract(r.payload,'$.predicate') IN ('visible_frame_description','sampled_visual_change','sampled_interval_description')
         ORDER BY r.id LIMIT 72""",(agent,asset,revision,local)).fetchall()
     observations=[]
@@ -210,8 +301,7 @@ def related_evidence(db,agent,asset,revision):
         return {'sourceRevision':revision,'edges':edges}
     except (KeyError,ValueError,TypeError,AttributeError):return None
 
-# Every aggregate uses the same own-agent current video denominator. Job-derived
-# records are deliberately conservative: unattached/derived records are excluded.
+# Both authoritative paths share the same own-agent eligible video denominator.
 def overview(db, agent):
     policy_row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
     if policy_row is None:raise ValueError('Indexing policy unavailable')
@@ -248,22 +338,31 @@ def overview(db, agent):
         AND j.asset_id=r.asset_id AND j.revision=r.revision AND j.state='completed'
         LEFT JOIN context_nodes c ON c.node_id=r.id
         WHERE r.provider='apple_photos' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+        AND r.id NOT LIKE '%:prepared-caption-v1'
     ) """
     params=args+[agent]
+    prepared_sql,prepared_args=prepared_caption_query(db,agent)
+    if prepared_sql is None:
+        cte+=", prepared AS (SELECT id,asset_id,space,vector FROM owned WHERE 0)"
+    else:
+        cte+=", prepared AS (SELECT p.id,p.asset_id,p.space,p.vector FROM ("+prepared_sql+") p JOIN eligible e ON e.id=p.asset_id AND e.revision=p.revision)"
+        params+=prepared_args
+    cte+=", combined AS (SELECT id,asset_id,space,vector,kind FROM owned UNION ALL SELECT id,asset_id,space,vector,'L3 text' FROM prepared) "
     total=db.execute(cte+"SELECT count(*) FROM eligible",params).fetchone()[0]
     keys=('L0','L1','L2','L3 visual','L3 text','L3 union')
     # Aggregate once rather than evaluating the ownership join twice.
     expressions=["count(DISTINCT CASE WHEN kind='"+k+"' THEN asset_id END)" for k in keys[:-1]]
     expressions.append("count(DISTINCT CASE WHEN kind IN ('L3 visual','L3 text') THEN asset_id END)")
-    counts=dict(zip(keys,db.execute(cte+"SELECT "+",".join(expressions)+" FROM owned",params).fetchone()))
+    counts=dict(zip(keys,db.execute(cte+"SELECT "+",".join(expressions)+" FROM combined",params).fetchone()))
     jobs=dict(db.execute(cte+"SELECT state,count(*) FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY state",params))
     sample=db.execute(cte+"SELECT id,space,vector FROM owned WHERE kind='L3 visual' AND length(vector) BETWEEN 4 AND 16384 ORDER BY id LIMIT 256",params).fetchall()
+    caption_sample=db.execute(cte+"SELECT id,space,vector FROM prepared ORDER BY id LIMIT 256",params).fetchall()
     now=time.time()
     return {'schemaVersion':1,'observedAt':now,'eligibleVideos':total,
         'coverage':[{'layer':key,'present':counts.get(key,0),'eligible':total} for key in ('L0','L1','L2','L3 visual','L3 text','L3 union')],
         'stages':[{'id':'sampling','title':'Reported sampling jobs','active':jobs.get('sampling',0),'queued':None},
                   {'id':'running','title':'Reported running analysis jobs','active':jobs.get('running',0),'queued':jobs.get('queued',0)}],
-        'projection':project_sample(sample,now,agent)}
+        'projection':project_sample(sample,now,agent),'captionProjection':project_sample(caption_sample,now,agent)}
 
 def project_sample(rows,now,agent):
     # Bounded deterministic sample, one exact stored space; no cross-space geometry.

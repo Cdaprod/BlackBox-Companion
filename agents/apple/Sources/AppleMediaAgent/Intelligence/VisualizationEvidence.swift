@@ -24,7 +24,7 @@ struct SemanticProjection: Codable, Equatable {
 }
 
 struct TemporalObservation: Codable, Equatable, Identifiable {
-    enum Kind: String, Codable { case sampledFrame, inferredFrame, inferredInterval, inferredChange, transcript, suggestedInterval }
+    enum Kind: String, Codable { case sampledFrame, preparedCaption, inferredFrame, inferredInterval, inferredChange, transcript, suggestedInterval }
     let id: String
     let revision: String
     let start: Double

@@ -30,7 +30,7 @@ struct IntelligenceWorkspaceHost: View {
             }.padding(.horizontal, 10).padding(.bottom, 10)
             Divider()
             IntelligenceWorkspace(client: client, selection: selection, selectedEvidence: evidence,
-                                  snapshot: overview?.snapshot, models: nil, projection: overview?.projection)
+                                  snapshot: overview?.snapshot, models: nil, projection: overview?.projection, captionProjection: overview?.captionProjection)
         }
         .task(id: RequestKey(selection: selection, refresh: refresh)) { await load() }
         .task(id: overviewRefresh) { await loadOverview() }
@@ -44,7 +44,7 @@ struct IntelligenceWorkspaceHost: View {
             let value = try await client.overview()
             guard !Task.isCancelled else { return }
             overview = value
-            overviewStatus = "Own-agent current eligible videos · job-derived evidence · bounded sample"
+            overviewStatus = "Own-agent current eligible videos · completed jobs + admitted captions · bounded sample"
         } catch {
             guard !Task.isCancelled else { return }
             overviewStatus = "Scoped overview unavailable or not commissioned."
@@ -59,7 +59,7 @@ struct IntelligenceWorkspaceHost: View {
             let result = try await client.selectedEvidence(selection)
             guard !Task.isCancelled else { return }
             evidence = result
-            status = result.embedding == nil && result.temporal == nil ? "No eligible visual evidence returned." : "Selected evidence received · bounded sampled observations"
+            status = result.embedding == nil && result.temporal == nil && result.preparedCaptions.isEmpty ? "No eligible selected evidence returned." : "Selected evidence received · bounded sampled observations"
         } catch {
             guard !Task.isCancelled else { return }
             status = "Selected evidence unavailable or not commissioned. Catalog inspection remains available."

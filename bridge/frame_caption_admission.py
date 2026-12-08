@@ -11,10 +11,6 @@ import re
 import sqlite3
 import time
 from dataclasses import dataclass
-try:
-    from .media_intelligence import Observation
-except ImportError:
-    from media_intelligence import Observation
 
 ACTIVATION_KEY='prepared_caption_inference_v1'
 VERSION="prepared-independent-frame-v1"
@@ -72,6 +68,12 @@ class Candidate:
     def record_id(self):return self.id+":prepared-caption-v1"
 
     def observation(self):
+        # Publication still validates the same Observation contract; the read-only
+        # lineage inspector can reuse identity constants without loading Pydantic.
+        try:
+            from .media_intelligence import Observation
+        except ImportError:
+            from media_intelligence import Observation
         return Observation(asset_id=self.asset,content_revision=self.revision,analysis_key=self.id,
             representation="thumbnail",representation_revision="prepared-sha256:"+self.derivative_sha256,
             level="L3",start_seconds=self.seconds,end_seconds=self.seconds,

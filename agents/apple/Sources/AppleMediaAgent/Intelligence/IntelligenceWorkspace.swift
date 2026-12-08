@@ -9,6 +9,7 @@ struct IntelligenceWorkspace: View {
     let snapshot: IntelligenceSnapshot?
     let models: ModelRuntimeSnapshot?
     let projection: SemanticProjection?
+    let captionProjection: SemanticProjection?
 
     private enum Page: String, CaseIterable, Identifiable {
         case activity = "Activity", catalog = "Catalog", models = "Models",
@@ -28,6 +29,11 @@ struct IntelligenceWorkspace: View {
         }
     }
     @State private var page: Page = .catalog
+    @State private var captionSpace = false
+    @State private var captionID: String = ""
+    private var captions: [PreparedCaptionEvidence] {
+        selectedEvidence?.matches(selection) == true ? selectedEvidence?.preparedCaptions ?? [] : []
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -68,9 +74,40 @@ struct IntelligenceWorkspace: View {
                                  history: selectedEvidence?.matches(selection) == true ? selectedEvidence?.inferenceHistory ?? [] : [])
             }
         case .embedding:
-            EmbeddingInspectorView(evidence: selectedEvidence?.currentEmbedding(for: selection))
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Publication path", selection: $captionID) {
+                    Text("Direct visual").tag("")
+                    ForEach(captions) { item in
+                        Text("Prepared caption · " + item.seconds.formatted(.number.precision(.fractionLength(2))) + " s").tag(item.id)
+                    }
+                }.padding(12)
+                if let item = captions.first(where: { $0.id == captionID }) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(item.caption)
+                        Text("Caption producer: " + item.producer).font(.caption)
+                        Text(item.admissionMode == .reviewed ? "Reviewed admission · inferred observation" : "Qualified model admission · inferred observation").font(.caption).foregroundStyle(.secondary)
+                    }.padding(.horizontal, 12)
+                    EmbeddingInspectorView(evidence: item.embedding).id(item.id)
+                } else {
+                    EmbeddingInspectorView(evidence: selectedEvidence?.currentEmbedding(for: selection))
+                }
+            }
+            .onChange(of: selection) { _, _ in captionID = "" }
+            .onChange(of: captions.map(\.id)) { _, ids in
+                if !ids.contains(captionID) { captionID = "" }
+                if captionID.isEmpty && selectedEvidence?.currentEmbedding(for: selection) == nil { captionID = ids.first ?? "" }
+            }
+            .onAppear {
+                if captionID.isEmpty && selectedEvidence?.currentEmbedding(for: selection) == nil { captionID = captions.first?.id ?? "" }
+            }
         case .universe:
-            SemanticSpaceView(projection: projection)
+            VStack(spacing: 8) {
+                Picker("Projection space", selection: $captionSpace) {
+                    Text("Direct visual").tag(false)
+                    Text("Prepared caption text").tag(true)
+                }.pickerStyle(.segmented).padding(12)
+                SemanticSpaceView(projection: captionSpace ? captionProjection : projection)
+            }
         case .temporal:
             TemporalEvidenceView(evidence: selectedEvidence?.currentTemporal(for: selection),
                                  expectedRevision: selection?.revision ?? "")

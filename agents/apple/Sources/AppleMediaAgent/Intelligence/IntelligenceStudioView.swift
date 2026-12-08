@@ -9,7 +9,7 @@ struct IntelligenceStudioView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 Text("Intelligence Studio").font(.largeTitle.bold())
-                Text("Own-agent policy-eligible videos and completed-job evidence. Derived records without direct job provenance are excluded.")
+                Text("Own-agent policy-eligible videos and completed-job and admitted prepared-caption evidence. Unattached records are excluded.")
                     .foregroundStyle(.secondary)
                 if let snapshot {
                     if snapshot.isStale(at: now) {

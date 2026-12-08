@@ -47,6 +47,7 @@ struct SelectedIntelligenceEvidence: Equatable {
     let temporal: TemporalEvidence?
     let relationships: RelationshipSnapshot?
     var inferenceHistory: [HistoricalInferenceEvidence] = []
+    var preparedCaptions: [PreparedCaptionEvidence] = []
 
     func matches(_ selection: AgentAssetReference?) -> Bool {
         selection == reference && !reference.localIdentifier.isEmpty && !reference.revision.isEmpty
@@ -95,5 +96,28 @@ struct HistoricalInferenceEvidence: Codable, Equatable, Identifiable {
     }
     static func validHistory(_ history: [Self]) -> Bool {
         history.count <= 16 && Set(history.map(\.id)).count == history.count && history.allSatisfy(\.valid)
+    }
+}
+
+struct PreparedCaptionEvidence: Codable, Equatable, Identifiable {
+    enum AdmissionMode: String, Codable { case reviewed, model_inferred }
+    let id: String
+    let seconds: Double
+    let caption: String
+    let producer: String
+    let admissionMode: AdmissionMode
+    let qualificationDigest: String?
+    let embedding: EmbeddingEvidence
+
+    var valid: Bool {
+        !id.isEmpty && seconds.isFinite && seconds >= 0 &&
+        !caption.isEmpty && caption.count <= 400 && !producer.isEmpty &&
+        embedding.valid && embedding.recordID == id &&
+        (admissionMode == .reviewed ? qualificationDigest == nil :
+            qualificationDigest.map { $0.count == 64 && $0.allSatisfy { "0123456789abcdef".contains($0) } } == true)
+    }
+    static func validSet(_ values: [Self], revision: String) -> Bool {
+        values.count <= 24 && Set(values.map(\.id)).count == values.count &&
+        values.allSatisfy { $0.valid && $0.embedding.assetRevision == revision }
     }
 }

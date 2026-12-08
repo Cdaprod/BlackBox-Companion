@@ -9,7 +9,7 @@ struct TemporalEvidenceView: View {
                 Text("Temporal intelligence").font(.title2.bold())
                 if let evidence, evidence.valid, evidence.revision == expectedRevision {
                     Text("Duration: " + evidence.duration.formatted(.number.precision(.fractionLength(1))) + " s")
-                    ForEach([TemporalObservation.Kind.sampledFrame, .inferredFrame, .inferredInterval, .inferredChange, .transcript, .suggestedInterval], id: \.self) { kind in
+                    ForEach([TemporalObservation.Kind.sampledFrame, .preparedCaption, .inferredFrame, .inferredInterval, .inferredChange, .transcript, .suggestedInterval], id: \.self) { kind in
                         let items = evidence.observations.filter { $0.kind == kind }.sorted { $0.start < $1.start }
                         GroupBox(label(kind)) {
                             VStack(alignment: .leading, spacing: 6) {
@@ -49,6 +49,7 @@ struct TemporalEvidenceView: View {
     private func label(_ kind: TemporalObservation.Kind) -> String {
         switch kind {
         case .sampledFrame: return "Sampled frames"
+        case .preparedCaption: return "Prepared-frame captions · inferred"
         case .inferredFrame: return "Inferred frame descriptions"
         case .inferredInterval: return "Inferred sampled intervals"
         case .inferredChange: return "Inferred changes"
@@ -59,6 +60,7 @@ struct TemporalEvidenceView: View {
     private func color(_ kind: TemporalObservation.Kind) -> Color {
         switch kind {
         case .sampledFrame: return .blue
+        case .preparedCaption: return .pink
         case .inferredFrame: return .indigo
         case .inferredInterval: return .mint
         case .inferredChange: return .purple
