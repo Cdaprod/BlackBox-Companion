@@ -1289,3 +1289,24 @@ def test_sampling_failure_is_scoped_bounded_and_cannot_cancel_accepted_inference
             db.execute("UPDATE native_jobs SET lease_until=? WHERE key=?",(time.time()+120,key))
         assert c.post(path,headers=auth,json={'reason':'frame_delivery_transport'}).json()=={'state':'running','failure_recorded':False}
         assert native.r.job(key)['error'] is None
+
+
+def test_shared_acquisition_cooldown_defers_other_lane_and_is_revision_scoped(native,monkeypatch):
+    import time
+    owner=native.pair('owner')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None: {'model':'fixture','dimensions':2})
+    async def run():
+        first=await native.analyze(asset,purpose='perception')
+        second=await native.analyze(asset,purpose='understanding')
+        assert native.claim(owner)['job']['key']==first['key']
+        assert native.fail_sampling(owner,first['key'],'source_network_required')['failure_recorded']
+        assert native.claim(owner)['job'] is None
+        assert native.r.job(second['key'])['error']=='Source acquisition deferred by shared cooldown'
+        with native.r.db() as db:
+            assert tuple(db.execute('SELECT reason,attempts FROM source_acquisition_failures').fetchone())==('source_network_required',1)
+            assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]>time.time()+3500
+        native.discover(owner,reference('r2'))
+        current=await native.analyze(asset,purpose='perception')
+        assert native.claim(owner)['job']['key']==current['key']
+    asyncio.run(run())

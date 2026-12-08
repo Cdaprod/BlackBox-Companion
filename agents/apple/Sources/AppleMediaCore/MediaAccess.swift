@@ -8,16 +8,16 @@ import UniformTypeIdentifiers
 import VideoToolbox
 
 public enum MediaAccess {
-    public static func requestVideo(_ asset: PHAsset, network: Bool, original: Bool, highQuality: Bool = false) async -> (AVPlayerItem?,[AnyHashable:Any]?) {
+    public static func requestVideo(_ asset: PHAsset, network: Bool, original: Bool, highQuality: Bool = false, timeout: Double = 45) async -> (AVPlayerItem?,[AnyHashable:Any]?) {
         await withCheckedContinuation { continuation in
             let state=CompletionGate(continuation)
             let options=PHVideoRequestOptions();options.isNetworkAccessAllowed=network
             options.version=original ? .original : .current
             if !original {options.deliveryMode = highQuality ? .highQualityFormat : .fastFormat}
             let manager=PHImageManager.default()
-            let id=manager.requestPlayerItem(forVideo:asset,options:options) {item,info in state.finish((item,info))}
+            let id=manager.requestPlayerItem(forVideo:asset,options:options) {item,info in state.finish((item,info), cancelRequest: false)}
             state.setCancellation {manager.cancelImageRequest(id)}
-            DispatchQueue.global().asyncAfter(deadline:.now()+45) {
+            DispatchQueue.global().asyncAfter(deadline:.now()+timeout) {
                 state.finish((nil,[PHImageErrorKey:NSError(domain:"Companion.PhotosTimeout",code:1)]))
             }
         }
@@ -29,21 +29,42 @@ public enum MediaAccess {
         return true
     }
 
-    /// Resolve the current edit as a local AVAsset, never a network stream.
-    @MainActor public static func localCurrentVideo(_ asset:PHAsset) async -> AVPlayerItem? {
-        let local:AVAsset? = await withCheckedContinuation { continuation in
+    /// A composition is local only when every nonempty segment has a local
+    /// file source. Never infer locality from a PhotoKit callback alone.
+    public static func verifiedLocalRepresentation(_ asset:AVAsset) async -> Bool {
+        if verifiedLocalFile(asset) {return true}
+        guard let composition=asset as? AVComposition else {return false}
+        // Composition tracks/segments are already materialized metadata.
+        var count=0
+        for track in composition.tracks {
+            for segment in track.segments where !segment.isEmpty {
+                guard let source=segment.sourceURL, source.isFileURL,
+                      source.host == nil || source.host == "" || source.host == "localhost" else {return false}
+                count += 1
+            }
+        }
+        return count>0
+    }
+
+    /// Current representation; no original copy, export or network consent.
+    @MainActor public static func localCurrentVideo(_ asset:PHAsset, timeout:Double=20) async -> (AVAsset?,Bool) {
+        let reply:(AVAsset?,Bool) = await withCheckedContinuation { continuation in
             let state=CompletionGate(continuation)
             let options=PHVideoRequestOptions()
             options.version = .current; options.deliveryMode = .highQualityFormat
             options.isNetworkAccessAllowed=false
             let manager=PHImageManager.default()
-            let id=manager.requestAVAsset(forVideo:asset,options:options) { source,_,_ in
-                state.finish(source.flatMap {verifiedLocalFile($0) ? $0 : nil})
+            let id=manager.requestAVAsset(forVideo:asset,options:options) { source,_,info in
+                let error=info?[PHImageErrorKey] as? NSError
+                let cloud=(info?[PHImageResultIsInCloudKey] as? Bool == true) ||
+                    (error?.domain == PHPhotosErrorDomain && error?.code == PHPhotosError.Code.networkAccessRequired.rawValue)
+                state.finish((source,cloud),cancelRequest:false)
             }
             state.setCancellation {manager.cancelImageRequest(id)}
-            DispatchQueue.global().asyncAfter(deadline:.now()+12) {state.finish(nil)}
+            DispatchQueue.global().asyncAfter(deadline:.now()+timeout) {state.finish((nil,false))}
         }
-        return local.map {AVPlayerItem(asset:$0)}
+        if let source=reply.0, await verifiedLocalRepresentation(source) {return (source,false)}
+        return (nil,reply.1)
     }
 
     /// Request only the original AVAsset with PhotoKit network access disabled.
@@ -155,15 +176,15 @@ public enum MediaAccess {
             return buffer as Data
         }.value
     }
-    public static func generatedFrame(_ generator:AVAssetImageGenerator,at time:CMTime) async throws -> (image:CGImage,actualTime:CMTime) {
+    public static func generatedFrame(_ generator:AVAssetImageGenerator,at time:CMTime, timeout:Double=30) async throws -> (image:CGImage,actualTime:CMTime) {
         let result:Result<(CGImage,CMTime),Error> = await withCheckedContinuation { continuation in
             let state=CompletionGate(continuation)
             generator.generateCGImageAsynchronously(for:time) {image,actual,error in
-                if let image {state.finish(.success((image,actual)))}
+                if let image {state.finish(.success((image,actual)),cancelRequest:false)}
                 else {state.finish(.failure(error ?? AccessError.noFrame))}
             }
             state.setCancellation {generator.cancelAllCGImageGeneration()}
-            DispatchQueue.global().asyncAfter(deadline:.now()+30) {state.finish(.failure(AccessError.timedOut))}
+            DispatchQueue.global().asyncAfter(deadline:.now()+timeout) {state.finish(.failure(AccessError.timedOut))}
         }
         let value=try result.get();return (value.0,value.1)
     }
@@ -193,7 +214,7 @@ public enum MediaAccess {
         }
     }
 
-    @MainActor public static func playbackFrame(_ item: AVPlayerItem, at seconds: Double) async throws -> (CGImage, Double) {
+    @MainActor public static func playbackFrame(_ item: AVPlayerItem, at seconds: Double, timeout:Double=20) async throws -> (CGImage, Double) {
         let output=AVPlayerItemVideoOutput(pixelBufferAttributes:[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
         item.add(output)
         let player=AVPlayer(playerItem:item);player.isMuted=true
@@ -203,7 +224,8 @@ public enum MediaAccess {
         player.seek(to:time,toleranceBefore:.zero,toleranceAfter:CMTime(seconds:0.15,preferredTimescale:600),completionHandler:{_ in})
         player.play()
         let context=CIContext(options:[.cacheIntermediates:false])
-        for _ in 0..<200 {
+        let deadline=ContinuousClock.now.advanced(by:.seconds(timeout))
+        while ContinuousClock.now<deadline {
             try Task.checkCancellation()
             let current=player.currentTime()
             if current.seconds.isFinite && abs(current.seconds-seconds)<1.0 && output.hasNewPixelBuffer(forItemTime:current) {
@@ -232,14 +254,17 @@ private final class CompletionGate<T>: @unchecked Sendable {
     private let lock=NSLock()
     private var continuation: CheckedContinuation<T,Never>?
     private var cancel: (() -> Void)?
+    private var shouldCancel=false
     init(_ continuation: CheckedContinuation<T,Never>) {self.continuation=continuation}
     func setCancellation(_ action:@escaping ()->Void) {
-        lock.lock();let done=continuation == nil;cancel=action;lock.unlock()
+        lock.lock();let done=continuation == nil && shouldCancel;cancel=action;lock.unlock()
         if done {action()}
     }
-    func finish(_ result:T) {
-        lock.lock();let saved=continuation;continuation=nil;let action=cancel;lock.unlock()
+    func finish(_ result:T,cancelRequest:Bool=true) {
+        lock.lock();let saved=continuation
+        if saved != nil {shouldCancel=cancelRequest}
+        continuation=nil;let action=cancel;lock.unlock()
         saved?.resume(returning:result)
-        if saved != nil {action?()}
+        if saved != nil && cancelRequest {action?()}
     }
 }

@@ -198,6 +198,10 @@ CREATE TABLE IF NOT EXISTS media_nodes(id TEXT PRIMARY KEY,asset_id TEXT,analysi
 CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,dimensions INTEGER,vector TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.execute('CREATE INDEX IF NOT EXISTS native_assets_agent_local ON native_assets(agent_id,local_id)')
+            db.execute("""CREATE TABLE IF NOT EXISTS source_acquisition_failures(
+                agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
+                reason TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt REAL NOT NULL,
+                PRIMARY KEY(agent_id,asset_id,revision))""")
             db.execute('CREATE TABLE IF NOT EXISTS native_discovery(agent_id TEXT PRIMARY KEY,scan_id TEXT,processed INTEGER,total INTEGER,complete INTEGER,updated REAL)')
             # A crashed bridge cannot finish transient frame inference. Reconcile
             # expired running jobs on startup without touching completed evidence.
@@ -568,6 +572,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             occupied=dict(self.active_batches)
             occupied.update({key:self.batch_lane(json.loads(raw)) for key,raw,_ in active})
             if len(occupied)>=self.perception.admission_limit():return {'job':None}
+            # A shared source cooldown covers all automatic local acquisition
+            # purposes. Drain deferred queue entries instead of occupying slots.
+            db.execute("""UPDATE media_analysis SET state='error',error='Source acquisition deferred by shared cooldown',updated=?
+                WHERE key IN (SELECT j.key FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                    JOIN source_acquisition_failures f ON f.agent_id=j.agent_id AND f.asset_id=m.asset_id AND f.revision=m.revision
+                    WHERE j.agent_id=? AND f.next_attempt>? AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0
+                    AND (m.state='queued' OR (m.state='sampling' AND j.lease_until<=?)))""",(now,agent,now,now))
             candidates=db.execute('SELECT j.key,j.payload FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.agent_id=? AND (a.state="queued" OR a.state="sampling" AND j.lease_until<?) ORDER BY a.updated LIMIT 100',(agent,now)).fetchall()
             row=next((r for r in candidates if self.batch_lane(json.loads(r[1])) not in occupied.values()),None)
             # A visual rendezvous cannot jump an aged nonvisual request.
@@ -662,6 +673,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.execute('BEGIN IMMEDIATE')
             changed=db.execute('UPDATE media_analysis SET state="running",updated=? WHERE key=? AND state="sampling"',(time.time(),key)).rowcount
             if changed!=1:raise ValueError('Frame batch already accepted')
+            db.execute('DELETE FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,p['asset_id'],p['revision']))
         self.remember_frames(agent,p,body)
         self.active_batches[key]=self.batch_lane(p)
         task=asyncio.create_task(self.infer(key,p,body))
@@ -779,13 +791,20 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                  if reason=='unknown' else 'Photos sampling: '+reason+'; previous observations preserved')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            row=db.execute("""SELECT m.state,j.lease_until FROM native_jobs j
+            row=db.execute("""SELECT m.state,j.lease_until,m.asset_id,m.revision,j.payload FROM native_jobs j
                 JOIN media_analysis m ON m.key=j.key JOIN media_agents a ON a.id=j.agent_id AND a.revoked=0
                 WHERE j.key=? AND j.agent_id=?""",(key,agent)).fetchone()
             if not row:raise KeyError('Job not found')
             if row[0]!='sampling' or row[1]<now:return {'state':row[0],'failure_recorded':False}
             changed=db.execute("""UPDATE media_analysis SET state='error',error=?,updated=?
                 WHERE key=? AND state='sampling'""",(message,now,key)).rowcount
+            if changed and reason in ('unknown','source_missing','source_network_required','source_unavailable','source_locality_unverified') and not json.loads(row[4])['sampling'].get('network_access'):
+                prior=db.execute("SELECT attempts FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?",(agent,row[2],row[3])).fetchone()
+                attempts=1+(prior[0] if prior else 0)
+                delay=(300 if reason=='unknown' else (3600,14400,86400)[min(attempts-1,2)])
+                db.execute("""INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(agent_id,asset_id,revision) DO UPDATE SET reason=excluded.reason,attempts=excluded.attempts,next_attempt=excluded.next_attempt""",
+                    (agent,row[2],row[3],reason,attempts,now+delay))
             return {'state':'error','failure_recorded':bool(changed)}
 
     def fail(self,key,state,message):

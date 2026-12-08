@@ -666,6 +666,17 @@ import Darwin
         busy=true;defer {busy=false}
         agentStatus="Sampling Photos frames for Companion"
         let began=ContinuousClock.now
+        // Reserve delivery time inside the 180-second source lease. All
+        // native operations consume the same monotonic acquisition budget.
+        let lease=min(180.0,max(1.0,(job["deadline_seconds"] as? Double) ?? 180.0))
+        let deadline=began.advanced(by:.seconds(max(0,lease-10)))
+        func budget(_ maximum:Double,reserve:Double=20) throws -> Double {
+            try Task.checkCancellation()
+            let left=ContinuousClock.now.duration(to:deadline).components
+            let seconds=Double(left.seconds)+Double(left.attoseconds)/1e18-reserve
+            guard seconds>=1 else {throw MediaAccess.AccessError.timedOut}
+            return min(maximum,seconds)
+        }
         var failure="revision_changed"
         do {
             guard AssetDiscovery.revision(asset) == revision else {throw MediaAccess.AccessError.noFrame}
@@ -688,20 +699,20 @@ import Darwin
             guard let rawSampling=job["sampling"] as? [String:Any] else {throw AnalysisSamplingPolicy.Invalid.sampling}
             let sampling=try AnalysisSamplingPolicy.parse(rawSampling)
             failure="source_unavailable"
-            let before=await MediaAccess.resourceAvailability(asset)
-            let (fast,info)=await MediaAccess.requestVideo(asset,network:sampling.networkAllowed,original:false)
-            var resolved=fast
-            if !sampling.networkAllowed && !(fast.map {MediaAccess.verifiedLocalFile($0.asset)} ?? false) {
-                if fast == nil && (info?[PHImageResultIsInCloudKey] as? Bool == true) {
-                    failure="source_network_required";throw MediaAccess.AccessError.noFrame
+            var item:AVPlayerItem?
+            if sampling.networkAllowed {
+                (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,timeout:try budget(20))
+            } else {
+                let (source,cloud)=await MediaAccess.localCurrentVideo(asset,timeout:try budget(20))
+                if let source {item=AVPlayerItem(asset:source)}
+                else if cloud {failure="source_network_required";throw MediaAccess.AccessError.noFrame}
+                else {
+                    let (fast,_)=await MediaAccess.requestVideo(asset,network:false,original:false,timeout:try budget(12))
+                    if let fast, await MediaAccess.verifiedLocalRepresentation(fast.asset) {item=fast}
+                    else {failure="source_locality_unverified"}
                 }
-                failure=fast == nil ? "source_unavailable" : "source_locality_unverified"
-                resolved=await MediaAccess.localCurrentVideo(asset)
             }
-            guard let item=resolved else {throw MediaAccess.AccessError.noFrame}
-            if !sampling.networkAllowed && !MediaAccess.verifiedLocalFile(item.asset) {
-                failure="source_locality_unverified";throw MediaAccess.AccessError.noFrame
-            }
+            guard let item else {throw MediaAccess.AccessError.noFrame}
             let generator=AVAssetImageGenerator(asset:item.asset)
             generator.appliesPreferredTrackTransform=true;generator.maximumSize=CGSize(width:sampling.maxEdge,height:sampling.maxEdge)
             generator.requestedTimeToleranceBefore=CMTime(seconds:0.15,preferredTimescale:600)
@@ -712,25 +723,19 @@ import Darwin
                 let requested=asset.duration*fraction
                 failure="frame_extraction"
                 let image:CGImage;let actual:Double
-                do {let frame=try await MediaAccess.generatedFrame(generator,at:CMTime(seconds:requested,preferredTimescale:600));image=frame.image;actual=frame.actualTime.seconds}
-                catch {let frame=try await MediaAccess.playbackFrame(item,at:requested);image=frame.0;actual=frame.1}
+                do {let frame=try await MediaAccess.generatedFrame(generator,at:CMTime(seconds:requested,preferredTimescale:600),timeout:try budget(20));image=frame.image;actual=frame.actualTime.seconds}
+                catch {let frame=try await MediaAccess.playbackFrame(item,at:requested,timeout:try budget(8));image=frame.0;actual=frame.1}
                 failure="frame_encoding"
                 let data=try await MediaAccess.jpeg(image,maxEdge:sampling.maxEdge)
                 frames.append(["requested_seconds":requested,"actual_seconds":actual,"jpeg":data.base64EncodedString()])
             }
             failure="revision_changed"
             guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
-            let after=await MediaAccess.resourceAvailability(asset)
             var usage=rusage();getrusage(RUSAGE_SELF,&usage)
             let elapsed=began.duration(to:ContinuousClock.now)
-            func networkRequired(_ result:[String:Any]) -> Any {
-                if result["state"] as? String == "network_required" {return true}
-                if result["state"] as? String == "readable_prefix" {return false}
-                return NSNull()
-            }
-            let payload:[String:Any]=["revision":revision,"frames":frames,"sampling_seconds":Double(elapsed.components.seconds)+Double(elapsed.components.attoseconds)/1e18,"native_peak_memory_bytes":usage.ru_maxrss,"original_network_required_before":networkRequired(before),"original_network_required_after":networkRequired(after)]
+            let payload:[String:Any]=["revision":revision,"frames":frames,"sampling_seconds":Double(elapsed.components.seconds)+Double(elapsed.components.attoseconds)/1e18,"native_peak_memory_bytes":usage.ru_maxrss,"original_network_required_before":NSNull(),"original_network_required_after":NSNull()]
             failure="frame_delivery_transport"
-            _=try await client.post("api/media/agent/jobs/"+key+"/frames",payload)
+            _=try await client.post("api/media/agent/jobs/"+key+"/frames",payload,timeout:try budget(20,reserve:0))
             frames.removeAll()
             agentStatus="Frames delivered to local inference · no media files exported"
         } catch {

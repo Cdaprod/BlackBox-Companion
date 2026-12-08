@@ -513,6 +513,8 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             rows=db.execute('SELECT p.asset_id,p.revision,m.state,m.error FROM indexing_progress p JOIN media_analysis m ON m.key=p.job_key WHERE p.state="queued"').fetchall()
             for asset,revision,state,error in rows:
                 if state=='completed':db.execute('UPDATE indexing_progress SET state="indexed",error=NULL,updated=? WHERE asset_id=? AND revision=?',(time.time(),asset,revision))
+                elif state=='error' and error=='Source acquisition deferred by shared cooldown':
+                    db.execute("UPDATE indexing_progress SET state='retry_pending',attempts=max(0,attempts-1),next_attempt=?,error=?,updated=? WHERE asset_id=? AND revision=?",(time.time()+60,error,time.time(),asset,revision))
                 elif state in ('error','cancelled','interrupted'):
                     db.execute('UPDATE indexing_progress SET state=CASE WHEN ?="cancelled" THEN "stopped" WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,error=?,next_attempt=?+min(600,60*max(1,attempts)),updated=? WHERE asset_id=? AND revision=?',(state,error,time.time(),time.time(),asset,revision))
             db.execute('UPDATE indexing_progress SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=indexing_progress.asset_id AND a.revision=indexing_progress.revision)')
@@ -816,8 +818,9 @@ JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 AND agent.las
 LEFT JOIN indexing_progress p ON p.asset_id=a.id AND p.revision=a.revision
 WHERE json_extract(n.payload,'$.revision')=a.revision
 AND json_type(n.payload,'$.capture_kind') IS NOT NULL
+AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f WHERE f.agent_id=n.agent_id AND f.asset_id=a.id AND f.revision=a.revision AND f.next_attempt>?)
 AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_attempt<=?))'''
-            args=[time.time()-45,time.time()]
+            args=[time.time()-45,time.time(),time.time()]
             if not policy.include_screen_media:query+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')"
             if policy.mode=='understanding' or (not policy.include_images and not policy.asset_ids):query+=" AND COALESCE(json_extract(n.payload,'$.media_type'),'video')='video'"
             if policy.asset_ids:
@@ -978,6 +981,7 @@ def install(app,indexer,require_auth):
         except ValueError:raise HTTPException(422,'Unknown asset')
         marks=','.join('?' for _ in body.asset_ids)
         with indexer.r.db() as db:
+            db.execute('DELETE FROM source_acquisition_failures WHERE asset_id IN ('+marks+')',body.asset_ids)
             for table in ('indexing_progress','semantic_enrichment','temporal_depth_jobs'):
                 db.execute('UPDATE '+table+' SET state="retry_pending",attempts=0,next_attempt=0 WHERE asset_id IN ('+marks+') AND state IN ("failed","retry_pending")',body.asset_ids)
         return indexer.status()
