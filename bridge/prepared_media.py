@@ -1,4 +1,5 @@
 """Persistent, private, revision-bound presentation derivatives; no original media."""
+import asyncio
 import base64
 import io
 import json
@@ -28,7 +29,8 @@ class PreparedMedia:
 owner TEXT,asset TEXT,revision TEXT,kind TEXT,state TEXT,attempts INTEGER DEFAULT 0,
 next_retry REAL DEFAULT 0,data BLOB,bytes INTEGER DEFAULT 0,job TEXT,
 PRIMARY KEY(owner,asset,revision,kind));
-CREATE INDEX IF NOT EXISTS prepared_state ON prepared(kind,state,next_retry);""")
+CREATE INDEX IF NOT EXISTS prepared_state ON prepared(kind,state,next_retry);
+CREATE TABLE IF NOT EXISTS prepared_legacy_recovery(owner TEXT NOT NULL,asset TEXT NOT NULL,revision TEXT NOT NULL,prior_attempts INTEGER NOT NULL,recovered REAL NOT NULL,PRIMARY KEY(owner,asset,revision));""")
                 db.execute("UPDATE prepared SET state='pending' WHERE state IN ('starting','queued')")
             os.chmod(self.path,0o600)
 
@@ -154,32 +156,88 @@ next_retry=excluded.next_retry WHERE prepared.state NOT IN ('ready','blocked')""
                 (owner,asset,revision,kind,time.time()+30))
 
     def candidates(self,kind,agent=None,limit=8):
-        # Stable-ID traversal; never depends on a card or a capture-date sort.
+        # Bounded multi-page traversal with a complete, owner-aware keyset.
         policy=self.policy()
-        if not policy.get('enabled') or not policy.get('prepared_media'):return []
-        cursor=self.cursor.get((kind,agent),'')
+        if not policy.get('enabled') or not policy.get('prepared_media') or not 1<=limit<=8:return []
+        key=(kind,agent)
+        cursor=self.cursor.get(key,('',''))
         q="""SELECT a.id,a.revision,n.agent_id,n.local_id FROM media_assets a
 JOIN native_assets n ON n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision
 JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 AND g.last_seen>?
-WHERE a.id>? AND json_extract(n.payload,'$.media_type')='video'"""
-        args=[time.time()-120,cursor]
-        if agent:q+=' AND n.agent_id=?';args.append(agent)
-        if not policy.get('include_screen_media'):q+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')"
+WHERE (a.id,n.agent_id)>(?,?) AND json_extract(n.payload,'$.media_type')='video'"""
+        suffix=[];args=[]
+        if agent:suffix.append(' AND n.agent_id=?');args.append(agent)
+        if not policy.get('include_screen_media'):suffix.append(" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')")
         if policy.get('asset_ids'):
-            q+=' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')';args.extend(policy['asset_ids'])
-        with self.r.db() as db:rows=db.execute(q+' ORDER BY a.id,n.agent_id LIMIT 128',args).fetchall()
-        if not rows:self.cursor[(kind,agent)]='';return []
-        result=[];last=cursor;now=time.time()
-        with self.db() as db:
-            db.execute("UPDATE prepared SET state='blocked' WHERE state IN ('queued','retry_pending') AND attempts>=3 AND next_retry<=?",(now,))
-            for asset,revision,owner,local in rows:
-                last=asset
-                row=db.execute('SELECT state,attempts,next_retry FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind=?',(owner,asset,revision,kind)).fetchone()
-                if row and (row[0] in ('ready','blocked') or row[1]>=3 and row[0]!='capacity' or row[2]>now):continue
-                result.append((asset,revision,owner,local))
-                if len(result)>=limit:break
-        self.cursor[(kind,agent)]=last
+            suffix.append(' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')');args.extend(policy['asset_ids'])
+        result=[];now=time.time()
+        for page in range(4):
+            with self.r.db() as db:
+                rows=db.execute(q+''.join(suffix)+' ORDER BY a.id,n.agent_id LIMIT 128',[now-120,*cursor,*args]).fetchall()
+            if not rows:
+                if page==0 and cursor!=('',''):
+                    cursor=('','');continue
+                self.cursor[key]=('','');return result
+            with self.db() as db:
+                # A queued native job is not a failure until its lease and
+                # retained job state have been reconciled by frame_step.
+                db.execute("UPDATE prepared SET state='blocked' WHERE state IN ('queued','retry_pending') AND attempts>=3 AND next_retry<=? AND (kind!='frames' OR job IS NULL)",(now,))
+                for asset,revision,owner,local in rows:
+                    cursor=(asset,owner)
+                    row=db.execute('SELECT state,attempts,next_retry,job FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind=?',(owner,asset,revision,kind)).fetchone()
+                    if row and (row[0] in ('ready','blocked') or row[2]>now or row[1]>=3 and row[0]!='capacity' and not (kind=='frames' and row[0]=='queued' and row[3])):continue
+                    result.append((asset,revision,owner,local))
+                    if len(result)>=limit:
+                        self.cursor[key]=cursor;return result
+            if len(rows)<128:
+                self.cursor[key]=('','');return result
+        self.cursor[key]=cursor
         return result
+
+    def recover_legacy_frames(self,limit=4):
+        """One new attempt for ambiguous, exhausted legacy preparation rows.
+
+        Absence of a retained job is not proof of a false failure. Preserve
+        the old attempt count and never repeatedly resurrect the same revision.
+        Existing source, policy and acquisition authority still apply.
+        """
+        if not self.budget or not 1<=limit<=4:return 0
+        policy=self.policy()
+        if not policy.get('enabled') or not policy.get('prepared_media'):return 0
+        now=time.time()
+        with self.db() as db:
+            rows=db.execute("""SELECT p.owner,p.asset,p.revision,p.attempts FROM prepared p
+                WHERE p.kind='frames' AND p.state='blocked' AND p.job IS NULL AND p.attempts>=3 AND p.next_retry<=?
+                AND NOT EXISTS(SELECT 1 FROM prepared_legacy_recovery h WHERE h.owner=p.owner AND h.asset=p.asset AND h.revision=p.revision)
+                ORDER BY p.asset,p.owner,p.revision LIMIT 64""",(now,)).fetchall()
+        count=0
+        for owner,asset,revision,attempts in rows:
+            if policy.get('asset_ids') and asset not in policy['asset_ids']:continue
+            with self.r.db() as db:
+                row=db.execute("""SELECT n.payload FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+                    JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 AND g.last_seen>?
+                    WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=?
+                    AND json_extract(n.payload,'$.media_type')='video'
+                    AND NOT EXISTS(SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                        WHERE j.agent_id=n.agent_id AND m.asset_id=a.id AND m.revision=a.revision
+                        AND (m.state IN ('queued','sampling','running','cancelled') OR json_extract(j.payload,'$.sampling.browser_only')=1))""",
+                    (revision,now-120,owner,asset,revision)).fetchone()
+                if not row:continue
+                payload=json.loads(row[0])
+                if not policy.get('include_screen_media') and payload.get('capture_kind') in ('screenshot','screen_recording'):continue
+                if db.execute("""SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+                    UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",(asset,revision,asset,revision)).fetchone():continue
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                changed=db.execute("""UPDATE prepared SET state='retry_pending',attempts=2,next_retry=?
+                    WHERE owner=? AND asset=? AND revision=? AND kind='frames' AND state='blocked' AND job IS NULL AND attempts=?
+                    AND NOT EXISTS(SELECT 1 FROM prepared_legacy_recovery WHERE owner=? AND asset=? AND revision=?)""",
+                    (now,owner,asset,revision,attempts,owner,asset,revision)).rowcount
+                if changed:
+                    db.execute('INSERT INTO prepared_legacy_recovery VALUES(?,?,?,?,?)',(owner,asset,revision,attempts,now))
+                    count+=1
+            if count>=limit:break
+        return count
 
     def mark(self,owner,asset,revision,kind,job=None):
         with self.db() as db:
@@ -196,9 +254,23 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
             elif state['state']=='not_local':self.miss(owner,asset,revision,'poster')
 
     async def frame_step(self):
+        if os.getenv('MEDIA_PREPARED_LEGACY_RECOVERY','0')=='1':
+            await asyncio.to_thread(self.recover_legacy_frames)
         for asset,revision,owner,_ in self.candidates('frames',limit=1):
             try:
-                job=await self.n.analyze(asset,purpose='perception',browser_only=True)
+                # A retained active job must not consume a second attempt.
+                with self.db() as db:
+                    prior=db.execute("SELECT state,attempts,job FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='frames'",(owner,asset,revision)).fetchone()
+                if prior and prior[0]=='queued' and prior[2]:
+                    with self.r.db() as db:
+                        state=db.execute("SELECT state FROM media_analysis WHERE key=?",(prior[2],)).fetchone()
+                    if state and state[0] in ('queued','sampling','running'):
+                        self.defer(owner,asset,revision,'frames');return False
+                    if prior[1]>=3:
+                        with self.db() as db:
+                            db.execute("UPDATE prepared SET state='blocked' WHERE owner=? AND asset=? AND revision=? AND kind='frames' AND state='queued' AND job=?",(owner,asset,revision,prior[2]))
+                        return False
+                job=await self.n.analyze(asset,purpose='perception',browser_only=True,expected_owner=owner,expected_revision=revision)
                 self.mark(owner,asset,revision,'frames',job['key'])
             except PreviewAdmissionDeferred:
                 self.defer(owner,asset,revision,'frames');return False
@@ -209,7 +281,9 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
 
     def revoke(self,owner):
         if self.budget:
-            with self.db() as db:db.execute('DELETE FROM prepared WHERE owner=?',(owner,))
+            with self.db() as db:
+                db.execute('DELETE FROM prepared WHERE owner=?',(owner,))
+                db.execute('DELETE FROM prepared_legacy_recovery WHERE owner=?',(owner,))
 
     def states_for(self,assets):
         if not self.budget or not assets:return {}

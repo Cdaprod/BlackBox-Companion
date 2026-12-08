@@ -142,3 +142,98 @@ def test_duplicate_preparation_mark_does_not_consume_attempt(native,monkeypatch)
     native.prepared.mark(agent,asset,'r1','frames',job)
     with native.prepared.db() as db:
         assert db.execute("SELECT attempts FROM prepared WHERE owner=? AND asset=? AND kind='frames'",(agent,asset)).fetchone()[0]==1
+
+def test_legacy_recovery_is_bounded_revision_scoped_and_one_shot(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+    with native.prepared.db() as db:
+        for revision in ('r0','r1'):
+            db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry) VALUES(?,?,?,'frames','blocked',3,0)",(agent,asset,revision))
+    assert native.prepared.recover_legacy_frames()==1
+    with native.prepared.db() as db:
+        assert db.execute("SELECT revision,state,attempts FROM prepared ORDER BY revision").fetchall()==[('r0','blocked',3),('r1','retry_pending',2)]
+        assert db.execute("SELECT revision,prior_attempts FROM prepared_legacy_recovery").fetchall()==[('r1',3)]
+        db.execute("UPDATE prepared SET state='blocked',attempts=3,next_retry=0 WHERE revision='r1'")
+    assert native.prepared.recover_legacy_frames()==0
+    native.prepared=PreparedMedia(native)
+    assert native.prepared.recover_legacy_frames()==0
+    native.prepared.revoke(agent)
+    with native.prepared.db() as db:
+        assert db.execute("SELECT count(*) FROM prepared_legacy_recovery").fetchone()[0]==0
+
+
+def test_legacy_recovery_excludes_retained_or_revoked_jobs(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+    job=asyncio.run(native.analyze(asset,purpose='perception',browser_only=True))['key']
+    native.fail(job,'cancelled','Cancelled')
+    with native.prepared.db() as db:
+        db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry) VALUES(?,?,?,'frames','blocked',3,0)",(agent,asset,'r1'))
+    assert native.prepared.recover_legacy_frames()==0
+    with native.r.db() as db:
+        db.execute('DELETE FROM native_jobs WHERE key=?',(job,))
+        db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+    assert native.prepared.recover_legacy_frames()==0
+
+
+def test_preparation_scan_crosses_saturated_page(native,monkeypatch):
+    from bridge.native_agents import Discovery
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    sample=reference().assets[0].model_dump()
+    items=[dict(sample,local_identifier=f'local{i}',cloud_identifier=f'cloud{i}') for i in range(129)]
+    ids=sorted(a['asset_id'] for start in range(0,len(items),100) for a in native.discover(agent,Discovery(assets=items[start:start+100]))['assets'])
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+    with native.prepared.db() as db:
+        db.executemany("INSERT INTO prepared(owner,asset,revision,kind,state,attempts) VALUES(?,?,?,'frames','blocked',3)",[(agent,asset,'r1') for asset in ids[:-1]])
+    assert [x[0] for x in native.prepared.candidates('frames',limit=1)]==ids[-1:]
+
+
+def test_preparation_does_not_exhaust_active_job(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+    job=asyncio.run(native.analyze(asset,purpose='perception',browser_only=True))['key']
+    with native.prepared.db() as db:
+        db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry,job) VALUES(?,?,?,'frames','queued',3,0,?)",(agent,asset,'r1',job))
+    assert asyncio.run(native.prepared.frame_step()) is False
+    with native.prepared.db() as db:
+        assert db.execute("SELECT state,attempts,job FROM prepared").fetchone()==('queued',3,job)
+    native.fail(job,'error','Failed fixture')
+    with native.prepared.db() as db:db.execute('UPDATE prepared SET next_retry=0')
+    assert asyncio.run(native.prepared.frame_step()) is False
+    with native.prepared.db() as db:
+        assert db.execute("SELECT state,attempts,job FROM prepared").fetchone()==('blocked',3,job)
+
+
+def test_preparation_admission_pins_owner_and_revision(native,monkeypatch):
+    import pytest
+    first=native.pair('First')['agent_id'];second=native.pair('Second')['agent_id']
+    asset=native.discover(first,reference())['assets'][0]['asset_id']
+    assert native.discover(second,reference())['assets'][0]['asset_id']==asset
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),second))
+    job=asyncio.run(native.analyze(asset,purpose='perception',browser_only=True,expected_owner=first,expected_revision='r1'))['key']
+    with native.r.db() as db:
+        assert db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(job,)).fetchone()[0]==first
+    with pytest.raises(ValueError,match='another agent'):
+        asyncio.run(native.analyze(asset,purpose='perception',browser_only=True,expected_owner=second,expected_revision='r1'))
+    with pytest.raises(ValueError,match='revision changed'):
+        asyncio.run(native.analyze(asset,purpose='perception',browser_only=True,expected_owner=first,expected_revision='r0'))

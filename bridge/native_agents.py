@@ -419,12 +419,18 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute("UPDATE media_analysis SET result=? WHERE key=? AND state='completed'",(json.dumps(current),key))
         finally:self.keyword_busy=False
 
-    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False):
+    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False,expected_owner=None,expected_revision=None):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
+        if expected_revision is not None and a['revision']!=expected_revision:raise ValueError('Prepared source revision changed')
         with self.r.db() as db:
-            node=db.execute("SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND a.revoked=0 ORDER BY a.last_seen DESC LIMIT 1",(asset_id,a['revision'])).fetchone()
+            sql="SELECT n.agent_id,n.local_id,n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND a.revoked=0"
+            args=[asset_id,a['revision']]
+            if expected_owner is not None:
+                sql+=" AND n.agent_id=?"
+                args.append(expected_owner)
+            node=db.execute(sql+" ORDER BY a.last_seen DESC LIMIT 1",args).fetchone()
         if not node:raise ValueError('No authorized Photos agent')
         if json.loads(node[2]).get('media_type','video')!='video' and purpose!='perception':raise ValueError('Image discovered; visual image analysis is not yet supported')
         model=os.getenv('NATIVE_OLLAMA_MODEL','qwen3.5:9b') if profile=='host' else os.getenv('OLLAMA_MODEL','qwen3-vl:2b-instruct')
@@ -482,6 +488,16 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if purpose=='perception' and not browser_only:payload['space']=space
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            if expected_owner is not None:
+                if not db.execute("""SELECT 1 FROM native_assets n JOIN media_assets a ON a.id=n.asset_id
+                    JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                    WHERE n.agent_id=? AND n.asset_id=? AND n.local_id=? AND a.revision=?
+                    AND json_extract(n.payload,'$.revision')=a.revision""",
+                    (expected_owner,asset_id,node[1],a['revision'])).fetchone():
+                    raise ValueError('Prepared source changed')
+                existing=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
+                if existing and existing[0]!=expected_owner:
+                    raise PreviewAdmissionDeferred('Preparation owned by another agent')
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
             if browser_only and old and old[0]=='completed' and not self.perception.previews.get(asset_id,a['revision'],0,86400):old=None
             if old and (old[0]=='completed' or old[0] in ('queued','sampling','running') and time.time()-old[1]<900):
