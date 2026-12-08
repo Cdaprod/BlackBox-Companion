@@ -1,6 +1,6 @@
 # README showcase — owner media only
 
-The root README is a product page, not a changelog. The order in [readme-manifest.json](readme-manifest.json) is the canonical visual story: Discoveries, Media Library, interval inspector, semantic search, native Library Agent, portfolio, composition, stock preparation. Embed only populated slots, in manifest order. Historical images are deliberately dated; they cannot satisfy current-build acceptance.
+The root README is a product page, not a changelog. The order in [readme-manifest.json](readme-manifest.json) is the canonical visual story: Discoveries, Media Library, full-source cards, interval inspector, semantic search, related recordings, narrative candidates, comparison, metadata inspector, native Library Agent, portfolio, composition, stock preparation. See the [card system catalog](CARD-SYSTEM.md) for what each view demonstrates. Embed only populated slots, in manifest order. Historical images are deliberately dated; they cannot satisfy current-build acceptance.
 
 ## Capture and approve on the owner's machine
 

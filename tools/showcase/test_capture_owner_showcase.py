@@ -30,7 +30,7 @@ class ShowcaseTests(unittest.TestCase):
 
     def test_reject_modified_capture_and_dirty_source(self):
         manifest = capture.load_manifest()
-        slot = manifest["slots"][2]
+        slot = next(s for s in manifest["slots"] if s["id"] == "03-interval-mobile")
         with tempfile.TemporaryDirectory() as directory:
             stage = Path(directory)
             image = stage / (slot["id"] + ".png")

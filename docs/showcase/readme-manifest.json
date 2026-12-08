@@ -29,6 +29,14 @@
       "source_kind": "owner-library"
     },
     {
+      "id": "02a-source-cards",
+      "title": "Full-source video cards",
+      "scope": "web",
+      "path": null,
+      "status": "pending",
+      "source_kind": "owner-library"
+    },
+    {
       "id": "03-interval-mobile",
       "title": "Source interval inspector — mobile",
       "scope": "web",
@@ -42,6 +50,38 @@
     {
       "id": "04-semantic-search",
       "title": "Semantic search and related recordings",
+      "scope": "web",
+      "path": null,
+      "status": "pending",
+      "source_kind": "owner-library"
+    },
+    {
+      "id": "04a-related-recordings",
+      "title": "Related recording group",
+      "scope": "web",
+      "path": null,
+      "status": "pending",
+      "source_kind": "owner-library"
+    },
+    {
+      "id": "04b-narrative",
+      "title": "Speech-backed narrative cards",
+      "scope": "web",
+      "path": null,
+      "status": "pending",
+      "source_kind": "owner-library"
+    },
+    {
+      "id": "04c-comparison",
+      "title": "Side-by-side source comparison",
+      "scope": "web",
+      "path": null,
+      "status": "pending",
+      "source_kind": "owner-library"
+    },
+    {
+      "id": "04d-metadata-inspector",
+      "title": "Native metadata evidence inspector",
       "scope": "web",
       "path": null,
       "status": "pending",

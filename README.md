@@ -24,6 +24,11 @@ The showcase is being refreshed against the latest application. The published sc
 <!-- showcase:02-library-desktop:start -->
 <!-- showcase:02-library-desktop:end -->
 
+### Full-source media cards
+
+<!-- showcase:02a-source-cards:start -->
+<!-- showcase:02a-source-cards:end -->
+
 ### Inspect a moment
 
 <!-- showcase:03-interval-mobile:start -->
@@ -44,6 +49,26 @@ Explore the [real embedding-space snapshot](docs/showcase/semantic-space-preview
 
 <!-- showcase:04-semantic-search:start -->
 <!-- showcase:04-semantic-search:end -->
+
+### Related recordings
+
+<!-- showcase:04a-related-recordings:start -->
+<!-- showcase:04a-related-recordings:end -->
+
+### Narrative candidates
+
+<!-- showcase:04b-narrative:start -->
+<!-- showcase:04b-narrative:end -->
+
+### Compare footage side by side
+
+<!-- showcase:04c-comparison:start -->
+<!-- showcase:04c-comparison:end -->
+
+### Inspect source metadata
+
+<!-- showcase:04d-metadata-inspector:start -->
+<!-- showcase:04d-metadata-inspector:end -->
 
 ### Native Library Agent
 
@@ -81,6 +106,8 @@ Composition rendering, original-quality access, metadata writeback and final pub
 
 <!-- showcase:08-stock-preparation:start -->
 <!-- showcase:08-stock-preparation:end -->
+
+See the [media interface catalog](docs/showcase/CARD-SYSTEM.md) for the shared card anatomy and distinct presentation modes.
 
 ## How it fits together
 

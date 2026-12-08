@@ -15,9 +15,21 @@ README = ROOT / "README.md"
 IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
 LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 SHA = re.compile(r"[0-9a-f]{40}")
-ORDER = ("01-discoveries-desktop", "02-library-desktop", "03-interval-mobile",
-         "04-semantic-search", "05-native-agent", "06-portfolio-desktop",
-         "07-composition", "08-stock-preparation")
+ORDER = (
+    "01-discoveries-desktop",
+    "02-library-desktop",
+    "02a-source-cards",
+    "03-interval-mobile",
+    "04-semantic-search",
+    "04a-related-recordings",
+    "04b-narrative",
+    "04c-comparison",
+    "04d-metadata-inspector",
+    "05-native-agent",
+    "06-portfolio-desktop",
+    "07-composition",
+    "08-stock-preparation",
+)
 
 
 def git(*args):
