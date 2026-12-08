@@ -14,7 +14,7 @@ def make_sample():
     if not VIDEO.exists():
         subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-f','lavfi','-i','testsrc=size=320x180:rate=25','-t','6','-c:v','mpeg4','-q:v','7',str(VIDEO)],check=True)
 
-def test_local_html_dashboard():
+def test_local_html_dashboard(tmp_path):
     make_sample()
     http = ThreadingHTTPServer(('127.0.0.1', 0), partial(SimpleHTTPRequestHandler, directory=str(ROOT)))
     threading.Thread(target=http.serve_forever, daemon=True).start()
@@ -27,7 +27,7 @@ def test_local_html_dashboard():
         page.set_content(DASH.read_text(),wait_until="load")
         assert page.title().startswith('BlackBox Companion')
         assert page.locator('#stat-clips').inner_text()=='0'
-        page.screenshot(path=str(ROOT/'dashboard-preview-desktop.png'),full_page=True)
+        page.screenshot(path=str(tmp_path/'dashboard-preview-desktop.png'),full_page=True)
         page.locator('#files-input').set_input_files(str(VIDEO))
         page.wait_for_timeout(2200)
         assert page.locator('#stat-clips').inner_text()=='1'
@@ -53,10 +53,10 @@ def test_local_html_dashboard():
         with page.expect_download() as download_info:
             page.locator('#export-workspace').click()
         assert download_info.value.suggested_filename.endswith('.json')
-        page.screenshot(path=str(ROOT/'dashboard-preview-with-clip.png'),full_page=True)
+        page.screenshot(path=str(tmp_path/'dashboard-preview-with-clip.png'),full_page=True)
         mobile=browser.new_page(viewport={'width':390,'height':844},device_scale_factor=2,accept_downloads=True)
         mobile.set_content(DASH.read_text(),wait_until="load")
-        mobile.screenshot(path=str(ROOT/'dashboard-preview-mobile.png'),full_page=True)
+        mobile.screenshot(path=str(tmp_path/'dashboard-preview-mobile.png'),full_page=True)
         assert not failures,failures
         browser.close()
     http.shutdown()
