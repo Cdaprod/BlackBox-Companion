@@ -8,12 +8,13 @@ import math
 import mimetypes
 import os
 import sqlite3
+import stat
 import time
 import uuid
 from pathlib import Path
 from urllib.request import Request as URLRequest, urlopen
 from fastapi import HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 try:
@@ -25,6 +26,54 @@ except ImportError:
 
 PROMPT_VERSION = 'reference-observations-v2'
 BUFFER = 65536
+
+def stat_revision(s):
+    return hashlib.sha256(f'{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}:{s.st_ctime_ns}'.encode()).hexdigest()
+
+
+class RangeFileResponse(StreamingResponse):
+    """One verified descriptor; use kernel-assisted transfer only if advertised."""
+    def __init__(self, runtime, path, expected, start, count, **kwargs):
+        self.runtime,self.path,self.expected=runtime,path,expected
+        self.offset,self.count=start,count
+        self.source=None
+        super().__init__(self.chunks(),**kwargs)
+
+    async def chunks(self):
+        self.source.seek(self.offset)
+        remaining=self.count
+        while remaining:
+            block=await asyncio.to_thread(self.source.read,min(BUFFER,remaining))
+            if not block:raise OSError('Source truncated during stream')
+            remaining-=len(block)
+            self.runtime.metrics['source_bytes_streamed']+=len(block)
+            yield block
+
+    async def __call__(self,scope,receive,send):
+        # Admission covers the descriptor lifetime, including disconnects.
+        async with self.runtime.streams:
+            try:
+                fd=os.open(self.path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+                try:self.source=os.fdopen(fd,'rb')
+                except BaseException:
+                    os.close(fd);raise
+                opened=os.fstat(self.source.fileno())
+                if not stat.S_ISREG(opened.st_mode) or stat_revision(opened)!=stat_revision(self.expected):
+                    raise OSError('Source changed before stream read')
+            except OSError:
+                if self.source is not None:self.source.close()
+                return await Response(status_code=409,headers={'Cache-Control':'private, no-store'})(scope,receive,send)
+            try:
+                if self.count and 'http.response.zerocopysend' in scope.get('extensions',{}):
+                    await send({'type':'http.response.start','status':self.status_code,'headers':self.raw_headers})
+                    await send({'type':'http.response.zerocopysend','file':self.source,
+                                'offset':self.offset,'count':self.count,'more_body':False})
+                    self.runtime.metrics['source_bytes_offloaded']+=self.count
+                else:
+                    await super().__call__(scope,receive,send)
+            finally:
+                self.source.close()
+
 
 class Register(BaseModel):
     source: str = Field(min_length=1, max_length=100)
@@ -42,7 +91,7 @@ class Runtime:
         self.policy=ResourcePolicy.from_env()
         self.worker = asyncio.Semaphore(self.policy.analysis_concurrency)
         self.streams = asyncio.Semaphore(self.policy.stream_concurrency)
-        self.metrics = {'source_bytes_streamed': 0, 'cache_hits': 0, 'duplicates_prevented': 0}
+        self.metrics = {'source_bytes_streamed': 0, 'source_bytes_offloaded': 0, 'cache_hits': 0, 'duplicates_prevented': 0}
         with self.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS media_assets(id TEXT PRIMARY KEY, source TEXT, locator TEXT, filename TEXT, revision TEXT, size INTEGER, UNIQUE(source,locator));
 CREATE TABLE IF NOT EXISTS media_analysis(key TEXT PRIMARY KEY, asset_id TEXT, revision TEXT, state TEXT, updated REAL, result TEXT, error TEXT);
@@ -92,7 +141,7 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
 
     def revision(self, path):
         s = path.stat()
-        return hashlib.sha256(f'{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns}:{s.st_ctime_ns}'.encode()).hexdigest(), s.st_size
+        return stat_revision(s), s.st_size
 
     def register(self, source, locator):
         path = self.path(source, locator)
@@ -115,7 +164,7 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
         asset['representations']=[json.loads(row[0]) for row in representations]
         if hasattr(self,'native'):
             asset['privacy']=self.native.retrieval.scope(asset_id)
-            with self.db() as db:row=db.execute('SELECT payload FROM native_assets WHERE asset_id=? LIMIT 1',(asset_id,)).fetchone()
+            with self.db() as db:row=db.execute("SELECT n.payload FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=(SELECT revision FROM media_assets WHERE id=n.asset_id) ORDER BY g.last_seen DESC LIMIT 1",(asset_id,)).fetchone()
             if row:
                 metadata=json.loads(row[0]);width=metadata['width'];height=metadata['height'];divisor=math.gcd(width,height)
                 asset['media_type']=metadata.get('media_type','video')
@@ -150,10 +199,20 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
             if hasattr(self,'native'):self.native.retrieval.upsert_metadata(asset)
         return asset, path
 
-    def catalog(self, query='', offset=0):
+    def catalog(self, query='', offset=0, media_type='all'):
+        if media_type not in ('all','video','image'):raise ValueError('Invalid media type')
         with self.db() as db:
-            # Persisted descriptions remain searchable even when a source disconnects.
-            rows=db.execute('SELECT id FROM media_assets WHERE filename LIKE ? OR id IN (SELECT asset_id FROM media_analysis WHERE state="completed" AND result LIKE ?) ORDER BY filename DESC LIMIT 50 OFFSET ?',('%'+query+'%','%'+query+'%',offset)).fetchall()
+            # Search only current reports; filter before pagination.
+            where=["(a.filename LIKE ? OR EXISTS(SELECT 1 FROM media_analysis m WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state='completed' AND m.result LIKE ?))"]
+            args=['%'+query+'%','%'+query+'%']
+            if hasattr(self,'native'):
+                native="""EXISTS(SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                    WHERE n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision"""
+                if media_type!='all':native+=" AND coalesce(json_extract(n.payload,'$.media_type'),'video')=?";args.append(media_type)
+                native+=")"
+                where.append(("a.source='apple_photos' AND "+native) if media_type=='image' else "(a.source!='apple_photos' OR "+native+")")
+            elif media_type=='image':return []
+            rows=db.execute('SELECT a.id FROM media_assets a WHERE '+' AND '.join(where)+' ORDER BY a.filename DESC,a.id LIMIT 50 OFFSET ?',args+[offset]).fetchall()
         return [self.get(r[0]) for r in rows]
 
     async def pipe(self, args, limit, timeout=45):
@@ -264,16 +323,23 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
             with self.db() as db: db.execute('UPDATE media_analysis SET state="error",error="Analysis failed. Check source availability, codec and local model service.",updated=? WHERE key=?',(time.time(),key))
 
     async def close(self):
+        if hasattr(self,'presentation'):await self.presentation.close()
         for task in tuple(self.tasks): task.cancel()
         await asyncio.gather(*self.tasks,return_exceptions=True)
 
 
 def install(app, runtime, require_auth):
     def checked(req): require_auth(req)
+    try:
+        from .photo_thumbnails import install_presentation
+    except ImportError:
+        from photo_thumbnails import install_presentation
+    install_presentation(app,runtime,require_auth)
     @app.get('/api/assets')
-    def assets(req:Request,query:str='',offset:int=0):
+    def assets(req:Request,query:str='',offset:int=0,media_type:str='all'):
         checked(req)
-        items=runtime.catalog(query,max(0,offset))
+        try:items=runtime.catalog(query,max(0,offset),media_type)
+        except ValueError:raise HTTPException(422,'Invalid media type')
         if hasattr(runtime,'native'):items=runtime.native.perception.enrich_cards(items)
         return {'assets':items,'sources':list(runtime.sources()),'search_mode':'metadata and observations'}
     @app.get('/api/assets/sources')
@@ -300,39 +366,48 @@ def install(app, runtime, require_auth):
         checked(req)
         try:
             asset,_=runtime.resolve(asset_id)
-            return {'asset_id':asset_id,'url':f'/api/assets/{asset_id}/stream','revision':asset['revision'],'capabilities':['read','seek','stream'],'requires_operator_session':True}
+            return {'asset_id':asset_id,'url':f"/api/assets/{asset_id}/stream?revision={asset['revision']}",'revision':asset['revision'],'capabilities':['read','seek','stream'],'requires_operator_session':True}
         except (ValueError,OSError): raise HTTPException(409,'Source disconnected or unavailable')
-    @app.get('/api/assets/{asset_id}/stream')
-    async def stream(req:Request,asset_id:str):
+    @app.api_route('/api/assets/{asset_id}/stream',methods=['GET','HEAD'])
+    async def stream(req:Request,asset_id:str,revision:str|None=None):
         checked(req)
         try:asset,path=runtime.resolve(asset_id)
         except (ValueError,OSError): raise HTTPException(409,'Source disconnected or unavailable')
+        if revision is not None and revision!=asset['revision']:
+            raise HTTPException(409,'Source revision changed; refresh playback')
         size=asset['size_bytes'];start=0;end=size-1;partial=False
-        value=req.headers.get('range')
+        etag='"'+asset['revision']+'"'
+        media_type=mimetypes.guess_type(asset['filename'])[0] or 'application/octet-stream'
+        headers={'Accept-Ranges':'bytes','Cache-Control':'private, no-store','ETag':etag}
+        # HEAD advertises the full representation. If-Range accepts an exact
+        # strong validator only; unsupported dates or stale validators fall back to 200.
+        value=req.headers.get('range') if req.method=='GET' else None
+        if value and req.headers.get('if-range') not in (None,etag):value=None
         if value:
+            import re
             try:
-                if not value.startswith('bytes=') or ',' in value: raise ValueError()
-                a,b=value[6:].split('-')
+                match=re.fullmatch(r'bytes=([0-9]{0,20})-([0-9]{0,20})',value)
+                if not match or size<=0:raise ValueError()
+                a,b=match.groups()
                 if not a:
                     count=int(b)
-                    if count<=0: raise ValueError()
+                    if count<=0:raise ValueError()
                     start=max(0,size-count)
-                else: start=int(a);end=min(int(b),size-1) if b else size-1
-                if start<0 or start>end or start>=size: raise ValueError()
+                else:start=int(a);end=min(int(b),size-1) if b else size-1
+                if start<0 or start>end or start>=size:raise ValueError()
                 partial=True
-            except ValueError: raise HTTPException(416,'Invalid byte range',headers={'Content-Range':f'bytes */{size}'})
-        async def chunks():
-            async with runtime.streams:
-                with path.open('rb') as source:
-                    source.seek(start);remaining=end-start+1
-                    while remaining:
-                        block=await asyncio.to_thread(source.read,min(BUFFER,remaining))
-                        if not block: break
-                        remaining-=len(block);runtime.metrics['source_bytes_streamed']+=len(block)
-                        yield block
-        headers={'Accept-Ranges':'bytes','Content-Length':str(end-start+1),'Cache-Control':'private, no-store','ETag':'"'+asset['revision']+'"'}
-        if partial: headers['Content-Range']=f'bytes {start}-{end}/{size}'
-        return StreamingResponse(chunks(),status_code=206 if partial else 200,headers=headers,media_type=mimetypes.guess_type(asset['filename'])[0] or 'application/octet-stream')
+            except ValueError:
+                return Response(status_code=416,headers={**headers,'Content-Range':f'bytes */{size}'})
+        headers['Content-Length']=str(max(0,end-start+1))
+        if partial:headers['Content-Range']=f'bytes {start}-{end}/{size}'
+        if req.method=='HEAD':return Response(status_code=200,headers=headers,media_type=media_type)
+        try:
+            expected=path.stat()
+            if expected.st_size!=size or (asset['source']!='productions' and stat_revision(expected)!=asset['revision']):
+                raise OSError('Source changed after resolution')
+        except OSError:raise HTTPException(409,'Source changed before playback')
+        return RangeFileResponse(runtime,path,expected,start,max(0,end-start+1),
+                                 status_code=206 if partial else 200,headers=headers,media_type=media_type)
     @app.post('/api/assets/batches')
     def batch(req:Request,body:Selection):
         checked(req)
