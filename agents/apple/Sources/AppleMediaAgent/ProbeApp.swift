@@ -836,7 +836,11 @@ import Darwin
             if error is CancellationError {failure="cancelled"}
             else if failure=="frame_delivery_transport", case CompanionClient.ClientError.response(let code)=error, code>=400 && code<500 {failure="frame_delivery_rejected"}
             _=try? await client.post("api/media/agent/jobs/"+key+"/fail",["reason":failure])
-            agentStatus="Sampling: "+failure.replacingOccurrences(of:"_",with:" ")+" · saved knowledge retained"
+            if failure == "source_network_required" {
+                agentStatus = "Source requires iCloud retrieval · deferred; saved knowledge retained"
+            } else {
+                agentStatus="Sampling: "+failure.replacingOccurrences(of:"_",with:" ")+" · saved knowledge retained"
+            }
         }
     }
     func select(_ id: String) {

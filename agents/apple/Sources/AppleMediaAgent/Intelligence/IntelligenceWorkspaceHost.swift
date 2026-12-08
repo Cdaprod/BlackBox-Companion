@@ -47,7 +47,12 @@ struct IntelligenceWorkspaceHost: View {
                                   catalogRefreshing: catalogRefreshing, refreshCatalog: { catalogRefresh = UUID() })
         }
         .task(id: RequestKey(selection: selection, refresh: refresh)) { await load() }
-        .task(id: overviewRefresh) { await loadOverview() }
+        .task(id: overviewRefresh) {
+            while !Task.isCancelled {
+                await loadOverview()
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            }
+        }
         .task(id: RequestKey(selection: selection, refresh: catalogRefresh)) { await loadCatalog() }
     }
 

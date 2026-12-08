@@ -20,7 +20,7 @@ struct IntelligenceWorkspace: View {
 
     private enum Page: String, CaseIterable, Identifiable {
         case activity = "Activity", catalog = "Catalog", models = "Models",
-             embedding = "Embedding", universe = "Semantic universe",
+             embedding = "Embeddings", universe = "Universe",
              temporal = "Temporal", relationships = "Relationships"
         var id: String { rawValue }
         var symbol: String {
@@ -43,25 +43,43 @@ struct IntelligenceWorkspace: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Intelligence").font(.headline).padding(.bottom, 8)
-                ForEach(Page.allCases) { item in
-                    Button { page = item } label: {
-                        Label(item.rawValue, systemImage: item.symbol)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(8)
-                            .background(page == item ? Color.accentColor.opacity(0.15) : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityAddTraits(page == item ? .isSelected : [])
-                }
+        VStack(spacing: 0) {
+            // Keep navigation outside the detail view's intrinsic sizing.
+            HStack(spacing: 8) {
+                Label("Intelligence", systemImage: "cpu").font(.headline)
                 Spacer()
                 Label("Read-only", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
-            }.padding(12).frame(width: 190)
+            }.padding(.horizontal, 12).padding(.top, 8)
+            ViewThatFits(in: .horizontal) {
+                navigationTabs
+                ScrollView(.horizontal, showsIndicators: true) { navigationTabs.fixedSize(horizontal: true, vertical: false) }
+            }
+            .padding(8)
+            .fixedSize(horizontal: false, vertical: true)
+            .layoutPriority(2)
             Divider()
             detail.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var navigationTabs: some View {
+        HStack(spacing: 4) {
+            ForEach(Page.allCases) { item in
+                Button { page = item } label: {
+                    Label(item.rawValue, systemImage: item.symbol)
+                        .font(.caption.weight(page == item ? .semibold : .regular))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 7).padding(.vertical, 9)
+                        .background(page == item ? Color.accentColor.opacity(0.18) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("intelligence-tab-" + item.rawValue)
+                .accessibilityAddTraits(page == item ? .isSelected : [])
+            }
         }
     }
 
@@ -77,6 +95,7 @@ struct IntelligenceWorkspace: View {
         case .models:
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 ModelRuntimeView(snapshot: models, now: context.date,
+                                 corpusProjections: [projection, captionProjection].compactMap { $0 },
                                  storedSpace: selectedEvidence?.currentEmbedding(for: selection)?.space,
                                  history: selectedEvidence?.matches(selection) == true ? selectedEvidence?.inferenceHistory ?? [] : [],
                                  preparedCaptions: captions)

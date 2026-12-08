@@ -3,6 +3,7 @@ import SwiftUI
 struct ModelRuntimeView: View {
     let snapshot: ModelRuntimeSnapshot?
     let now: Date
+    let corpusProjections: [SemanticProjection]
     let storedSpace: EmbeddingSpace?
     let history: [HistoricalInferenceEvidence]
     let preparedCaptions: [PreparedCaptionEvidence]
@@ -12,6 +13,26 @@ struct ModelRuntimeView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Model inspector").font(.title2.bold())
                 Text("Observed runtimes, not training activity.").foregroundStyle(.secondary)
+                GroupBox("Persisted model spaces · bounded catalog samples") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if corpusProjections.isEmpty {
+                            Text("No scoped projection evidence supplied.").foregroundStyle(.secondary)
+                        }
+                        ForEach(corpusProjections.filter { $0.valid }, id: \.projectionID) { item in
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(item.space.model).font(.headline)
+                                LabeledContent("Revision", value: item.space.revision)
+                                LabeledContent("Dimensions", value: item.space.dimensions.formatted())
+                                LabeledContent("Sampled records", value: item.population.formatted())
+                                LabeledContent("Observed", value: item.observedAt.formatted())
+                                Text(item.space.signature).font(.caption).textSelection(.enabled)
+                            }
+                            Divider()
+                        }
+                        Text("These are persisted vector identities, not live model residency or total corpus coverage.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if let storedSpace, storedSpace.valid {
                     GroupBox("Selected embedding · persisted model identity") {
                         VStack(alignment: .leading, spacing: 8) {
