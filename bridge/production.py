@@ -295,7 +295,7 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             db.execute('INSERT OR REPLACE INTO editorial_frontier VALUES(1,?,?,?)',(scope,cursor,passes))
             return changed
 
-    def review_queue(self,profile='blackbox_stock',limit=12,offset=0):
+    def review_queue(self,profile='blackbox_stock',limit=12,offset=0,asset_id=None):
         """Review existing private evidence without changing scope or requesting media."""
         if profile not in EDITORIAL_PROFILES or not EDITORIAL_PROFILES[profile]['requires_commercial_scope']:
             raise ValueError('Choose a destination review profile')
@@ -318,9 +318,10 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
                 JOIN media_assets a ON a.id=e.asset_id AND a.revision=e.revision
                 LEFT JOIN asset_scopes s ON s.asset_id=a.id
                 WHERE e.profile='personal_story' AND coalesce(s.visibility,'private') IN ('private','personal')
+                AND (? IS NULL OR e.asset_id=?)
                 ORDER BY CASE WHEN json_extract(e.payload,'$.duration_seconds') BETWEEN ? AND ? THEN 0 ELSE 1 END,
                     json_extract(e.payload,'$.readiness_score') DESC,e.asset_id LIMIT 129 OFFSET ?""",
-                (preferred[0],preferred[1],offset)).fetchall()
+                (asset_id,asset_id,preferred[0],preferred[1],offset)).fetchall()
             items=[];examined=0
             for asset,revision,filename in rows[:128]:
                 examined+=1
@@ -388,6 +389,15 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             state=db.execute('SELECT passes FROM editorial_frontier WHERE id=1').fetchone()
         return {'profile':profile,'profiles':EDITORIAL_PROFILES,'completed_passes':state[0] if state else 0,'candidates':items}
 
+class CutKeep(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    kind:Literal['destination_review','discovery','composition']
+    key:str=Field(min_length=1,max_length=128)
+    expected_cut_id:str=Field(pattern='^[a-f0-9]{64}$')
+    profile:str|None=Field(default=None,max_length=80)
+
+
+
 class Production:
     def __init__(self,runtime):
         self.r=runtime;self.last_related_scan=0;self.last_neighbor_scan=0
@@ -398,12 +408,156 @@ CREATE INDEX IF NOT EXISTS relationship_kind ON media_relationships(json_extract
 CREATE TABLE IF NOT EXISTS compositions(id TEXT PRIMARY KEY,current_revision TEXT);
 CREATE TABLE IF NOT EXISTS composition_revisions(id TEXT PRIMARY KEY,composition_id TEXT,parent_id TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,parent_id TEXT,payload TEXT,created REAL);
+CREATE TABLE IF NOT EXISTS cut_keeps(id TEXT PRIMARY KEY,payload TEXT NOT NULL,kept_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,payload TEXT NOT NULL,cancelled INTEGER NOT NULL DEFAULT 0,updated REAL NOT NULL);''')
         self.capabilities=CapabilityInspections(runtime,self._render_plan)
         self.playback=PlaybackSessions(runtime,self._playback_snapshot)
         self.discoveries=DiscoveryPlans(self)
         self.relationship_ledger=RelationshipLedger(self.r)
         self.editorial=EditorialFrontier(self.r)
+
+    def _cut(self,kind,key,title,note,beats,profile=None,settings=None,provenance=None):
+        if not beats or any(b['end_us']<=b['start_us'] for b in beats):
+            raise ValueError('Cut requires positive source intervals')
+        manifest={'schema_version':1,'contract':'companion-cut-v1','producer':kind,'producer_key':key,
+                  'title':title,'director_note':note,'profile':profile,'beats':beats,
+                  'duration_us':sum(b['end_us']-b['start_us'] for b in beats),
+                  'settings':settings or {},'provenance':provenance or {}}
+        return {'cut_id':digest(manifest),'manifest':manifest}
+
+    def _review_cut(self,item):
+        a=item['asset'];start,end=item['suggested_review_window']
+        beat={'asset_id':a['asset_id'],'revision':a['revision'],'filename':a['filename'],
+              'start_us':ticks(start),'end_us':ticks(min(end,a['duration'])),
+              'role':'unclassified','source_duration_us':ticks(a['duration']),
+              'geometry':a['geometry'],'description':item['observed_subject'],
+              'evidence_id':item['evidence_id'],'evidence_fingerprint':item['evidence_fingerprint']}
+        return self._cut('destination_review',a['asset_id'],EDITORIAL_PROFILES[item['profile']]['name'],
+                         item['observed_subject'],[beat],item['profile'],
+                         provenance={'basis':'sampled evidence; continuity unverified',
+                                     'review_signals':item['review_signals'],'rights_clearance':'unknown'})
+
+    def _discovery_cut(self,plan):
+        beats=[]
+        with self.r.db() as db:
+            for source in plan['sources']:
+                row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(source['selection_id'],)).fetchone()
+                if not row:raise ValueError('Discovery selection unavailable')
+                clip=json.loads(row[0])
+                if (clip['asset_id'],clip['revision'])!=(source['asset_id'],source['revision']):
+                    raise ValueError('Discovery selection changed')
+                a=db.execute('SELECT filename,revision FROM media_assets WHERE id=?',(source['asset_id'],)).fetchone()
+                if not a or a[1]!=source['revision']:raise ValueError('Discovery source changed')
+                beats.append({'asset_id':source['asset_id'],'revision':source['revision'],'filename':a[0],
+                              'start_us':ticks(clip['start']),'end_us':ticks(clip['end']),
+                              'role':'unclassified','selection_id':source['selection_id']})
+        return self._cut('discovery',plan['opportunity_id'],plan['name'],
+                         plan['evidence_basis']+'; '+plan['sequence_basis'],beats,
+                         provenance={'relationship_id':plan['relationship_id'],
+                                     'relationship_evidence':plan['relationship_evidence']})
+
+    def _composition_cut(self,revision):
+        item=self.composition(revision)
+        if item['source_stale']:raise ValueError('Composition source changed')
+        content=item['content']
+        beats=[{'asset_id':b['source']['asset_id'],'revision':b['source']['revision'],
+                'filename':item['source_names'][b['source']['asset_id']],
+                'start_us':b['source_interval']['start'],'end_us':b['source_interval']['end'],
+                'role':'unclassified','selection_id':b['selection_id'],
+                'recipe_revision':b['recipe_revision']} for b in content['timeline']]
+        return self._cut('composition',revision,item['name'],'Saved composition revision; review before delivery.',beats,
+                         settings=content,provenance={'composition_id':item['composition_id'],
+                                                     'parent_revision':item['parent_revision'],
+                                                     'content_hash':item['content_hash']})
+
+    def _cut_availability(self,db,cut):
+        states=[]
+        for beat in cut['manifest']['beats']:
+            row=db.execute('SELECT revision,source FROM media_assets WHERE id=?',(beat['asset_id'],)).fetchone()
+            state='current_reference'
+            if not row:state='missing'
+            elif row[0]!=beat['revision']:state='revision_changed'
+            elif row[1]=='apple_photos' and not db.execute("""SELECT 1 FROM native_assets n
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? LIMIT 1""",
+                (beat['asset_id'],beat['revision'])).fetchone():state='source_unavailable'
+            states.append(state)
+        return {**cut,'source_states':states,'original_access_verified':False,
+                'submission_ready':False,'render_authorized':False,'publishing_allowed':False}
+
+    def cut_feed(self,profile='blackbox_stock',offset=0):
+        """Live bounded projections; no media retrieval or production writes."""
+        page=self.editorial.review_queue(profile,limit=6,offset=offset)
+        cuts=[]
+        for item in page['items']:
+            try:cuts.append(self._review_cut(item))
+            except ValueError:continue
+        for plan in self.discoveries.list()['discoveries'][:6]:
+            try:cuts.append(self._discovery_cut(plan))
+            except (ValueError,KeyError):continue
+        with self.r.db() as db:
+            revisions=[r[0] for r in db.execute('SELECT current_revision FROM compositions ORDER BY rowid DESC LIMIT 6')]
+        for revision in revisions:
+            try:cuts.append(self._composition_cut(revision))
+            except (ValueError,KeyError):continue
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            result=[]
+            for cut in cuts:
+                available=self._cut_availability(db,cut)
+                if any(x!='current_reference' for x in available['source_states']):continue
+                if db.execute('SELECT 1 FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone():continue
+                result.append(available)
+        return {'cuts':result,'next_offset':page['next_offset'],'basis':'Live evidence projections; kept exact manifests omitted.'}
+
+    def keep_cut(self,kind,key,expected_id,profile=None):
+        """Resolve server-owned proposal again. Never trust a client-authored manifest."""
+        # A retry of a completed Keep must return the original snapshot even if
+        # the producer has advanced; never rewrite the snapshot.
+        with self.r.db() as db:
+            row=db.execute('SELECT payload,kept_at FROM cut_keeps WHERE id=?',(expected_id,)).fetchone()
+            if row:
+                manifest=json.loads(row[0])
+                if digest(manifest)!=expected_id or (manifest['producer'],manifest['producer_key'],manifest['profile'])!=(kind,key,profile):
+                    raise ValueError('Keep identity mismatch')
+                return {**self._cut_availability(db,{'cut_id':expected_id,'manifest':manifest}),'kept_at':row[1]}
+        if kind=='destination_review':
+            page=self.editorial.review_queue(profile,limit=1,asset_id=key)
+            if not page['items']:raise ValueError('Review evidence changed; refresh the feed')
+            cut=self._review_cut(page['items'][0])
+        elif kind=='discovery':
+            plan=next((p for p in self.discoveries.list()['discoveries'] if p['opportunity_id']==key),None)
+            if not plan:raise ValueError('Discovery changed; refresh the feed')
+            cut=self._discovery_cut(plan)
+        elif kind=='composition':cut=self._composition_cut(key)
+        else:raise ValueError('Unknown Cut producer')
+        if cut['cut_id']!=expected_id:raise ValueError('Proposal changed; refresh before keeping')
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            available=self._cut_availability(db,cut)
+            if any(x!='current_reference' for x in available['source_states']):
+                raise ValueError('Source changed; refresh before keeping')
+            if kind=='destination_review':
+                beat=cut['manifest']['beats'][0]
+                if evidence_fingerprint(db,beat['asset_id'],beat['revision'],beat['evidence_id'])!=beat['evidence_fingerprint']:
+                    raise ValueError('Evidence changed; refresh before keeping')
+            db.execute('INSERT OR IGNORE INTO cut_keeps VALUES(?,?,?)',
+                       (cut['cut_id'],json.dumps(cut['manifest'],sort_keys=True,separators=(',',':'),allow_nan=False),time.time()))
+            kept_at=db.execute('SELECT kept_at FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone()[0]
+        return {**available,'kept_at':kept_at}
+
+    def cut_shelf(self,limit=30,offset=0):
+        if not 1<=limit<=50 or not 0<=offset<=1_000_000:raise ValueError('Invalid Shelf page')
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            rows=db.execute('SELECT id,payload,kept_at FROM cut_keeps ORDER BY kept_at DESC,id LIMIT ? OFFSET ?',
+                            (limit+1,offset)).fetchall()
+            items=[]
+            for key,raw,kept_at in rows[:limit]:
+                manifest=json.loads(raw)
+                if digest(manifest)!=key:raise ValueError('Stored Cut identity mismatch')
+                items.append({**self._cut_availability(db,{'cut_id':key,'manifest':manifest}),'kept_at':kept_at})
+        return {'cuts':items,'next_offset':offset+limit if len(rows)>limit else None}
 
     def interval_context(self,asset_id,revision,start,end):
         # Context is an inference, not a verified caption or rights assertion.
@@ -1228,6 +1382,21 @@ def install(app,production,require_auth):
         require_auth(req)
         try:return production.editorial.review_queue(profile,limit,offset)
         except ValueError as error:raise HTTPException(400,str(error))
+    @app.get('/api/media/cuts/feed')
+    def cut_feed(req:Request,profile:str='blackbox_stock',offset:int=0):
+        require_auth(req)
+        try:return production.cut_feed(profile,offset)
+        except ValueError as error:raise HTTPException(400,str(error))
+    @app.get('/api/media/cuts/shelf')
+    def cut_shelf(req:Request,limit:int=30,offset:int=0):
+        require_auth(req)
+        try:return production.cut_shelf(limit,offset)
+        except ValueError as error:raise HTTPException(400,str(error))
+    @app.post('/api/media/cuts/keep')
+    def keep_cut(req:Request,body:CutKeep):
+        require_auth(req)
+        try:return production.keep_cut(body.kind,body.key,body.expected_cut_id,body.profile)
+        except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/production-opportunities/from-refinement/{key}')
     def propose(req:Request,key:str):
         require_auth(req)

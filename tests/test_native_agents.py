@@ -931,9 +931,24 @@ def test_relationships_and_compositions_are_nonexclusive_private_and_revision_pi
     assert draft['content']['duration']==12000000 and draft['content']['timeline'][1]['timeline_start']==6000000
     assert draft['content']['relationship_evidence']['shared_concepts']==['fabrication','machinery']
     assert draft['render_authorized'] is False and draft['media_written'] is False
+    production.discoveries.reconcile(force=True)
+    feed=production.cut_feed()['cuts']
+    discovered=next(c for c in feed if c['manifest']['producer']=='discovery')
+    assert len(discovered['manifest']['beats'])==2
+    production.keep_cut('discovery',discovered['manifest']['producer_key'],discovered['cut_id'])
+    cut=next(c for c in feed if c['manifest']['producer']=='composition')
+    assert len(cut['manifest']['beats'])==2
+    kept=production.keep_cut('composition',draft['revision_id'],cut['cut_id'])
+    assert kept['manifest']['settings']==draft['content']
+    assert kept['manifest']['duration_us']==12_000_000
     revised=production.compose(Composition(name=draft['name'],selection_ids=list(reversed(selections)),composition_id=draft['composition_id'],expected_revision=draft['revision_id'],remove_audio=True))
     assert revised['parent_revision']==draft['revision_id'] and revised['content']['audio']=='remove'
     assert revised['content']['relationship_evidence']==draft['content']['relationship_evidence']
+    shelf=production.cut_shelf()['cuts']
+    assert len(shelf)==2
+    original=next(c for c in shelf if c['cut_id']==cut['cut_id'])
+    assert original['manifest']==kept['manifest']
+    assert original['manifest']['settings']['audio']=='preserve'
     with pytest.raises(ValueError):production.compose(Composition(name='Lost update',selection_ids=selections,composition_id=draft['composition_id'],expected_revision=draft['revision_id']))
     changed=reference('r2');changed.assets[0].local_identifier='related0';changed.assets[0].cloud_identifier='related0';native.discover(agent,changed)
     assert all(all(x['asset_id']!=ids[0] for x in r['sources']) for r in production.relationships()['relationships'])
@@ -1419,6 +1434,16 @@ def test_private_destination_review_never_designates_or_publishes(native):
     assert frontier.list('blackbox_stock')['candidates']==[]
     short=frontier.review_queue('cdaprod_youtube_shorts')['items'][0]
     assert short['matched_topics']==['cnc','milling','workshop']
+    production=native.production
+    cut=next(c for c in production.cut_feed()['cuts'] if c['manifest']['producer']=='destination_review')
+    assert len(cut['manifest']['beats'])==1 and cut['manifest']['duration_us']==10_000_000
+    with pytest.raises(ValueError):production.keep_cut('destination_review',asset,'0'*64,'blackbox_stock')
+    kept=production.keep_cut('destination_review',asset,cut['cut_id'],'blackbox_stock')
+    assert kept['manifest']==cut['manifest'] and not kept['render_authorized']
+    assert production.keep_cut('destination_review',asset,cut['cut_id'],'blackbox_stock')==kept
+    assert not any(c['cut_id']==cut['cut_id'] for c in production.cut_feed()['cuts'])
+    assert production.cut_shelf()['cuts']==[kept]
+    assert native.retrieval.scope(asset)['visibility']=='private'
     with native.r.db() as db:db.execute("INSERT INTO context_nodes VALUES('private-review-fixture',0)")
     assert not frontier.review_queue('blackbox_stock')['items']
     with native.r.db() as db:db.execute("DELETE FROM context_nodes WHERE node_id='private-review-fixture'")
@@ -1427,6 +1452,10 @@ def test_private_destination_review_never_designates_or_publishes(native):
     native.retrieval.set_scope(asset,'private')
     native.discover(owner,reference('r2'))
     assert not frontier.review_queue('blackbox_stock')['items']
+    shelf=production.cut_shelf()['cuts']
+    assert len(shelf)==1 and shelf[0]['manifest']==cut['manifest']
+    assert shelf[0]['source_states']==['revision_changed']
+    assert production.keep_cut('destination_review',asset,cut['cut_id'],'blackbox_stock')==shelf[0]
 
 
 

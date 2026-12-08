@@ -951,6 +951,84 @@ function initPrivateReview(){
  profile.onchange=()=>{generation++;offset=0;resetMediaCollection(target);more.hidden=true;load.disabled=false;status.textContent='Choose Find private review ideas to inspect this destination.'}
 }
 initPrivateReview();
+// Cut channel: additive view over existing producers and immutable Keeps.
+function initCutChannel(){
+ const overview=$('asset-discoveries');if(!overview)return;
+ const section=document.createElement('section');section.className='notice';section.id='cut-channel';
+ const title=document.createElement('h3');title.textContent='Your creative channel';
+ const intro=document.createElement('p');intro.textContent='Discover one-clip and multi-clip ideas together. Keep the recipe, not a copy of the video.';
+ const profile=document.createElement('select');profile.setAttribute('aria-label','Creator destination');
+ for(const [value,name] of [['blackbox_stock','BlackBox stock'],['cdaprod_youtube_shorts','YouTube Shorts'],['cdaprod_youtube_long_form','YouTube long-form'],['davidcannan_facebook_reels','Facebook Reels'],['davidcannan_facebook_stories','Facebook Stories'],['cdaprod_project_showcase','Project showcases']]){
+  const option=document.createElement('option');option.value=value;option.textContent=name;profile.append(option)
+ }
+ function button(label,action){const b=document.createElement('button');b.type='button';b.className='btn';b.textContent=label;b.onclick=action;return b}
+ const status=document.createElement('p');status.setAttribute('role','status');
+ const target=document.createElement('div');target.className='asset-shelf';
+ let mode='feed',offset=0,generation=0;
+ const feed=button('Discover Cuts',()=>load('feed')),shelf=button('My Keeps',()=>load('shelf'));
+ const more=button('Next page',()=>load(mode,true));more.hidden=true;
+ section.append(title,intro,profile,feed,shelf,more,status,target);overview.append(section);
+ profile.onchange=()=>{generation++;offset=0;resetMediaCollection(target);more.hidden=true;status.textContent='Select Discover Cuts to view this destination.'};
+ function renderCut(cut,view){
+  const m=cut.manifest;const card=document.createElement('article');card.className='relationship-opportunity';
+  const name=document.createElement('strong');name.textContent=m.title;
+  const note=document.createElement('p');note.textContent=m.director_note;
+  const summary=document.createElement('small');summary.textContent=m.beats.length+' beat'+(m.beats.length===1?'':'s')+' · '+(m.duration_us/1000000).toFixed(1)+'s · '+m.producer.replaceAll('_',' ');
+  const strip=document.createElement('div');strip.className='relationship-sources';
+  for(const [i,b] of m.beats.entries()){
+   const beat=document.createElement('div');const label=document.createElement('p');
+   label.textContent=(i+1)+'. '+b.filename+' · '+(b.start_us/1000000).toFixed(2)+'–'+(b.end_us/1000000).toFixed(2)+'s';
+   beat.append(label);
+   const state=cut.source_states[i];
+   if(state!=='current_reference'){const warning=document.createElement('small');warning.textContent='Saved reference: '+state.replaceAll('_',' ')+'. Original not replaced.';beat.append(warning)}
+   else{
+    const preview=button('Review source',async()=>{
+     preview.disabled=true;
+     try{
+      const r=await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(b.asset_id));
+      const a=(r.assets||[]).find(x=>x.asset_id===b.asset_id&&x.revision===b.revision);
+      if(!a)throw Error('Source revision unavailable');
+      if(!beat.isConnected)return;
+      beat.append(mediaAssetCard(a));preview.remove();
+     }catch(e){preview.textContent=e.message;preview.disabled=false}
+    });beat.append(preview)
+   }
+   strip.append(beat)
+  }
+  card.append(name,note,summary,strip);
+  const msg=document.createElement('p');msg.setAttribute('role','status');
+  if(view==='feed'){
+   const keep=button('Keep',async()=>{keep.disabled=true;try{
+    await requestBridge('/api/media/cuts/keep',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({kind:m.producer,key:m.producer_key,profile:m.profile,expected_cut_id:cut.cut_id})});
+    keep.textContent='Kept';msg.textContent='Saved exact recipe to My Keeps. No media copied.';
+   }catch(e){msg.textContent=e.message;keep.disabled=false}});card.append(keep)
+  }else if(cut.source_states.every(s=>s==='current_reference')){
+   if(m.producer==='discovery'){
+    const draft=button('Open in production workflow',async()=>{draft.disabled=true;try{
+     await requestBridge('/api/media/discoveries/'+encodeURIComponent(m.producer_key)+'/draft',{method:'POST'});
+     await loadCompositionDrafts();selectAssetSection('asset-workbench');$('asset-workbench').scrollIntoView({block:'start'});
+    }catch(e){msg.textContent=e.message}finally{draft.disabled=false}});card.append(draft)
+   }else if(m.producer==='composition'){
+    card.append(button('Open composition workspace',async()=>{await loadCompositionDrafts();selectAssetSection('asset-workbench');$('asset-workbench').scrollIntoView({block:'start'})}))
+   }
+  }
+  const gate=document.createElement('small');gate.textContent='Source references only · no rights clearance or execution authorization.';
+  card.append(gate,msg);return card
+ }
+ async function load(view,next=false){
+  const request=++generation;if(!next){offset=0;mode=view}
+  profile.hidden=view==='shelf';more.hidden=true;status.textContent='Loading '+(view==='feed'?'current proposals':'saved recipes')+'…';
+  try{
+   const path=view==='feed'?'/api/media/cuts/feed?profile='+encodeURIComponent(profile.value)+'&offset='+offset:'/api/media/cuts/shelf?offset='+offset;
+   const result=await requestBridge(path);if(request!==generation)return;
+   resetMediaCollection(target);
+   for(const cut of result.cuts||[])target.append(renderCut(cut,view));
+   offset=result.next_offset;more.hidden=offset===null;
+   status.textContent=target.children.length+' '+(view==='feed'?'current proposals':'saved Keeps')+' · Source-by-source review; no automatic render.';
+  }catch(e){if(request===generation)status.textContent='Cut channel unavailable: '+e.message}
+ }
+}
+initCutChannel();
 for(const link of document.querySelectorAll('#view-assets .asset-nav a')){link.removeAttribute('onclick');link.addEventListener('click',e=>{e.preventDefault();const id=link.hash.slice(1);selectAssetSection(id);if(id==='asset-library')void loadAssets(false,true);else if(id==='asset-discoveries')void refreshDiscoveries()})}
 selectAssetSection('asset-discoveries');
 $('discovery-refresh').onclick=refreshDiscoveries;$('discovery-save-plans').onclick=async()=>{const b=$('discovery-save-plans');b.disabled=true;try{await loadDiscoveryPlans(true)}finally{b.disabled=false}};$('discovery-interval-filter').onclick=()=>selectAssetSection('asset-intervals');
