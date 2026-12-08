@@ -97,10 +97,16 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
             db.execute('BEGIN IMMEDIATE')
             valid=db.execute('SELECT 1 FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision JOIN native_jobs j ON j.key=m.key JOIN media_agents agent ON agent.id=j.agent_id AND agent.revoked=0 WHERE m.key=? AND m.state="running"',(key,)).fetchone()
             if not valid:raise ValueError('Quality job no longer authorized')
-            report=self.persist(db,key,p,evidence)
+            if p['sampling'].get('motion_probe')=='v1':
+                pairs=[x['motion'] for x in evidence if (x.get('motion') or {}).get('state')=='measured_proxy']
+                report={'asset_id':p['asset_id'],'revision':p['revision'],'sampling':p['sampling'],'evidence':evidence,
+                    'assessment':'sampled_motion_proxy','measured_pairs':len(pairs),
+                    'limitations':['Three local samples only; no continuous motion, scene or action claim.']}
+                db.execute('INSERT OR REPLACE INTO quality_reports VALUES(?,?,?,?)',(key,p['asset_id'],p['revision'],json.dumps(report)))
+            else:report=self.persist(db,key,p,evidence)
             report.update(purpose='quality',qwen_invoked=False,metrics={'quality_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0})
             db.execute('UPDATE media_analysis SET state="completed",result=?,error=NULL,updated=? WHERE key=?',(json.dumps(report),time.time(),key))
-        self.r.native.perception.previews.put(p['asset_id'],p['revision'],body.frames)
+        if not p['sampling'].get('motion_probe'):self.r.native.perception.previews.put(p['asset_id'],p['revision'],body.frames)
         return report
     def refine(self,clip_id):
         with self.r.db() as db:row=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(clip_id,)).fetchone()
@@ -199,7 +205,7 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
         contexts={}
         if ids:
             with self.r.db() as db:
-                records=db.execute('SELECT r.asset_id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.asset_id IN ('+','.join('?' for _ in ids)+') AND (r.level="L0" OR r.id LIKE "concepts:%") ORDER BY r.rowid DESC LIMIT 4000',ids).fetchall()
+                records=db.execute('SELECT r.asset_id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN context_nodes c ON c.node_id=r.id WHERE coalesce(c.active,1)=1 AND r.asset_id IN ('+','.join('?' for _ in ids)+') AND (r.level="L0" OR r.id LIKE "concepts:%") ORDER BY r.rowid DESC LIMIT 4000',ids).fetchall()
             for asset,payload in records:
                 value=json.loads(payload);context=contexts.setdefault(asset,{'description':None,'concept_candidates':[]})
                 if value.get('level')=='L0' and value.get('coverage')!='metadata_only' and not context['description']:context['description']=value.get('value')
@@ -227,6 +233,13 @@ CREATE TABLE IF NOT EXISTS interval_suggestions(id TEXT PRIMARY KEY,asset_id TEX
                         if terms & words:supported.append(item)
                     items=supported
             items=rank_review_candidates(items,matches)
+            # Only hydrate the bounded display page; never use historical text for ranking.
+            if hasattr(self.r,'native'):
+                for item in items:
+                    try:
+                        enriched=self.r.native.perception.enrich_cards([self.r.get(item['asset_id'])])[0]
+                        if enriched['revision']==item['revision']:item['context']=enriched['context']
+                    except ValueError:continue
         return {'suggestions':items,'selection_mode':'content_review' if curated else 'technical_intervals','query':query}
 
 def install(app,quality,require_auth):
@@ -256,6 +269,7 @@ def install(app,quality,require_auth):
         if not row:raise HTTPException(404,'Selection unavailable')
         clip=json.loads(row[0])
         if quality.r.get(clip['asset_id'])['revision']!=clip['revision']:raise HTTPException(409,'Source changed')
+        if quality.r.native.prepared.managed(clip['asset_id'],clip['revision']):raise HTTPException(409,'Storyboard is managed by background preparation')
         try:return await quality.r.native.analyze(clip['asset_id'],purpose='quality',quality_start=clip['start'],quality_end=clip['end'],preview_refresh=True,browser_only=True)
         except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/clips/{clip_id}/refine')

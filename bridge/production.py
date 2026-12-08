@@ -9,6 +9,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
+    from .discovery_plans import DiscoveryPlans
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -18,6 +19,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
+    from discovery_plans import DiscoveryPlans
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -144,16 +146,40 @@ class PlaybackRequest(BaseModel):
 
 class Production:
     def __init__(self,runtime):
-        self.r=runtime;self.last_related_scan=0
+        self.r=runtime;self.last_related_scan=0;self.last_neighbor_scan=0
         with self.r.db() as db:db.executescript('''CREATE TABLE IF NOT EXISTS edit_recipes(id TEXT PRIMARY KEY,current_revision TEXT);
 CREATE TABLE IF NOT EXISTS production_opportunities(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,profile TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS media_relationships(id TEXT PRIMARY KEY,payload TEXT);
+CREATE INDEX IF NOT EXISTS relationship_kind ON media_relationships(json_extract(payload,'$.kind')) WHERE json_valid(payload);
 CREATE TABLE IF NOT EXISTS compositions(id TEXT PRIMARY KEY,current_revision TEXT);
 CREATE TABLE IF NOT EXISTS composition_revisions(id TEXT PRIMARY KEY,composition_id TEXT,parent_id TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,parent_id TEXT,payload TEXT,created REAL);
 CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,payload TEXT NOT NULL,cancelled INTEGER NOT NULL DEFAULT 0,updated REAL NOT NULL);''')
         self.capabilities=CapabilityInspections(runtime,self._render_plan)
         self.playback=PlaybackSessions(runtime,self._playback_snapshot)
+        self.discoveries=DiscoveryPlans(self)
+
+    def interval_context(self,asset_id,revision,start,end):
+        # Context is an inference, not a verified caption or rights assertion.
+        with self.r.db() as db:
+            rows=db.execute("SELECT r.id,r.payload FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.asset_id=? AND r.revision=? AND coalesce(c.active,1)=1 AND r.level='L0' ORDER BY r.rowid DESC LIMIT 32",(asset_id,revision)).fetchall()
+        candidates=[]
+        for key,raw in rows:
+            try:
+                record=json.loads(raw);value=record.get('value')
+                if record.get('coverage')!='sampled_frames' or type(value) is not str or not value.strip():continue
+                left,right=record.get('start_seconds'),record.get('end_seconds')
+                if type(left) not in (int,float) or type(right) not in (int,float) or not 0<=left<=right<1e12:continue
+                if right<start or left>end:continue
+                # Only whole evidence windows within the proposed clip qualify as interval context.
+                scoped=start<=left<=right<=end
+                candidates.append((scoped,len(value.strip()),key,value.strip(),left,right))
+            except (TypeError,ValueError,AttributeError):continue
+        if not candidates:return None
+        scoped,_,key,value,left,right=max(candidates)
+        return {'description':value,'evidence_id':key,'source_revision':revision,'evidence_window':[left,right],
+                'scope':'sampled_interval' if scoped else 'overlapping_asset_context',
+                'operator_verified':False,'publication_keywords':[]}
 
     def propose_refinement(self,refinement_id):
         refinement=self.r.native.perception.quality.refinement(refinement_id)
@@ -166,18 +192,22 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if asset['revision']!=selection['revision']:raise ValueError('Refined source changed')
         profiles=['personal']
         if asset.get('privacy',{}).get('visibility')=='commercial_candidate':profiles.append('blackbox_stock')
+        context=self.interval_context(asset['asset_id'],asset['revision'],selection['start'],selection['end'])
         proposals=[]
         for profile in profiles:
             key=digest({'refinement':refinement_id,'profile':profile,'version':1})
             recipe=self.create(Recipe(clip_id=selection['clip_id'],name='Inspected interval · '+profile,remove_audio=profile=='blackbox_stock'))
             proposal={'profile':profile,'selection_id':selection['clip_id'],'refinement_id':refinement_id,'recipe_id':recipe['recipe_id'],'recipe_revision':recipe['revision_id'],'quality_summary':refinement['summary'],'metadata':{'title':asset['filename'].rsplit('.',1)[0]+' · selected interval','description':'Draft source interval %.2f–%.2f seconds.'%(selection['start'],selection['end']),'publication_keywords':[],'state':'draft_requires_operator_review','basis':'source filename and measured interval; no caption generated'},'blockers':['Original-quality inspection required','Continuous-shot integrity and camera stability unverified','Rights clearance unknown','Destination policy review required'] if profile=='blackbox_stock' else ['Review interval and creative intent','Multi-source composition and captions not yet prepared','Rendering requires separate approval'],'submission_ready':False,'render_authorized':False,'media_written':False}
+            if context:proposal['metadata']['semantic_context']=context
             with self.r.db() as db:db.execute('INSERT OR IGNORE INTO production_opportunities VALUES(?,?,?,?,?)',(key,asset['asset_id'],asset['revision'],profile,json.dumps(proposal)))
             proposals.append(key)
         return proposals
     def propose_next(self):
         with self.r.db() as db:
             row=db.execute("SELECT q.id FROM quality_refinements q JOIN media_assets a ON a.id=q.asset_id AND a.revision=q.revision WHERE q.state='completed' AND json_extract(q.payload,'$.refined_suggestion_id') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM production_opportunities p WHERE json_extract(p.payload,'$.refinement_id')=q.id) ORDER BY q.updated LIMIT 1").fetchone()
-        if not row:return self.discover_related()
+        if not row:
+            changed=self.discover_related()
+            return bool(self.discoveries.reconcile()) or changed
         self.propose_refinement(row[0]);return True
     def opportunities(self):
         with self.r.db() as db:rows=db.execute('SELECT id,asset_id,revision,profile,payload FROM production_opportunities ORDER BY rowid DESC LIMIT 100').fetchall()
@@ -185,7 +215,17 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         for key,asset_id,revision,profile,payload in rows:
             asset=self.r.get(asset_id)
             if profile=='blackbox_stock' and asset.get('privacy',{}).get('visibility')!='commercial_candidate':continue
-            result.append({'opportunity_id':key,'asset_id':asset_id,'source_revision':revision,'source_stale':asset['revision']!=revision,'privacy':asset.get('privacy'),**json.loads(payload)})
+            draft=json.loads(payload);stale=asset['revision']!=revision
+            # Recompute the evidence projection on read; keep original immutable draft bytes.
+            draft['metadata'].pop('semantic_context',None)
+            if not stale:
+                with self.r.db() as db:clip=db.execute('SELECT payload FROM virtual_clips WHERE id=?',(draft['selection_id'],)).fetchone()
+                if clip:
+                    selection=json.loads(clip[0])
+                    if selection.get('asset_id')==asset_id and selection.get('revision')==revision:
+                        context=self.interval_context(asset_id,revision,selection['start'],selection['end'])
+                        if context:draft['metadata']['semantic_context']=context
+            result.append({'opportunity_id':key,'asset_id':asset_id,'source_revision':revision,'source_stale':stale,'privacy':asset.get('privacy'),**draft})
         return {'opportunities':result}
 
     def discover_related(self):
@@ -237,17 +277,87 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             if len(selected)==20:break
         with self.r.db() as db:
             # This is a rebuildable, capped suggestion cache. Compositions retain provenance snapshots.
-            if dict(db.execute('SELECT id,payload FROM media_relationships'))==dict(selected):return False
-            db.execute('DELETE FROM media_relationships')
+            if dict(db.execute("SELECT id,payload FROM media_relationships WHERE id NOT LIKE 'visual-neighbors:%'"))==dict(selected):return False
+            db.execute("DELETE FROM media_relationships WHERE id NOT LIKE 'visual-neighbors:%'")
             db.executemany('INSERT INTO media_relationships VALUES(?,?)',selected)
         return bool(selected)
 
-    def relationships(self):
+    def hydrate_related(self,policy):
+        """One bounded, owner-only neighbor hydration from already persisted vectors."""
+        if time.monotonic()-self.last_neighbor_scan<30:return False
+        self.last_neighbor_scan=time.monotonic()
+        from array import array
+        import math
+        with self.r.db() as db:
+            query="""SELECT r.id,r.asset_id,r.revision,r.space,r.vector FROM retrieval_records r
+                JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision
+                LEFT JOIN context_nodes c ON c.node_id=r.id
+                LEFT JOIN media_relationships m ON m.id='visual-neighbors:'||r.asset_id
+                WHERE r.provider='apple_photos' AND r.level='L3' AND r.id LIKE '%:visual:%'
+                AND r.vector IS NOT NULL AND r.synced=1 AND coalesce(c.active,1)=1
+                AND EXISTS(SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                    WHERE n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision
+                    AND json_extract(n.payload,'$.media_type')='video'
+                    AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screen_recording','screenshot')))
+                AND (m.id IS NULL OR json_extract(m.payload,'$.revision')!=a.revision
+                    OR NOT EXISTS(SELECT 1 FROM retrieval_records seed LEFT JOIN context_nodes sc ON sc.node_id=seed.id
+                        WHERE seed.id=json_extract(m.payload,'$.node_id') AND seed.asset_id=a.id
+                        AND seed.revision=a.revision AND seed.vector IS NOT NULL AND coalesce(sc.active,1)=1))"""
+            args=[int(policy.include_screen_media)]
+            if policy.asset_ids:query+=' AND a.id IN ('+','.join('?' for _ in policy.asset_ids)+')';args.extend(policy.asset_ids)
+            row=db.execute(query+' ORDER BY CASE WHEN m.id IS NULL THEN 0 ELSE 1 END,r.asset_id,r.id LIMIT 1',args).fetchone()
+        if not row:return False
+        node,asset,rev,space,blob=row
+        vector=array('f');vector.frombytes(blob)
+        if len(vector)!=json.loads(space)['dimensions'] or not all(math.isfinite(v) for v in vector):return False
+        try:matches=self.r.native.retrieval.backend.search(space,list(vector),40,{'provider':'apple_photos','level':'L3'})
+        except Exception:return False
+        found=[];seen={asset}
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            def current(identity):
+                return db.execute("""SELECT r.asset_id,r.revision FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision
+                    LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id=? AND r.space=? AND r.level='L3'
+                    AND r.id LIKE '%:visual:%' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+                    AND EXISTS(SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                        WHERE n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision
+                        AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screen_recording','screenshot')))""",(identity,space,int(policy.include_screen_media))).fetchone()
+            origin=current(node)
+            if not origin or tuple(origin)!=(asset,rev):return False
+            for match in matches:
+                score=match.get('semantic_score')
+                if type(score) not in (float,int) or not math.isfinite(score) or score<.65:continue
+                target=current(match['id'])
+                if not target or target[0] in seen:continue
+                if policy.asset_ids and target[0] not in policy.asset_ids:continue
+                seen.add(target[0]);found.append({'asset_id':target[0],'revision':target[1],'node_id':match['id'],'similarity':round(score,6)})
+                if len(found)>=5:break
+            payload={'kind':'visual_neighbors','asset_id':asset,'revision':rev,'space':space,'node_id':node,'checked_at':time.time(),
+                     'neighbors':found,'coverage':'one sampled frame; approximate same-space similarity, not same event or identity'}
+            db.execute('INSERT OR REPLACE INTO media_relationships VALUES(?,?)',('visual-neighbors:'+asset,json.dumps(payload)))
+        return True
+
+    def visual_neighbors(self,db,asset,revision):
+        row=db.execute('SELECT payload FROM media_relationships WHERE id=?',('visual-neighbors:'+asset,)).fetchone()
+        if not row:return {'state':'pending','neighbors':[]}
+        record=json.loads(row[0])
+        if record.get('revision')!=revision:return {'state':'stale','neighbors':[]}
+        def valid(a,rev,node):
+            return db.execute("""SELECT 1 FROM retrieval_records r JOIN media_assets m ON m.id=r.asset_id AND m.revision=r.revision
+                LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id=? AND r.asset_id=? AND r.revision=? AND r.space=?
+                AND r.vector IS NOT NULL AND coalesce(c.active,1)=1 AND EXISTS(SELECT 1 FROM native_assets n
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE n.asset_id=m.id AND json_extract(n.payload,'$.revision')=m.revision)""",
+                (node,a,rev,record['space'])).fetchone()
+        if not valid(asset,revision,record['node_id']):return {'state':'stale','neighbors':[]}
+        values=[n for n in record['neighbors'] if valid(n['asset_id'],n['revision'],n['node_id'])]
+        return {'state':'sampled','neighbors':values,'coverage':record['coverage']}
+
+    def relationships(self,candidate_rows=None):
         # Read-only reconciliation of the rebuildable suggestion cache.
         # Saved selections, current revisions and active concept support must match.
         with self.r.db() as db:
             db.execute('BEGIN')  # Stable SQLite snapshot for the cached relation and all evidence queries.
-            rows=db.execute('SELECT id,payload FROM media_relationships LIMIT 20').fetchall()
+            rows=candidate_rows if candidate_rows is not None else db.execute("SELECT id,payload FROM media_relationships WHERE id NOT LIKE 'visual-neighbors:%' LIMIT 20").fetchall()
             eligible=[]
             for key,payload in rows:
                 try:
@@ -312,7 +422,10 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 continue
         return {'relationships':result,'coverage':'bounded current indexed assets with saved selections','narrative_evidence':'transcription not implemented','temporal_relationships':'typed capture timestamps unavailable in the current registry'}
 
-    def compose(self,body):
+    def compose_discovery(self,plan):
+        return self.compose(Composition(name=plan["name"],selection_ids=[x["selection_id"] for x in plan["sources"]],relationship_id=plan["relationship_id"]),discovery_evidence=plan["relationship_evidence"])
+
+    def compose(self,body,discovery_evidence=None):
         if bool(body.composition_id)!=bool(body.expected_revision):raise ValueError('Version updates require composition ID and expected revision')
         if body.source_trims is not None and len(body.source_trims)!=len(body.selection_ids):raise ValueError('One trim entry per ordered selection is required')
         previous=None
@@ -349,8 +462,11 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             if len({asset for asset,revision in sources})<2:raise ValueError('A multi-source composition requires distinct source assets')
             if body.relationship_id:
                 row=db.execute('SELECT payload FROM media_relationships WHERE id=?',(body.relationship_id,)).fetchone()
-                if not row:raise ValueError('Relationship changed; refresh the suggestion')
-                snapshot=json.loads(row[0])
+                if discovery_evidence is not None:
+                    snapshot=discovery_evidence
+                elif row:snapshot=json.loads(row[0])
+                else:raise ValueError('Relationship changed; refresh the suggestion')
+                if {s['selection_id'] for s in snapshot['sources']}!=set(body.selection_ids):raise ValueError('Relationship selections do not match composition')
                 if {(s['asset_id'],s['revision']) for s in snapshot['sources']}!=sources:raise ValueError('Relationship source evidence does not match composition')
             elif previous and {(s['source']['asset_id'],s['source']['revision']) for s in previous['timeline']}==sources:
                 snapshot=previous.get('relationship_evidence')
@@ -681,6 +797,20 @@ def install(app,production,require_auth):
         require_auth(req)
         production.discover_related()
         return production.relationships()
+    @app.get('/api/media/discoveries')
+    def discoveries(req:Request):
+        require_auth(req)
+        return production.discoveries.list()
+    @app.post('/api/media/discoveries/reconcile')
+    def reconcile_discoveries(req:Request):
+        require_auth(req)
+        production.discover_related()
+        return {'inserted':production.discoveries.reconcile(force=True),**production.discoveries.list()}
+    @app.post('/api/media/discoveries/{key}/draft')
+    def draft_discovery(req:Request,key:str):
+        require_auth(req)
+        try:return production.discoveries.draft(key)
+        except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/compositions')
     def compose(req:Request,body:Composition):
         require_auth(req)
