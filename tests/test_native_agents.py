@@ -1365,3 +1365,34 @@ def test_automatic_network_frontier_is_scoped_and_bounded(native,monkeypatch):
         assert native.claim(owner)['job'] is None
         assert native.r.job(offer['key'])['state']=='cancelled'
     asyncio.run(run())
+
+
+def test_editorial_frontier_uses_current_evidence_and_separates_destination(native):
+    from bridge.progressive import IndexingPolicy
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    evidence={'level':'L0','coverage':'sampled_frames','value':'A tool moves across a workbench','start_seconds':0,'end_seconds':10}
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
+                   ('fixture-editorial',asset,'r1','fixture','L0','apple_photos',json.dumps(evidence)))
+    frontier=native.production.editorial
+    assert frontier.step()==1
+    assert frontier.step()==0
+    personal=frontier.list()['candidates'][0]
+    assert personal['evidence'][0]['description']==evidence['value']
+    assert personal['score_kind']=='evidence_readiness_not_creative_quality'
+    assert personal['submission_ready'] is False
+    assert frontier.list('blackbox_stock')['candidates']==[]
+    native.retrieval.set_scope(asset,'commercial_candidate')
+    assert frontier.step()==1
+    stock=frontier.list('blackbox_stock')['candidates'][0]
+    assert stock['destination_policy']['id']=='blackbox'
+    assert 'rights_clearance' in stock['missing_evidence']
+    assert not stock['publishing_allowed']
+    native.retrieval.set_scope(asset,'private')
+    assert not frontier.list('blackbox_stock')['candidates']
+    with native.r.db() as db:db.execute("INSERT INTO context_nodes VALUES('fixture-editorial',0)")
+    assert not frontier.list()['candidates']
+    native.discover(owner,reference('r2'))
+    assert not frontier.list()['candidates']

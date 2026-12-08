@@ -9,7 +9,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -19,7 +19,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -144,6 +144,134 @@ class PlaybackRequest(BaseModel):
     manifest_id:str=Field(pattern='^[a-f0-9]{64}$')
     confirmed:bool=Field(strict=True)
 
+# Creative preferences are separate from destination requirements.
+EDITORIAL_PROFILES={
+    'personal_story':{'version':'1','objective':'Find moments for a personal narrative','preferred_seconds':[5,60]},
+    'blackbox_stock':{'version':'1','objective':'Find potentially reusable continuous stock footage','preferred_seconds':[10,20]},
+}
+EDITORIAL_VERSION='evidence-readiness-v1'
+
+class EditorialFrontier:
+    """Bounded projection of existing evidence; never reads media."""
+    def __init__(self,runtime):
+        self.r=runtime
+        with runtime.db() as db:db.executescript("""CREATE TABLE IF NOT EXISTS editorial_frontier(id INTEGER PRIMARY KEY CHECK(id=1),scope TEXT,cursor TEXT,passes INTEGER);
+CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,profile TEXT,payload TEXT,PRIMARY KEY(asset_id,profile));""")
+
+    def _policy(self,db):
+        row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def _source(self,db,asset,revision,policy):
+        if policy.get('asset_ids') and asset not in policy['asset_ids']:return None
+        rows=db.execute("""SELECT n.payload,coalesce(s.visibility,'private') FROM native_assets n
+            JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+            JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+            LEFT JOIN asset_scopes s ON s.asset_id=a.id
+            WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision ORDER BY n.agent_id""",(revision,asset)).fetchall()
+        for raw,visibility in rows:
+            ref=current_native_reference(raw)
+            if not ref or ref.get('media_type','video')!='video':continue
+            if not policy.get('include_screen_media') and ref.get('capture_kind') in ('screenshot','screen_recording'):continue
+            return ref,visibility
+        return None
+
+    def _candidate(self,db,asset,revision,profile,policy):
+        source=self._source(db,asset,revision,policy)
+        if not source:return None
+        ref,visibility=source
+        if profile=='blackbox_stock' and visibility!='commercial_candidate':return None
+        rows=db.execute("""SELECT r.id,r.payload FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+            WHERE r.asset_id=? AND r.revision=? AND r.provider='apple_photos' AND r.level IN ('L0','L1','L2','L3')
+            AND coalesce(c.active,1)=1 ORDER BY r.rowid DESC LIMIT 96""",(asset,revision)).fetchall()
+        observations=[]
+        for key,raw in rows:
+            value=safe_json_object(raw)
+            if not value or value.get('coverage') not in ('sampled_frames','continuous_interval','operator_attestation'):continue
+            caption=value.get('value');left=value.get('start_seconds');right=value.get('end_seconds')
+            if type(caption) is not str or not caption.strip() or value.get('level') not in ('L0','L1','L2','L3'):continue
+            if type(left) not in (int,float) or type(right) not in (int,float) or not 0<=left<=right<=ref['duration']+.2:continue
+            fp=evidence_fingerprint(db,asset,revision,key)
+            if not fp:continue
+            observations.append({'id':key,'fingerprint':fp,'level':value['level'],'start':left,'end':right,'description':caption[:500]})
+            if len(observations)>=8:break
+        if not observations:return None
+        observations.sort(key=lambda x:(x['start'],x['end'],x['id']))
+        levels=sorted({v['level'] for v in observations})
+        preferred=EDITORIAL_PROFILES[profile]['preferred_seconds']
+        duration=ref['duration']
+        components={'semantic_evidence':30,'layer_diversity':min(40,10*len(levels)),
+                    'source_duration_preference':20 if preferred[0]<=duration<=preferred[1] else 10 if duration>=preferred[0] else 0,
+                    'multiple_observations':10 if len(observations)>1 else 0}
+        destination_ref=None
+        if profile=='blackbox_stock':
+            try:from .blackbox_destination import get_policy
+            except ImportError:from blackbox_destination import get_policy
+            destination=get_policy()
+            destination_ref={'id':destination['id'],'version':destination['version'],'digest':digest(destination),'verification':destination['verification']}
+        anchor=max(observations,key=lambda x:(x['level']=='L0',len(x['description']),x['id']))
+        idea={'title':'Review as a stock footage candidate' if profile=='blackbox_stock' else 'Explore this moment in a personal story',
+              'observed_subject':anchor['description'],'supporting_evidence_id':anchor['id'],
+              'suggested_review_window':[anchor['start'],anchor['end']],
+              'state':'evidence_backed_prompt_not_final_edit'}
+        return {'asset_id':asset,'source_revision':revision,'profile':profile,'profile_version':EDITORIAL_PROFILES[profile]['version'],
+            'evaluator':EDITORIAL_VERSION,'objective':EDITORIAL_PROFILES[profile]['objective'],
+            'evidence':observations,'levels':levels,'duration_seconds':duration,'readiness_score':sum(components.values()),
+            'idea':idea,
+            'score_components':components,'score_kind':'evidence_readiness_not_creative_quality',
+            'destination_policy':destination_ref,'idea_state':'requires_editorial_review',
+            'missing_evidence':['visual_quality','distinctiveness','editorial_intent','interval_continuity']+
+                (['original_quality','rights_clearance','destination_preflight'] if profile=='blackbox_stock' else ['narrative_context']),
+            'submission_ready':False,'render_authorized':False,'publishing_allowed':False}
+
+    def step(self,limit=16):
+        if not 1<=limit<=64:raise ValueError('Invalid editorial page size')
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            policy=self._policy(db)
+            if not policy.get('enabled'):return 0
+            scope=digest({'asset_ids':sorted(set(policy.get('asset_ids',[]))),'screen':bool(policy.get('include_screen_media')),'profiles':EDITORIAL_PROFILES,'version':EDITORIAL_VERSION})
+            state=db.execute('SELECT scope,cursor,passes FROM editorial_frontier WHERE id=1').fetchone()
+            cursor,passes=(state[1],state[2]) if state and state[0]==scope else ('',0)
+            # Revisit existing candidates too, so withdrawn evidence is retired.
+            q="""SELECT a.id,a.revision FROM media_assets a WHERE a.id>? AND (
+                EXISTS(SELECT 1 FROM retrieval_records r WHERE r.asset_id=a.id AND r.revision=a.revision
+                    AND r.provider='apple_photos' AND r.level IN ('L0','L1','L2','L3'))
+                OR EXISTS(SELECT 1 FROM editorial_candidates e WHERE e.asset_id=a.id))""";args=[cursor]
+            if policy.get('asset_ids'):
+                q+=' AND a.id IN ('+','.join('?' for _ in policy['asset_ids'])+')';args.extend(policy['asset_ids'])
+            rows=db.execute(q+' ORDER BY a.id LIMIT ?',args+[limit]).fetchall()
+            changed=0
+            for asset,rev in rows:
+                for profile in EDITORIAL_PROFILES:
+                    item=self._candidate(db,asset,rev,profile,policy)
+                    if item:
+                        raw=json.dumps(item,sort_keys=True,separators=(',',':'),allow_nan=False)
+                        changed+=db.execute("""INSERT INTO editorial_candidates VALUES(?,?,?,?)
+                            ON CONFLICT(asset_id,profile) DO UPDATE SET revision=excluded.revision,payload=excluded.payload
+                            WHERE editorial_candidates.payload!=excluded.payload""",(asset,rev,profile,raw)).rowcount
+                    else:db.execute('DELETE FROM editorial_candidates WHERE asset_id=? AND profile=?',(asset,profile))
+            if len(rows)<limit:cursor='';passes+=1
+            else:cursor=rows[-1][0]
+            db.execute('INSERT OR REPLACE INTO editorial_frontier VALUES(1,?,?,?)',(scope,cursor,passes))
+            return changed
+
+    def list(self,profile='personal_story',limit=20):
+        if profile not in EDITORIAL_PROFILES or not 1<=limit<=50:raise ValueError('Invalid editorial filter')
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            policy=self._policy(db)
+            rows=db.execute("""SELECT e.asset_id,e.revision,e.payload FROM editorial_candidates e
+                JOIN media_assets a ON a.id=e.asset_id AND a.revision=e.revision WHERE e.profile=?
+                ORDER BY json_extract(e.payload,'$.readiness_score') DESC,e.asset_id LIMIT ?""",(profile,limit*3)).fetchall()
+            items=[]
+            for asset,rev,raw in rows:
+                current=self._candidate(db,asset,rev,profile,policy)
+                if current and current==json.loads(raw):items.append(current)
+                if len(items)>=limit:break
+            state=db.execute('SELECT passes FROM editorial_frontier WHERE id=1').fetchone()
+        return {'profile':profile,'profiles':EDITORIAL_PROFILES,'completed_passes':state[0] if state else 0,'candidates':items}
+
 class Production:
     def __init__(self,runtime):
         self.r=runtime;self.last_related_scan=0;self.last_neighbor_scan=0
@@ -159,6 +287,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         self.playback=PlaybackSessions(runtime,self._playback_snapshot)
         self.discoveries=DiscoveryPlans(self)
         self.relationship_ledger=RelationshipLedger(self.r)
+        self.editorial=EditorialFrontier(self.r)
 
     def interval_context(self,asset_id,revision,start,end):
         # Context is an inference, not a verified caption or rights assertion.
@@ -969,6 +1098,11 @@ def install(app,production,require_auth):
     def opportunities(req:Request):
         require_auth(req)
         return production.opportunities()
+    @app.get('/api/media/editorial-opportunities')
+    def editorial_opportunities(req:Request,profile:str='personal_story',limit:int=20):
+        require_auth(req)
+        try:return production.editorial.list(profile,limit)
+        except ValueError as error:raise HTTPException(400,str(error))
     @app.post('/api/media/production-opportunities/from-refinement/{key}')
     def propose(req:Request,key:str):
         require_auth(req)
