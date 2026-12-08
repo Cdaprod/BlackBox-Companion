@@ -42,6 +42,7 @@ import Darwin
     private var playbackWorker: Task<Void,Error>?
     private var requests: [PHImageRequestID] = []
     private var client: CompanionClient?
+    private var networkRetryGrant: (key:String,local:String,revision:String,expires:ContinuousClock.Instant)?
     var studioClient: AgentIntelligenceClient? { client.map { AgentIntelligenceClient(client: $0) } }
     var studioSelection: AgentAssetReference? {
         guard photosAuthorized, let asset = videos.first(where: { $0.localIdentifier == selected }) else { return nil }
@@ -709,15 +710,26 @@ import Darwin
             failure="source_unavailable"
             var item:AVPlayerItem?
             if sampling.networkAllowed {
-                (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,timeout:try budget(20))
+                // A bridge flag alone is not permission to fetch iCloud video.
+                guard let grant=networkRetryGrant,grant.key==key,grant.local==local,
+                      grant.revision==revision,grant.expires>ContinuousClock.now else {
+                    failure="cancelled";throw MediaAccess.AccessError.noFrame
+                }
+                networkRetryGrant=nil
+                (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,timeout:try budget(45))
             } else {
-                let (source,cloud)=await MediaAccess.localCurrentVideo(asset,timeout:try budget(20))
+                // A missing high-quality representation does not establish
+                // that PhotoKit has no locally usable fast representation.
+                let (source,cloud)=await MediaAccess.localCurrentVideo(asset,timeout:try budget(12))
                 if let source {item=AVPlayerItem(asset:source)}
-                else if cloud {failure="source_network_required";throw MediaAccess.AccessError.noFrame}
                 else {
-                    let (fast,_)=await MediaAccess.requestVideo(asset,network:false,original:false,timeout:try budget(12))
+                    let (fast,info)=await MediaAccess.requestVideo(asset,network:false,original:false,timeout:try budget(12))
                     if let fast, await MediaAccess.verifiedLocalRepresentation(fast.asset) {item=fast}
-                    else {failure="source_locality_unverified"}
+                    else {
+                        let (full,fullCloud)=await MediaAccess.localCurrentVideo(asset,timeout:try budget(15),highQuality:true)
+                        if let full {item=AVPlayerItem(asset:full)}
+                        else {failure=(cloud || fullCloud || MediaAccess.networkRequired(info)) ? "source_network_required" : "source_locality_unverified"}
+                    }
                 }
             }
             guard let item else {throw MediaAccess.AccessError.noFrame}
@@ -787,6 +799,29 @@ import Darwin
         previewGeneration = UUID()
         player?.pause(); player = nil
         selected = id
+    }
+
+    func retrySelectedWithNetwork() {
+        guard !busy,!previewLoading,!updateRequested,photosAuthorized,let client,
+              let asset=videos.first(where:{$0.localIdentifier==selected}),
+              asset.mediaType == .video,asset.duration<=120,
+              contexts[selected]?.acquisition=="network required · deferred" else {return}
+        let alert=NSAlert()
+        alert.messageText="Retrieve this selected video from iCloud?"
+        alert.informativeText="One Apple-managed video request for visual indexing. Photos may download the video. No automatic library downloads or original exports."
+        alert.addButton(withTitle:"Retrieve once");alert.addButton(withTitle:"Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else {return}
+        let local=asset.localIdentifier,revision=AssetDiscovery.revision(asset)
+        busy=true
+        Task {
+            defer {busy=false}
+            do {
+                let reply=try await client.post("api/media/agent/network-retry",["local_identifier":local,"revision":revision],timeout:8)
+                guard let key=reply["key"] as? String else {throw MediaAccess.AccessError.noFrame}
+                networkRetryGrant=(key,local,revision,ContinuousClock.now.advanced(by:.seconds(300)))
+                agentStatus="One-time network retry queued"
+            } catch {agentStatus="Network retry not eligible or temporarily unavailable"}
+        }
     }
 
     func preview() {
@@ -1268,6 +1303,9 @@ struct LibraryBrowser: View {
                                 }
                                 LabeledContent("Catalog", value: context.discovered ? "Registered" : "Pending")
                                 LabeledContent("Source acquisition", value: context.acquisition)
+                                if context.acquisition=="network required · deferred",asset.mediaType == .video,asset.duration<=120 {
+                                    Button("Retrieve selected video once…",action:probe.retrySelectedWithNetwork).disabled(probe.busy)
+                                }
                                 LabeledContent("Visual indexing", value: context.perception)
                                 LabeledContent("Semantic understanding", value: context.understanding)
                             } else {

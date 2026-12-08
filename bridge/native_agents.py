@@ -259,9 +259,12 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         token=req.headers.get('authorization','').removeprefix('Bearer ')
         digest=hashlib.sha256(token.encode()).hexdigest()
         with self.r.db() as db:
-            row=db.execute('SELECT id FROM media_agents WHERE token_hash=? AND revoked=0',(digest,)).fetchone()
+            row=db.execute('SELECT id,last_seen FROM media_agents WHERE token_hash=? AND revoked=0',(digest,)).fetchone()
             if not row:raise HTTPException(401,'Native agent authentication required')
-            db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),row[0]))
+            # Heartbeat freshness is measured in tens of seconds, not per HTTP poll.
+            # Avoid a SQLite write transaction for every thumbnail/inspection claim.
+            now=time.time()
+            if row[1]<now-5:db.execute('UPDATE media_agents SET last_seen=? WHERE id=? AND last_seen<?',(now,row[0],now-5))
         return row[0]
 
     def discover(self,agent,body):
@@ -461,7 +464,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute("UPDATE media_analysis SET result=? WHERE key=? AND state='completed'",(json.dumps(current),key))
         finally:self.keyword_busy=False
 
-    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False,expected_owner=None,expected_revision=None):
+    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False,expected_owner=None,expected_revision=None,network_retry=False):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
@@ -527,6 +530,10 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if repair_visual and purpose=='perception' and not browser_only:sampling={**sampling,'visual_repair':'v1'}
         if browser_only:sampling={**sampling,'browser_only':True}
         if preview_refresh or browser_only:sampling={**sampling,'browser_preview_epoch':int(time.time()/120)}
+        if network_retry:
+            if expected_owner is None or expected_revision is None or purpose!='perception' or browser_only or not 0<duration<=120 or 'window_start' in sampling:
+                raise ValueError('Explicit current short-video retry required')
+            sampling={**sampling,'network_access':True,'user_network_retry':'v1'}
         key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,self.perception.quality.version if purpose=='quality' else 'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
         payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':sampling,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
         if purpose=='perception' and not browser_only:payload['space']=space
@@ -542,6 +549,14 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 existing=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
                 if existing and existing[0]!=expected_owner:
                     raise PreviewAdmissionDeferred('Preparation owned by another agent')
+            if network_retry:
+                now=time.time()
+                if not db.execute("""SELECT 1 FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=? AND reason='source_network_required'""",(expected_owner,asset_id,a['revision'])).fetchone():
+                    raise ValueError('No network-dependent source observation')
+                if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
+                    AND (m.updated>? OR m.state IN ('queued','sampling','running')) LIMIT 1""",(expected_owner,now-600)).fetchone():
+                    raise PreviewAdmissionDeferred('Network retry cooling down')
+                payload['network_retry_expires']=now+300
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
             if browser_only and old and old[0]=='completed' and not self.perception.previews.get(asset_id,a['revision'],0,86400):old=None
             if old and (old[0]=='completed' or old[0] in ('queued','sampling','running') and time.time()-old[1]<900):
@@ -564,6 +579,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         now=time.time()
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            db.execute("""UPDATE media_analysis SET state='cancelled',error='One-time network consent expired',updated=?
+                WHERE state IN ('queued','sampling') AND key IN (SELECT key FROM native_jobs WHERE json_extract(payload,'$.sampling.user_network_retry')='v1'
+                AND (json_extract(payload,'$.network_retry_expires')<=? OR (lease_until>0 AND lease_until<=?)))""",(now,now,now))
             sampling=db.execute("""UPDATE media_analysis SET state='queued',error='Source lease expired; awaiting reacquisition',updated=?
                 WHERE state='sampling' AND key IN (SELECT key FROM native_jobs WHERE lease_until<=?)""",(now,now)).rowcount
             orphaned=0
@@ -594,6 +612,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     JOIN source_acquisition_failures f ON f.agent_id=j.agent_id AND f.asset_id=m.asset_id AND f.revision=m.revision
                     WHERE j.agent_id=? AND f.next_attempt>? AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0
                     AND (m.state='queued' OR (m.state='sampling' AND j.lease_until<=?)))""",(now,agent,now,now))
+            db.execute("""UPDATE media_analysis SET state='cancelled',error='One-time network consent expired',updated=?
+                WHERE state IN ('queued','sampling') AND key IN (SELECT key FROM native_jobs WHERE agent_id=? AND json_extract(payload,'$.sampling.user_network_retry')='v1'
+                AND (json_extract(payload,'$.network_retry_expires')<=? OR (lease_until>0 AND lease_until<=?)))""",(now,agent,now,now))
             candidates=db.execute('SELECT j.key,j.payload FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.agent_id=? AND (a.state="queued" OR a.state="sampling" AND j.lease_until<?) ORDER BY a.updated LIMIT 100',(agent,now)).fetchall()
             row=next((r for r in candidates if self.batch_lane(json.loads(r[1])) not in occupied.values()),None)
             # A visual rendezvous cannot jump an aged nonvisual request.
@@ -699,7 +720,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     AND json_extract(n.payload,'$.revision')=a.revision)""",
                 (now,key,p['revision'],agent,now,row[0])).rowcount
             if changed!=1:raise ValueError('Sampling lease or source authorization changed')
-            db.execute('DELETE FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,p['asset_id'],p['revision']))
+            if not p['sampling'].get('network_access'):
+                db.execute('DELETE FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,p['asset_id'],p['revision']))
             if not p['sampling'].get('network_access') and p['duration']>0:
                 db.execute("""INSERT INTO source_local_observations VALUES(?,?,?,?)
                     ON CONFLICT(agent_id,asset_id,revision) DO UPDATE SET observed=excluded.observed""",
@@ -1188,6 +1210,17 @@ def install(app,native,require_auth):
             result=native.production.playback.event(agent,key,body['manifest_id'],body['event'])
             return Response(json.dumps(result),media_type='application/json',headers={'Cache-Control':'private, no-store'})
         except (ValueError,TypeError,KeyError):raise HTTPException(409,'Invalid or inactive playback session')
+    @app.post('/api/media/agent/network-retry')
+    async def network_retry(req:Request,b:InspectReference):
+        agent=await asyncio.to_thread(native.authenticate,req)
+        with native.r.db() as db:
+            source=db.execute("""SELECT n.asset_id FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+                WHERE n.agent_id=? AND n.local_id=? AND json_extract(n.payload,'$.revision')=?""",(b.revision,agent,b.local_identifier,b.revision)).fetchone()
+        if not source:raise HTTPException(404,'Current source unavailable')
+        try:
+            result=await native.analyze(source[0],purpose='perception',expected_owner=agent,expected_revision=b.revision,network_retry=True)
+            return {'key':result['key'],'state':result['state']}
+        except (ValueError,PreviewAdmissionDeferred):raise HTTPException(409,'Network retry not eligible or cooling down')
     @app.post('/api/media/agent/claim')
     def claim(req:Request):return native.claim(native.authenticate(req))
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)

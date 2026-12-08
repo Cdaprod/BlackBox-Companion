@@ -145,6 +145,7 @@ final class PhotoGridItem: NSCollectionViewItem {
     private var request: PHImageRequestID?
     private var generation = UUID()
     private var identity = ""
+    private var requestedSize = CGSize.zero
     override func loadView() {
         view = NSView()
         view.wantsLayer = true
@@ -174,19 +175,26 @@ final class PhotoGridItem: NSCollectionViewItem {
         request = nil
     }
     func configure(_ asset: PHAsset, manager: PHCachingImageManager, size: CGSize) {
-        cancel()
         let next = asset.localIdentifier + AssetDiscovery.revision(asset)
+        if next == identity, requestedSize == size, (request != nil || poster.image != nil) {return}
+        cancel()
         if next != identity { poster.image = nil }
+        requestedSize=size
         identity = next
         self.manager = manager
         let ticket = generation
         request = manager.requestImage(for: asset, targetSize: size, contentMode: .aspectFill, options: PhotoLibraryGrid.Coordinator.options()) { [weak self] image, info in
             DispatchQueue.main.async {
-                guard let self, self.generation == ticket, self.identity == next,
-                      info?[PHImageCancelledKey] as? Bool != true,
-                      info?[PHImageErrorKey] == nil,
-                      let image else { return }
+                guard let self, self.generation == ticket, self.identity == next else {return}
+                if info?[PHImageCancelledKey] as? Bool == true || info?[PHImageErrorKey] != nil {
+                    self.request=nil;return
+                }
+                guard let image else {
+                    if info?[PHImageResultIsDegradedKey] as? Bool != true {self.request=nil}
+                    return
+                }
                 self.poster.image = image
+                if info?[PHImageResultIsDegradedKey] as? Bool != true {self.request=nil}
             }
         }
     }

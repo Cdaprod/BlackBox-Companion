@@ -23,6 +23,12 @@ public enum MediaAccess {
         }
     }
 
+    public static func networkRequired(_ info:[AnyHashable:Any]?) -> Bool {
+        let error=info?[PHImageErrorKey] as? NSError
+        return info?[PHImageResultIsInCloudKey] as? Bool == true ||
+            (error?.domain == PHPhotosErrorDomain && error?.code == PHPhotosError.Code.networkAccessRequired.rawValue)
+    }
+
     public static func verifiedLocalFile(_ asset:AVAsset) -> Bool {
         guard let url=(asset as? AVURLAsset)?.url, url.isFileURL,
               url.host == nil || url.host == "" || url.host == "localhost" else {return false}
@@ -47,11 +53,11 @@ public enum MediaAccess {
     }
 
     /// Current representation; no original copy, export or network consent.
-    @MainActor public static func localCurrentVideo(_ asset:PHAsset, timeout:Double=20) async -> (AVAsset?,Bool) {
+    @MainActor public static func localCurrentVideo(_ asset:PHAsset, timeout:Double=20, highQuality:Bool=false) async -> (AVAsset?,Bool) {
         let reply:(AVAsset?,Bool) = await withCheckedContinuation { continuation in
             let state=CompletionGate(continuation)
             let options=PHVideoRequestOptions()
-            options.version = .current; options.deliveryMode = .highQualityFormat
+            options.version = .current; options.deliveryMode = highQuality ? .highQualityFormat : .fastFormat
             options.isNetworkAccessAllowed=false
             let manager=PHImageManager.default()
             let id=manager.requestAVAsset(forVideo:asset,options:options) { source,_,info in

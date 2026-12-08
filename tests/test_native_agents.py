@@ -1310,3 +1310,33 @@ def test_shared_acquisition_cooldown_defers_other_lane_and_is_revision_scoped(na
         current=await native.analyze(asset,purpose='perception')
         assert native.claim(owner)['job']['key']==current['key']
     asyncio.run(run())
+
+
+def test_network_retry_requires_current_owner_and_failure_and_expires(native,monkeypatch):
+    import time
+    owner=native.pair('Mac')['agent_id']
+    other=native.pair('Other')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        with pytest.raises(ValueError):
+            await native.analyze(asset,purpose='perception',network_retry=True)
+        with pytest.raises(ValueError):
+            await native.analyze(asset,purpose='perception',expected_owner=owner,expected_revision='r1',network_retry=True)
+        initial=await native.analyze(asset,purpose='perception')
+        assert native.claim(owner)['job']['key']==initial['key']
+        native.fail_sampling(owner,initial['key'],'source_network_required')
+        with pytest.raises(ValueError):
+            await native.analyze(asset,purpose='perception',expected_owner=other,expected_revision='r1',network_retry=True)
+        job=await native.analyze(asset,purpose='perception',expected_owner=owner,expected_revision='r1',network_retry=True)
+        assert job['key']!=initial['key']
+        assert native.claim(other)['job'] is None
+        claimed=native.claim(owner)['job']
+        assert claimed['sampling']['network_access'] is True
+        assert claimed['network_retry_expires']>time.time()
+        with native.r.db() as db:
+            db.execute('UPDATE native_jobs SET lease_until=? WHERE key=?',(time.time()-1,job['key']))
+        native.recover_expired_work()
+        assert native.r.job(job['key'])['state']=='cancelled'
+        assert native.claim(owner)['job'] is None
+    asyncio.run(run())
