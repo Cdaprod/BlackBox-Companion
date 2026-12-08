@@ -6,4 +6,10 @@ Model runtime evidence distinguishes observed residency from configuration and r
 
 Mount the workspace from the existing Library Agent when shared entrypoint ownership is coordinated. Global data and raw embeddings still require the scoped backend contract in NATIVE-INTELLIGENCE-TELEMETRY.md. No global credentials are needed or accepted here. Missing data stays unavailable. No deployment or app replacement in this branch.
 
-Verification: run the Foundation-only test using AgentIntelligenceEvidence.swift, EmbeddingEvidence.swift, VisualizationEvidence.swift, ModelRuntimeEvidence.swift and Tests/ModelRuntimeEvidence/main.swift as the swiftc inputs. Native compile status will be recorded separately.
+Verification: run the Foundation-only test using AgentIntelligenceEvidence.swift, EmbeddingEvidence.swift, VisualizationEvidence.swift, ModelRuntimeEvidence.swift and Tests/ModelRuntimeEvidence/main.swift as the swiftc inputs. 
+
+## Mac verification (2026-12-08)
+
+A separate shallow checkout under the existing ignored .runtime directory was compiled using /usr/bin/swift build --jobs 1, without launching or installing the executable. Commit 8f641972 passed native SwiftUI compilation and linking (incremental build 15.65 s). The prior full build at b65769ea also passed, with existing AVFoundation Swift 6 isolation warnings. Four Foundation script suites executed on the Mac successfully: 6 agent evidence, 8 embeddings, 10 visualization, 9 runtime/selection checks. No Photos access, production database access, live endpoint requests or service restarts. This result does not prove current main compatibility or signed app commissioning.
+
+Coverage hardening: split L3 visual and text plus separately measured union, reject duplicate rows and mismatched denominators, and never derive a union from potentially overlapping counts. The new coverage suite must be run against this increment.

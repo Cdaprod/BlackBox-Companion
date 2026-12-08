@@ -3,7 +3,7 @@ import Foundation
 /// A UI projection, not a catalog or an inference engine. Missing measurements stay unknown.
 struct IntelligenceSnapshot: Equatable {
     enum Layer: String, CaseIterable, Identifiable {
-        case l0 = "L0", l1 = "L1", l2 = "L2", l3 = "L3"
+        case l0 = "L0", l1 = "L1", l2 = "L2", l3Visual = "L3 visual", l3Text = "L3 text", l3 = "L3 union"
         var id: String { rawValue }
     }
 
@@ -31,8 +31,16 @@ struct IntelligenceSnapshot: Equatable {
     let coverage: [Coverage]
     let stages: [Stage]
 
+    /// An L3 union must be explicitly measured; never add overlapping visual/text counts.
+    func coverageFor(_ layer: Layer) -> Coverage? {
+        let rows = coverage.filter { $0.layer == layer }
+        guard rows.count == 1, let row = rows.first, row.fraction != nil,
+              let eligibleVideos, eligibleVideos == row.eligible else { return nil }
+        return row
+    }
+
     func isStale(at now: Date, maximumAge: TimeInterval = 30) -> Bool {
         let age = now.timeIntervalSince(observedAt)
-        return age < 0 || age > maximumAge
+        return !age.isFinite || age < 0 || age > maximumAge
     }
 }

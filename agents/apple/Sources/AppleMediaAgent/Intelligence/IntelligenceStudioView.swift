@@ -19,7 +19,7 @@ struct IntelligenceStudioView: View {
                     Text(snapshot.observedAt.formatted(date: .abbreviated, time: .standard))
                         .font(.caption).foregroundStyle(.secondary)
                     HStack(alignment: .top, spacing: 12) {
-                        metric("Eligible videos", snapshot.eligibleVideos.map { $0.formatted() } ?? "Unavailable")
+                        metric("Eligible videos", snapshot.eligibleVideos.flatMap { $0 >= 0 ? $0.formatted() : nil } ?? "Unavailable")
                         metric("Committed vectors / hour", snapshot.committedVectorsPerHour.flatMap {
                             $0.isFinite && $0 >= 0 ? $0.formatted(.number.precision(.fractionLength(0))) : nil
                         } ?? "Unavailable")
@@ -27,8 +27,10 @@ struct IntelligenceStudioView: View {
                     GroupBox("Embedding coverage") {
                         VStack(alignment: .leading, spacing: 12) {
                             ForEach(IntelligenceSnapshot.Layer.allCases) { layer in
-                                coverageRow(layer, snapshot.coverage.filter { $0.layer == layer })
+                                coverageRow(layer, snapshot.coverageFor(layer))
                             }
+                            Text("Distinct eligible current-revision videos with evidence. L3 union requires a separate measurement; presence does not prove complete interval coverage.")
+                                .font(.caption).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     GroupBox("Processing activity") {
@@ -67,12 +69,12 @@ struct IntelligenceStudioView: View {
         value.flatMap { $0 >= 0 ? $0.formatted() : nil } ?? "Unavailable"
     }
 
-    private func coverageRow(_ layer: IntelligenceSnapshot.Layer, _ matches: [IntelligenceSnapshot.Coverage]) -> some View {
+    private func coverageRow(_ layer: IntelligenceSnapshot.Layer, _ row: IntelligenceSnapshot.Coverage?) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(layer.rawValue).font(.headline)
                 Spacer()
-                if matches.count == 1, let row = matches.first, let fraction = row.fraction {
+                if let row, let fraction = row.fraction {
                     Text("\(row.present.formatted()) / \(row.eligible.formatted())")
                     Text(fraction.formatted(.percent.precision(.fractionLength(1))))
                         .monospacedDigit()
@@ -80,7 +82,7 @@ struct IntelligenceStudioView: View {
                     Text("Unavailable").foregroundStyle(.secondary)
                 }
             }
-            if matches.count == 1, let fraction = matches.first?.fraction {
+            if let fraction = row?.fraction {
                 ProgressView(value: fraction)
             }
         }
