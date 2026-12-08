@@ -5,6 +5,8 @@ import sqlite3
 import time
 import shutil
 from decimal import Decimal
+from pathlib import Path
+import re
 from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
@@ -145,10 +147,28 @@ class PlaybackRequest(BaseModel):
     confirmed:bool=Field(strict=True)
 
 # Creative preferences are separate from destination requirements.
-EDITORIAL_PROFILES={
-    'personal_story':{'version':'1','objective':'Find moments for a personal narrative','preferred_seconds':[5,60]},
-    'blackbox_stock':{'version':'1','objective':'Find potentially reusable continuous stock footage','preferred_seconds':[10,20]},
-}
+def load_editorial_profiles():
+    doc=json.loads((Path(__file__).parent/'policies/creator-profiles-v1.json').read_text())
+    if doc.get('schema_version')!=1 or doc.get('kind')!='creative_preferences':
+        raise ValueError('Unsupported creator profile schema')
+    profiles=doc['profiles']
+    if not {'personal_story','blackbox_stock'}<=profiles.keys():raise ValueError('Missing baseline profile')
+    for key,profile in profiles.items():
+        if not re.fullmatch(r'[a-z][a-z0-9_]{0,80}',key) or not profile.get('version') or not profile.get('objective'):
+            raise ValueError('Invalid creator profile identity')
+        if profile.get('publication_authorized') is not False or type(profile.get('requires_commercial_scope')) is not bool:
+            raise ValueError('Creator profiles cannot grant publication authority')
+        if key!='personal_story' and not profile['requires_commercial_scope']:
+            raise ValueError('Public profiles require commercial scope')
+        for field in ('preferred_seconds','preferred_output_seconds'):
+            v=profile[field]
+            if not isinstance(v,list) or len(v)!=2 or any(type(x) is not int for x in v) or not 0<v[0]<=v[1]<=86400:
+                raise ValueError('Invalid creator duration preference')
+        if not isinstance(profile['topics'],list) or any(not isinstance(t,str) or not t.strip() for t in profile['topics']):
+            raise ValueError('Invalid creator topic preferences')
+    return profiles
+
+EDITORIAL_PROFILES=load_editorial_profiles()
 EDITORIAL_VERSION='evidence-readiness-v1'
 
 class EditorialFrontier:
@@ -180,7 +200,8 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
         source=self._source(db,asset,revision,policy)
         if not source:return None
         ref,visibility=source
-        if profile=='blackbox_stock' and visibility!='commercial_candidate':return None
+        config=EDITORIAL_PROFILES[profile]
+        if config['requires_commercial_scope'] and visibility!='commercial_candidate':return None
         rows=db.execute("""SELECT r.id,r.payload FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
             WHERE r.asset_id=? AND r.revision=? AND r.provider='apple_photos' AND r.level IN ('L0','L1','L2','L3')
             AND coalesce(c.active,1)=1 ORDER BY r.rowid DESC LIMIT 96""",(asset,revision)).fetchall()
@@ -196,6 +217,9 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             observations.append({'id':key,'fingerprint':fp,'level':value['level'],'start':left,'end':right,'description':caption[:500]})
             if len(observations)>=8:break
         if not observations:return None
+        text=' '.join(o['description'].casefold() for o in observations)
+        matches=[t for t in config['topics'] if re.search(r'(?<!\w)'+re.escape(t.casefold())+r'(?!\w)',text)]
+        if config['topics'] and not matches:return None
         observations.sort(key=lambda x:(x['start'],x['end'],x['id']))
         levels=sorted({v['level'] for v in observations})
         preferred=EDITORIAL_PROFILES[profile]['preferred_seconds']
@@ -210,7 +234,7 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             destination=get_policy()
             destination_ref={'id':destination['id'],'version':destination['version'],'digest':digest(destination),'verification':destination['verification']}
         anchor=max(observations,key=lambda x:(x['level']=='L0',len(x['description']),x['id']))
-        idea={'title':'Review as a stock footage candidate' if profile=='blackbox_stock' else 'Explore this moment in a personal story',
+        idea={'title':'Review for '+config['name'],
               'observed_subject':anchor['description'],'supporting_evidence_id':anchor['id'],
               'suggested_review_window':[anchor['start'],anchor['end']],
               'state':'evidence_backed_prompt_not_final_edit'}
@@ -218,10 +242,12 @@ CREATE TABLE IF NOT EXISTS editorial_candidates(asset_id TEXT,revision TEXT,prof
             'evaluator':EDITORIAL_VERSION,'objective':EDITORIAL_PROFILES[profile]['objective'],
             'evidence':observations,'levels':levels,'duration_seconds':duration,'readiness_score':sum(components.values()),
             'idea':idea,
+            'profile_digest':digest(config),'matched_topics':matches,'preferred_output_seconds':config['preferred_output_seconds'],
+            'account_url':config['account_url'],'aspect_preference':config['aspect_preference'],
             'score_components':components,'score_kind':'evidence_readiness_not_creative_quality',
             'destination_policy':destination_ref,'idea_state':'requires_editorial_review',
             'missing_evidence':['visual_quality','distinctiveness','editorial_intent','interval_continuity']+
-                (['original_quality','rights_clearance','destination_preflight'] if profile=='blackbox_stock' else ['narrative_context']),
+                (['original_quality','rights_clearance','destination_preflight'] if profile=='blackbox_stock' else ['narrative_context']+(['rights_clearance','platform_requirements_review'] if config['requires_commercial_scope'] else [])),
             'submission_ready':False,'render_authorized':False,'publishing_allowed':False}
 
     def step(self,limit=16):

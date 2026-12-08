@@ -1,0 +1,263 @@
+{
+  "schema_version": 1,
+  "id": "cdaprod-creator-profiles",
+  "version": "1",
+  "kind": "creative_preferences",
+  "provenance": "Operator requested profiles in conversation; initial strategy, not measured publication history.",
+  "accounts": {
+    "youtube": "https://www.youtube.com/@Cdaprod",
+    "facebook": "https://www.facebook.com/davidacannan",
+    "github": "https://github.com/Cdaprod"
+  },
+  "profiles": {
+    "personal_story": {
+      "version": "1",
+      "name": "Personal storytelling",
+      "objective": "Find moments for a personal narrative",
+      "preferred_seconds": [
+        5,
+        60
+      ],
+      "preferred_output_seconds": [
+        5,
+        60
+      ],
+      "topics": [],
+      "account_url": null,
+      "requires_commercial_scope": false,
+      "aspect_preference": "any",
+      "verification": "operator_requested_initial_preferences_not_analytics",
+      "publication_authorized": false
+    },
+    "blackbox_stock": {
+      "version": "1",
+      "name": "BlackBox stock footage",
+      "objective": "Find potentially reusable continuous stock footage",
+      "preferred_seconds": [
+        10,
+        20
+      ],
+      "preferred_output_seconds": [
+        10,
+        20
+      ],
+      "topics": [],
+      "account_url": "https://www.blackbox.global/",
+      "requires_commercial_scope": true,
+      "aspect_preference": "any",
+      "verification": "operator_requested_initial_preferences_not_analytics",
+      "publication_authorized": false
+    },
+    "cdaprod_youtube_long_form": {
+      "version": "1",
+      "name": "Cdaprod YouTube long-form",
+      "objective": "Discover technical tutorials and multi-source project documentaries",
+      "preferred_seconds": [
+        5,
+        60
+      ],
+      "preferred_output_seconds": [
+        300,
+        1200
+      ],
+      "topics": [
+        "cnc",
+        "machining",
+        "milling",
+        "workshop",
+        "electronics",
+        "software",
+        "engineering",
+        "robotics",
+        "camera",
+        "filmmaking",
+        "hardware",
+        "assembly",
+        "controller",
+        "programming",
+        "computer",
+        "circuit",
+        "3d printing"
+      ],
+      "account_url": "https://www.youtube.com/@Cdaprod",
+      "requires_commercial_scope": true,
+      "aspect_preference": "landscape",
+      "verification": "operator_requested_initial_preferences_not_analytics",
+      "publication_authorized": false
+    },
+    "cdaprod_youtube_shorts": {
+      "version": "1",
+      "name": "Cdaprod YouTube Shorts",
+      "objective": "Discover concise engineering demonstrations and transformations",
+      "preferred_seconds": [
+        5,
+        60
+      ],
+      "preferred_output_seconds": [
+        15,
+        60
+      ],
+      "topics": [
+        "cnc",
+        "machining",
+        "milling",
+        "workshop",
+        "electronics",
+        "software",
+        "engineering",
+        "robotics",
+        "camera",
+        "filmmaking",
+        "hardware",
+        "assembly",
+        "controller",
+        "programming",
+        "computer",
+        "circuit",
+        "3d printing"
+      ],
+      "account_url": "https://www.youtube.com/@Cdaprod",
+      "requires_commercial_scope": true,
+      "aspect_preference": "vertical_or_square",
+      "verification": "operator_requested_initial_preferences_not_analytics",
+      "publication_authorized": false
+    },
+    "davidcannan_facebook_reels": {
+      "version": "1",
+      "name": "David Cannan Facebook Reels",
+      "objective": "Discover personal accomplishments, workshop projects and cinematic moments",
+      "preferred_seconds": [
+        5,
+        60
+      ],
+      "preferred_output_seconds": [
+        15,
+        60
+      ],
+      "topics": [
+        "family",
+        "celebration",
+        "birthday",
+        "travel",
+        "holiday",
+        "school",
+        "outdoors",
+        "workshop",
+        "project",
+        "building",
+        "children",
+        "fatherhood",
+        "milestone",
+        "cnc",
+        "machining",
+        "milling",
+        "workshop",
+        "electronics",
+        "software",
+        "engineering",
+        "robotics",
+        "camera",
+        "filmmaking",
+        "hardware",
+        "assembly",
+        "controller",
+        "programming",
+        "computer",
+        "circuit",
+        "3d printing"
+      ],
+      "account_url": "https://www.facebook.com/davidacannan",
+      "requires_commercial_scope": true,
+      "aspect_preference": "vertical",
+      "verification": "operator_requested_initial_preferences_not_analytics",
+      "publication_authorized": false
+    },
+    "davidcannan_facebook_stories": {
+      "version": "1",
+      "name": "David Cannan Facebook Stories",
+      "objective": "Discover short behind-the-scenes updates and everyday moments",
+      "preferred_seconds": [
+        5,
+        15
+      ],
+      "preferred_output_seconds": [
+        5,
+        15
+      ],
+      "topics": [
+        "family",
+        "celebration",
+        "birthday",
+        "travel",
+        "holiday",
+        "school",
+        "outdoors",
+        "workshop",
+        "project",
+        "building",
+        "children",
+        "fatherhood",
+        "milestone",
+        "cnc",
+        "machining",
+        "milling",
+        "workshop",
+        "electronics",
+        "software",
+        "engineering",
+        "robotics",
+        "camera",
+        "filmmaking",
+        "hardware",
+        "assembly",
+        "controller",
+        "programming",
+        "computer",
+        "circuit",
+        "3d printing"
+      ],
+      "account_url": "https://www.facebook.com/davidacannan",
+      "requires_commercial_scope": true,
+      "aspect_preference": "vertical",
+      "verification": "operator_requested_initial_preferences_not_analytics",
+      "publication_authorized": false
+    },
+    "cdaprod_project_showcase": {
+      "version": "1",
+      "name": "Cdaprod project showcases",
+      "objective": "Discover project demonstrations for GitHub and technical publications",
+      "preferred_seconds": [
+        5,
+        60
+      ],
+      "preferred_output_seconds": [
+        30,
+        120
+      ],
+      "topics": [
+        "cnc",
+        "machining",
+        "milling",
+        "workshop",
+        "electronics",
+        "software",
+        "engineering",
+        "robotics",
+        "camera",
+        "filmmaking",
+        "hardware",
+        "assembly",
+        "controller",
+        "programming",
+        "computer",
+        "circuit",
+        "3d printing"
+      ],
+      "account_url": "https://github.com/Cdaprod",
+      "requires_commercial_scope": true,
+      "aspect_preference": "landscape",
+      "verification": "operator_requested_initial_preferences_not_analytics",
+      "publication_authorized": false
+    }
+  }
+}

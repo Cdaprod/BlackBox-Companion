@@ -1396,3 +1396,30 @@ def test_editorial_frontier_uses_current_evidence_and_separates_destination(nati
     assert not frontier.list()['candidates']
     native.discover(owner,reference('r2'))
     assert not frontier.list()['candidates']
+
+
+def test_creator_profiles_match_topics_without_granting_publication(native):
+    from bridge.progressive import IndexingPolicy
+    from bridge.production import EDITORIAL_PROFILES
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    evidence={'level':'L0','coverage':'sampled_frames','value':'CNC milling aluminum in a workshop','start_seconds':0,'end_seconds':10}
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        db.execute('INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload) VALUES(?,?,?,?,?,?,?)',
+                   ('creator-fixture',asset,'r1','fixture','L0','apple_photos',json.dumps(evidence)))
+    frontier=native.production.editorial
+    assert len(EDITORIAL_PROFILES)==7
+    assert frontier.step()==1
+    assert not frontier.list('cdaprod_youtube_shorts')['candidates']
+    native.retrieval.set_scope(asset,'commercial_candidate')
+    assert frontier.step()==6
+    short=frontier.list('cdaprod_youtube_shorts')['candidates'][0]
+    assert short['matched_topics']==['cnc','milling','workshop']
+    assert short['preferred_output_seconds']==[15,60]
+    assert short['account_url']=='https://www.youtube.com/@Cdaprod'
+    assert short['destination_policy'] is None
+    assert 'platform_requirements_review' in short['missing_evidence']
+    assert not short['publishing_allowed'] and not short['render_authorized']
+    native.retrieval.set_scope(asset,'private')
+    assert not frontier.list('cdaprod_youtube_shorts')['candidates']

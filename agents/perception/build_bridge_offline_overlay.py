@@ -45,7 +45,7 @@ def source(revision, path):
 def overlay_files(dockerfile):
     lines = [s.strip() for s in dockerfile.decode().splitlines()
              if s.strip() and not s.lstrip().startswith("#")]
-    if len(lines) != 3 or lines[:2] != ["ARG BASE_IMAGE", "FROM ${BASE_IMAGE}"]:
+    if len(lines) not in (3,4) or lines[:2] != ["ARG BASE_IMAGE", "FROM ${BASE_IMAGE}"]:
         raise ValueError("Unexpected source-only Dockerfile")
     match = re.fullmatch(r"COPY --chown=10001:10001 (.+) /app/", lines[2])
     if not match:
@@ -55,6 +55,10 @@ def overlay_files(dockerfile):
         re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*\.(py|js)", n) for n in files
     ):
         raise ValueError("Unsafe or duplicate overlay path")
+    if len(lines)==4:
+        if lines[3]!="COPY --chown=10001:10001 policies/creator-profiles-v1.json /app/policies/":
+            raise ValueError("Unexpected policy overlay instruction")
+        files.append("policies/creator-profiles-v1.json")
     return files
 
 
