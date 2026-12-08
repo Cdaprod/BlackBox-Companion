@@ -247,30 +247,59 @@ public enum MediaAccess {
         }
     }
 
-    @MainActor public static func playbackFrame(_ item: AVPlayerItem, at seconds: Double, timeout:Double=20) async throws -> (CGImage, Double) {
-        let output=AVPlayerItemVideoOutput(pixelBufferAttributes:[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
-        item.add(output)
-        let player=AVPlayer(playerItem:item);player.isMuted=true
-        defer {player.pause();item.remove(output);player.replaceCurrentItem(with:nil)}
-        let time=CMTime(seconds:seconds,preferredTimescale:600)
-        // Poll seek completion with a deadline rather than indefinitely waiting on a remote stream.
-        player.seek(to:time,toleranceBefore:.zero,toleranceAfter:CMTime(seconds:0.15,preferredTimescale:600),completionHandler:{_ in})
-        player.play()
-        let context=CIContext(options:[.cacheIntermediates:false])
-        let deadline=ContinuousClock.now.advanced(by:.seconds(timeout))
-        while ContinuousClock.now<deadline {
-            try Task.checkCancellation()
-            let current=player.currentTime()
-            if current.seconds.isFinite && abs(current.seconds-seconds)<1.0 && output.hasNewPixelBuffer(forItemTime:current) {
-                var actual=CMTime.zero
-                if let buffer=output.copyPixelBuffer(forItemTime:current,itemTimeForDisplay:&actual) {
-                    let image=CIImage(cvPixelBuffer:buffer)
-                    if let cg=context.createCGImage(image,from:image.extent) {return (cg,actual.seconds)}
-                }
+    /// One player, decoder output and Core Image context per acquisition.
+    /// Avoid tearing down an iCloud stream and rebuilding its buffers per sample.
+    @MainActor public final class SamplingPlaybackSession {
+        private let item:AVPlayerItem
+        private let output:AVPlayerItemVideoOutput
+        private let player:AVPlayer
+        private let context=CIContext(options:[.cacheIntermediates:false])
+        private var closed=false
+        public init(_ item:AVPlayerItem,network:Bool=false) {
+            self.item=item
+            output=AVPlayerItemVideoOutput(pixelBufferAttributes:[kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA])
+            if network {
+                item.preferredPeakBitRate=1_000_000
+                item.preferredForwardBufferDuration=2
+                item.canUseNetworkResourcesForLiveStreamingWhilePaused=false
             }
-            try await Task.sleep(nanoseconds:100_000_000)
+            item.add(output)
+            player=AVPlayer(playerItem:item);player.isMuted=true
         }
-        throw AccessError.timedOut
+        public func close() {
+            guard !closed else {return};closed=true
+            player.pause();item.cancelPendingSeeks();item.remove(output);player.replaceCurrentItem(with:nil)
+        }
+        public func frame(at seconds:Double,timeout:Double=20) async throws -> (CGImage,Double) {
+            guard !closed else {throw AccessError.noFrame}
+            try Task.checkCancellation()
+            defer {player.pause();item.cancelPendingSeeks()}
+            let time=CMTime(seconds:seconds,preferredTimescale:600)
+            let tolerance=CMTime(seconds:0.15,preferredTimescale:600)
+            player.seek(to:time,toleranceBefore:tolerance,toleranceAfter:tolerance,completionHandler:{_ in})
+            player.play()
+            let deadline=ContinuousClock.now.advanced(by:.seconds(timeout))
+            while ContinuousClock.now<deadline {
+                try Task.checkCancellation()
+                let current=player.currentTime()
+                if current.seconds.isFinite && abs(current.seconds-seconds)<1.0 && output.hasNewPixelBuffer(forItemTime:current) {
+                    var actual=CMTime.zero
+                    if let buffer=output.copyPixelBuffer(forItemTime:current,itemTimeForDisplay:&actual) {
+                        let image=CIImage(cvPixelBuffer:buffer)
+                        if actual.seconds.isFinite,abs(actual.seconds-seconds)<1.0,
+                           let cg=context.createCGImage(image,from:image.extent) {return (cg,actual.seconds)}
+                    }
+                }
+                try await Task.sleep(nanoseconds:100_000_000)
+            }
+            throw AccessError.timedOut
+        }
+    }
+
+    @MainActor public static func playbackFrame(_ item:AVPlayerItem,at seconds:Double,timeout:Double=20) async throws -> (CGImage,Double) {
+        let session=SamplingPlaybackSession(item)
+        defer {session.close()}
+        return try await session.frame(at:seconds,timeout:timeout)
     }
 
     public static func accessTelemetry(_ item: AVPlayerItem) -> [[String:Any]] {

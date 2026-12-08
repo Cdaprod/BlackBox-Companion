@@ -464,7 +464,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute("UPDATE media_analysis SET result=? WHERE key=? AND state='completed'",(json.dumps(current),key))
         finally:self.keyword_busy=False
 
-    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False,expected_owner=None,expected_revision=None,network_retry=False):
+    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False,expected_owner=None,expected_revision=None,network_retry=False,automatic_network_retry=False):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
@@ -530,10 +530,12 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if repair_visual and purpose=='perception' and not browser_only:sampling={**sampling,'visual_repair':'v1'}
         if browser_only:sampling={**sampling,'browser_only':True}
         if preview_refresh or browser_only:sampling={**sampling,'browser_preview_epoch':int(time.time()/120)}
+        if automatic_network_retry and not network_retry:raise ValueError('Explicit network acquisition contract required')
         if network_retry:
             if expected_owner is None or expected_revision is None or purpose!='perception' or browser_only or not 0<duration<=120 or 'window_start' in sampling:
                 raise ValueError('Explicit current short-video retry required')
             sampling={**sampling,'network_access':True,'user_network_retry':'v1'}
+            if automatic_network_retry:sampling={**sampling,'automatic_network_retry':'v1'}
         key=analysis_identity(asset_id,a['revision'],'fast',a['revision'],digest,self.perception.quality.version if purpose=='quality' else 'direct-frames-v1' if purpose=='perception' else VERSION,sampling)
         payload={'asset_id':asset_id,'revision':a['revision'],'local_identifier':node[1],'duration':json.loads(node[2])['duration'],'sampling':sampling,'model':model,'digest':digest,'profile':profile,'purpose':purpose}
         if purpose=='perception' and not browser_only:payload['space']=space
@@ -553,8 +555,12 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 now=time.time()
                 if not db.execute("""SELECT 1 FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=? AND reason='source_network_required'""",(expected_owner,asset_id,a['revision'])).fetchone():
                     raise ValueError('No network-dependent source observation')
+                if automatic_network_retry:
+                    candidate=self.network_candidate(db,expected_owner,now,asset_id=asset_id)
+                    if candidate!=(asset_id,a['revision'],node[1]):raise PreviewAdmissionDeferred('Automatic network source no longer eligible')
+                cooldown=90 if automatic_network_retry else 600
                 if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
-                    AND (m.updated>? OR m.state IN ('queued','sampling','running')) LIMIT 1""",(expected_owner,now-600)).fetchone():
+                    AND (m.updated>? OR m.state IN ('queued','sampling','running')) LIMIT 1""",(expected_owner,now-cooldown)).fetchone():
                     raise PreviewAdmissionDeferred('Network retry cooling down')
                 payload['network_retry_expires']=now+300
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
@@ -573,6 +579,50 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state="queued",updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],'queued',time.time(),None,None))
             db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,node[0],json.dumps(payload)))
         return self.r.job(key)
+
+    def network_candidate(self,db,agent,now,asset_id=None):
+        """One bounded, revision-current cloud candidate; no media access here."""
+        if self.maintenance or self.keyword_busy:return None
+        policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+        if not policy.get('enabled') or policy.get('mode')!='perception':return None
+        if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+            WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
+            AND (m.state IN ('queued','sampling','running') OR m.updated>?) LIMIT 1""",(agent,now-90)).fetchone():return None
+        if db.execute("""SELECT count(*) FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+            WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1' AND m.updated>?""",(agent,now-3600)).fetchone()[0]>=12:return None
+        if db.execute("SELECT count(*) FROM media_analysis WHERE state IN ('queued','sampling','running') AND updated>?",(now-900,)).fetchone()[0]>=5:return None
+        q="""SELECT a.id,a.revision,n.local_id FROM source_acquisition_failures f
+            JOIN native_assets n ON n.agent_id=f.agent_id AND n.asset_id=f.asset_id
+            JOIN media_assets a ON a.id=f.asset_id AND a.revision=f.revision
+            JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+            WHERE f.agent_id=? AND f.reason='source_network_required'
+            AND json_extract(n.payload,'$.revision')=a.revision
+            AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
+            AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<=120
+            AND NOT EXISTS(SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                WHERE j.agent_id=f.agent_id AND m.asset_id=a.id AND m.revision=a.revision
+                AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
+                AND (m.state='completed' OR m.updated>?))
+            AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL
+                AND coalesce(c.active,1)=1 AND r.id LIKE '%:visual:%')"""
+        args=[agent,now-86400]
+        if not policy.get('include_screen_media'):q+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')"
+        ids=policy.get('asset_ids',[])
+        if ids:q+=' AND a.id IN ('+','.join('?' for _ in ids)+')';args.extend(ids)
+        if asset_id is not None:q+=' AND a.id=?';args.append(asset_id)
+        row=db.execute(q+' ORDER BY f.next_attempt,a.id LIMIT 1',args).fetchone()
+        return tuple(row) if row else None
+
+    async def admit_network_candidate(self,agent):
+        with self.r.db() as db:row=self.network_candidate(db,agent,time.time())
+        if not row:return {'job':None}
+        try:
+            job=await self.analyze(row[0],purpose='perception',expected_owner=agent,
+                expected_revision=row[1],network_retry=True,automatic_network_retry=True)
+        except (ValueError,PreviewAdmissionDeferred):return {'job':None}
+        if job['state']!='queued':return {'job':None}
+        return {'job':{'key':job['key'],'local_identifier':row[2],'revision':row[1]}}
 
     def recover_expired_work(self):
         """Requeue expired source leases; recover orphaned inference, not live tasks."""
@@ -616,6 +666,26 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 WHERE state IN ('queued','sampling') AND key IN (SELECT key FROM native_jobs WHERE agent_id=? AND json_extract(payload,'$.sampling.user_network_retry')='v1'
                 AND (json_extract(payload,'$.network_retry_expires')<=? OR (lease_until>0 AND lease_until<=?)))""",(now,agent,now,now))
             candidates=db.execute('SELECT j.key,j.payload FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.agent_id=? AND (a.state="queued" OR a.state="sampling" AND j.lease_until<?) ORDER BY a.updated LIMIT 100',(agent,now)).fetchall()
+            # Automatic retrieval is scoped to the current operator policy even
+            # if a consent-bearing offer was issued before that policy changed.
+            policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+            allowed=[]
+            for key,raw in candidates:
+                payload=json.loads(raw)
+                if payload['sampling'].get('automatic_network_retry')=='v1':
+                    source=db.execute("""SELECT n.payload FROM native_assets n JOIN media_assets a ON a.id=n.asset_id
+                        WHERE n.agent_id=? AND n.asset_id=? AND n.local_id=? AND a.revision=?
+                        AND json_extract(n.payload,'$.revision')=a.revision""",
+                        (agent,payload['asset_id'],payload['local_identifier'],payload['revision'])).fetchone()
+                    ref=json.loads(source[0]) if source else {}
+                    if not (source and policy.get('enabled') and policy.get('mode')=='perception'
+                        and (not policy.get('asset_ids') or payload['asset_id'] in policy['asset_ids'])
+                        and (policy.get('include_screen_media') or ref.get('capture_kind') not in ('screenshot','screen_recording'))):
+                        db.execute("UPDATE media_analysis SET state='cancelled',error='Automatic network scope changed',updated=? WHERE key=?",(now,key))
+                        continue
+                allowed.append((key,raw))
+            candidates=allowed
+
             row=next((r for r in candidates if self.batch_lane(json.loads(r[1])) not in occupied.values()),None)
             # A visual rendezvous cannot jump an aged nonvisual request.
             aged=db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
@@ -1221,6 +1291,11 @@ def install(app,native,require_auth):
             result=await native.analyze(source[0],purpose='perception',expected_owner=agent,expected_revision=b.revision,network_retry=True)
             return {'key':result['key'],'state':result['state']}
         except (ValueError,PreviewAdmissionDeferred):raise HTTPException(409,'Network retry not eligible or cooling down')
+    @app.post('/api/media/agent/network-frontier')
+    async def network_frontier(req:Request):
+        agent=await asyncio.to_thread(native.authenticate,req)
+        return await native.admit_network_candidate(agent)
+
     @app.post('/api/media/agent/claim')
     def claim(req:Request):return native.claim(native.authenticate(req))
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)

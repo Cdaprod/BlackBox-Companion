@@ -1340,3 +1340,28 @@ def test_network_retry_requires_current_owner_and_failure_and_expires(native,mon
         assert native.r.job(job['key'])['state']=='cancelled'
         assert native.claim(owner)['job'] is None
     asyncio.run(run())
+
+
+def test_automatic_network_frontier_is_scoped_and_bounded(native,monkeypatch):
+    import time
+    from bridge.progressive import IndexingPolicy
+    owner=native.pair('Mac')['agent_id']
+    other=native.pair('Other')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        initial=await native.analyze(asset,purpose='perception')
+        native.claim(owner)
+        native.fail_sampling(owner,initial['key'],'source_network_required')
+        assert await native.admit_network_candidate(owner)=={'job':None}
+        with native.r.db() as db:
+            db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,asset_ids=[asset]).model_dump_json(),))
+        assert await native.admit_network_candidate(other)=={'job':None}
+        offer=(await native.admit_network_candidate(owner))['job']
+        assert offer and offer['revision']=='r1'
+        assert await native.admit_network_candidate(owner)=={'job':None}
+        with native.r.db() as db:
+            db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=False).model_dump_json(),))
+        assert native.claim(owner)['job'] is None
+        assert native.r.job(offer['key'])['state']=='cancelled'
+    asyncio.run(run())

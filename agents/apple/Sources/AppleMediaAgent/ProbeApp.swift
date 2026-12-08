@@ -43,6 +43,8 @@ import Darwin
     private var requests: [PHImageRequestID] = []
     private var client: CompanionClient?
     private var networkRetryGrant: (key:String,local:String,revision:String,expires:ContinuousClock.Instant)?
+    private var automaticNetworkGrant = false
+    private var nextNetworkAdmission=ContinuousClock.now
     var studioClient: AgentIntelligenceClient? { client.map { AgentIntelligenceClient(client: $0) } }
     var studioSelection: AgentAssetReference? {
         guard photosAuthorized, let asset = videos.first(where: { $0.localIdentifier == selected }) else { return nil }
@@ -177,6 +179,19 @@ import Darwin
                             if !self.updateRequested && !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
                                 self.busy=true
                                 defer {self.busy=false}
+                                if UserDefaults.standard.bool(forKey:"automaticCloudHydration"),
+                                   self.networkRetryGrant.map({$0.expires<=ContinuousClock.now}) ?? true,
+                                   self.nextNetworkAdmission<=ContinuousClock.now {
+                                    self.nextNetworkAdmission=ContinuousClock.now.advanced(by:.seconds(30))
+                                    do {
+                                        let offer=try await client.post("api/media/agent/network-frontier",timeout:8)
+                                        if let j=offer["job"] as? [String:Any],let key=j["key"] as? String,
+                                           let local=j["local_identifier"] as? String,let rev=j["revision"] as? String {
+                                            self.networkRetryGrant=(key,local,rev,ContinuousClock.now.advanced(by:.seconds(300)))
+                                            self.automaticNetworkGrant=true
+                                        }
+                                    } catch { /* optional lane must not block local work */ }
+                                }
                                 let reply=try await client.post("api/media/agent/claim")
                                 if let job=reply["job"] as? [String:Any] {
                                     await self.execute(job,client:client)
@@ -712,10 +727,12 @@ import Darwin
             if sampling.networkAllowed {
                 // A bridge flag alone is not permission to fetch iCloud video.
                 guard let grant=networkRetryGrant,grant.key==key,grant.local==local,
-                      grant.revision==revision,grant.expires>ContinuousClock.now else {
+                      grant.revision==revision,grant.expires>ContinuousClock.now,
+                      (!automaticNetworkGrant || UserDefaults.standard.bool(forKey:"automaticCloudHydration")) else {
                     failure="cancelled";throw MediaAccess.AccessError.noFrame
                 }
                 networkRetryGrant=nil
+                automaticNetworkGrant=false
                 (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,timeout:try budget(45))
             } else {
                 // A missing high-quality representation does not establish
@@ -733,6 +750,12 @@ import Darwin
                 }
             }
             guard let item else {throw MediaAccess.AccessError.noFrame}
+            var playbackSession:MediaAccess.SamplingPlaybackSession?
+            defer {playbackSession?.close()}
+            if sampling.networkAllowed {
+                item.preferredPeakBitRate=1_000_000
+                item.preferredForwardBufferDuration=2
+            }
             let generator=AVAssetImageGenerator(asset:item.asset)
             generator.appliesPreferredTrackTransform=true;generator.maximumSize=CGSize(width:sampling.maxEdge,height:sampling.maxEdge)
             // Narrow tolerance for short motion windows; use one batched
@@ -767,7 +790,9 @@ import Darwin
                         image=frame.image;actual=frame.actualTime.seconds
                     } catch {
                         try Task.checkCancellation()
-                        let frame=try await MediaAccess.playbackFrame(item,at:requested[i],timeout:try budget(8))
+                        if playbackSession == nil {playbackSession=MediaAccess.SamplingPlaybackSession(item,network:sampling.networkAllowed)}
+                        guard let playbackSession else {throw MediaAccess.AccessError.noFrame}
+                        let frame=try await playbackSession.frame(at:requested[i],timeout:try budget(sampling.networkAllowed ? 20 : 8))
                         guard valid(frame.1) else {throw MediaAccess.AccessError.noFrame}
                         image=frame.0;actual=frame.1
                     }
@@ -819,6 +844,7 @@ import Darwin
                 let reply=try await client.post("api/media/agent/network-retry",["local_identifier":local,"revision":revision],timeout:8)
                 guard let key=reply["key"] as? String else {throw MediaAccess.AccessError.noFrame}
                 networkRetryGrant=(key,local,revision,ContinuousClock.now.advanced(by:.seconds(300)))
+                automaticNetworkGrant=false
                 agentStatus="One-time network retry queued"
             } catch {agentStatus="Network retry not eligible or temporarily unavailable"}
         }
@@ -1342,6 +1368,7 @@ struct LibraryBrowser: View {
 
 @main struct PhotosProbeApp: App {
     @AppStorage("collectVideoLocations") private var collectVideoLocations=false
+    @AppStorage("automaticCloudHydration") private var automaticCloudHydration=false
     @StateObject private var probe = Probe()
     var body: some Scene {
         WindowGroup("Companion — Library Agent") {
@@ -1357,6 +1384,8 @@ struct LibraryBrowser: View {
         }
         Settings {
             Form {
+                Toggle("Automatically retrieve deferred iCloud videos",isOn:$automaticCloudHydration)
+                Text("Off by default. Apple may download video data. Fast representations, one request at a time, up to 12 per hour and two minutes per video. Turning this off prevents new automatic retrievals.").font(.caption)
                 Toggle("Use video capture locations for discovery",isOn:$collectVideoLocations)
                 Text("Optional rounded coordinates from existing Photos metadata. No reverse geocoding or original media reads. Changing this setting refreshes the catalog metadata; previous observations are replaced as pages arrive.").font(.caption)
             }.padding(20).frame(width:440)
