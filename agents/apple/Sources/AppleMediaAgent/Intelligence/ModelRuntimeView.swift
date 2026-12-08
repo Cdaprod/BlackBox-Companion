@@ -5,6 +5,7 @@ struct ModelRuntimeView: View {
     let now: Date
     let storedSpace: EmbeddingSpace?
     let history: [HistoricalInferenceEvidence]
+    let preparedCaptions: [PreparedCaptionEvidence]
 
     var body: some View {
         ScrollView {
@@ -19,6 +20,27 @@ struct ModelRuntimeView: View {
                             LabeledContent("Dimensions", value: storedSpace.dimensions.formatted())
                             LabeledContent("Space signature", value: storedSpace.signature)
                             Text("Stored evidence does not establish whether the model is currently loaded.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }
+                }
+                if !preparedCaptions.isEmpty {
+                    GroupBox("Prepared caption publication · persisted producer identities") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(Set(preparedCaptions.map(\.producer))).sorted(), id: \.self) { producer in
+                                LabeledContent("Caption generator", value: producer)
+                            }
+                            ForEach(Array(Set(preparedCaptions.map { $0.embedding.space.signature })).sorted(), id: \.self) { signature in
+                                if let space = preparedCaptions.first(where: { $0.embedding.space.signature == signature })?.embedding.space {
+                                    LabeledContent("Text encoder", value: space.model)
+                                    LabeledContent("Encoder revision", value: space.revision)
+                                    LabeledContent("Text dimensions", value: space.dimensions.formatted())
+                                    LabeledContent("Space signature", value: signature)
+                                }
+                            }
+                            LabeledContent("Reviewed admissions", value: preparedCaptions.filter { $0.admissionMode == .reviewed }.count.formatted())
+                            LabeledContent("Qualified model admissions", value: preparedCaptions.filter { $0.admissionMode == .model_inferred }.count.formatted())
+                            Text("Counts cover the supplied selected-asset sample. Both modes are inferred observations, not operator-confirmed facts. Admission receipts do not measure inference latency or residency.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                     }

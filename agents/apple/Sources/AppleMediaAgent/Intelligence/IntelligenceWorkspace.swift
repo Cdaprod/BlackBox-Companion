@@ -71,7 +71,8 @@ struct IntelligenceWorkspace: View {
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 ModelRuntimeView(snapshot: models, now: context.date,
                                  storedSpace: selectedEvidence?.currentEmbedding(for: selection)?.space,
-                                 history: selectedEvidence?.matches(selection) == true ? selectedEvidence?.inferenceHistory ?? [] : [])
+                                 history: selectedEvidence?.matches(selection) == true ? selectedEvidence?.inferenceHistory ?? [] : [],
+                                 preparedCaptions: captions)
             }
         case .embedding:
             VStack(alignment: .leading, spacing: 8) {

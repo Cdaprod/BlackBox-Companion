@@ -17,7 +17,8 @@ struct SelectedEvidenceEnvelope: Decodable {
               temporal.map({ $0.valid && $0.revision == revision }) ?? true,
               relationships.map({ $0.valid && $0.sourceRevision == revision }) ?? true,
               HistoricalInferenceEvidence.validHistory(inferenceHistory ?? []),
-              PreparedCaptionEvidence.validSet(preparedCaptions ?? [], revision: revision) else { throw ContractError.invalid }
+              PreparedCaptionEvidence.validSet(preparedCaptions ?? [], revision: revision),
+              temporal.map({ timeline in (preparedCaptions ?? []).allSatisfy { $0.seconds <= timeline.duration } }) ?? true else { throw ContractError.invalid }
         return SelectedIntelligenceEvidence(reference: reference, embedding: embedding, temporal: temporal, relationships: relationships, inferenceHistory: inferenceHistory ?? [], preparedCaptions: preparedCaptions ?? [])
     }
 }
