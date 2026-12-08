@@ -12,6 +12,29 @@ import time
 MAX_RECORDS = 24
 MAX_PREPARED_CAPTIONS = 24
 
+def bound_prepared_candidate(identity,agent,asset,revision,stamp,derivative,review,raw):
+    """Validate the exact immutable publication identity and review binding.
+    SQLite REAL affinity can turn an integral published JSON timestamp into a
+    float; accept only the original int/float representation whose digest matches.
+    """
+    try:
+        from .frame_caption_admission import Candidate,PROMPT_DIGEST
+    except ImportError:
+        from frame_caption_admission import Candidate,PROMPT_DIGEST
+    try:
+        payload=json.loads(raw)
+        stamps=[stamp]
+        if type(stamp) is float and stamp.is_integer():stamps.append(int(stamp))
+        for seconds in stamps:
+            try:
+                candidate=Candidate.parse({'id':payload['analysis_key'],'owner':agent,'asset':asset,
+                    'revision':revision,'seconds':seconds,'derivative_sha256':derivative,
+                    'producer':payload['producer'],'prompt_digest':PROMPT_DIGEST,'caption':payload['value']})
+            except (ValueError,TypeError,KeyError,OverflowError):continue
+            if candidate.record_id==identity and candidate.review_digest==review:return candidate
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):pass
+    return None
+
 def prepared_caption_query(db,agent):
     """One reusable authorization predicate for selected and aggregate reads.
 
@@ -25,6 +48,7 @@ def prepared_caption_query(db,agent):
         from .frame_caption_admission import SPACE,PRODUCER
     except ImportError:
         from frame_caption_admission import SPACE,PRODUCER
+    db.create_function('studio_prepared_bound',8,lambda *args: int(bound_prepared_candidate(*args) is not None),deterministic=True)
     sql="""SELECT r.id,r.asset_id,r.revision,r.space,r.vector,r.payload,
         p.local_id,p.seconds,p.derivative_sha256,p.review_digest,a.mode,a.qualification_digest
         FROM prepared_caption_lineage p
@@ -63,26 +87,21 @@ def prepared_caption_query(db,agent):
         AND json_array_length(r.payload,'$.evidence_ids')=1
         AND json_extract(r.payload,'$.evidence_ids[0]')='sha256:'||p.derivative_sha256
         AND json_extract(r.payload,'$.producer')=?
-        AND json_type(r.payload,'$.value')='text' AND length(trim(json_extract(r.payload,'$.value'))) BETWEEN 1 AND 400"""
+        AND json_type(r.payload,'$.value')='text' AND length(trim(json_extract(r.payload,'$.value'))) BETWEEN 1 AND 400
+        AND studio_prepared_bound(r.id,p.owner,p.asset_id,p.revision,p.seconds,p.derivative_sha256,p.review_digest,r.payload)=1"""
     return sql,[agent,json.dumps(SPACE,sort_keys=True),4*SPACE['dimensions'],PRODUCER]
 
 def prepared_caption_evidence(db,agent,asset,local,revision):
     sql,args=prepared_caption_query(db,agent)
     if sql is None:return []
-    try:
-        from .frame_caption_admission import Candidate,PROMPT_DIGEST
-    except ImportError:
-        from frame_caption_admission import Candidate,PROMPT_DIGEST
     rows=db.execute("SELECT * FROM ("+sql+") WHERE asset_id=? AND local_id=? AND revision=? ORDER BY seconds,id LIMIT ?",
         args+[asset,local,revision,MAX_PREPARED_CAPTIONS]).fetchall()
     result=[]
     for identity,_,_,raw_space,blob,raw,_,stamp,derivative,review,mode,qualification in rows:
         try:
             payload=json.loads(raw);space=json.loads(raw_space)
-            candidate=Candidate.parse({'id':payload['analysis_key'],'owner':agent,'asset':asset,'revision':revision,
-                'seconds':stamp,'derivative_sha256':derivative,'producer':payload['producer'],
-                'prompt_digest':PROMPT_DIGEST,'caption':payload['value']})
-            if candidate.record_id!=identity or candidate.review_digest!=review:continue
+            candidate=bound_prepared_candidate(identity,agent,asset,revision,stamp,derivative,review,raw)
+            if candidate is None:continue
             values=array('f');values.frombytes(blob)
             if len(values)!=space['dimensions'] or not all(math.isfinite(v) for v in values):continue
             signature=hashlib.sha256(json.dumps(space,sort_keys=True,separators=(',',':')).encode()).hexdigest()

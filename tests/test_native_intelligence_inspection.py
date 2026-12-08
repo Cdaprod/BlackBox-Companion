@@ -126,6 +126,70 @@ def test_query_budget_and_browser_only_exclusion():
     result=selected_evidence(db,'owner','a','r1')
     assert result['embedding'] is None and result['inferenceHistory']==[]
 
+def prepared_fixture():
+    from bridge.frame_caption_admission import SCHEMA, Candidate, VERSION, PRODUCER, PROMPT_DIGEST, SPACE
+    import hashlib,time
+    db=fixture()
+    db.executescript(SCHEMA)
+    db.execute('CREATE TABLE indexing_policy(id,payload)')
+    db.execute('INSERT INTO indexing_policy VALUES(1,?)',(json.dumps({'include_screen_media':False}),))
+    db.execute("UPDATE native_assets SET payload=json_set(payload,'$.media_type','video')")
+    # A caption-only asset deliberately has no media_analysis or native_jobs row.
+    asset='a'*64; local='caption-local'; rev='r2'; derivative='b'*64
+    db.execute("INSERT INTO media_assets VALUES(?,'apple_photos',?)",(asset,rev))
+    db.execute("INSERT INTO native_assets VALUES('owner',?,?,?)",(local,asset,json.dumps({'revision':rev,'duration':10,'media_type':'video','local_identifier':local})))
+    def publish(stamp,mode):
+        key=hashlib.sha256(json.dumps([VERSION,'owner',asset,rev,stamp,derivative,PRODUCER,PROMPT_DIGEST],separators=(',',':')).encode()).hexdigest()
+        candidate=Candidate.parse(dict(id=key,owner='owner',asset=asset,revision=rev,seconds=stamp,derivative_sha256=derivative,producer=PRODUCER,prompt_digest=PROMPT_DIGEST,caption='A blue rectangle fills the image'))
+        payload=dict(schema_version=1,asset_id=asset,content_revision=rev,analysis_key=key,representation='thumbnail',
+            representation_revision='prepared-sha256:'+derivative,level='L3',start_seconds=stamp,end_seconds=stamp,
+            predicate='visible_frame_description',value=candidate.caption,epistemic_state='inferred',
+            evidence_ids=['sha256:'+derivative],coverage='sampled_frames',producer=PRODUCER)
+        db.execute('INSERT INTO prepared_caption_lineage VALUES(?,?,?,?,?,?,?,?,?,?)',(candidate.record_id,'owner',asset,rev,local,stamp,derivative,candidate.review_digest,'active',time.time()))
+        db.execute('INSERT INTO prepared_caption_admission_receipts VALUES(?,?,?,?)',(candidate.record_id,mode,'c'*64 if mode=='model_inferred' else None,time.time()))
+        db.execute('INSERT INTO retrieval_records VALUES(?,?,?,?,?,?,?,?)',(candidate.record_id,asset,rev,'apple_photos','L3',json.dumps(SPACE,sort_keys=True),array('f',[1]+[0]*383).tobytes(),json.dumps(payload)))
+        return candidate.record_id
+    ids=[publish(2.0,'model_inferred'),publish(5,'reviewed')]
+    return db,asset,local,rev,ids
+
+def test_prepared_publication_without_native_jobs():
+    db,asset,local,rev,ids=prepared_fixture()
+    result=selected_evidence(db,'owner',local,rev)
+    assert result['embedding'] is None and result['inferenceHistory']==[]
+    assert [x['id'] for x in result['preparedCaptions']]==ids
+    assert [x['admissionMode'] for x in result['preparedCaptions']]==['model_inferred','reviewed']
+    assert all(x['embedding']['space']['dimensions']==384 for x in result['preparedCaptions'])
+    assert {x['kind'] for x in result['temporal']['observations']}=={'preparedCaption'}
+    snapshot=overview(db,'owner')
+    counts={x['layer']:x['present'] for x in snapshot['coverage']}
+    assert snapshot['eligibleVideos']==2 and counts['L3 visual']==1 and counts['L3 text']==1 and counts['L3 union']==2
+    assert snapshot['projection']['space']['dimensions']==3 and snapshot['captionProjection']['space']['dimensions']==384
+    assert len(snapshot['captionProjection']['points'])==2
+    assert overview(db,'other')['captionProjection'] is None
+    assert selected_evidence(db,'other',local,rev) is None
+
+def test_prepared_lineage_rejects_stale_revoked_tampered_and_unreceipted():
+    db,asset,local,rev,ids=prepared_fixture()
+    def excluded():
+        assert selected_evidence(db,'owner',local,rev)['preparedCaptions']==[]
+        snapshot=overview(db,'owner')
+        assert snapshot['captionProjection'] is None
+        assert next(x['present'] for x in snapshot['coverage'] if x['layer']=='L3 text')==0
+    db.execute("UPDATE prepared_caption_lineage SET state='superseded'")
+    excluded()
+    db.execute("UPDATE prepared_caption_lineage SET state='active'")
+    db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.value','A forged caption fills the image') WHERE asset_id=?",(asset,))
+    excluded()
+    db,asset,local,rev,ids=prepared_fixture()
+    db.execute('DELETE FROM prepared_caption_admission_receipts')
+    excluded()
+    db,asset,local,rev,ids=prepared_fixture()
+    db.execute("UPDATE media_agents SET revoked=1 WHERE id='owner'")
+    assert selected_evidence(db,'owner',local,rev) is None and overview(db,'owner')['captionProjection'] is None
+    db,asset,local,rev,ids=prepared_fixture()
+    db.execute("UPDATE media_assets SET revision='r3' WHERE id=?",(asset,))
+    assert selected_evidence(db,'owner',local,rev) is None and overview(db,'owner')['captionProjection'] is None
+
 if __name__ == '__main__':
     test_scoped_current_revision()
     test_inactive_invalid_and_incomplete()
@@ -133,4 +197,6 @@ if __name__ == '__main__':
     test_relationship_requires_both_current_owned_records()
     test_temporal_and_historical_measurement_provenance()
     test_query_budget_and_browser_only_exclusion()
-    print('6 scoped inspection suites passed')
+    test_prepared_publication_without_native_jobs()
+    test_prepared_lineage_rejects_stale_revoked_tampered_and_unreceipted()
+    print('8 scoped inspection suites passed')
