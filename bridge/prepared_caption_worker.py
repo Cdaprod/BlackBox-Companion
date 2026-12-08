@@ -21,6 +21,8 @@ class PreparedCaptionWorker:
         self.cursor=('','','')
         self.next_attempt=0.
         self.consecutive_host_failures=0
+        self.batch_limit=24
+        self.successful_batches=0
         self.metrics={'runs':0,'published':0,'errors':0,'last':None}
 
     def configured(self):
@@ -47,7 +49,8 @@ class PreparedCaptionWorker:
         self.next_attempt=0.
         return {'enabled':True,'qualification_digest':q}
 
-    def select(self,limit=24):
+    def select(self,limit=None):
+        if limit is None:limit=self.batch_limit
         if not self.enabled() or type(limit) is not int or not 1<=limit<=24:return [],[]
         n=self.n
         candidates=[];encoded=[];seen=set()
@@ -183,6 +186,13 @@ class PreparedCaptionWorker:
             phase='publication'
             written=publish_inferred(n,candidates,result)
             self.consecutive_host_failures=0
+            if written['published'] and written['published']==len(candidates):
+                self.successful_batches+=1
+                if self.successful_batches>=3:
+                    self.batch_limit=min(24,next((v for v in (1,3,6,12,24) if v>self.batch_limit),24))
+                    self.successful_batches=0
+            else:self.successful_batches=0
+            self.metrics['batch_limit']=self.batch_limit
             self.metrics['host_failure_streak']=0
             self.metrics['retry_delay_seconds']=20
             self.metrics['runs']+=1;self.metrics['published']+=written['published']
@@ -193,6 +203,10 @@ class PreparedCaptionWorker:
             self.metrics['errors']+=1
             if phase in ('health','capabilities','host_residency','host_inference'):
                 self.consecutive_host_failures+=1
+                if phase=='host_inference':
+                    self.successful_batches=0
+                    self.batch_limit=max(v for v in (1,3,6,12,24) if v<=max(1,self.batch_limit//2))
+                    self.metrics['batch_limit']=self.batch_limit
                 delay=min(600,30*2**min(5,self.consecutive_host_failures-1))
             else:delay=30
             self.next_attempt=time.monotonic()+delay
