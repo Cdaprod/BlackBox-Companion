@@ -22,6 +22,7 @@ TAG = "blackbox-companion-bridge-candidate:poster-studio-3d88ddd"
 OVERRIDE = ROOT / ".runtime/mvge-caption-20261208/candidate.yaml"
 RECEIPT = OVERRIDE.with_name("poster-studio-3d88ddd-receipt.json")
 BACKUP = OVERRIDE.with_name("prior-poster-studio-3d88ddd.yaml")
+UPGRADE = False
 
 def require(condition, message):
     if not condition:
@@ -46,6 +47,7 @@ print(json.dumps({'vectors':[x[0] for x in d.execute('SELECT id FROM retrieval_r
  'activation':d.execute("SELECT value FROM retrieval_metadata WHERE key='prepared_caption_inference_v1'").fetchone(),
  'poster_activation':d.execute("SELECT value FROM retrieval_metadata WHERE key='prepared_poster_visual_v1'").fetchone(),
  'posters':d.execute('SELECT count(*) FROM prepared_poster_lineage').fetchone()[0] if 'prepared_poster_lineage' in tables else None,
+ 'poster_ids':[x[0] for x in d.execute('SELECT id FROM prepared_poster_lineage')] if 'prepared_poster_lineage' in tables else [],
  'independent':[d.execute("SELECT count(*) FROM playback_sessions WHERE state IN ('queued','claimed','playing')").fetchone()[0],
  d.execute("SELECT count(*) FROM capability_inspections WHERE state IN ('queued','claimed','running')").fetchone()[0],
  d.execute("SELECT count(*) FROM render_requests WHERE cancelled=0").fetchone()[0]]}))""")
@@ -73,7 +75,12 @@ def check_retention(old, new):
         require(set(old[key]) <= set(new[key]), "Lost retained " + key)
     require(old["policy"] == new["policy"], "Indexing policy changed")
     require(old["activation"] == new["activation"], "Caption activation changed")
-    require(new["posters"] == 0 and new["poster_activation"] is None, "Unexpected poster publication before activation")
+    if UPGRADE:
+        require(old["posters"] is not None and new["posters"] is not None, "Poster lineage schema missing")
+        require(set(old["poster_ids"]) <= set(new["poster_ids"]), "Lost poster lineage")
+        require(old["poster_activation"] == new["poster_activation"], "Poster activation changed")
+    else:
+        require(new["posters"] == 0 and new["poster_activation"] is None, "Unexpected poster publication before activation")
     require(bridge("""import os,sqlite3,json,sys
 d=sqlite3.connect('file:'+os.environ['INVENTORY_DB']+'?mode=ro',uri=True)
 print(json.dumps(all(d.execute('SELECT 1 FROM media_analysis WHERE key=?',(k,)).fetchone() for k in json.load(sys.stdin))))""",old["jobs"]), "Lost outstanding job identity")
@@ -112,7 +119,10 @@ def deploy(before,compose,config):
         drain(240)
         retained=snapshot()
         require(retained["independent"]==[0,0,0],"Independent work appeared")
-        require(retained["poster_activation"] is None and not retained["posters"],"Poster evidence already exists")
+        if UPGRADE:
+            require(retained["posters"] is not None,"Prior bridge lacks poster lineage")
+        else:
+            require(retained["poster_activation"] is None and not retained["posters"],"Poster evidence already exists")
         changed=True
         atomic(OVERRIDE,candidate)
         updated=json.loads(run(compose+["config","--format","json"]))
@@ -129,7 +139,7 @@ def deploy(before,compose,config):
         require("cuts" in api("/api/media/cuts/feed?profile=blackbox_stock"),"Creative Feed unavailable")
         atomic(RECEIPT,json.dumps({"source":SOURCE,"image":IMAGE,"state":"verified","vectors_retained":len(retained["vectors"]),"created":time.time()}).encode())
         success=True
-        print("Bridge release verified; poster activation is still disabled",flush=True)
+        print("Bridge release verified; existing poster activation preserved" if UPGRADE else "Bridge release verified; poster activation is still disabled",flush=True)
     finally:
         try:
             if not success:
@@ -152,12 +162,30 @@ def activate():
     require(result=={"enabled":True,"space_digest":digest},"Poster activation unverified")
     print("Poster lane enabled. Verify actual publication with --check; do not roll back to a poster-unaware image.",flush=True)
 
+def configure_upgrade(revision,image):
+    """Explicitly upgrade only from the known, already poster-aware release."""
+    global SOURCE,BASE,IMAGE,TAG,RECEIPT,BACKUP,UPGRADE
+    require(re.fullmatch(r"[0-9a-f]{40}",revision) and re.fullmatch(r"sha256:[0-9a-f]{64}",image),"Full source revision and image digest required")
+    receipt=json.loads(RECEIPT.read_text())
+    require(receipt.get("source")==SOURCE and receipt.get("image")==IMAGE and receipt.get("state")=="verified","Prior poster-aware commissioning receipt required")
+    require(image!=IMAGE,"Upgrade must be a distinct image")
+    BASE=IMAGE;IMAGE=image;SOURCE=revision;TAG="blackbox-companion-bridge-candidate:poster-scheduler-"+revision[:7]
+    RECEIPT=OVERRIDE.with_name("poster-scheduler-"+revision[:7]+"-receipt.json")
+    BACKUP=OVERRIDE.with_name("prior-poster-scheduler-"+revision[:7]+".yaml")
+    UPGRADE=True
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check",action="store_true",help="Read-only preflight (default)")
     parser.add_argument("--apply",action="store_true",help="Locally authorize guarded bridge release")
     parser.add_argument("--activate",action="store_true",help="Locally authorize poster inference after verified release")
+    parser.add_argument("--upgrade-revision",help="Verified scheduler source commit")
+    parser.add_argument("--upgrade-image",help="Verified immutable scheduler image ID")
     args=parser.parse_args()
+    if args.upgrade_revision or args.upgrade_image:
+        if not (args.upgrade_revision and args.upgrade_image) or args.activate:
+            parser.error("Upgrade requires both identities and preserves existing activation")
+        configure_upgrade(args.upgrade_revision,args.upgrade_image)
     if args.check and (args.apply or args.activate):parser.error("--check is read-only")
     if not (args.apply or args.activate):
         preflight()

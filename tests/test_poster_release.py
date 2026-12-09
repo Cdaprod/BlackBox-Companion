@@ -28,3 +28,13 @@ class PosterReleaseTests(unittest.TestCase):
         with patch.object(release,'inspect',return_value={'Image':release.BASE}), patch.object(release,'api') as api:
             with self.assertRaises(RuntimeError):release.activate()
             api.assert_not_called()
+
+
+    def test_upgrade_retains_poster_lineage_and_activation(self):
+        old={'vectors':['v'],'captions':['c'],'keeps':['k'],'jobs':['j'],'policy':'same','activation':['yes'],
+             'posters':1,'poster_ids':['p'],'poster_activation':['qualified']}
+        new={**old,'vectors':['v','v2'],'posters':2,'poster_ids':['p','p2']}
+        with patch.object(release,'UPGRADE',True),patch.object(release,'bridge',return_value=True):
+            release.check_retention(old,new)
+            for delta in ({'poster_ids':[]},{'poster_activation':None},{'posters':None}):
+                with self.assertRaises(RuntimeError):release.check_retention(old,{**new,**delta})

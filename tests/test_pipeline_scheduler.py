@@ -1190,3 +1190,70 @@ def test_source_deferral_preserves_base_and_semantic_retry_budgets(native,monkey
         assert db.execute('SELECT attempts FROM source_acquisition_failures').fetchone()[0]==3
         db.execute('DELETE FROM source_acquisition_failures')
         assert acquisition_retry_at(db,key,error,now) is None
+
+
+def test_poster_loop_is_independent_of_relationship_work(native,monkeypatch):
+    indexer=native.indexer
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    policy=IndexingPolicy(enabled=True,prepared_media=True)
+    native.retrieval.governor.background_allowed=lambda:True
+    monkeypatch.setattr(indexer,'current_policy',lambda:policy)
+    monkeypatch.setattr(indexer.prepared_posters,'enabled',lambda:True)
+    async def run():
+        relationship_entered=asyncio.Event()
+        poster_entered=asyncio.Event()
+        async def blocked_relationship():
+            relationship_entered.set()
+            await asyncio.Event().wait()
+        async def idle():await asyncio.Event().wait()
+        async def poster_step(received):
+            assert received==policy
+            assert relationship_entered.is_set()
+            poster_entered.set()
+            return True
+        monkeypatch.setattr(indexer,'relationship_loop',blocked_relationship)
+        monkeypatch.setattr(indexer,'editorial_loop',idle)
+        monkeypatch.setattr(indexer,'step',idle)
+        monkeypatch.setattr(indexer,'prepared_poster_step',poster_step)
+        task=asyncio.create_task(indexer.run())
+        try:
+            await asyncio.wait_for(poster_entered.wait(),2)
+            assert indexer.prepared_posters.metrics['scheduler_tick_at']>0
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(run())
+
+
+def test_poster_reservation_deferral_preserves_candidate_cursor(native,monkeypatch):
+    indexer=native.indexer;worker=indexer.prepared_posters
+    original=('a','b','c');worker.cursor=original
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    def select():
+        worker.cursor=('d','e','f')
+        native.keyword_busy=True
+        return [object()]
+    monkeypatch.setattr(worker,'select',select)
+    assert not asyncio.run(indexer.prepared_poster_step(IndexingPolicy(enabled=True,prepared_media=True)))
+    assert worker.cursor==original
+    assert worker.metrics['scheduler_state']=='reservation_busy'
+    assert native.keyword_busy
+
+
+def test_base_reconciliation_does_not_block_async_loop(native,monkeypatch):
+    import threading
+    entered=threading.Event();release=threading.Event()
+    def reconcile():
+        entered.set()
+        assert release.wait(3)
+        return None
+    monkeypatch.setattr(native.indexer,'reconcile_indexing_progress',reconcile)
+    async def run():
+        task=asyncio.create_task(native.indexer.step())
+        try:
+            assert await asyncio.to_thread(entered.wait,1)
+            assert not task.done()
+        finally:
+            release.set()
+            await asyncio.wait_for(task,2)
+    asyncio.run(run())
