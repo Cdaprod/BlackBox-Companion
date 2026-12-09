@@ -279,6 +279,14 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                 AND NOT EXISTS(SELECT 1 FROM prepared_poster_legacy_recovery h
                     WHERE h.owner=p.owner AND h.asset=p.asset AND h.revision=p.revision)
                 ORDER BY p.asset LIMIT 64""",(agent,now,cursor)).fetchall()
+        # Use the same owned, current-revision evidence as poster admission.
+        # One bounded page avoids running the full coverage query per candidate.
+        try:
+            from .native_intelligence_inspection import current_video_coverages
+        except ImportError:
+            from native_intelligence_inspection import current_video_coverages
+        with self.r.db() as db:
+            facts=current_video_coverages(db,agent,[(asset,revision) for asset,revision,_ in rows])
         admitted=0
         for asset,revision,attempts in rows:
             self.cursor[('poster_legacy',agent)]=asset
@@ -296,8 +304,8 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                 if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
                     UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
                     UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",(asset,revision,asset,revision,asset,revision)).fetchone():continue
-                if db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
-                    WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",(asset,revision)).fetchone():continue
+                coverage=facts.get(asset)
+                if coverage is None or any(coverage.values()):continue
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=limit:return admitted

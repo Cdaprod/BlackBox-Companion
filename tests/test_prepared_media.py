@@ -447,6 +447,10 @@ def test_legacy_poster_recovery_is_once_per_revision_and_rate_bounded(native,mon
         db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,include_screen_media=True,prepared_media=True).model_dump_json(),))
         db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
         db.execute("INSERT INTO indexing_progress(asset_id,revision,state,attempts,next_attempt,updated) VALUES(?,?,'stopped',0,0,0)",(assets[3],'r1'))
+        # An orphan vector must not suppress recovery of a genuinely uncovered video.
+        from bridge.prepared_poster_worker import SPACE_JSON
+        native.retrieval._write(db,'orphan-poster',assets[0],'r1',SPACE_JSON,'L0','apple_photos',
+            {'level':'L0','predicate':'poster_image_embedding','coverage':'poster_only','value':'Orphan'},[1.]+[0.]*255)
     with native.prepared.db() as db:
         for i,asset in enumerate(assets):
             db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry,job) VALUES(?,?,?,'poster','blocked',3,0,?)",(agent,asset,'r1','actual-lease' if i==2 else None))
