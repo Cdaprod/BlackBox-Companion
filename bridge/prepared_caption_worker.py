@@ -23,6 +23,8 @@ class PreparedCaptionWorker:
         self.consecutive_host_failures=0
         self.batch_limit=24
         self.successful_batches=0
+        self.host_uptime=None
+        self.next_recovery_probe=0.
         self.metrics={'runs':0,'published':0,'errors':0,'last':None}
 
     def configured(self):
@@ -48,6 +50,32 @@ class PreparedCaptionWorker:
             db.execute('INSERT OR REPLACE INTO retrieval_metadata VALUES(?,?)',(ACTIVATION_KEY,q))
         self.next_attempt=0.
         return {'enabled':True,'qualification_digest':q}
+
+    def observe_host(self,health,now):
+        # Compare elapsed host uptime to elapsed local monotonic time.
+        # Never treat a busy state, malformed response or clock jitter as
+        # recovery. A restart permits one probe, not a cleared failure streak.
+        uptime=health.get('uptime_seconds')
+        if type(uptime) not in (int,float) or not math.isfinite(uptime) or uptime<0:return False
+        if health.get('state')!='ready' or health.get('memory_pressure')!='normal':return False
+        prior=self.host_uptime
+        self.host_uptime=(float(uptime),now)
+        return bool(prior and now>=prior[1] and uptime+5<prior[0]+now-prior[1])
+
+    def recovery_due(self):
+        now=time.monotonic()
+        if now>=self.next_attempt:return True
+        if not self.metrics.get('single_frame_circuit_open') or self.host_uptime is None or now<self.next_recovery_probe:return False
+        self.next_recovery_probe=now+30
+        if self.n.maintenance or not self.enabled():return False
+        try:health=self.n.perception.call('/health')
+        except Exception:return False
+        if not self.observe_host(health,time.monotonic()):return False
+        self.next_attempt=0.
+        self.batch_limit=1
+        self.metrics['batch_limit']=1
+        self.metrics['host_restart_recovery_probes']=self.metrics.get('host_restart_recovery_probes',0)+1
+        return True
 
     def select(self,limit=None):
         if limit is None:limit=self.batch_limit
@@ -134,6 +162,7 @@ class PreparedCaptionWorker:
         try:
             health=n.perception.call('/health')
             if health.get('state')!='ready' or health.get('memory_pressure')!='normal':return False
+            self.observe_host(health,time.monotonic())
             phase='capabilities'
             caps=n.perception.call('/capabilities').get('captioning')
             if not isinstance(caps,dict) or caps.get('contract')!='independent-frame-caption-v1' or caps.get('producer')!=PRODUCER or caps.get('prompt_digest')!=PROMPT_DIGEST or caps.get('qualification_digest')!=qualification_digest(caps.get('qualification')):return False

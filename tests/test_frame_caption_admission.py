@@ -371,3 +371,31 @@ def test_repeated_single_frame_failure_opens_bounded_caption_circuit(prepared,mo
     assert worker.run()
     assert not worker.metrics['single_frame_circuit_open']
     assert worker.metrics['host_failure_streak']==0
+
+
+def test_caption_circuit_allows_one_probe_after_observed_host_restart(prepared,monkeypatch):
+    import time
+    n,_,_,rows=prepared
+    worker=n.indexer.prepared_captions
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    t=time.monotonic()
+    worker.host_uptime=(1000.,t-10)
+    worker.next_attempt=t+900
+    worker.consecutive_host_failures=6
+    worker.metrics['single_frame_circuit_open']=True
+    status={'state':'ready','memory_pressure':'normal','uptime_seconds':1010}
+    monkeypatch.setattr(n.perception,'call',lambda path:status.copy())
+    assert not worker.recovery_due()
+    worker.next_recovery_probe=0
+    status.update(uptime_seconds=2,memory_pressure='warning')
+    assert not worker.recovery_due()
+    worker.next_recovery_probe=0
+    status['memory_pressure']='normal'
+    assert worker.recovery_due()
+    assert worker.consecutive_host_failures==6 and worker.batch_limit==1
+    assert worker.metrics['single_frame_circuit_open']
+    assert worker.metrics['host_restart_recovery_probes']==1
+    worker.next_attempt=time.monotonic()+900
+    worker.next_recovery_probe=0
+    assert not worker.recovery_due()
+    assert worker.metrics['host_restart_recovery_probes']==1

@@ -800,7 +800,8 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if not (policy.enabled and policy.semantic_enrichment and policy.prepared_media and worker.enabled()):
             return False
         n=self.n
-        if n.maintenance or n.keyword_busy or time.monotonic()<worker.next_attempt:return False
+        if n.maintenance or n.keyword_busy:return False
+        if not await asyncio.to_thread(worker.recovery_due):return False
         # Only reserve capacity for an actual bounded gap. The cursor advances
         # outside the reservation and source/evidence is rechecked before inference.
         selection=await asyncio.to_thread(worker.select)
