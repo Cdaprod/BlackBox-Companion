@@ -52,6 +52,8 @@ class ProgressiveIndexing:
         self._local_preference_turn=0
         self._frontier_coverage_cursor=('','')
         self.coverage_metrics={'state':'not_started'}
+        self.summary_backfill_metrics={'runs':0,'published':0,'last':None}
+        self._summary_backfill_after=0.
         self.prepared_captions=PreparedCaptionWorker(native)
         self.prepared_posters=PreparedPosterWorker(native)
         self.prepared_poster_descriptions=PreparedPosterDescriptionWorker(native)
@@ -973,11 +975,38 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             except Exception:logging.getLogger(__name__).warning('Editorial reconciliation pending',exc_info=True)
             await asyncio.sleep(5)
 
+    async def prepared_summary_step(self,policy):
+        n=self.n
+        if not (policy.enabled and policy.semantic_enrichment and policy.prepared_media):return
+        if n.maintenance or n.keyword_busy or n.inflight or time.monotonic()<self._summary_backfill_after:return
+        try:
+            from .prepared_caption_summary import select,publish
+        except ImportError:
+            from prepared_caption_summary import select,publish
+        work=await asyncio.to_thread(select,n)
+        if not work:
+            self._summary_backfill_after=time.monotonic()+60
+            return
+        if n.maintenance or n.keyword_busy or n.inflight:return
+        n.keyword_busy=True
+        try:
+            task=asyncio.create_task(asyncio.to_thread(publish,n,work))
+            try:written=await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+            self.summary_backfill_metrics['runs']+=1
+            self.summary_backfill_metrics['published']+=written
+            self.summary_backfill_metrics['last']={'selected':len(work),'published':written,'at':time.time()}
+            self._summary_backfill_after=time.monotonic()+(5 if written else 30)
+        finally:n.keyword_busy=False
+
     async def relationship_loop(self):
         while True:
             try:
                 with self.r.db() as db:policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
                 if policy.enabled and not self.n.maintenance and self.n.retrieval.governor.background_allowed():
+                    await self.prepared_summary_step(policy)
                     await self.prepared_caption_step(policy)
                     if policy.temporal_depth:
                         await asyncio.to_thread(self.depth.reconcile_visual_reuse_page,policy)
@@ -1182,6 +1211,7 @@ def install(app,indexer,require_auth):
             'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics),
             'prepared_posters':dict(indexer.prepared_posters.metrics),
             'prepared_poster_descriptions':dict(indexer.prepared_poster_descriptions.metrics),
+            'prepared_summaries':dict(indexer.summary_backfill_metrics),
             'discovery_frontier':dict(indexer.frontier_metrics),'coverage_measurement':dict(indexer.coverage_metrics)}
 
     @app.post('/api/media/index/prepared-captions/activation')

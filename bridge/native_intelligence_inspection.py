@@ -448,11 +448,18 @@ def evidence_cohort(db,agent,eligible,args):
     params=args+[agent]
     prepared_sql,prepared_args=prepared_caption_query(db,agent)
     if prepared_sql is None:
-        cte+=", prepared AS MATERIALIZED (SELECT id,asset_id FROM owned WHERE 0)"
+        cte+=", prepared AS MATERIALIZED (SELECT id,asset_id,'' AS revision,'' AS payload,0 AS seconds FROM owned WHERE 0)"
     else:
-        cte+=", prepared AS MATERIALIZED (SELECT p.id,p.asset_id FROM ("+prepared_sql+") p WHERE (p.asset_id,p.revision) IN (SELECT id,revision FROM eligible))"
+        cte+=", prepared AS MATERIALIZED (SELECT p.id,p.asset_id,p.revision,p.payload,p.seconds FROM ("+prepared_sql+") p WHERE (p.asset_id,p.revision) IN (SELECT id,revision FROM eligible))"
         params+=prepared_args
-    cte+=", combined AS MATERIALIZED (SELECT id,asset_id,kind FROM owned UNION ALL SELECT id,asset_id,'L3 text' FROM prepared) "
+    try:
+        from .prepared_caption_summary import cohort as summary_cohort
+    except ImportError:
+        from prepared_caption_summary import cohort as summary_cohort
+    clause,summary_args=summary_cohort(db,agent)
+    cte+=","+clause
+    params+=summary_args
+    cte+=", combined AS MATERIALIZED (SELECT id,asset_id,kind FROM owned UNION ALL SELECT id,asset_id,'L3 text' FROM prepared UNION ALL SELECT id,asset_id,'L0' FROM summaries) "
     # Coverage is a partition of current video revisions, never a sum of
     # overlapping vector counts. Poster description admission is checked using
     # the same exact lineage validator as selected evidence and search.

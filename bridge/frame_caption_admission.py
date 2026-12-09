@@ -131,6 +131,11 @@ def active_lineage(db,identity):
         AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)""",(identity,)).fetchone())
 
 def invalidate_owner(db,retrieval,owner):
+    try:
+        from .prepared_caption_summary import invalidate
+    except ImportError:
+        from prepared_caption_summary import invalidate
+    invalidate(db,retrieval,owner=owner)
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_caption_lineage'").fetchone():return
     rows=db.execute("SELECT id FROM prepared_caption_lineage WHERE owner=? AND state='active'",(owner,)).fetchall()
     for identity, in rows:
@@ -146,7 +151,12 @@ def supersede_inferred_frame(db,retrieval,asset,revision,observation):
         JOIN prepared_caption_admission_receipts a ON a.id=p.id AND a.mode='model_inferred'
         WHERE p.asset_id=? AND p.revision=? AND p.state='active' AND abs(p.seconds-?)<.001""",
         (asset,revision,observation['start_seconds'])).fetchall()
+    try:
+        from .prepared_caption_summary import invalidate
+    except ImportError:
+        from prepared_caption_summary import invalidate
     for identity, in rows:
+        invalidate(db,retrieval,parent=identity)
         retrieval._deactivate(db,identity)
         db.execute("UPDATE prepared_caption_lineage SET state='superseded' WHERE id=?",(identity,))
 
