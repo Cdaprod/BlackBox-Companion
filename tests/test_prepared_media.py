@@ -434,3 +434,52 @@ def test_poster_attempts_count_claims_not_cached_negative_results(native,monkeyp
     assert len(items)==1
     native.prepared.poster_claimed(agent,items)
     assert status()==('queued',2)
+
+
+def test_legacy_poster_recovery_is_once_per_revision_and_rate_bounded(native,monkeypatch):
+    from bridge.native_agents import Discovery
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    refs=[dict(local_identifier=f'local{i}',cloud_identifier=f'cloud{i}',revision='r1',filename=f'clip{i}.mov',duration=10,width=1920,height=1080) for i in range(4)]
+    assets=sorted(a['asset_id'] for a in native.discover(agent,Discovery(assets=refs))['assets'])
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,include_screen_media=True,prepared_media=True).model_dump_json(),))
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+        db.execute("INSERT INTO indexing_progress(asset_id,revision,state,attempts,next_attempt,updated) VALUES(?,?,'stopped',0,0,0)",(assets[3],'r1'))
+    with native.prepared.db() as db:
+        for i,asset in enumerate(assets):
+            db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry,job) VALUES(?,?,?,'poster','blocked',3,0,?)",(agent,asset,'r1','actual-lease' if i==2 else None))
+    assert native.prepared.recover_legacy_poster(agent)==1
+    assert native.prepared.recover_legacy_poster(agent)==0
+    with native.prepared.db() as db:
+        assert db.execute('SELECT asset,prior_attempts FROM prepared_poster_legacy_recovery').fetchall()==[(assets[0],3)]
+        db.execute("UPDATE prepared SET state='blocked',attempts=3 WHERE asset=?",(assets[0],))
+        db.execute('UPDATE prepared_poster_legacy_recovery SET recovered=0')
+    native.prepared.cursor.clear()
+    assert native.prepared.recover_legacy_poster(agent)==1
+    with native.prepared.db() as db:
+        assert db.execute('SELECT asset FROM prepared_poster_legacy_recovery ORDER BY asset').fetchall()==[(assets[0],),(assets[1],)]
+        db.execute('UPDATE prepared_poster_legacy_recovery SET recovered=0')
+    native.prepared.cursor.clear()
+    assert native.prepared.recover_legacy_poster(agent)==0
+    with native.prepared.db() as db:
+        assert db.execute("SELECT state FROM prepared WHERE asset=?",(assets[2],)).fetchone()[0]=='blocked'
+        assert db.execute("SELECT state FROM prepared WHERE asset=?",(assets[3],)).fetchone()[0]=='blocked'
+
+
+def test_cached_limited_poster_does_not_consume_retry_budget(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,include_screen_media=True,prepared_media=True).model_dump_json(),))
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+    monkeypatch.setattr(native.thumbnails,'request',lambda **kw:{'state':'ready','width':320,'height':180,'jpeg':'cached'})
+    for _ in range(4):
+        native.prepared.cursor.clear()
+        native.prepared.queue_posters(agent)
+        with native.prepared.db() as db:
+            assert db.execute("SELECT state,attempts FROM prepared WHERE asset=?",(asset,)).fetchone()==('retry_pending',0)
+            db.execute('UPDATE prepared SET next_retry=0')

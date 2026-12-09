@@ -34,7 +34,9 @@ owner TEXT,asset TEXT,revision TEXT,kind TEXT,state TEXT,attempts INTEGER DEFAUL
 next_retry REAL DEFAULT 0,data BLOB,bytes INTEGER DEFAULT 0,job TEXT,
 PRIMARY KEY(owner,asset,revision,kind));
 CREATE INDEX IF NOT EXISTS prepared_state ON prepared(kind,state,next_retry);
-CREATE TABLE IF NOT EXISTS prepared_legacy_recovery(owner TEXT NOT NULL,asset TEXT NOT NULL,revision TEXT NOT NULL,prior_attempts INTEGER NOT NULL,recovered REAL NOT NULL,PRIMARY KEY(owner,asset,revision));""")
+CREATE TABLE IF NOT EXISTS prepared_legacy_recovery(owner TEXT NOT NULL,asset TEXT NOT NULL,revision TEXT NOT NULL,prior_attempts INTEGER NOT NULL,recovered REAL NOT NULL,PRIMARY KEY(owner,asset,revision));
+CREATE TABLE IF NOT EXISTS prepared_poster_legacy_recovery(owner TEXT NOT NULL,asset TEXT NOT NULL,revision TEXT NOT NULL,prior_attempts INTEGER NOT NULL,recovered REAL NOT NULL,PRIMARY KEY(owner,asset,revision));
+CREATE INDEX IF NOT EXISTS prepared_poster_legacy_recent ON prepared_poster_legacy_recovery(owner,recovered);""")
                 db.execute("UPDATE prepared SET state='pending' WHERE state IN ('starting','queued')")
             os.chmod(self.path,0o600)
 
@@ -258,10 +260,65 @@ VALUES(?,?,?,?,'queued',1,?,?) ON CONFLICT(owner,asset,revision,kind)
 DO UPDATE SET state='queued',attempts=CASE WHEN prepared.state='queued' AND excluded.job IS NOT NULL AND prepared.job=excluded.job THEN attempts ELSE attempts+1 END,
 next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'""",(owner,asset,revision,kind,time.time()+180,job))
 
+    def recover_legacy_poster(self,agent):
+        """Bounded local-only re-evaluation of ambiguous pre-lease failures.
+        No repeated resurrection, no blanket reset, no cloud admission.
+        """
+        if not self.budget or self.n.maintenance:return 0
+        policy=self.policy()
+        if not policy.get('enabled') or not policy.get('prepared_media'):return 0
+        now=time.time()
+        cursor=self.cursor.get(('poster_legacy',agent),'')
+        with self.db() as db:
+            if db.execute('SELECT 1 FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>? LIMIT 1',(agent,now-60)).fetchone():return 0
+            rows=db.execute("""SELECT p.asset,p.revision,p.attempts FROM prepared p
+                WHERE p.owner=? AND p.kind='poster' AND p.state='blocked' AND p.job IS NULL
+                AND p.attempts>=3 AND p.next_retry<=? AND p.asset>?
+                AND NOT EXISTS(SELECT 1 FROM prepared_poster_legacy_recovery h
+                    WHERE h.owner=p.owner AND h.asset=p.asset AND h.revision=p.revision)
+                ORDER BY p.asset LIMIT 64""",(agent,now,cursor)).fetchall()
+        for asset,revision,attempts in rows:
+            self.cursor[('poster_legacy',agent)]=asset
+            if policy.get('asset_ids') and asset not in policy['asset_ids']:continue
+            with self.r.db() as db:
+                row=db.execute("""SELECT n.local_id,n.payload FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+                    JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 AND g.last_seen>?
+                    WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision
+                    AND json_extract(n.payload,'$.media_type')='video'
+                    AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=a.id)""",(revision,now-120,agent,asset)).fetchone()
+                if not row:continue
+                local,raw=row;payload=json.loads(raw)
+                if payload.get('local_identifier')!=local:continue
+                if not policy.get('include_screen_media') and payload.get('capture_kind') in ('screenshot','screen_recording'):continue
+                if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
+                    UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+                    UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",(asset,revision,asset,revision,asset,revision)).fetchone():continue
+                if db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+                    WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",(asset,revision)).fetchone():continue
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT 1 FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>? LIMIT 1',(agent,now-60)).fetchone():return 0
+                changed=db.execute("""UPDATE prepared SET state='retry_pending',attempts=2,next_retry=?
+                    WHERE owner=? AND asset=? AND revision=? AND kind='poster' AND state='blocked' AND job IS NULL AND attempts=?
+                    AND NOT EXISTS(SELECT 1 FROM prepared_poster_legacy_recovery WHERE owner=? AND asset=? AND revision=?)""",
+                    (now,agent,asset,revision,attempts,agent,asset,revision)).rowcount
+                if not changed:continue
+                db.execute('INSERT INTO prepared_poster_legacy_recovery VALUES(?,?,?,?,?)',(agent,asset,revision,attempts,now))
+            # Ordinary broker requests are restricted to local PhotoKit
+            # thumbnails; the durable lease accounting remains authoritative.
+            if self.source(asset,revision,agent):self.n.thumbnails.request(agent=agent,asset_id=asset,revision=revision,local_id=local)
+            return 1
+        if len(rows)<64:self.cursor[('poster_legacy',agent)]=''
+        return 0
+
     def queue_posters(self,agent):
+        self.recover_legacy_poster(agent)
         for asset,revision,owner,local in self.candidates('poster',agent):
             state=self.n.thumbnails.request(agent=owner,asset_id=asset,revision=revision,local_id=local)
-            if state.get('jpeg'):self.poster(owner,asset,revision,base64.b64decode(state['jpeg']))
+            if state.get('jpeg'):
+                # A cached limited derivative is not another acquisition.
+                if max(state.get('width',0),state.get('height',0))<640:self.defer(owner,asset,revision,'poster')
+                else:self.poster(owner,asset,revision,base64.b64decode(state['jpeg']))
             elif state['state'] in ('queued','claimed','not_local','capacity'):
                 # Broker queue/cache state is not a fresh PhotoKit attempt.
                 # Only a newly issued lease consumes the persistent budget.
@@ -325,6 +382,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
             with self.db() as db:
                 db.execute('DELETE FROM prepared WHERE owner=?',(owner,))
                 db.execute('DELETE FROM prepared_legacy_recovery WHERE owner=?',(owner,))
+                db.execute('DELETE FROM prepared_poster_legacy_recovery WHERE owner=?',(owner,))
 
     def states_for(self,assets):
         if not self.budget or not assets:return {}
