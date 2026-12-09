@@ -1,0 +1,30 @@
+import sys
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'agents/perception'))
+import commission_poster_studio as release
+
+class PosterReleaseTests(unittest.TestCase):
+    def test_override_exact_single_image(self):
+        old=b'services:\n  blackbox-bridge:\n    image: old\n'
+        self.assertEqual(release.replace_image(old),old.replace(b'old',release.TAG.encode()))
+        for raw in (b'services:\n',old+b'    image: another\n'):
+            with self.assertRaises(RuntimeError):release.replace_image(raw)
+
+    def test_retention_fails_closed(self):
+        old={'vectors':['v'],'captions':['c'],'keeps':['k'],'jobs':['j'],'policy':'same','activation':['yes']}
+        new={**old,'vectors':['v','v2'],'posters':0,'poster_activation':None}
+        with patch.object(release,'bridge',return_value=True):
+            release.check_retention(old,new)
+            for delta in ({'vectors':[]},{'captions':[]},{'keeps':[]},{'policy':'different'},
+                          {'activation':None},{'posters':1},{'poster_activation':['enabled']}):
+                with self.assertRaises(RuntimeError):release.check_retention(old,{**new,**delta})
+        with patch.object(release,'bridge',return_value=False):
+            with self.assertRaises(RuntimeError):release.check_retention(old,new)
+
+    def test_activation_refuses_old_image(self):
+        with patch.object(release,'inspect',return_value={'Image':release.BASE}), patch.object(release,'api') as api:
+            with self.assertRaises(RuntimeError):release.activate()
+            api.assert_not_called()
