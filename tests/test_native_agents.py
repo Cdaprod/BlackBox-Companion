@@ -1382,6 +1382,41 @@ def test_automatic_network_frontier_is_scoped_and_bounded(native,monkeypatch):
     asyncio.run(run())
 
 
+def test_network_frontier_prioritizes_uncovered_short_sources_and_ignores_orphans(native,monkeypatch):
+    import time
+    from bridge.progressive import IndexingPolicy
+    owner=native.pair('Mac')['agent_id']
+    durations={'short':5,'long':60,'covered':2,'stopped':1}
+    assets={}
+    for local,duration in durations.items():
+        assets[local]=native.discover(owner,Discovery(assets=[dict(local_identifier=local,cloud_identifier=local,revision='r1',filename=local+'.mov',duration=duration,width=1920,height=1080)]))['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        job=await native.analyze(assets['covered'],purpose='perception')
+        with native.r.db() as db:
+            db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+            db.execute("UPDATE media_analysis SET state='completed' WHERE key=?",(job['key'],))
+            native.retrieval._write(db,job['key']+':visual:0',assets['covered'],'r1','fixture','L3','apple_photos',{'level':'L3','value':'Owned visual'},[1.,0.])
+            native.retrieval._write(db,'orphan:visual:0',assets['short'],'r1','fixture','L3','apple_photos',{'level':'L3','value':'Unowned visual'},[1.,0.])
+            for asset in assets.values():
+                db.execute("INSERT INTO source_acquisition_failures(agent_id,asset_id,revision,reason,attempts,next_attempt) VALUES(?,?,?,'source_network_required',1,?)",(owner,asset,'r1',time.time()+3600))
+            db.execute("INSERT INTO indexing_progress(asset_id,revision,state,attempts,next_attempt,updated) VALUES(?,?,'stopped',0,0,0)",(assets['stopped'],'r1'))
+            assert native.network_candidate(db,owner,time.time())==(assets['short'],'r1','short')
+            assert native.network_candidate(db,owner,time.time(),asset_id=assets['covered']) is None
+            assert native.network_candidate(db,owner,time.time(),asset_id=assets['stopped']) is None
+        offer=(await native.admit_network_candidate(owner))['job']
+        assert offer and offer['local_identifier']=='short'
+        # Evidence arriving after an offer must prevent the network lease.
+        local=await native.analyze(assets['short'],purpose='perception')
+        with native.r.db() as db:
+            db.execute("UPDATE media_analysis SET state='completed' WHERE key=?",(local['key'],))
+            native.retrieval._write(db,local['key']+':visual:0',assets['short'],'r1','fixture','L3','apple_photos',{'level':'L3','value':'New owned visual'},[1.,0.])
+        assert native.claim(owner)['job'] is None
+        assert native.r.job(offer['key'])['state']=='cancelled'
+        assert native.r.job(offer['key'])['error']=='Automatic network gap no longer eligible'
+    asyncio.run(run())
+
+
 def test_editorial_frontier_uses_current_evidence_and_separates_destination(native):
     from bridge.progressive import IndexingPolicy
     owner=native.pair('Mac')['agent_id']

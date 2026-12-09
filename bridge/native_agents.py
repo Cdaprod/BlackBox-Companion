@@ -608,27 +608,43 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if db.execute("""SELECT count(*) FROM native_jobs j JOIN media_analysis m ON m.key=j.key
             WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1' AND m.updated>?""",(agent,now-3600)).fetchone()[0]>=12:return None
         if db.execute("SELECT count(*) FROM media_analysis WHERE state IN ('queued','sampling','running') AND updated>?",(now-900,)).fetchone()[0]>=5:return None
-        q="""SELECT a.id,a.revision,n.local_id FROM source_acquisition_failures f
+        q="""SELECT a.id,a.revision,n.local_id,f.next_attempt AS retry_at,
+            CAST(json_extract(n.payload,'$.duration') AS REAL) AS duration
+            FROM source_acquisition_failures f
             JOIN native_assets n ON n.agent_id=f.agent_id AND n.asset_id=f.asset_id
             JOIN media_assets a ON a.id=f.asset_id AND a.revision=f.revision
             JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
             WHERE f.agent_id=? AND f.reason='source_network_required'
             AND json_extract(n.payload,'$.revision')=a.revision
-            AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
+            AND json_extract(n.payload,'$.local_identifier')=n.local_id
+            AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=a.id)
+            AND json_extract(n.payload,'$.media_type')='video'
+            AND json_type(n.payload,'$.duration') IN ('integer','real')
             AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<=120
             AND NOT EXISTS(SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
                 WHERE j.agent_id=f.agent_id AND m.asset_id=a.id AND m.revision=a.revision
-                AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
-                AND (m.state='completed' OR m.updated>?))
-            AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
-                WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL
-                AND coalesce(c.active,1)=1 AND r.id LIKE '%:visual:%')"""
+                AND (m.state IN ('queued','sampling','running') OR
+                    (json_extract(j.payload,'$.sampling.user_network_retry')='v1'
+                     AND (m.state='completed' OR m.updated>?))))
+            AND NOT EXISTS(SELECT 1 FROM indexing_progress p WHERE p.asset_id=a.id AND p.revision=a.revision AND p.state='stopped')
+            AND NOT EXISTS(SELECT 1 FROM semantic_enrichment p WHERE p.asset_id=a.id AND p.revision=a.revision AND p.state='stopped')
+            AND NOT EXISTS(SELECT 1 FROM temporal_depth_jobs p WHERE p.asset_id=a.id AND p.revision=a.revision AND p.state='stopped')"""
         args=[agent,now-86400]
         if not policy.get('include_screen_media'):q+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')"
         ids=policy.get('asset_ids',[])
         if ids:q+=' AND a.id IN ('+','.join('?' for _ in ids)+')';args.extend(ids)
         if asset_id is not None:q+=' AND a.id=?';args.append(asset_id)
-        row=db.execute(q+' ORDER BY f.next_attempt,a.id LIMIT 1',args).fetchone()
+        try:
+            from .native_intelligence_inspection import evidence_cohort
+        except ImportError:
+            from native_intelligence_inspection import evidence_cohort
+        cte,params=evidence_cohort(db,agent,q,args)
+        # Never spend a cloud acquisition on already sampled or summarized
+        # evidence. Close distinct-video gaps before deepening poster-only
+        # knowledge; duration is only a proxy for acquisition cost.
+        row=db.execute(cte+"""SELECT e.id,e.revision,e.local_id FROM eligible e JOIN flags f ON f.id=e.id
+            WHERE NOT f.sampled AND NOT f.summary
+            ORDER BY (f.poster OR f.description),e.duration,e.retry_at,e.id,e.local_id LIMIT 1""",params).fetchone()
         return tuple(row) if row else None
 
     async def admit_network_candidate(self,agent):
@@ -699,6 +715,21 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         and (not policy.get('asset_ids') or payload['asset_id'] in policy['asset_ids'])
                         and (policy.get('include_screen_media') or ref.get('capture_kind') not in ('screenshot','screen_recording'))):
                         db.execute("UPDATE media_analysis SET state='cancelled',error='Automatic network scope changed',updated=? WHERE key=?",(now,key))
+                        continue
+                    # Revalidate the gap at lease time: another worker may
+                    # have published evidence since the cloud offer was issued.
+                    try:
+                        from .native_intelligence_inspection import current_video_coverage
+                    except ImportError:
+                        from native_intelligence_inspection import current_video_coverage
+                    asset,revision=payload['asset_id'],payload['revision']
+                    coverage=current_video_coverage(db,agent,asset,revision)
+                    stopped=db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
+                        UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+                        UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",
+                        (asset,revision,asset,revision,asset,revision)).fetchone()
+                    if coverage is None or coverage['sampled'] or coverage['summary'] or stopped:
+                        db.execute("UPDATE media_analysis SET state='cancelled',error='Automatic network gap no longer eligible',updated=? WHERE key=?",(now,key))
                         continue
                 allowed.append((key,raw))
             candidates=allowed
