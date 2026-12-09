@@ -117,7 +117,7 @@ struct IntelligenceWorkspaceHost: View {
         overviewGeneration = generation
         cache.bind(client)
         guard let client else { overviewStatus = "No agent connection."; return }
-        if cache.recent(cache.overviewAt, seconds: 45), overview != nil { overviewStatus = "Last verified scoped overview · cached"; return }
+        if cache.recent(cache.overviewAt, seconds: 15), let snapshot = overview, cache.recent(snapshot.observedAt, seconds: 45) { overviewStatus = "Cached observation · " + snapshot.observedAt.formatted(date: .omitted, time: .standard); return }
         overviewStatus = "Reading scoped persisted intelligence…"
         do {
             let value = try await client.overview()
