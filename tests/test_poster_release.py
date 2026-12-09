@@ -49,3 +49,22 @@ class PosterReleaseTests(unittest.TestCase):
             self.assertIn('readiness pending',report.call_args.args[0])
         with patch.object(release,'api',side_effect=OSError('not ready')),patch.object(release.time,'sleep'),patch('builtins.print'):
             with self.assertRaisesRegex(RuntimeError,'readiness unverified'):release.wait_ready()
+
+
+    def test_chained_upgrade_requires_exact_verified_predecessor_receipt(self):
+        import json,tempfile
+        from pathlib import Path
+        predecessor='a'*40;prior_image='sha256:'+'b'*64
+        successor='c'*40;next_image='sha256:'+'d'*64
+        with tempfile.TemporaryDirectory() as tmp, patch.multiple(release,
+                SOURCE=release.SOURCE,BASE=release.BASE,IMAGE=release.IMAGE,TAG=release.TAG,
+                RECEIPT=release.RECEIPT,BACKUP=release.BACKUP,UPGRADE=release.UPGRADE,
+                OVERRIDE=Path(tmp)/'candidate.yaml'):
+            receipt=release.OVERRIDE.with_name('poster-scheduler-'+predecessor[:7]+'-receipt.json')
+            receipt.write_text(json.dumps({'source':predecessor,'image':'wrong','state':'verified'}))
+            with self.assertRaises(RuntimeError):release.configure_upgrade(successor,next_image,predecessor,prior_image)
+            receipt.write_text(json.dumps({'source':predecessor,'image':prior_image,'state':'verified'}))
+            release.configure_upgrade(successor,next_image,predecessor,prior_image)
+            self.assertEqual(release.BASE,prior_image)
+            self.assertEqual(release.IMAGE,next_image)
+            self.assertTrue(release.UPGRADE)

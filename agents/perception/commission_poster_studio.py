@@ -163,14 +163,21 @@ def activate():
     require(result=={"enabled":True,"space_digest":digest},"Poster activation unverified")
     print("Poster lane enabled. Verify actual publication with --check; do not roll back to a poster-unaware image.",flush=True)
 
-def configure_upgrade(revision,image):
+def configure_upgrade(revision,image,from_revision=None,from_image=None):
     """Explicitly upgrade only from the known, already poster-aware release."""
     global SOURCE,BASE,IMAGE,TAG,RECEIPT,BACKUP,UPGRADE
     require(re.fullmatch(r"[0-9a-f]{40}",revision) and re.fullmatch(r"sha256:[0-9a-f]{64}",image),"Full source revision and image digest required")
-    receipt=json.loads(RECEIPT.read_text())
-    require(receipt.get("source")==SOURCE and receipt.get("image")==IMAGE and receipt.get("state")=="verified","Prior poster-aware commissioning receipt required")
-    require(image!=IMAGE,"Upgrade must be a distinct image")
-    BASE=IMAGE;IMAGE=image;SOURCE=revision;TAG="blackbox-companion-bridge-candidate:poster-scheduler-"+revision[:7]
+    prior_source,prior_image,prior_receipt=SOURCE,IMAGE,RECEIPT
+    if from_revision is not None or from_image is not None:
+        require(isinstance(from_revision,str) and re.fullmatch(r"[0-9a-f]{40}",from_revision)
+                and isinstance(from_image,str) and re.fullmatch(r"sha256:[0-9a-f]{64}",from_image),
+                "Full predecessor revision and image digest required")
+        prior_source,prior_image=from_revision,from_image
+        prior_receipt=OVERRIDE.with_name("poster-scheduler-"+from_revision[:7]+"-receipt.json")
+    receipt=json.loads(prior_receipt.read_text())
+    require(receipt.get("source")==prior_source and receipt.get("image")==prior_image and receipt.get("state")=="verified","Prior poster-aware commissioning receipt required")
+    require(image!=prior_image,"Upgrade must be a distinct image")
+    BASE=prior_image;IMAGE=image;SOURCE=revision;TAG="blackbox-companion-bridge-candidate:poster-scheduler-"+revision[:7]
     RECEIPT=OVERRIDE.with_name("poster-scheduler-"+revision[:7]+"-receipt.json")
     BACKUP=OVERRIDE.with_name("prior-poster-scheduler-"+revision[:7]+".yaml")
     UPGRADE=True
@@ -182,11 +189,15 @@ def main():
     parser.add_argument("--activate",action="store_true",help="Locally authorize poster inference after verified release")
     parser.add_argument("--upgrade-revision",help="Verified scheduler source commit")
     parser.add_argument("--upgrade-image",help="Verified immutable scheduler image ID")
+    parser.add_argument("--from-revision",help="Previously commissioned scheduler source commit")
+    parser.add_argument("--from-image",help="Previously commissioned scheduler image ID")
     args=parser.parse_args()
+    if (args.from_revision or args.from_image) and not (args.upgrade_revision and args.upgrade_image and args.from_revision and args.from_image):
+        parser.error("Predecessor identities require both upgrade identities")
     if args.upgrade_revision or args.upgrade_image:
         if not (args.upgrade_revision and args.upgrade_image) or args.activate:
             parser.error("Upgrade requires both identities and preserves existing activation")
-        configure_upgrade(args.upgrade_revision,args.upgrade_image)
+        configure_upgrade(args.upgrade_revision,args.upgrade_image,args.from_revision,args.from_image)
     if args.check and (args.apply or args.activate):parser.error("--check is read-only")
     if not (args.apply or args.activate):
         preflight()
