@@ -50,7 +50,7 @@ def invalidate_owner(db,retrieval,owner):
         retrieval._deactivate(db,key)
         db.execute("UPDATE prepared_poster_lineage SET state='source_changed' WHERE id=?",(key,))
 
-def source(db,owner,asset,revision):
+def source(db,owner,asset,revision,*,coverage=None):
     if not db.execute('SELECT 1 FROM retrieval_metadata WHERE key=? AND value=?',(ACTIVATION,SPACE_DIGEST)).fetchone():return None
     row=db.execute("""SELECT n.local_id,n.payload FROM native_assets n
         JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
@@ -69,9 +69,14 @@ def source(db,owner,asset,revision):
     if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
         UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
         UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",(asset,revision,asset,revision,asset,revision)).fetchone():return None
-    # Only supplement assets without existing active content vectors.
-    if db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
-        WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",(asset,revision)).fetchone():return None
+    # The Studio and workers share the same publication truth. An unrelated
+    # or unowned vector does not establish current visual intelligence.
+    try:
+        from .native_intelligence_inspection import current_video_coverage
+    except ImportError:
+        from native_intelligence_inspection import current_video_coverage
+    if coverage is None:coverage=current_video_coverage(db,owner,asset,revision)
+    if coverage is None or any(coverage.values()):return None
     return local
 
 def valid_jpeg(raw):
@@ -120,10 +125,19 @@ class PreparedPosterWorker:
                     ORDER BY asset,owner,revision LIMIT 64""",self.cursor).fetchall()
             if not rows:self.cursor=('','','');break
             with n.r.db() as db:
+                try:
+                    from .native_intelligence_inspection import current_video_coverages
+                except ImportError:
+                    from native_intelligence_inspection import current_video_coverages
+                grouped={}
+                for asset,owner,revision,_ in rows:grouped.setdefault(owner,[]).append((asset,revision))
+                facts={owner:current_video_coverages(db,owner,refs) for owner,refs in grouped.items()}
                 for asset,owner,revision,raw in rows:
                     self.cursor=(asset,owner,revision);scanned+=1
                     if asset in seen:continue
-                    local=source(db,owner,asset,revision)
+                    coverage=facts[owner].get(asset)
+                    if coverage is None or any(coverage.values()):continue
+                    local=source(db,owner,asset,revision,coverage=coverage)
                     if not local or not valid_jpeg(raw):continue
                     sha=hashlib.sha256(raw).hexdigest();key=identity(owner,asset,revision,local,sha)
                     if db.execute('SELECT 1 FROM prepared_poster_lineage WHERE id=?',(key,)).fetchone():continue

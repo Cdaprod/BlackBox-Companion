@@ -261,3 +261,20 @@ def test_poster_overview_keeps_timestamp_free_evidence_separate():
     assert overview(db,'owner')['unifiedCoverage']['missing']==1
     db.execute("UPDATE media_agents SET revoked=1 WHERE id='other'")
     assert overview(db,'other')['posterEvidence']['vectors']==0
+
+
+def test_current_video_coverage_is_shared_with_aggregate_and_revision_scoped():
+    from bridge.native_intelligence_inspection import current_video_coverage,current_video_coverages
+    db=fixture()
+    db.execute('CREATE TABLE indexing_policy(id,payload)')
+    db.execute("INSERT INTO indexing_policy VALUES(1,'{}')")
+    db.execute("UPDATE native_assets SET payload=json_set(payload,'$.media_type','video')")
+    facts=current_video_coverage(db,'owner','asset','r1')
+    assert facts=={'poster':False,'description':False,'sampled':True,'summary':False}
+    assert current_video_coverages(db,'owner',[('asset','r1')])=={'asset':facts}
+    assert overview(db,'owner')['unifiedCoverage']['withEvidence']==1
+    db.execute("INSERT INTO context_nodes VALUES('key1:visual:0',0)")
+    assert not any(current_video_coverage(db,'owner','asset','r1').values())
+    assert overview(db,'owner')['unifiedCoverage']['missing']==1
+    assert current_video_coverage(db,'owner','asset','old') is None
+    assert current_video_coverages(db,'owner',[('asset','old')])=={}

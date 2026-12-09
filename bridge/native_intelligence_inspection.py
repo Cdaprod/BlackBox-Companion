@@ -48,7 +48,8 @@ def prepared_caption_query(db,agent):
         from .frame_caption_admission import SPACE,PRODUCER
     except ImportError:
         from frame_caption_admission import SPACE,PRODUCER
-    db.create_function('studio_prepared_bound',8,lambda *args: int(bound_prepared_candidate(*args) is not None),deterministic=True)
+    if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='studio_prepared_bound' AND narg=8").fetchone():
+        db.create_function('studio_prepared_bound',8,lambda *args: int(bound_prepared_candidate(*args) is not None),deterministic=True)
     sql="""SELECT r.id,r.asset_id,r.revision,r.space,r.vector,r.payload,
         p.local_id,p.seconds,p.derivative_sha256,p.review_digest,a.mode,a.qualification_digest
         FROM prepared_caption_lineage p
@@ -360,7 +361,8 @@ def poster_cohort(db):
         from .prepared_poster_worker import identity,SPACE_JSON
     except ImportError:
         from prepared_poster_worker import identity,SPACE_JSON
-    db.create_function('studio_poster_identity',5,identity,deterministic=True)
+    if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='studio_poster_identity' AND narg=5").fetchone():
+        db.create_function('studio_poster_identity',5,identity,deterministic=True)
     cohort="""posters AS MATERIALIZED (
         SELECT p.id,p.asset_id,p.created FROM prepared_poster_lineage p
         JOIN eligible e ON e.id=p.asset_id AND e.revision=p.revision
@@ -396,7 +398,7 @@ def poster_overview(db,agent,eligible,args,total,now):
     return {'present':present,'eligible':total,'vectors':vectors,'committedLastHour':recent,
             'projection':project_sample(sample,now,agent)}
 
-def overview(db, agent):
+def eligible_cohort(db, agent, asset=None, revision=None):
     policy_row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
     if policy_row is None:raise ValueError('Indexing policy unavailable')
     policy=json.loads(policy_row[0])
@@ -412,6 +414,12 @@ def overview(db, agent):
     if policy.get('asset_ids'):
         eligible+=" AND a.id IN ("+",".join("?" for _ in policy['asset_ids'])+")"
         args.extend(policy['asset_ids'])
+    if asset is not None:
+        eligible+=" AND a.id=? AND a.revision=?"
+        args.extend([asset,revision])
+    return eligible,args
+
+def evidence_cohort(db,agent,eligible,args):
     # Materialize the eligible references and authoritative jobs once.
     # Keep only lightweight identities until the bounded vector sample is read.
     cte="""WITH eligible AS MATERIALIZED ("""+eligible+"""), owned_jobs AS MATERIALIZED (
@@ -459,7 +467,8 @@ def overview(db, agent):
             from .prepared_poster_description import active_lineage
         except ImportError:
             from prepared_poster_description import active_lineage
-        db.create_function('studio_description_active',1,lambda key:int(active_lineage(db,key)))
+        if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='studio_description_active' AND narg=1").fetchone():
+            db.create_function('studio_description_active',1,lambda key:int(active_lineage(db,key)))
         cte+=""", descriptions AS MATERIALIZED (
             SELECT DISTINCT p.asset_id FROM posters p JOIN prepared_poster_description_lineage d ON d.parent=p.id
             WHERE d.state='active' AND studio_description_active(d.id)=1) """
@@ -472,6 +481,34 @@ def overview(db, agent):
             EXISTS(SELECT 1 FROM combined c WHERE c.asset_id=e.id AND c.kind='L0') AS summary
         FROM eligible e
     ) """
+    return cte,params
+
+def current_video_coverages(db,agent,refs):
+    """Bounded page of scoped current-revision facts, one materialization."""
+    if not refs:return {}
+    if len(refs)>256:raise ValueError('Coverage page exceeds bound')
+    eligible,args=eligible_cohort(db,agent)
+    eligible+=" AND (a.id,a.revision) IN (VALUES "+",".join("(?,?)" for _ in refs)+")"
+    args.extend(v for ref in refs for v in ref)
+    cte,params=evidence_cohort(db,agent,eligible,args)
+    rows=db.execute(cte+"SELECT id,poster,description,sampled,summary FROM flags",params).fetchall()
+    return {row[0]:dict(zip(('poster','description','sampled','summary'),map(bool,row[1:]))) for row in rows}
+
+def current_video_coverage(db,agent,asset,revision):
+    '''Read the same scoped current-revision facts used by the Studio.
+    Absence of an eligible reference is not a missing-evidence claim.
+    Activation and acquisition policy remain separate from evidence truth.
+    '''
+    eligible,args=eligible_cohort(db,agent,asset,revision)
+    cte,params=evidence_cohort(db,agent,eligible,args)
+    rows=db.execute(cte+"SELECT poster,description,sampled,summary FROM flags",params).fetchall()
+    row=rows[0] if rows else None
+    if row is None:return None
+    return dict(zip(('poster','description','sampled','summary'),map(bool,row)))
+
+def overview(db, agent):
+    eligible,args=eligible_cohort(db,agent)
+    cte,params=evidence_cohort(db,agent,eligible,args)
     # One statement shares the materialized cohorts across all aggregate
     # and sample queries; do not rebuild the full catalog on each subquery.
     rows=db.execute(cte+"""

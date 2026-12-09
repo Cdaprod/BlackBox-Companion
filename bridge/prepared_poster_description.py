@@ -107,6 +107,12 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
         if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
         UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
         UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",(asset,rev,asset,rev,asset,rev)).fetchone():return False
+        try:
+            from .native_intelligence_inspection import current_video_coverage
+        except ImportError:
+            from native_intelligence_inspection import current_video_coverage
+        coverage=current_video_coverage(db,owner,asset,rev)
+        if not coverage or not coverage['poster'] or coverage['description']:return False
         if db.execute('SELECT 1 FROM prepared_poster_description_lineage WHERE parent=?',(parent,)).fetchone():return False
         if db.execute('SELECT 1 FROM context_nodes WHERE node_id=? AND active=0',(key,)).fetchone():return False
         return key==identity(parent,sha,q)

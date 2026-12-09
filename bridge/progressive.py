@@ -174,6 +174,19 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
                     progress.setdefault((a,r),{})[kind]=state
             motion={(a,r):state for a,r,state in db.execute("SELECT asset_id,revision,state FROM motion_probe_jobs WHERE asset_id IN ("+marks+")",ids)}
             sequences={(a,r):state for a,r,state in db.execute("SELECT asset_id,revision,state FROM video_sequence_jobs WHERE asset_id IN ("+marks+")",ids)}
+            # This manifest exposes authoritative own-agent coverage alongside
+            # historical lane diagnostics, not an inferred sum of vectors.
+            try:
+                from .native_intelligence_inspection import current_video_coverages
+            except ImportError:
+                from native_intelligence_inspection import current_video_coverages
+            coverage_by_asset={};grouped={}
+            for a,r,owner in db.execute("SELECT DISTINCT a.id,a.revision,n.agent_id FROM media_assets a JOIN native_assets n ON n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE a.id IN ("+marks+")",ids).fetchall():
+                grouped.setdefault(owner,[]).append((a,r))
+            for owner,refs in grouped.items():
+                facts=current_video_coverages(db,owner,refs)
+                for a,r in refs:
+                    if a in facts:coverage_by_asset.setdefault((a,r),[]).append(facts[a])
             metadata={}
             for a,r,w,h in db.execute("""SELECT a.id,a.revision,max(CAST(json_extract(n.payload,'$.width') AS INTEGER)),max(CAST(json_extract(n.payload,'$.height') AS INTEGER))
                 FROM media_assets a JOIN native_assets n ON n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision
@@ -198,6 +211,7 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
                     'unregistered':max(0,windows-sum(states.values()))}
             w,h=metadata.get(key,(0,0))
             result.append({'asset_id':asset,'revision':rev,'scope':scope,'checked_at':time.time(),'layers':fields,
+                'evidence_coverage':{'contract':'current-video-evidence-v1','facets':{k:any(f[k] for f in coverage_by_asset.get(key,[])) for k in ('poster','description','sampled','summary')},'scoped_references':len(coverage_by_asset.get(key,[]))},
                 'temporal':temporal,'technical':{'resolution':'available' if w and h else 'missing','width':w,'height':h,'duration_seconds':duration,
                     'stream_codec':'not_observed','audio_track':'not_observed'},
                 'presentation':prepared.get(asset,{'poster':'disabled','frames':'disabled'}),
