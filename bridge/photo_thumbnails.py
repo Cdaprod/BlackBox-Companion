@@ -119,11 +119,11 @@ class PhotoThumbnailBroker:
                     break
             return {"items": items}
 
-    def complete(self, agent: str, items: list[dict], validate_source, persist=None) -> dict:
+    def complete(self, agent: str, items: list[dict], validate_source, persist=None, unavailable=None) -> dict:
         if len(items) > 8:
             raise ValueError("Thumbnail batch exceeds bounded capacity")
         now = time.monotonic()
-        accepted = 0; prepared=[]
+        accepted = 0; prepared=[]; missing=[]
         with self.lock:
             self._prune(now)
             for result in items:
@@ -140,6 +140,7 @@ class PhotoThumbnailBroker:
                     # Local-only PhotoKit failure is a negative cache hit, not
                     # an invitation to endlessly resubmit another source job.
                     self.misses[key] = now + 90
+                    missing.append(key)
                     continue
                 try:
                     raw = base64.b64decode(jpeg, validate=True)
@@ -160,6 +161,10 @@ class PhotoThumbnailBroker:
             while self.images and total > self.budget:
                 _, (_, old) = self.images.popitem(last=False)
                 total -= len(old)
+        if unavailable:
+            for args in missing:
+                try:unavailable(*args)
+                except (ValueError,OSError,sqlite3.Error):pass
         stored=0
         if persist:
             for args in prepared:

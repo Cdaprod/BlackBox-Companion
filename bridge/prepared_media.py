@@ -193,7 +193,7 @@ WHERE (a.id,n.agent_id)>(?,?) AND json_extract(n.payload,'$.media_type')='video'
             with self.db() as db:
                 # A queued native job is not a failure until its lease and
                 # retained job state have been reconciled by frame_step.
-                db.execute("UPDATE prepared SET state='blocked' WHERE state IN ('queued','retry_pending') AND attempts>=3 AND next_retry<=? AND (kind!='frames' OR job IS NULL)",(now,))
+                db.execute("UPDATE prepared SET state='blocked' WHERE state IN ('queued','retry_pending','pending') AND attempts>=3 AND next_retry<=? AND (kind!='frames' OR job IS NULL)",(now,))
                 for asset,revision,owner,local in rows:
                     cursor=(asset,owner)
                     row=db.execute('SELECT state,attempts,next_retry,job FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind=?',(owner,asset,revision,kind)).fetchone()
@@ -262,8 +262,30 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
         for asset,revision,owner,local in self.candidates('poster',agent):
             state=self.n.thumbnails.request(agent=owner,asset_id=asset,revision=revision,local_id=local)
             if state.get('jpeg'):self.poster(owner,asset,revision,base64.b64decode(state['jpeg']))
-            elif state['state'] in ('queued','claimed'):self.mark(owner,asset,revision,'poster')
-            elif state['state']=='not_local':self.miss(owner,asset,revision,'poster')
+            elif state['state'] in ('queued','claimed','not_local','capacity'):
+                # Broker queue/cache state is not a fresh PhotoKit attempt.
+                # Only a newly issued lease consumes the persistent budget.
+                self.defer(owner,asset,revision,'poster')
+
+    def poster_claimed(self,owner,items):
+        policy=self.policy()
+        if not policy.get('enabled') or not policy.get('prepared_media'):return
+        for item in items:
+            asset,revision=item['asset_id'],item['revision']
+            if policy.get('asset_ids') and asset not in policy['asset_ids']:continue
+            with self.db() as db:
+                row=db.execute("SELECT state,attempts,job FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='poster'",(owner,asset,revision)).fetchone()
+                # Explicit browser requests are independent; do not resurrect
+                # a blocked background record merely because it was viewed.
+                if not row or row[0] in ('ready','blocked') or row[1]>=3 or row[2]==item['key']:continue
+            if self.source(asset,revision,owner):
+                self.mark(owner,asset,revision,'poster',item['key'])
+
+    def poster_unavailable(self,owner,asset,revision):
+        if not self.budget or not self.source(asset,revision,owner):return
+        with self.db() as db:
+            row=db.execute("SELECT state FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='poster'",(owner,asset,revision)).fetchone()
+        if row and row[0]=='queued':self.miss(owner,asset,revision,'poster')
 
     async def frame_step(self):
         if os.getenv('MEDIA_PREPARED_LEGACY_RECOVERY','0')=='1':

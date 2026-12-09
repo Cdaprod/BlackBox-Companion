@@ -400,3 +400,37 @@ def test_poster_adapts_to_verified_capacity_and_actual_failed_cohort(native,monk
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM prepared_poster_lineage').fetchone()[0]==30
         assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+
+
+def test_poster_attempts_count_claims_not_cached_negative_results(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+    def status():
+        with native.prepared.db() as db:
+            return db.execute("SELECT state,attempts FROM prepared WHERE kind='poster'").fetchone()
+    native.prepared.queue_posters(agent)
+    assert status()==('retry_pending',0)
+    items=native.thumbnails.claim(agent)['items']
+    assert len(items)==1
+    native.prepared.poster_claimed(agent,items)
+    native.prepared.poster_claimed(agent,items)
+    assert status()==('queued',1)
+    item={**items[0],'jpeg':None}
+    native.thumbnails.complete(agent,[item],lambda owner,pending:True,native.prepared.poster,native.prepared.poster_unavailable)
+    assert status()==('retry_pending',1)
+    for _ in range(4):
+        with native.prepared.db() as db:db.execute('UPDATE prepared SET next_retry=0')
+        native.prepared.queue_posters(agent)
+        assert status()==('retry_pending',1)
+    native.thumbnails.misses.clear()
+    with native.prepared.db() as db:db.execute('UPDATE prepared SET next_retry=0')
+    native.prepared.queue_posters(agent)
+    items=native.thumbnails.claim(agent)['items']
+    assert len(items)==1
+    native.prepared.poster_claimed(agent,items)
+    assert status()==('queued',2)

@@ -1153,6 +1153,7 @@ def install(app,native,require_auth):
         if not result['items']:
             native.prepared.queue_posters(agent)
             result=native.thumbnails.claim(agent)
+        native.prepared.poster_claimed(agent,result['items'])
         return Response(json.dumps(result,separators=(',',':')),
                         media_type='application/json',headers={'Cache-Control':'private, no-store'})
 
@@ -1167,7 +1168,7 @@ def install(app,native,require_auth):
                     WHERE n.agent_id=? AND n.asset_id=? AND n.local_id=?
                     AND json_extract(n.payload,'$.revision')=?''',
                     (pending.revision,agent_id,pending.asset_id,pending.local_id,pending.revision)).fetchone() is not None
-        return native.thumbnails.complete(agent,[item.model_dump() for item in b.items],owns_current_source,native.prepared.poster)
+        return native.thumbnails.complete(agent,[item.model_dump() for item in b.items],owns_current_source,native.prepared.poster,native.prepared.poster_unavailable)
 
     @app.post('/api/media/agents/pair')
     def pair(req:Request,b:Pair):require_auth(req);return native.pair(b.name)
