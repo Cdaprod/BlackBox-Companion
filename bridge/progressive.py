@@ -989,7 +989,13 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                 row=db.execute(query+" AND a.id=? LIMIT 1",args+[preferred_asset]).fetchone()
             if row is None:
                 self._local_preference_turn+=1
-                if self._local_preference_turn%2==0:
+                if self._local_preference_turn%4==1:
+                    # Recent captures receive one bounded turn, not exclusive priority.
+                    row=db.execute(query+""" AND json_type(n.payload,'$.creation_date_ms')='integer'
+                        AND json_extract(n.payload,'$.creation_date_ms') BETWEEN ? AND ?
+                        ORDER BY json_extract(n.payload,'$.creation_date_ms') DESC,a.id LIMIT 1""",
+                        args+[int((time.time()-7*86400)*1000),int(time.time()*1000)]).fetchone()
+                if row is None and self._local_preference_turn%2==0:
                     row=db.execute(query+""" AND EXISTS(SELECT 1 FROM source_local_observations o
                         WHERE o.agent_id=n.agent_id AND o.asset_id=a.id AND o.revision=a.revision
                         AND o.observed>?) ORDER BY COALESCE(p.updated,0),a.id LIMIT 1""",args+[time.time()-86400]).fetchone()

@@ -367,6 +367,19 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         if row and (not excluded or row[0]=='completed'):
                             if row[0]=='error' and failure and failure[1]>time.time():item[field]='source deferred'
                             else:item[field]='processing' if row[0] in ('sampling','running') else ('unavailable' if 'Photos sampling unavailable' in (row[1] or '') else 'failed') if row[0]=='error' else row[0]
+                    # Independent poster evidence does not complete video sampling.
+                    try:
+                        from .prepared_poster_worker import active_lineage as poster_active
+                        from .prepared_poster_description import active_lineage as description_active
+                    except ImportError:
+                        from prepared_poster_worker import active_lineage as poster_active
+                        from prepared_poster_description import active_lineage as description_active
+                    for key, in db.execute("SELECT id FROM prepared_poster_lineage WHERE owner=? AND asset_id=? AND revision=? AND local_id=? AND state='active' LIMIT 8",(agent,source[0],ref.revision,ref.local_identifier)):
+                        if not poster_active(db,key):continue
+                        item['poster_indexed']=True
+                        desc=db.execute("SELECT d.id,r.payload FROM prepared_poster_description_lineage d JOIN retrieval_records r ON r.id=d.id WHERE d.parent=? AND d.state='active'",(key,)).fetchone()
+                        if desc and description_active(db,desc[0]):item['poster_description']=json.loads(desc[1])['value']
+                        break
                     context=display_context(db,source[0],ref.revision,agent,ref.local_identifier)
                     if context['description']:
                         item['description']=context['description']

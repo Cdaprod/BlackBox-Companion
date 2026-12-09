@@ -43,6 +43,20 @@ struct IntelligenceWorkspace: View {
         selectedEvidence?.matches(selection) == true ? selectedEvidence?.preparedCaptions ?? [] : []
     }
 
+    private var currentPoster: EmbeddingEvidence? {
+        selectedEvidence?.matches(selection) == true ? selectedEvidence?.posterEmbedding : nil
+    }
+    private var currentPosterDescription: PosterDescriptionEvidence? {
+        selectedEvidence?.matches(selection) == true ? selectedEvidence?.posterDescription : nil
+    }
+    private var embeddingPaths: [String] {
+        (currentPoster == nil ? [] : ["poster"]) + (currentPosterDescription == nil ? [] : ["posterDescription"]) + captions.map(\.id)
+    }
+    private func selectAvailableEmbedding() {
+        if !embeddingPaths.contains(captionID) { captionID = "" }
+        if captionID.isEmpty && selectedEvidence?.currentEmbedding(for: selection) == nil { captionID = embeddingPaths.first ?? "" }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             // Keep navigation outside the detail view's intrinsic sizing.
@@ -105,11 +119,20 @@ struct IntelligenceWorkspace: View {
             VStack(alignment: .leading, spacing: 8) {
                 Picker("Publication path", selection: $captionID) {
                     Text("Direct visual").tag("")
+                    if currentPoster != nil { Text("Cached poster visual").tag("poster") }
+                    if currentPosterDescription != nil { Text("Cached poster description").tag("posterDescription") }
                     ForEach(captions) { item in
                         Text("Prepared caption · " + item.seconds.formatted(.number.precision(.fractionLength(2))) + " s").tag(item.id)
                     }
                 }.padding(12)
-                if let item = captions.first(where: { $0.id == captionID }) {
+                if captionID == "poster" {
+                    Text("Cached poster only · no timestamp or motion evidence").font(.caption).padding(.horizontal, 12)
+                    EmbeddingInspectorView(evidence: currentPoster)
+                } else if captionID == "posterDescription", let description = currentPosterDescription {
+                    Text(description.caption).padding(.horizontal, 12)
+                    Text("Inferred poster description · not full-video understanding").font(.caption).padding(.horizontal, 12)
+                    EmbeddingInspectorView(evidence: description.embedding)
+                } else if let item = captions.first(where: { $0.id == captionID }) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(item.caption)
                         Text("Caption producer: " + item.producer).font(.caption)
@@ -121,13 +144,8 @@ struct IntelligenceWorkspace: View {
                 }
             }
             .onChange(of: selection) { _, _ in captionID = "" }
-            .onChange(of: captions.map(\.id)) { _, ids in
-                if !ids.contains(captionID) { captionID = "" }
-                if captionID.isEmpty && selectedEvidence?.currentEmbedding(for: selection) == nil { captionID = ids.first ?? "" }
-            }
-            .onAppear {
-                if captionID.isEmpty && selectedEvidence?.currentEmbedding(for: selection) == nil { captionID = captions.first?.id ?? "" }
-            }
+            .onChange(of: embeddingPaths) { _, _ in selectAvailableEmbedding() }
+            .onAppear { selectAvailableEmbedding() }
         case .universe:
             VStack(spacing: 8) {
                 Picker("Projection space", selection: $projectionKind) {

@@ -45,7 +45,8 @@ import Darwin
     private var networkRetryGrant: (key:String,local:String,revision:String,expires:ContinuousClock.Instant)?
     private var automaticNetworkGrant = false
     private var nextNetworkAdmission=ContinuousClock.now
-    var studioClient: AgentIntelligenceClient? { client.map { AgentIntelligenceClient(client: $0) } }
+    let studioCache = IntelligenceSessionCache()
+    var studioClient: AgentIntelligenceClient? { photosAuthorized ? client.map { AgentIntelligenceClient(client: $0) } : nil }
     var studioSelection: AgentAssetReference? {
         guard photosAuthorized, let asset = videos.first(where: { $0.localIdentifier == selected }) else { return nil }
         return AgentAssetReference(localIdentifier: asset.localIdentifier, revision: AssetDiscovery.revision(asset))
@@ -837,7 +838,7 @@ import Darwin
             else if failure=="frame_delivery_transport", case CompanionClient.ClientError.response(let code)=error, code>=400 && code<500 {failure="frame_delivery_rejected"}
             _=try? await client.post("api/media/agent/jobs/"+key+"/fail",["reason":failure])
             if failure == "source_network_required" {
-                agentStatus = "Source requires iCloud retrieval · deferred; saved knowledge retained"
+                agentStatus = "Background sampling: one source needs iCloud · deferred; saved knowledge retained"
             } else {
                 agentStatus="Sampling: "+failure.replacingOccurrences(of:"_",with:" ")+" · saved knowledge retained"
             }
@@ -898,6 +899,7 @@ import Darwin
         filenames = [:]
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         photosAuthorized = auth == .authorized || auth == .limited
+        if !photosAuthorized { studioCache.bind(nil) }
         guard photosAuthorized else {
             contexts = [:]; identities = [:]
             library = nil; videos = []; libraryCount = 0; pageOffset = 0
@@ -1105,6 +1107,8 @@ struct LibraryContext {
     let perception: String
     let understanding: String
     let acquisition: String
+    let posterIndexed: Bool
+    let posterDescription: String?
     let description: String?
     let keywords: [String]
     init(_ value: [String:Any]) {
@@ -1116,6 +1120,8 @@ struct LibraryContext {
         perception = value["perception_state"] as? String ?? "not requested"
         understanding = value["understanding_state"] as? String ?? "not requested"
         acquisition = value["acquisition_state"] as? String ?? "local availability unknown"
+        posterIndexed = value["poster_indexed"] as? Bool ?? false
+        posterDescription = value["poster_description"] as? String
         description = value["description"] as? String
         keywords = value["keywords"] as? [String] ?? []
     }
@@ -1138,6 +1144,8 @@ struct LibraryContext {
             "understanding_state": understanding,
             "acquisition_state": acquisition,
             "cached_evidence": true,
+            "poster_indexed": posterIndexed,
+            "poster_description": posterDescription as Any,
             "description": carryDescription ? oldDescription : currentDescription,
             "keywords": carryKeywords ? prior.keywords : keywords
         ]
@@ -1286,7 +1294,8 @@ struct LibraryBrowser: View {
                                         Text("\(asset.creationDate?.formatted(date: .abbreviated, time: .shortened) ?? "Unknown capture date") · \(asset.pixelWidth) × \(asset.pixelHeight)")
                                             .font(.caption).foregroundStyle(.secondary)
                                         if let context = probe.contexts[asset.localIdentifier] {
-                                            Text(context.description ?? (context.discovered ? "Visual: \(context.perception) · Understanding: \(context.understanding)" : "Awaiting current-revision discovery"))
+                                            if context.posterIndexed { Label("Poster indexed", systemImage: "photo").font(.caption2).foregroundStyle(.secondary) }
+                                            Text(context.description ?? context.posterDescription.map { "Poster description: " + $0 } ?? (context.discovered ? "Visual: \(context.perception) · Understanding: \(context.understanding)" : "Awaiting current-revision discovery"))
                                                 .font(.caption).lineLimit(2).foregroundStyle(.secondary)
                                         } else {
                                             Text("Semantic context not loaded").font(.caption).foregroundStyle(.secondary)
@@ -1359,6 +1368,8 @@ struct LibraryBrowser: View {
                                     Button("Retrieve selected video once…",action:probe.retrySelectedWithNetwork).disabled(probe.busy)
                                 }
                                 LabeledContent("Visual indexing", value: context.perception)
+                                if context.posterIndexed { LabeledContent("Poster visual", value: "Indexed · no timestamp") }
+                                if let caption = context.posterDescription { Text("Poster description: " + caption).font(.caption) }
                                 LabeledContent("Semantic understanding", value: context.understanding)
                             } else {
                                 Text("Not loaded. Refresh context after discovery or indexing.").foregroundStyle(.secondary)
@@ -1386,7 +1397,7 @@ struct LibraryBrowser: View {
                     Button("Done") { showIntelligence = false }
                 }.padding(12)
                 Divider()
-                IntelligenceWorkspaceHost(client: probe.studioClient, selection: probe.studioSelection)
+                IntelligenceWorkspaceHost(client: probe.studioClient, selection: probe.studioSelection, cache: probe.studioCache)
             }.frame(minWidth: 850, minHeight: 600)
         }
     }

@@ -48,6 +48,8 @@ struct SelectedIntelligenceEvidence: Equatable {
     let relationships: RelationshipSnapshot?
     var inferenceHistory: [HistoricalInferenceEvidence] = []
     var preparedCaptions: [PreparedCaptionEvidence] = []
+    var posterEmbedding: EmbeddingEvidence? = nil
+    var posterDescription: PosterDescriptionEvidence? = nil
 
     func matches(_ selection: AgentAssetReference?) -> Bool {
         selection == reference && !reference.localIdentifier.isEmpty && !reference.revision.isEmpty
@@ -120,4 +122,10 @@ struct PreparedCaptionEvidence: Codable, Equatable, Identifiable {
         values.count <= 24 && Set(values.map(\.id)).count == values.count &&
         values.allSatisfy { $0.valid && $0.embedding.assetRevision == revision }
     }
+}
+
+struct PosterDescriptionEvidence: Codable, Equatable {
+    let embedding: EmbeddingEvidence
+    let caption: String
+    var valid: Bool { embedding.valid && !caption.isEmpty && caption.count <= 400 }
 }

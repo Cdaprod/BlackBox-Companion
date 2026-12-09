@@ -1,7 +1,7 @@
 import Foundation
 
 /// Private outbound agent connection. No listener, browser token, BlackBox credential or media staging.
-public struct CompanionClient {
+public struct CompanionClient: Equatable {
     public let base: URL
     private let token: String
     public init(configuration: URL) throws {

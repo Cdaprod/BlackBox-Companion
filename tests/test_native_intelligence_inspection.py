@@ -243,7 +243,11 @@ def test_poster_overview_keeps_timestamp_free_evidence_separate():
     assert (poster['present'],poster['eligible'],poster['vectors'],poster['committedLastHour'])==(1,1,1,1)
     assert poster['projection']['population']==1
     assert result['projection'] is None
-    assert selected_evidence(db,'owner','a','r1')['temporal'] is None
+    selected=selected_evidence(db,'owner','a','r1')
+    assert selected['temporal'] is None and selected['embedding'] is None
+    assert selected['posterEmbedding']['recordID']==key
+    assert selected['posterEmbedding']['space']['dimensions']==256
+    assert selected['posterDescription'] is None
     db.execute('UPDATE prepared_poster_lineage SET created=? WHERE id=?',(time.time()-3700,key))
     assert overview(db,'owner')['posterEvidence']['committedLastHour']==0
     db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.start_seconds',0) WHERE id=?",(key,))

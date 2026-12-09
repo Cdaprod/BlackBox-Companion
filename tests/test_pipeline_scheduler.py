@@ -1276,3 +1276,21 @@ def test_creative_reconciliation_does_not_block_async_loop(native,monkeypatch):
             release.set()
         assert await asyncio.wait_for(task,2)
     asyncio.run(run())
+
+
+def test_recent_capture_priority_respects_cooldown_and_preserves_backlog(native,monkeypatch):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(3):
+        ref=reference().model_dump()
+        ref['assets'][0].update(local_identifier=f'recent-local{i}',cloud_identifier=f'recent-cloud{i}',creation_date_ms=int((time.time()-i*3600)*1000))
+        ids.append(native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id'])
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        db.execute('INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)',(agent,ids[0],'r1','source_network_required',1,time.time()+3600))
+    async def run():
+        assert await native.indexer.base_step(IndexingPolicy(enabled=True),frontier_only=True)
+        with native.r.db() as db:
+            assert db.execute('SELECT asset_id FROM indexing_progress').fetchone()[0]==ids[1]
+    asyncio.run(run())

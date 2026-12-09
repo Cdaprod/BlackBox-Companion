@@ -134,6 +134,37 @@ def query_budget(db, seconds=2.0):
         db.rollback()
 
 
+def selected_poster_evidence(db,agent,asset,local,revision):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_lineage'").fetchone():return None,None
+    try:
+        from .prepared_poster_worker import active_lineage
+        from .prepared_poster_description import active_lineage as description_active
+    except ImportError:
+        from prepared_poster_worker import active_lineage
+        from prepared_poster_description import active_lineage as description_active
+    def embedding(key,space_raw,blob):
+        space=json.loads(space_raw);dim=space['dimensions']
+        values=array('f');values.frombytes(blob)
+        if type(dim) is not int or len(values)!=dim or not all(math.isfinite(v) for v in values):return None
+        return {'recordID':key,'assetRevision':revision,'space':{'model':space['model'],'revision':space.get('revision') or space.get('digest'),
+            'signature':hashlib.sha256(json.dumps(space,sort_keys=True,separators=(',',':')).encode()).hexdigest(),'dimensions':dim},'coordinates':list(values)}
+    rows=db.execute("""SELECT p.id,r.space,r.vector FROM prepared_poster_lineage p JOIN retrieval_records r ON r.id=p.id
+        WHERE p.owner=? AND p.asset_id=? AND p.local_id=? AND p.revision=? AND p.state='active' ORDER BY p.id LIMIT 8""",
+        (agent,asset,local,revision)).fetchall()
+    for key,space,blob in rows:
+        if not active_lineage(db,key):continue
+        visual=embedding(key,space,blob)
+        if visual is None:continue
+        description=None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_description_lineage'").fetchone():
+            row=db.execute("""SELECT d.id,r.space,r.vector,r.payload FROM prepared_poster_description_lineage d
+                JOIN retrieval_records r ON r.id=d.id WHERE d.parent=? AND d.state='active'""",(key,)).fetchone()
+            if row and description_active(db,row[0]):
+                vector=embedding(*row[:3])
+                if vector:description={'embedding':vector,'caption':json.loads(row[3])['value']}
+        return visual,description
+    return None,None
+
 def selected_evidence(db, agent, local_identifier, revision):
     source = db.execute("""SELECT a.id,n.payload FROM native_assets n
         JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
@@ -189,6 +220,7 @@ def selected_evidence(db, agent, local_identifier, revision):
         except (ValueError,TypeError,OverflowError):
             continue
     result['preparedCaptions']=prepared_caption_evidence(db,agent,source[0],local_identifier,revision)
+    result['posterEmbedding'],result['posterDescription']=selected_poster_evidence(db,agent,source[0],local_identifier,revision)
     if duration is not None:
         for caption in result['preparedCaptions']:
             if 0<=caption['seconds']<=duration:

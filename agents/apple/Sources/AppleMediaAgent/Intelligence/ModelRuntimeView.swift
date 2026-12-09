@@ -18,16 +18,18 @@ struct ModelRuntimeView: View {
                         if corpusProjections.isEmpty {
                             Text("No scoped projection evidence supplied.").foregroundStyle(.secondary)
                         }
-                        ForEach(corpusProjections.filter { $0.valid }, id: \.projectionID) { item in
+                        ForEach(Array(Set(corpusProjections.filter { $0.valid }.map { $0.space.signature })).sorted(), id: \.self) { signature in
+                            if let item = corpusProjections.first(where: { $0.valid && $0.space.signature == signature }) {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(item.space.model).font(.headline)
                                 LabeledContent("Revision", value: item.space.revision)
                                 LabeledContent("Dimensions", value: item.space.dimensions.formatted())
-                                LabeledContent("Sampled records", value: item.population.formatted())
+                                LabeledContent("Sample sets", value: corpusProjections.filter { $0.valid && $0.space.signature == signature }.map { $0.population.formatted() }.joined(separator: " + "))
                                 LabeledContent("Observed", value: item.observedAt.formatted())
                                 Text(item.space.signature).font(.caption).textSelection(.enabled)
                             }
                             Divider()
+                            }
                         }
                         Text("These are persisted vector identities, not live model residency or total corpus coverage.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -118,7 +120,7 @@ struct ModelRuntimeView: View {
                     }
                 } else {
                     ContentUnavailableView("Model telemetry unavailable", systemImage: "cpu",
-                        description: Text("No valid runtime observation has been supplied."))
+                        description: Text("Live runtime telemetry is not connected to this scoped inspector yet. Persisted model evidence is shown above."))
                 }
             }.padding(24)
         }

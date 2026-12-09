@@ -2,7 +2,7 @@ import Foundation
 import AppleMediaCore
 
 /// Reuses the native agent's scoped bearer, without access to the operator token.
-struct AgentIntelligenceClient {
+struct AgentIntelligenceClient: Equatable {
     let client: CompanionClient
 
     func discovery() async throws -> AgentDiscoveryEvidence {
@@ -28,7 +28,7 @@ struct AgentIntelligenceClient {
     }
 
     func overview() async throws -> IntelligenceOverview {
-        let result = try await client.post("api/media/agent/intelligence/v1/overview", timeout: 8)
+        let result = try await client.post("api/media/agent/intelligence/v1/overview", timeout: 25)
         try Task.checkCancellation()
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .secondsSince1970
