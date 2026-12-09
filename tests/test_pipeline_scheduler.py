@@ -1076,20 +1076,25 @@ def test_frontier_skips_existing_evidence_and_stopped_or_active_sources(native,m
     monkeypatch.setattr(native.perception,'call',lambda path,body=None: {'model':'fixture','dimensions':2})
     agent=native.pair('Mac')['agent_id']
     ids=[]
-    for i in range(5):
+    for i in range(6):
         ref=reference().model_dump()
         ref['assets'][0].update(local_identifier=f'frontier-local{i}',cloud_identifier=f'frontier-cloud{i}')
         ids.append(native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id'])
-    known,stopped,active,stale,unseen=sorted(ids)
+    known,stopped,active,stale,unseen,orphan=sorted(ids)
     with native.r.db() as db:
         db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
-        # An active current content vector excludes the asset even before sync.
+        # An unowned current vector cannot suppress legitimate acquisition.
         db.execute("INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload,vector,synced) VALUES(?,?,?,?,?,?,?,?,0)",
-                   ('existing:visual:0',known,'r1','fixture','L3','apple_photos','{}',b'abcd'))
+                   ('orphan:visual:0',orphan,'r1','fixture','L3','apple_photos','{}',b'abcd'))
         db.execute("INSERT INTO semantic_enrichment VALUES(?,?, 'stopped',1,NULL,0)",(stopped,'r1'))
         db.execute("INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload,vector,synced) VALUES(?,?,?,?,?,?,?,?,1)",
                    ('stale:visual:0',stale,'r0','fixture','L3','apple_photos','{}',b'abcd'))
     async def run():
+        owned=await native.analyze(known,purpose='perception')
+        with native.r.db() as db:
+            db.execute("UPDATE media_analysis SET state='completed' WHERE key=?",(owned['key'],))
+            db.execute("INSERT INTO retrieval_records(id,asset_id,revision,space,level,provider,payload,vector,synced) VALUES(?,?,?,?,?,?,?,?,0)",
+                       (owned['key']+':visual:0',known,'r1','fixture','L3','apple_photos','{}',b'abcd'))
         await native.analyze(active,purpose='perception')
         policy=IndexingPolicy(enabled=True)
         assert await native.indexer.base_step(policy,frontier_only=True)
@@ -1098,6 +1103,9 @@ def test_frontier_skips_existing_evidence_and_stopped_or_active_sources(native,m
         assert await native.indexer.base_step(policy,frontier_only=True)
         with native.r.db() as db:
             assert {r[0] for r in db.execute('SELECT asset_id FROM indexing_progress')}=={stale,unseen}
+        assert await native.indexer.base_step(policy,frontier_only=True)
+        with native.r.db() as db:
+            assert {r[0] for r in db.execute('SELECT asset_id FROM indexing_progress')}=={stale,unseen,orphan}
         assert not await native.indexer.base_step(policy,frontier_only=True)
     asyncio.run(run())
 

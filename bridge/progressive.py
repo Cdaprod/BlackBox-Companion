@@ -1079,14 +1079,9 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             if policy.asset_ids:
                 query+=' AND a.id IN ('+','.join('?' for _ in policy.asset_ids)+')';args.extend(policy.asset_ids)
             if frontier_only:
-                # A stored content vector counts even before remote sync.
-                # Do not confuse metadata, posterior frames, a stale revision
-                # or a deactivated node with current searchable evidence.
+                # The shared owned-evidence contract is authoritative; raw vectors
+                # may be orphaned or unowned.
                 query+=""" AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
-                    AND NOT EXISTS(SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
-                        WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL
-                        AND coalesce(c.active,1)=1 AND (r.id LIKE '%:visual:%'
-                        OR json_extract(r.payload,'$.predicate') IN ('visible_frame_description','sampled_video_description','sampled_interval_description','sampled_visual_change')))
                     AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM media_analysis
                         WHERE state IN ('queued','sampling','running','cancelled'))
                     AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM semantic_enrichment WHERE state='stopped')
