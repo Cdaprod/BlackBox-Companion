@@ -22,13 +22,29 @@ struct IntelligenceOverview: Decodable {
         let withEvidence: Int
         let tiers: [Count]
         let facets: [Count]
+        let history: [HistoryPoint]?
+        struct HistoryPoint: Decodable, Identifiable {
+            let observedAt: Date
+            let eligible: Int
+            let withEvidence: Int
+            let poster: Int
+            let description: Int
+            let sampled: Int
+            let summary: Int
+            var id: Date { observedAt }
+            var valid: Bool {
+                observedAt.timeIntervalSince1970.isFinite && eligible >= 0 &&
+                [withEvidence,poster,description,sampled,summary].allSatisfy { $0 >= 0 && $0 <= eligible }
+            }
+        }
         var valid: Bool {
             guard contract == "current-video-evidence-v1", eligible >= 0,
                   missing >= 0, missing <= eligible, withEvidence == eligible - missing,
                   tiers.count == 5, Set(tiers.map(\.id)) == Set(["missing","posterVisual","posterDescription","summary","sampled"]),
                   facets.count == 4, Set(facets.map(\.id)) == Set(["poster","description","summary","sampled"]),
                   (tiers + facets).allSatisfy({ $0.count >= 0 && $0.count <= eligible }),
-                  tiers.first(where: { $0.id == "missing" })?.count == missing else { return false }
+                  tiers.first(where: { $0.id == "missing" })?.count == missing,
+                  (history.map { $0.count <= 121 && $0.allSatisfy { $0.valid } } ?? true) else { return false }
             var remaining = eligible
             for tier in tiers {
                 guard tier.count <= remaining else { return false }

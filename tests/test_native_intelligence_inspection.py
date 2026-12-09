@@ -278,3 +278,25 @@ def test_current_video_coverage_is_shared_with_aggregate_and_revision_scoped():
     assert overview(db,'owner')['unifiedCoverage']['missing']==1
     assert current_video_coverage(db,'owner','asset','old') is None
     assert current_video_coverages(db,'owner',[('asset','old')])=={}
+
+
+def test_coverage_history_uses_same_scope_and_timestamp_authority():
+    import time
+    from bridge.native_intelligence_inspection import COVERAGE_HISTORY_SCHEMA,coverage_counts,coverage_scope,coverage_history,caption_timestamp_covered
+    db=fixture()
+    db.execute('CREATE TABLE indexing_policy(id,payload)')
+    db.execute("INSERT INTO indexing_policy VALUES(1,'{}')")
+    db.execute("UPDATE native_assets SET payload=json_set(payload,'$.media_type','video')")
+    db.execute(COVERAGE_HISTORY_SCHEMA)
+    counts=coverage_counts(db,'owner')
+    assert counts['eligible']==counts['withEvidence']==counts['sampled']==1
+    now=time.time();scope=coverage_scope(db)
+    db.execute('INSERT INTO intelligence_coverage_history VALUES(?,?,?,?,?)',('owner',scope,int(now//60),now,json.dumps(counts)))
+    assert coverage_history(db,'owner',now)==[{'observedAt':now,**counts}]
+    assert not coverage_history(db,'other',now)
+    db.execute("INSERT INTO retrieval_records SELECT 'unattached',asset_id,revision,provider,level,space,vector,json_set(payload,'$.predicate','visible_frame_description') FROM retrieval_records WHERE id='key1:visual:0'")
+    assert not caption_timestamp_covered(db,'owner','asset','r1',2)
+    db.execute("UPDATE retrieval_records SET id='key1:caption:0' WHERE id='unattached'")
+    assert caption_timestamp_covered(db,'owner','asset','r1',2)
+    db.execute("UPDATE indexing_policy SET payload=json_set(payload,'$.include_screen_media',1)")
+    assert not coverage_history(db,'owner',now)

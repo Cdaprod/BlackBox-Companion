@@ -37,6 +37,17 @@ struct IntelligenceStudioView: View {
                                     LabeledContent(tierLabel(tier.id), value: tier.count.formatted())
                                 }
                                 Divider()
+                                if let history = unified.history, let latest = history.last {
+                                    Text("Background coverage measurements").font(.headline)
+                                    Text("Last measured " + latest.observedAt.formatted(date: .omitted, time: .standard))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if let first = history.first, history.count > 1 {
+                                        LabeledContent("Net videos with evidence", value: (latest.withEvidence - first.withEvidence).formatted(.number.sign(strategy: .always())))
+                                        LabeledContent("Net poster descriptions", value: (latest.description - first.description).formatted(.number.sign(strategy: .always())))
+                                        Text("Change across stored measurements, not a gross publication count. Catalog additions and revision changes can reduce coverage.")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
                                 Text("Evidence facets (may overlap)").font(.headline)
                                 ForEach(unified.facets) { facet in
                                     LabeledContent(tierLabel(facet.id), value: facet.count.formatted())

@@ -15,6 +15,21 @@ try:
 except ImportError:
     from frame_caption_admission import Candidate,VERSION,PRODUCER,PROMPT_DIGEST,source,qualification_digest,publish_inferred,active_qualification,ACTIVATION_KEY,matches_prepared
 
+def caption_timestamp_covered(db,owner,asset,revision,seconds):
+    try:
+        from .native_intelligence_inspection import caption_timestamp_covered as covered
+    except ImportError:
+        from native_intelligence_inspection import caption_timestamp_covered as covered
+    return covered(db,owner,asset,revision,seconds)
+
+def timestamp_conflict(db,asset,revision,seconds):
+    # An unattached record is not measured knowledge, but publication still
+    # refuses collisions. Isolate that sample rather than poison its cohort.
+    return bool(db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
+        WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
+        AND json_extract(r.payload,'$.predicate')='visible_frame_description'
+        AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001""",(asset,revision,seconds)).fetchone())
+
 class PreparedCaptionWorker:
     def __init__(self,native):
         self.n=native
@@ -122,10 +137,10 @@ class PreparedCaptionWorker:
                             if any(type(t) not in (int,float) or not math.isfinite(t) or t<0 for t in times) or not times[0]<times[1]<times[2]:raise ValueError('Prepared frame timestamps')
                             for f in frames:
                                 seconds=f['seconds']
-                                if db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id
-                                    WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1
-                                    AND json_extract(r.payload,'$.predicate')='visible_frame_description'
-                                    AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001""",(asset,revision,seconds)).fetchone():continue
+                                if caption_timestamp_covered(db,owner,asset,revision,seconds):continue
+                                if timestamp_conflict(db,asset,revision,seconds):
+                                    self.metrics["unadmitted_timestamp_conflicts"]=self.metrics.get("unadmitted_timestamp_conflicts",0)+1
+                                    continue
                                 data=base64.b64decode(f['jpeg'],validate=True)
                                 if not 0<len(data)<=300_000:raise ValueError('Prepared frame size')
                                 digest=hashlib.sha256(data).hexdigest()
@@ -191,10 +206,10 @@ class PreparedCaptionWorker:
                         current=False
                     if not current:
                         discarded+=1;continue
-                    covered=db.execute("""SELECT 1 FROM retrieval_records r LEFT JOIN context_nodes x ON x.node_id=r.id
-                        WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(x.active,1)=1
-                        AND json_extract(r.payload,'$.predicate')='visible_frame_description'
-                        AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001""",(c.asset,c.revision,c.seconds)).fetchone()
+                    covered=caption_timestamp_covered(db,c.owner,c.asset,c.revision,c.seconds)
+                    if not covered and timestamp_conflict(db,c.asset,c.revision,c.seconds):
+                        self.metrics["unadmitted_timestamp_conflicts"]=self.metrics.get("unadmitted_timestamp_conflicts",0)+1
+                        discarded+=1;continue
                     if covered:
                         discarded+=1;continue
                     valid.append(item);encoded.append(frame)

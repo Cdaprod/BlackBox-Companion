@@ -1294,3 +1294,16 @@ def test_recent_capture_priority_respects_cooldown_and_preserves_backlog(native,
         with native.r.db() as db:
             assert db.execute('SELECT asset_id FROM indexing_progress').fetchone()[0]==ids[1]
     asyncio.run(run())
+
+
+def test_periodic_coverage_measurement_is_durable_and_idempotent(native):
+    from bridge.native_intelligence_inspection import coverage_history
+    import time
+    agent=native.pair('Mac')['agent_id']
+    native.discover(agent,reference())
+    assert native.indexer.record_coverage()==1
+    with native.r.db() as db:
+        samples=coverage_history(db,agent,time.time())
+        assert samples[-1]['eligible']==1
+        assert samples[-1]['withEvidence']==0
+        assert db.execute("SELECT count(*) FROM media_analysis").fetchone()[0]==0

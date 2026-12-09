@@ -50,6 +50,8 @@ class ProgressiveIndexing:
         self._semantic_hint_scope=None;self._semantic_hint_cursor=('','');self._semantic_live_cursor=('','')
         self.frontier_metrics={'attempted':0,'empty':0}
         self._local_preference_turn=0
+        self._frontier_coverage_cursor=('','')
+        self.coverage_metrics={'state':'not_started'}
         self.prepared_captions=PreparedCaptionWorker(native)
         self.prepared_posters=PreparedPosterWorker(native)
         self.prepared_poster_descriptions=PreparedPosterDescriptionWorker(native)
@@ -993,6 +995,74 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             except Exception:logging.getLogger(__name__).warning('Relationship reconciliation pending',exc_info=True)
             await asyncio.sleep(5)
 
+    def record_coverage(self):
+        """Periodic durable measurement, independent of UI and inference."""
+        try:
+            from .native_intelligence_inspection import COVERAGE_HISTORY_SCHEMA,coverage_scope,coverage_counts,query_budget
+        except ImportError:
+            from native_intelligence_inspection import COVERAGE_HISTORY_SCHEMA,coverage_scope,coverage_counts,query_budget
+        now=time.time();bucket=int(now//60)
+        with self.r.db() as db:
+            db.execute(COVERAGE_HISTORY_SCHEMA)
+            scope=coverage_scope(db)
+            owners=[r[0] for r in db.execute("SELECT id FROM media_agents WHERE revoked=0 ORDER BY id")]
+        written=0
+        for owner in owners:
+            with self.r.db() as db:
+                if db.execute("SELECT 1 FROM intelligence_coverage_history WHERE owner=? AND scope=? AND bucket=?",(owner,scope,bucket)).fetchone():continue
+                with query_budget(db,seconds=5):
+                    if coverage_scope(db)!=scope:continue
+                    counts=coverage_counts(db,owner)
+            with self.r.db() as db:
+                if coverage_scope(db)!=scope or not db.execute("SELECT 1 FROM media_agents WHERE id=? AND revoked=0",(owner,)).fetchone():continue
+                written+=db.execute("INSERT OR IGNORE INTO intelligence_coverage_history VALUES(?,?,?,?,?)",(owner,scope,bucket,now,json.dumps(counts))).rowcount
+        with self.r.db() as db:
+            db.execute("DELETE FROM intelligence_coverage_history WHERE observed<?",(now-7*86400,))
+        self.coverage_metrics={'state':'measured','last_observed':now,'snapshots_written':written}
+        return written
+
+    async def coverage_loop(self):
+        while True:
+            try:
+                if not self.n.maintenance and self.n.retrieval.governor.background_allowed():
+                    task=asyncio.create_task(asyncio.to_thread(self.record_coverage))
+                    try:await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        await task
+                        raise
+                else:self.coverage_metrics['state']='deferred'
+            except asyncio.CancelledError:raise
+            except Exception as error:
+                self.coverage_metrics['state']='measurement_deferred'
+                self.coverage_metrics['error_type']=type(error).__name__
+            await asyncio.sleep(60)
+
+    def frontier_coverage_candidate(self,db,query,args):
+        """Bounded fallback over current references, retaining retry guards."""
+        try:
+            from .native_intelligence_inspection import current_video_coverages
+        except ImportError:
+            from native_intelligence_inspection import current_video_coverages
+        rows=db.execute(query+" AND (a.id,a.revision)>(?,?) ORDER BY a.id,a.revision LIMIT 64",
+                        args+list(self._frontier_coverage_cursor)).fetchall()
+        if not rows:
+            self._frontier_coverage_cursor=('','')
+            rows=db.execute(query+" ORDER BY a.id,a.revision LIMIT 64",args).fetchall()
+        owners={}
+        for asset,rev in rows:
+            for owner, in db.execute("""SELECT DISTINCT n.agent_id FROM native_assets n JOIN media_agents g ON g.id=n.agent_id
+                WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND g.revoked=0 AND g.last_seen>?""",(asset,rev,time.time()-45)):
+                owners.setdefault(owner,[]).append((asset,rev))
+        facts={}
+        for owner,refs in owners.items():
+            for asset,coverage in current_video_coverages(db,owner,refs).items():facts.setdefault(asset,[]).append(coverage)
+        for asset,rev in rows:
+            self._frontier_coverage_cursor=(asset,rev)
+            current=facts.get(asset,[])
+            if current and not any(x['sampled'] or x['summary'] for x in current):return asset,rev
+        if len(rows)<64:self._frontier_coverage_cursor=('','')
+        return None
+
     async def base_step(self,policy,preferred_asset=None,prefer_retry=False,frontier_only=False):
         with self.r.db() as db:
             # Page durable references. A disconnected source does not delete indexed knowledge.
@@ -1037,7 +1107,19 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                     row=db.execute(query+""" AND EXISTS(SELECT 1 FROM source_local_observations o
                         WHERE o.agent_id=n.agent_id AND o.asset_id=a.id AND o.revision=a.revision
                         AND o.observed>?) ORDER BY COALESCE(p.updated,0),a.id LIMIT 1""",args+[time.time()-86400]).fetchone()
-                if row is None:row=db.execute(query+" ORDER BY COALESCE(p.updated,0),a.id LIMIT 1",args).fetchone()
+                if row is None:
+                    row=self.frontier_coverage_candidate(db,query,args) if frontier_only else db.execute(query+" ORDER BY COALESCE(p.updated,0),a.id LIMIT 1",args).fetchone()
+            if row and frontier_only:
+                try:
+                    from .native_intelligence_inspection import current_video_coverage
+                except ImportError:
+                    from native_intelligence_inspection import current_video_coverage
+                asset,revision=row
+                facts=[current_video_coverage(db,owner,asset,revision) for owner, in db.execute(
+                    "SELECT DISTINCT agent_id FROM native_assets WHERE asset_id=? AND json_extract(payload,'$.revision')=?",(asset,revision)).fetchall()]
+                facts=[f for f in facts if f is not None]
+                if not facts or any(f['sampled'] or f['summary'] for f in facts):
+                    row=self.frontier_coverage_candidate(db,query,args)
             if not row:return False
             asset,revision=row
             db.execute('INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated',(asset,revision,time.time()+60,time.time()))
@@ -1059,6 +1141,7 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
         editorial=asyncio.create_task(self.editorial_loop()) if self.n.pipeline_enabled else None
         posters=asyncio.create_task(self.poster_loop()) if self.n.pipeline_enabled else None
         descriptions=asyncio.create_task(self.poster_description_loop()) if self.n.pipeline_enabled else None
+        coverage=asyncio.create_task(self.coverage_loop()) if self.n.pipeline_enabled else None
         try:
             while True:
                 try:await self.step()
@@ -1066,7 +1149,7 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                 except Exception:logging.getLogger(__name__).warning('Indexing admission pending',exc_info=True)
                 await asyncio.sleep(2)
         finally:
-            background=[task for task in (relationships,editorial,posters,descriptions) if task is not None]
+            background=[task for task in (relationships,editorial,posters,descriptions,coverage) if task is not None]
             for task in background:task.cancel()
             if background:await asyncio.gather(*background,return_exceptions=True)
 
@@ -1104,7 +1187,7 @@ def install(app,indexer,require_auth):
             'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics),
             'prepared_posters':dict(indexer.prepared_posters.metrics),
             'prepared_poster_descriptions':dict(indexer.prepared_poster_descriptions.metrics),
-            'discovery_frontier':dict(indexer.frontier_metrics)}
+            'discovery_frontier':dict(indexer.frontier_metrics),'coverage_measurement':dict(indexer.coverage_metrics)}
 
     @app.post('/api/media/index/prepared-captions/activation')
     def prepared_caption_activation(req:Request,enabled:bool,qualification:str|None=None):

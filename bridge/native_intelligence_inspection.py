@@ -506,6 +506,39 @@ def current_video_coverage(db,agent,asset,revision):
     if row is None:return None
     return dict(zip(('poster','description','sampled','summary'),map(bool,row)))
 
+def caption_timestamp_covered(db,agent,asset,revision,seconds):
+    """A timestamp is covered only by a currently admitted frame caption."""
+    eligible,args=eligible_cohort(db,agent,asset,revision)
+    cte,params=evidence_cohort(db,agent,eligible,args)
+    return bool(db.execute(cte+"""SELECT 1 FROM combined c JOIN retrieval_records r ON r.id=c.id
+        WHERE c.kind='L3 text' AND json_type(r.payload,'$.start_seconds') IN ('integer','real')
+        AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001 LIMIT 1""",params+[seconds]).fetchone())
+
+COVERAGE_HISTORY_SCHEMA="""CREATE TABLE IF NOT EXISTS intelligence_coverage_history(
+    owner TEXT NOT NULL,scope TEXT NOT NULL,bucket INTEGER NOT NULL,observed REAL NOT NULL,
+    payload TEXT NOT NULL,PRIMARY KEY(owner,scope,bucket))"""
+
+def coverage_scope(db):
+    policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+    scope={'contract':'current-video-evidence-v1','include_screen_media':bool(policy.get('include_screen_media')),
+           'asset_ids':sorted(set(policy.get('asset_ids',[])))}
+    return hashlib.sha256(json.dumps(scope,sort_keys=True).encode()).hexdigest()
+
+def coverage_counts(db,agent):
+    eligible,args=eligible_cohort(db,agent)
+    cte,params=evidence_cohort(db,agent,eligible,args)
+    row=db.execute(cte+"""SELECT count(*),coalesce(sum(poster OR description OR sampled OR summary),0),
+        coalesce(sum(poster),0),coalesce(sum(description),0),coalesce(sum(sampled),0),coalesce(sum(summary),0)
+        FROM flags""",params).fetchone()
+    return dict(zip(('eligible','withEvidence','poster','description','sampled','summary'),row))
+
+def coverage_history(db,agent,now):
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intelligence_coverage_history'").fetchone():return []
+    rows=db.execute("""SELECT observed,payload FROM intelligence_coverage_history
+        WHERE owner=? AND scope=? AND observed>=? AND observed<=? ORDER BY observed DESC LIMIT 121""",
+        (agent,coverage_scope(db),now-7200,now)).fetchall()
+    return [{'observedAt':at,**json.loads(raw)} for at,raw in reversed(rows)]
+
 def overview(db, agent):
     eligible,args=eligible_cohort(db,agent)
     cte,params=evidence_cohort(db,agent,eligible,args)
@@ -553,7 +586,8 @@ def overview(db, agent):
         'unifiedCoverage':{'contract':'current-video-evidence-v1','eligible':total,
             'missing':partition.get('missing',0),'withEvidence':total-partition.get('missing',0),
             'tiers':[{'id':k,'count':partition.get(k,0)} for k in ('missing','posterVisual','posterDescription','summary','sampled')],
-            'facets':[{'id':k,'count':facets.get(k,0)} for k in ('poster','description','summary','sampled')]}}
+            'facets':[{'id':k,'count':facets.get(k,0)} for k in ('poster','description','summary','sampled')],
+            'history':coverage_history(db,agent,now)}}
 
 def project_sample(rows,now,agent):
     # Bounded deterministic sample, one exact stored space; no cross-space geometry.
