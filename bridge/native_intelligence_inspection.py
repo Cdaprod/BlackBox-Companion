@@ -353,7 +353,7 @@ def related_evidence(db,agent,asset,revision):
     except (KeyError,ValueError,TypeError,AttributeError):return None
 
 # Both authoritative paths share the same own-agent eligible video denominator.
-def poster_overview(db,agent,eligible,args,total,now):
+def poster_cohort(db):
     # Backwards compatible: older bridges/fixtures have no poster schema.
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_lineage'").fetchone():return None
     try:
@@ -361,7 +361,7 @@ def poster_overview(db,agent,eligible,args,total,now):
     except ImportError:
         from prepared_poster_worker import identity,SPACE_JSON
     db.create_function('studio_poster_identity',5,identity,deterministic=True)
-    cohort="""WITH eligible AS MATERIALIZED ("""+eligible+"""), posters AS MATERIALIZED (
+    cohort="""posters AS MATERIALIZED (
         SELECT p.id,p.asset_id,p.created FROM prepared_poster_lineage p
         JOIN eligible e ON e.id=p.asset_id AND e.revision=p.revision
         JOIN media_agents g ON g.id=p.owner AND g.revoked=0
@@ -380,10 +380,16 @@ def poster_overview(db,agent,eligible,args,total,now):
         AND json_extract(r.payload,'$.evidence_ids[0]')='sha256:'||p.derivative_sha256
         AND p.id=studio_poster_identity(p.owner,p.asset_id,p.revision,p.local_id,p.derivative_sha256)
     ) """
-    rows=db.execute(cohort+"""SELECT 'counts',count(DISTINCT asset_id),count(*),
+    return cohort,[SPACE_JSON]
+
+def poster_overview(db,agent,eligible,args,total,now):
+    result=poster_cohort(db)
+    if result is None:return None
+    cohort,params=result
+    rows=db.execute("WITH eligible AS MATERIALIZED ("+eligible+"), "+cohort+"""SELECT 'counts',count(DISTINCT asset_id),count(*),
         coalesce(sum(created>? AND created<=?),0) FROM posters
         UNION ALL SELECT 'sample',id,NULL,NULL FROM (SELECT id FROM posters ORDER BY id LIMIT 256)""",
-        args+[agent,SPACE_JSON,now-3600,now]).fetchall()
+        args+[agent]+params+[now-3600,now]).fetchall()
     _,present,vectors,recent=rows[0]
     ids=[row[1] for row in rows[1:]]
     sample=db.execute("SELECT id,space,vector FROM retrieval_records WHERE id IN ("+",".join("?" for _ in ids)+") ORDER BY id",ids).fetchall() if ids else []
@@ -439,11 +445,44 @@ def overview(db, agent):
         cte+=", prepared AS MATERIALIZED (SELECT p.id,p.asset_id FROM ("+prepared_sql+") p WHERE (p.asset_id,p.revision) IN (SELECT id,revision FROM eligible))"
         params+=prepared_args
     cte+=", combined AS MATERIALIZED (SELECT id,asset_id,kind FROM owned UNION ALL SELECT id,asset_id,'L3 text' FROM prepared) "
+    # Coverage is a partition of current video revisions, never a sum of
+    # overlapping vector counts. Poster description admission is checked using
+    # the same exact lineage validator as selected evidence and search.
+    poster=poster_cohort(db)
+    if poster:
+        clause,space_params=poster
+        cte+=","+clause
+        params += [agent]+space_params
+    else:cte+=", posters AS MATERIALIZED (SELECT id,asset_id,0 AS created FROM owned WHERE 0) "
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_description_lineage'").fetchone():
+        try:
+            from .prepared_poster_description import active_lineage
+        except ImportError:
+            from prepared_poster_description import active_lineage
+        db.create_function('studio_description_active',1,lambda key:int(active_lineage(db,key)))
+        cte+=""", descriptions AS MATERIALIZED (
+            SELECT DISTINCT p.asset_id FROM posters p JOIN prepared_poster_description_lineage d ON d.parent=p.id
+            WHERE d.state='active' AND studio_description_active(d.id)=1) """
+    else:cte+=", descriptions AS MATERIALIZED (SELECT asset_id FROM posters WHERE 0) "
+    cte+=""", flags AS MATERIALIZED (
+        SELECT e.id,
+            EXISTS(SELECT 1 FROM posters p WHERE p.asset_id=e.id) AS poster,
+            EXISTS(SELECT 1 FROM descriptions d WHERE d.asset_id=e.id) AS description,
+            EXISTS(SELECT 1 FROM combined c WHERE c.asset_id=e.id AND c.kind IN ('L3 visual','L3 text','L1','L2')) AS sampled,
+            EXISTS(SELECT 1 FROM combined c WHERE c.asset_id=e.id AND c.kind='L0') AS summary
+        FROM eligible e
+    ) """
     # One statement shares the materialized cohorts across all aggregate
     # and sample queries; do not rebuild the full catalog on each subquery.
     rows=db.execute(cte+"""
         SELECT 'eligible',NULL,count(*) FROM eligible
         UNION ALL SELECT 'coverage',kind,count(DISTINCT asset_id) FROM combined WHERE kind IS NOT NULL GROUP BY kind
+        UNION ALL SELECT 'partition',CASE WHEN sampled THEN 'sampled' WHEN summary THEN 'summary' WHEN description THEN 'posterDescription' WHEN poster THEN 'posterVisual' ELSE 'missing' END,count(*) FROM flags GROUP BY 2
+        UNION ALL SELECT 'facet','poster',coalesce(sum(poster),0) FROM flags
+        UNION ALL SELECT 'facet','description',coalesce(sum(description),0) FROM flags
+        UNION ALL SELECT 'facet','sampled',coalesce(sum(sampled),0) FROM flags
+        UNION ALL SELECT 'facet','summary',coalesce(sum(summary),0) FROM flags
+
         UNION ALL SELECT 'coverage','L3 union',count(DISTINCT asset_id) FROM combined WHERE kind IN ('L3 visual','L3 text')
         UNION ALL SELECT 'jobs',CASE WHEN state='sampling' AND coalesce(lease_until,0)<=? THEN 'expired_sampling' ELSE state END,count(*)
             FROM owned_jobs WHERE state IN ('queued','sampling','running') GROUP BY 2
@@ -452,11 +491,13 @@ def overview(db, agent):
             WHERE o.kind='L3 visual' AND length(r.vector) BETWEEN 4 AND 16384 ORDER BY o.id LIMIT 256)
         UNION ALL SELECT 'caption',id,NULL FROM (SELECT id FROM prepared ORDER BY id LIMIT 256)
         """,params+[time.time()]).fetchall()
-    total=0;counts={};jobs={};visual_ids=[];caption_ids=[]
+    total=0;counts={};jobs={};visual_ids=[];caption_ids=[];partition={};facets={}
     for category,key,value in rows:
         if category=='eligible':total=value
         elif category=='coverage':counts[key]=value
         elif category=='jobs':jobs[key]=value
+        elif category=='partition':partition[key]=value
+        elif category=='facet':facets[key]=value
         elif category=='visual':visual_ids.append(key)
         elif category=='caption':caption_ids.append(key)
     def vectors(ids):
@@ -471,7 +512,11 @@ def overview(db, agent):
                   {'id':'running','title':'Bridge analysis (reported running)','active':jobs.get('running',0),'queued':None},
                   {'id':'expired_sampling','title':'Expired source leases awaiting recovery','active':None,'queued':jobs.get('expired_sampling',0)}],
         'projection':project_sample(sample,now,agent),'captionProjection':project_sample(caption_sample,now,agent),
-        'posterEvidence':poster_overview(db,agent,eligible,args,total,now)}
+        'posterEvidence':poster_overview(db,agent,eligible,args,total,now),
+        'unifiedCoverage':{'contract':'current-video-evidence-v1','eligible':total,
+            'missing':partition.get('missing',0),'withEvidence':total-partition.get('missing',0),
+            'tiers':[{'id':k,'count':partition.get(k,0)} for k in ('missing','posterVisual','posterDescription','summary','sampled')],
+            'facets':[{'id':k,'count':facets.get(k,0)} for k in ('poster','description','summary','sampled')]}}
 
 def project_sample(rows,now,agent):
     # Bounded deterministic sample, one exact stored space; no cross-space geometry.

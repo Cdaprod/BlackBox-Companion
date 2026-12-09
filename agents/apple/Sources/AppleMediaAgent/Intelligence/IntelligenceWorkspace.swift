@@ -11,6 +11,7 @@ struct IntelligenceWorkspace: View {
     let projection: SemanticProjection?
     let captionProjection: SemanticProjection?
     let posterEvidence: IntelligenceOverview.PosterEvidence?
+    var unifiedCoverage: IntelligenceOverview.UnifiedCoverage? = nil
     let catalogDiscovery: AgentDiscoveryEvidence?
     let catalogAsset: AgentAssetEvidence?
     let catalogObservedAt: Date?
@@ -102,7 +103,7 @@ struct IntelligenceWorkspace: View {
         switch page {
         case .activity:
             TimelineView(.periodic(from: .now, by: 5)) { context in
-                IntelligenceStudioView(snapshot: snapshot, now: context.date, posterEvidence: posterEvidence)
+                IntelligenceStudioView(snapshot: snapshot, now: context.date, posterEvidence: posterEvidence, unifiedCoverage: unifiedCoverage)
             }
         case .catalog:
             if client != nil { AgentEvidenceView(reference: selection, discovery: catalogDiscovery, asset: catalogAsset, observedAt: catalogObservedAt, discoveryUnavailable: catalogDiscoveryUnavailable, assetUnavailable: catalogAssetUnavailable, refreshing: catalogRefreshing, refresh: refreshCatalog) }

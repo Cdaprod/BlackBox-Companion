@@ -5,6 +5,7 @@ struct IntelligenceStudioView: View {
     let snapshot: IntelligenceSnapshot?
     let now: Date
     var posterEvidence: IntelligenceOverview.PosterEvidence? = nil
+    var unifiedCoverage: IntelligenceOverview.UnifiedCoverage? = nil
 
     var body: some View {
         ScrollView {
@@ -24,6 +25,26 @@ struct IntelligenceStudioView: View {
                         metric("Committed vectors / hour", snapshot.committedVectorsPerHour.flatMap {
                             $0.isFinite && $0 >= 0 ? $0.formatted(.number.precision(.fractionLength(0))) : nil
                         } ?? "Unavailable")
+                    }
+                    if let unified = unifiedCoverage, unified.valid {
+                        GroupBox("Library intelligence coverage · current video revisions") {
+                            VStack(alignment: .leading, spacing: 10) {
+                                LabeledContent("Videos with published evidence", value: "\(unified.withEvidence.formatted()) / \(unified.eligible.formatted())")
+                                if unified.eligible > 0 {
+                                    ProgressView(value: Double(unified.withEvidence) / Double(unified.eligible))
+                                }
+                                ForEach(unified.tiers) { tier in
+                                    LabeledContent(tierLabel(tier.id), value: tier.count.formatted())
+                                }
+                                Divider()
+                                Text("Evidence facets (may overlap)").font(.headline)
+                                ForEach(unified.facets) { facet in
+                                    LabeledContent(tierLabel(facet.id), value: facet.count.formatted())
+                                }
+                                Text("Each current video counts once in the coverage tiers. Sampled evidence does not mean the whole video is understood. Counts describe persisted evidence, not queued jobs.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                     if let poster = posterEvidence {
                         GroupBox("Cached poster discovery · separate from L0–L3") {
@@ -76,6 +97,19 @@ struct IntelligenceStudioView: View {
                         description: Text("No verified intelligence snapshot has been received."))
                 }
             }.padding(24).frame(maxWidth: 1000, alignment: .leading)
+        }
+    }
+
+    private func tierLabel(_ id: String) -> String {
+        switch id {
+        case "missing": return "No measured evidence"
+        case "posterVisual": return "Poster visual only"
+        case "posterDescription": return "Poster description (no sampled evidence)"
+        case "summary": return "Video summary"
+        case "sampled": return "Timestamped/sample-layer evidence"
+        case "poster": return "Poster visual present"
+        case "description": return "Poster description present"
+        default: return id
         }
     }
 

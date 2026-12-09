@@ -9,6 +9,35 @@ struct IntelligenceOverview: Decodable {
     let projection: SemanticProjection?
     let captionProjection: SemanticProjection?
     let posterEvidence: PosterEvidence?
+    let unifiedCoverage: UnifiedCoverage?
+
+    struct UnifiedCoverage: Decodable {
+        struct Count: Decodable, Identifiable {
+            let id: String
+            let count: Int
+        }
+        let contract: String
+        let eligible: Int
+        let missing: Int
+        let withEvidence: Int
+        let tiers: [Count]
+        let facets: [Count]
+        var valid: Bool {
+            guard contract == "current-video-evidence-v1", eligible >= 0,
+                  missing >= 0, missing <= eligible, withEvidence == eligible - missing,
+                  tiers.count == 5, Set(tiers.map(\.id)) == Set(["missing","posterVisual","posterDescription","summary","sampled"]),
+                  facets.count == 4, Set(facets.map(\.id)) == Set(["poster","description","summary","sampled"]),
+                  (tiers + facets).allSatisfy({ $0.count >= 0 && $0.count <= eligible }),
+                  tiers.first(where: { $0.id == "missing" })?.count == missing else { return false }
+            var remaining = eligible
+            for tier in tiers {
+                guard tier.count <= remaining else { return false }
+                remaining -= tier.count
+            }
+            return remaining == 0
+        }
+    }
+
 
     struct PosterEvidence: Decodable {
         let present: Int
@@ -31,7 +60,8 @@ struct IntelligenceOverview: Decodable {
         stages.count <= 16 && Set(stages.map(\.id)).count == stages.count &&
         stages.allSatisfy { !$0.id.isEmpty && ($0.active.map { $0 >= 0 } ?? true) && ($0.queued.map { $0 >= 0 } ?? true) } &&
         (projection.map { $0.valid } ?? true) && (captionProjection.map { $0.valid } ?? true) &&
-        (posterEvidence.map { $0.valid && $0.eligible == eligibleVideos } ?? true)
+        (posterEvidence.map { $0.valid && $0.eligible == eligibleVideos } ?? true) &&
+        (unifiedCoverage.map { $0.valid && $0.eligible == eligibleVideos } ?? true)
     }
 
     var snapshot: IntelligenceSnapshot {

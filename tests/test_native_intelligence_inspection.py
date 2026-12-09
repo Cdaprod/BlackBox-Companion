@@ -59,6 +59,10 @@ def test_overview_scoped_projection_and_union():
     assert result['eligibleVideos']==1
     counts={v['layer']:v['present'] for v in result['coverage']}
     assert counts['L3 visual']==counts['L3 text']==counts['L3 union']==1
+    unified=result['unifiedCoverage']
+    assert unified['withEvidence']==1 and unified['missing']==0
+    assert sum(t['count'] for t in unified['tiers'])==1
+    assert next(t['count'] for t in unified['tiers'] if t['id']=='sampled')==1
     assert len(result['projection']['points'])==1
     assert result['projection']['population']==1
     assert result['projection']['points'][0]['id']!='key1:visual:0'
@@ -242,6 +246,8 @@ def test_poster_overview_keeps_timestamp_free_evidence_separate():
     poster=result['posterEvidence']
     assert (poster['present'],poster['eligible'],poster['vectors'],poster['committedLastHour'])==(1,1,1,1)
     assert poster['projection']['population']==1
+    assert result['unifiedCoverage']['withEvidence']==1
+    assert next(t['count'] for t in result['unifiedCoverage']['tiers'] if t['id']=='posterVisual')==1
     assert result['projection'] is None
     selected=selected_evidence(db,'owner','a','r1')
     assert selected['temporal'] is None and selected['embedding'] is None
@@ -252,5 +258,6 @@ def test_poster_overview_keeps_timestamp_free_evidence_separate():
     assert overview(db,'owner')['posterEvidence']['committedLastHour']==0
     db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.start_seconds',0) WHERE id=?",(key,))
     assert overview(db,'owner')['posterEvidence']['vectors']==0
+    assert overview(db,'owner')['unifiedCoverage']['missing']==1
     db.execute("UPDATE media_agents SET revoked=1 WHERE id='other'")
     assert overview(db,'other')['posterEvidence']['vectors']==0

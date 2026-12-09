@@ -78,6 +78,7 @@ struct IntelligenceWorkspaceHost: View {
             IntelligenceWorkspace(client: client, selection: selection, selectedEvidence: evidence,
                                   snapshot: overview?.snapshot, models: nil, projection: overview?.projection, captionProjection: overview?.captionProjection,
                                   posterEvidence: overview?.posterEvidence,
+                                  unifiedCoverage: overview?.unifiedCoverage,
                                   catalogDiscovery: catalogDiscovery, catalogAsset: catalogAsset, catalogObservedAt: catalogObservedAt,
                                   catalogDiscoveryUnavailable: catalogDiscoveryUnavailable, catalogAssetUnavailable: catalogAssetUnavailable,
                                   catalogRefreshing: catalogRefreshing, refreshCatalog: { cache.discoveryAt = nil; cache.assetAt = nil; catalogRefresh = UUID() })
