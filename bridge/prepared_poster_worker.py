@@ -86,6 +86,7 @@ def valid_jpeg(raw):
 class PreparedPosterWorker:
     def __init__(self,native):
         self.n=native;self.cursor=('','','');self.next_attempt=0.;self.limit=6
+        self.successful_batches=0
         self.metrics={'runs':0,'published':0,'errors':0,'batch_limit':self.limit,'last':None}
 
     def enabled(self):
@@ -147,16 +148,24 @@ class PreparedPosterWorker:
     def run(self,selection):
         n=self.n
         if n.maintenance or time.monotonic()<self.next_attempt or not selection:return False
-        self.next_attempt=time.monotonic()+10;phase='health'
+        self.next_attempt=time.monotonic()+10;phase='health';submitted=0
         try:
             health=n.perception.call('/health')
             if health.get('state')!='ready' or health.get('memory_pressure')!='normal':return False
             if n.perception.call('/space')!=SPACE:raise ValueError('Poster encoder space changed')
+            phase='capabilities'
+            caps=n.perception.call('/capabilities')
+            advertised=caps.get('image_batch_max')
+            ceiling=min(12,advertised) if type(advertised) is int and advertised>0 else 1
+            self.limit=min(self.limit,ceiling)
+            self.metrics['batch_limit']=self.limit
+            self.metrics['advertised_max']=ceiling
             phase='source'
             with n.r.db() as db:
                 selected=[item for item in selection[:self.limit] if self.current(db,item)]
             if not selected:return False
-            phase='inference';began=time.perf_counter()
+            phase='inference';began=time.perf_counter();submitted=len(selected)
+            self.metrics['last_requested']=submitted
             result=n.perception.call('/images',{'frames':[base64.b64encode(item[-1]).decode() for item in selected]})
             if result.get('space')!=SPACE or len(result.get('vectors',[]))!=len(selected):raise ValueError('Poster vector contract changed')
             provenance=n.perception.execution_provenance(result)
@@ -182,12 +191,27 @@ class PreparedPosterWorker:
                     published+=1
             self.metrics['runs']+=1;self.metrics['published']+=published
             self.metrics['last']={'requested':len(selected),'published':published,'seconds':time.perf_counter()-began}
-            self.next_attempt=time.monotonic()+5
+            if published==submitted==self.limit:
+                self.successful_batches+=1
+                if self.successful_batches>=3:
+                    self.limit=min(ceiling,12,self.limit*2)
+                    self.successful_batches=0
+            else:self.successful_batches=0
+            self.metrics['batch_limit']=self.limit
+            # Yield between bounded batches to foreground queries and other lanes.
+            self.next_attempt=time.monotonic()+2
             return bool(published)
         except Exception as error:
             self.metrics['errors']+=1
             self.metrics['last_error']={'phase':phase,'type':type(error).__name__}
-            if phase=='inference':self.limit=max(1,self.limit//2);self.metrics['batch_limit']=self.limit
-            self.next_attempt=time.monotonic()+60
+            self.successful_batches=0
+            delay=60
+            if phase=='inference':
+                self.limit=max(1,min(self.limit,submitted)//2)
+                self.metrics['batch_limit']=self.limit
+                self.metrics['last_failed_frames']=submitted
+                if submitted>1:delay=15
+            self.metrics['retry_delay_seconds']=delay
+            self.next_attempt=time.monotonic()+delay
             logging.getLogger(__name__).warning('Prepared poster batch deferred: phase=%s type=%s',phase,type(error).__name__)
             return False

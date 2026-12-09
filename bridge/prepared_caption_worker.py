@@ -196,6 +196,7 @@ class PreparedCaptionWorker:
             else:self.successful_batches=0
             self.metrics['batch_limit']=self.batch_limit
             self.metrics['host_failure_streak']=0
+            self.metrics['single_frame_circuit_open']=False
             self.metrics['retry_delay_seconds']=20
             self.metrics['runs']+=1;self.metrics['published']+=written['published']
             self.metrics['last']={'requested':len(candidates),'published':written['published'],'seconds':time.perf_counter()-began,'inference_seconds':result.get('inference_seconds')}
@@ -215,6 +216,12 @@ class PreparedCaptionWorker:
                     self.metrics['batch_limit']=self.batch_limit
                     self.metrics['last_failed_frames']=submitted
                 delay=min(600,30*2**min(5,self.consecutive_host_failures-1))
+                # Persistent single-frame failures indicate a host issue rather
+                # than an oversized request. Retain recovery probes but yield
+                # the shared encoder to useful work for a bounded interval.
+                if phase=='host_inference' and submitted==1 and self.consecutive_host_failures>=5:
+                    delay=900
+                    self.metrics['single_frame_circuit_open']=True
                 if phase=='host_inference' and submitted>1 and self.batch_limit<submitted:
                     # Only one earlier retry at a strictly smaller size.
                     # Single-frame failures retain exponential backoff.

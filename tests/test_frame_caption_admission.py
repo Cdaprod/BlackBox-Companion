@@ -340,3 +340,34 @@ def test_caption_adaptive_batch_recovers_from_host_failure(prepared,monkeypatch)
     assert worker.batch_limit==1
     with n.r.db() as db:
         assert db.execute("SELECT count(*) FROM prepared_caption_lineage").fetchone()[0]==1
+
+
+def test_repeated_single_frame_failure_opens_bounded_caption_circuit(prepared,monkeypatch):
+    n,_,_,rows=prepared
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    worker=n.indexer.prepared_captions
+    original=qualified_response(rows)
+    monkeypatch.setattr(n,'vision',lambda *a,**kw:{'models':[]})
+    failing=[True]
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/capabilities':return {'captioning':{k:v for k,v in original.items() if k not in ('captions','frame_sha256')}|{'max_frames':24,'physical_batch':12}}
+        assert len(body['frames'])==1
+        if failing[0]:raise RuntimeError('Fixture unavailable')
+        selected=[r for r in rows if r['derivative_sha256']==hashlib.sha256(base64.b64decode(body['frames'][0])).hexdigest()]
+        return qualified_response(selected[:1])
+    monkeypatch.setattr(n.perception,'call',call)
+    worker.activate(True,original['qualification_digest'])
+    worker.batch_limit=1
+    for _ in range(5):
+        worker.next_attempt=0;worker.cursor=('','','')
+        assert not worker.run()
+    assert worker.metrics['single_frame_circuit_open']
+    assert worker.metrics['retry_delay_seconds']==900
+    assert not worker.run()
+    failing[0]=False
+    worker.next_attempt=0;worker.cursor=('','','')
+    assert worker.run()
+    assert not worker.metrics['single_frame_circuit_open']
+    assert worker.metrics['host_failure_streak']==0

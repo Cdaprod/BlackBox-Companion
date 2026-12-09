@@ -305,6 +305,7 @@ def test_cached_poster_vectors_are_private_timestamp_free_and_revision_bound(nat
     def call(path,body=None):
         if path=='/health':return {'state':'ready','memory_pressure':'normal'}
         if path=='/space':return SPACE
+        if path=='/capabilities':return {'image_batch_max':12}
         assert path=='/images' and len(body['frames'])==1
         return {'space':SPACE,'vectors':[vector],'execution':execution}
     monkeypatch.setattr(native.perception,'call',call)
@@ -349,6 +350,7 @@ def test_cached_poster_withdrawn_during_inference_cannot_publish(native,monkeypa
     def call(path,body=None):
         if path=='/health':return {'state':'ready','memory_pressure':'normal'}
         if path=='/space':return SPACE
+        if path=='/capabilities':return {'image_batch_max':12}
         with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
         return {'space':SPACE,'vectors':[[1.0]+[0.0]*255],'execution':{'engine':'mlx','mlx_version':'fixture','mlx_vlm_version':'fixture','precision':'bfloat16','device':'metal','checkpoint':SPACE['revision'],'visual_token_budget':'checkpoint_default','compatibility':'canonical-space-qualified-v1'}}
     monkeypatch.setattr(native.perception,'call',call)
@@ -356,3 +358,45 @@ def test_cached_poster_withdrawn_during_inference_cannot_publish(native,monkeypa
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM prepared_poster_lineage').fetchone()[0]==0
         assert db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]==0
+
+
+def test_poster_adapts_to_verified_capacity_and_actual_failed_cohort(native,monkeypatch):
+    from bridge.native_agents import Discovery
+    from bridge.prepared_poster_worker import SPACE,ACTIVATION,SPACE_DIGEST
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    refs=[dict(local_identifier=f'local{i}',cloud_identifier=f'cloud{i}',revision='r1',filename=f'clip{i}.mov',duration=10,width=1920,height=1080) for i in range(40)]
+    assets=native.discover(agent,Discovery(assets=refs))['assets']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,include_screen_media=True,prepared_media=True).model_dump_json(),))
+        db.execute('INSERT INTO retrieval_metadata VALUES(?,?)',(ACTIVATION,SPACE_DIGEST))
+    image=io.BytesIO();Image.new('RGB',(768,432),'blue').save(image,'JPEG')
+    for asset in assets:assert native.prepared.poster(agent,asset['asset_id'],'r1',image.getvalue())
+    worker=native.indexer.prepared_posters
+    calls=[];maximum=[12];fail=[False]
+    execution={'engine':'mlx','mlx_version':'fixture','mlx_vlm_version':'fixture','precision':'bfloat16','device':'metal','checkpoint':SPACE['revision'],'visual_token_budget':'checkpoint_default','compatibility':'canonical-space-qualified-v1'}
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/space':return SPACE
+        if path=='/capabilities':return {'image_batch_max':maximum[0]}
+        count=len(body['frames']);calls.append(count)
+        if fail[0]:raise RuntimeError('Synthetic inference failure')
+        return {'space':SPACE,'vectors':[[1.0]+[0.0]*255 for _ in range(count)],'execution':execution}
+    monkeypatch.setattr(native.perception,'call',call)
+    for _ in range(3):
+        worker.next_attempt=0
+        assert worker.run(worker.select())
+    assert worker.limit==12
+    worker.next_attempt=0
+    assert worker.run(worker.select())
+    assert calls==[6,6,6,12]
+    worker.next_attempt=0
+    maximum[0]=4;fail[0]=True
+    assert not worker.run(worker.select())
+    assert calls[-1]==4 and worker.limit==2
+    assert worker.metrics['retry_delay_seconds']==15
+    assert worker.metrics['published']==30
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM prepared_poster_lineage').fetchone()[0]==30
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
