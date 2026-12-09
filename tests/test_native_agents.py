@@ -1320,11 +1320,27 @@ def test_shared_acquisition_cooldown_defers_other_lane_and_is_revision_scoped(na
         assert native.r.job(second['key'])['error']=='Source acquisition deferred by shared cooldown'
         with native.r.db() as db:
             assert tuple(db.execute('SELECT reason,attempts FROM source_acquisition_failures').fetchone())==('source_network_required',1)
-            assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]>time.time()+3500
+            assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]>time.time()+21500
         native.discover(owner,reference('r2'))
         current=await native.analyze(asset,purpose='perception')
         assert native.claim(owner)['job']['key']==current['key']
     asyncio.run(run())
+
+
+def test_cloud_reprobe_migration_preserves_failure_time_and_other_reasons(native):
+    from bridge.native_agents import migrate_network_reprobe_cooldown,source_retry_delay
+    assert [source_retry_delay('source_network_required',n) for n in (1,2,3,4)]==[21600,86400,259200,259200]
+    assert [source_retry_delay('source_unavailable',n) for n in (1,2,3)]==[3600,14400,86400]
+    assert source_retry_delay('unknown',1)==300
+    with native.r.db() as db:
+        db.execute("DELETE FROM source_acquisition_policy_migrations")
+        for i,attempts,reason,deadline in [('a',1,'source_network_required',4600),('b',2,'source_network_required',15400),('c',3,'source_network_required',87400),('d',1,'source_unavailable',4600)]:
+            db.execute("INSERT INTO source_acquisition_failures VALUES('owner',?,'r1',?,?,?)",(i,reason,attempts,deadline))
+        migrate_network_reprobe_cooldown(db)
+        expected=[('a',22600),('b',87400),('c',260200),('d',4600)]
+        assert [tuple(r) for r in db.execute('SELECT asset_id,next_attempt FROM source_acquisition_failures ORDER BY asset_id')]==expected
+        migrate_network_reprobe_cooldown(db)
+        assert [tuple(r) for r in db.execute('SELECT asset_id,next_attempt FROM source_acquisition_failures ORDER BY asset_id')]==expected
 
 
 def test_network_retry_requires_current_owner_and_failure_and_expires(native,monkeypatch):

@@ -185,6 +185,24 @@ class VisionResult(Strict):
         self.keywords=unique
         return self
 
+def source_retry_delay(reason,attempts):
+    """Confirmed network dependency merits a slower local-only reprobe.
+    Explicit network acquisition is separately authorized and unaffected."""
+    if reason=='unknown':return 300
+    delays=(21600,86400,259200) if reason=='source_network_required' else (3600,14400,86400)
+    return delays[min(max(1,attempts)-1,2)]
+
+
+def migrate_network_reprobe_cooldown(db):
+    """Extend existing confirmed-cloud deadlines once, relative to their
+    original failure time; never reset the clock on subsequent restarts."""
+    db.execute('CREATE TABLE IF NOT EXISTS source_acquisition_policy_migrations(id TEXT PRIMARY KEY)')
+    if db.execute("INSERT OR IGNORE INTO source_acquisition_policy_migrations VALUES('network-reprobe-v1')").rowcount:
+        db.execute("""UPDATE source_acquisition_failures SET next_attempt=next_attempt+
+            CASE WHEN attempts=1 THEN 18000 WHEN attempts=2 THEN 72000 ELSE 172800 END
+            WHERE reason='source_network_required' AND attempts>=1""")
+
+
 class NativeAgents:
     analysis_version=VERSION
     def __init__(self,runtime):
@@ -206,6 +224,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
                 reason TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt REAL NOT NULL,
                 PRIMARY KEY(agent_id,asset_id,revision))""")
+            migrate_network_reprobe_cooldown(db)
             db.execute("""CREATE TABLE IF NOT EXISTS source_local_observations(
                 agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
                 observed REAL NOT NULL,PRIMARY KEY(agent_id,asset_id,revision))""")
@@ -970,7 +989,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute('DELETE FROM source_local_observations WHERE agent_id=? AND asset_id=? AND revision=?',(agent,row[2],row[3]))
                 prior=db.execute("SELECT attempts FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?",(agent,row[2],row[3])).fetchone()
                 attempts=1+(prior[0] if prior else 0)
-                delay=(300 if reason=='unknown' else (3600,14400,86400)[min(attempts-1,2)])
+                delay=source_retry_delay(reason,attempts)
                 db.execute("""INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)
                     ON CONFLICT(agent_id,asset_id,revision) DO UPDATE SET reason=excluded.reason,attempts=excluded.attempts,next_attempt=excluded.next_attempt""",
                     (agent,row[2],row[3],reason,attempts,now+delay))
