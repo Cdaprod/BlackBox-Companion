@@ -216,3 +216,37 @@ def test_overview_shared_queue_and_expired_source_lease_are_not_active():
     assert stages['sampling']['active']==1 and stages['sampling']['queued'] is None
     assert stages['running']['active']==1 and stages['running']['queued'] is None
     assert stages['expired_sampling']['queued']==1 and stages['expired_sampling']['active'] is None
+
+
+def test_poster_overview_keeps_timestamp_free_evidence_separate():
+    import time
+    from bridge.prepared_poster_worker import SCHEMA, SPACE_JSON, identity
+    db=fixture()
+    db.executescript(SCHEMA)
+    db.execute('CREATE TABLE indexing_policy(id,payload)')
+    db.execute("INSERT INTO indexing_policy VALUES(1,'{}')")
+    db.execute("UPDATE native_assets SET payload=json_set(payload,'$.media_type','video','$.local_identifier',local_id)")
+    db.execute("DELETE FROM retrieval_records")
+    sha='a'*64
+    def add(owner,local,stamp):
+        key=identity(owner,'asset','r1',local,sha)
+        payload={'predicate':'poster_image_embedding','coverage':'poster_only',
+                 'representation_revision':'prepared-sha256:'+sha,'evidence_ids':['sha256:'+sha]}
+        db.execute('INSERT INTO prepared_poster_lineage VALUES(?,?,?,?,?,?,?,?)',(key,owner,'asset','r1',local,sha,'active',stamp))
+        db.execute('INSERT INTO retrieval_records VALUES(?,?,?,?,?,?,?,?)',(key,'asset','r1','apple_photos','L0',SPACE_JSON,array('f',[1.0]+[0.0]*255).tobytes(),json.dumps(payload)))
+        return key
+    key=add('owner','a',time.time()-10)
+    add('other','b',time.time()-10)
+    result=overview(db,'owner')
+    assert all(row['present']==0 for row in result['coverage'])
+    poster=result['posterEvidence']
+    assert (poster['present'],poster['eligible'],poster['vectors'],poster['committedLastHour'])==(1,1,1,1)
+    assert poster['projection']['population']==1
+    assert result['projection'] is None
+    assert selected_evidence(db,'owner','a','r1')['temporal'] is None
+    db.execute('UPDATE prepared_poster_lineage SET created=? WHERE id=?',(time.time()-3700,key))
+    assert overview(db,'owner')['posterEvidence']['committedLastHour']==0
+    db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.start_seconds',0) WHERE id=?",(key,))
+    assert overview(db,'owner')['posterEvidence']['vectors']==0
+    db.execute("UPDATE media_agents SET revoked=1 WHERE id='other'")
+    assert overview(db,'other')['posterEvidence']['vectors']==0

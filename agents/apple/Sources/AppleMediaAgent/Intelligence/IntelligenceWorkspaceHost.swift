@@ -42,6 +42,7 @@ struct IntelligenceWorkspaceHost: View {
             Divider()
             IntelligenceWorkspace(client: client, selection: selection, selectedEvidence: evidence,
                                   snapshot: overview?.snapshot, models: nil, projection: overview?.projection, captionProjection: overview?.captionProjection,
+                                  posterEvidence: overview?.posterEvidence,
                                   catalogDiscovery: catalogDiscovery, catalogAsset: catalogAsset, catalogObservedAt: catalogObservedAt,
                                   catalogDiscoveryUnavailable: catalogDiscoveryUnavailable, catalogAssetUnavailable: catalogAssetUnavailable,
                                   catalogRefreshing: catalogRefreshing, refreshCatalog: { catalogRefresh = UUID() })

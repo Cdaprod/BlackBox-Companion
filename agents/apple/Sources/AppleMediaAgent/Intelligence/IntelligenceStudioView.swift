@@ -4,6 +4,7 @@ import SwiftUI
 struct IntelligenceStudioView: View {
     let snapshot: IntelligenceSnapshot?
     let now: Date
+    var posterEvidence: IntelligenceOverview.PosterEvidence? = nil
 
     var body: some View {
         ScrollView {
@@ -23,6 +24,24 @@ struct IntelligenceStudioView: View {
                         metric("Committed vectors / hour", snapshot.committedVectorsPerHour.flatMap {
                             $0.isFinite && $0 >= 0 ? $0.formatted(.number.precision(.fractionLength(0))) : nil
                         } ?? "Unavailable")
+                    }
+                    if let poster = posterEvidence {
+                        GroupBox("Cached poster discovery · separate from L0–L3") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Text("Videos with poster vectors")
+                                    Spacer()
+                                    Text("\(poster.present.formatted()) / \(poster.eligible.formatted())").monospacedDigit()
+                                }
+                                if poster.eligible > 0 {
+                                    ProgressView(value: Double(poster.present) / Double(poster.eligible))
+                                }
+                                LabeledContent("Active poster vectors", value: poster.vectors.formatted())
+                                LabeledContent("Active vectors committed in last hour", value: poster.committedLastHour.formatted())
+                                Text("Poster similarity only. No source timestamp, video caption, motion or interval coverage.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                     GroupBox("Embedding coverage") {
                         VStack(alignment: .leading, spacing: 12) {

@@ -321,6 +321,43 @@ def related_evidence(db,agent,asset,revision):
     except (KeyError,ValueError,TypeError,AttributeError):return None
 
 # Both authoritative paths share the same own-agent eligible video denominator.
+def poster_overview(db,agent,eligible,args,total,now):
+    # Backwards compatible: older bridges/fixtures have no poster schema.
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_lineage'").fetchone():return None
+    try:
+        from .prepared_poster_worker import identity,SPACE_JSON
+    except ImportError:
+        from prepared_poster_worker import identity,SPACE_JSON
+    db.create_function('studio_poster_identity',5,identity,deterministic=True)
+    cohort="""WITH eligible AS MATERIALIZED ("""+eligible+"""), posters AS MATERIALIZED (
+        SELECT p.id,p.asset_id,p.created FROM prepared_poster_lineage p
+        JOIN eligible e ON e.id=p.asset_id AND e.revision=p.revision
+        JOIN media_agents g ON g.id=p.owner AND g.revoked=0
+        JOIN native_assets n ON n.agent_id=p.owner AND n.asset_id=p.asset_id AND n.local_id=p.local_id
+        JOIN retrieval_records r ON r.id=p.id AND r.asset_id=p.asset_id AND r.revision=p.revision
+        LEFT JOIN context_nodes c ON c.node_id=r.id
+        WHERE p.owner=? AND p.state='active' AND coalesce(c.active,1)=1
+        AND json_extract(n.payload,'$.revision')=p.revision
+        AND json_extract(n.payload,'$.local_identifier')=p.local_id
+        AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)
+        AND r.space=? AND r.level='L0' AND r.provider='apple_photos' AND length(r.vector)=1024
+        AND json_extract(r.payload,'$.predicate')='poster_image_embedding'
+        AND json_extract(r.payload,'$.coverage')='poster_only'
+        AND json_type(r.payload,'$.start_seconds') IS NULL AND json_type(r.payload,'$.end_seconds') IS NULL
+        AND json_extract(r.payload,'$.representation_revision')='prepared-sha256:'||p.derivative_sha256
+        AND json_extract(r.payload,'$.evidence_ids[0]')='sha256:'||p.derivative_sha256
+        AND p.id=studio_poster_identity(p.owner,p.asset_id,p.revision,p.local_id,p.derivative_sha256)
+    ) """
+    rows=db.execute(cohort+"""SELECT 'counts',count(DISTINCT asset_id),count(*),
+        coalesce(sum(created>? AND created<=?),0) FROM posters
+        UNION ALL SELECT 'sample',id,NULL,NULL FROM (SELECT id FROM posters ORDER BY id LIMIT 256)""",
+        args+[agent,SPACE_JSON,now-3600,now]).fetchall()
+    _,present,vectors,recent=rows[0]
+    ids=[row[1] for row in rows[1:]]
+    sample=db.execute("SELECT id,space,vector FROM retrieval_records WHERE id IN ("+",".join("?" for _ in ids)+") ORDER BY id",ids).fetchall() if ids else []
+    return {'present':present,'eligible':total,'vectors':vectors,'committedLastHour':recent,
+            'projection':project_sample(sample,now,agent)}
+
 def overview(db, agent):
     policy_row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
     if policy_row is None:raise ValueError('Indexing policy unavailable')
@@ -401,7 +438,8 @@ def overview(db, agent):
                   {'id':'sampling','title':'Native source sampling (one lease at a time)','active':jobs.get('sampling',0),'queued':None},
                   {'id':'running','title':'Bridge analysis (reported running)','active':jobs.get('running',0),'queued':None},
                   {'id':'expired_sampling','title':'Expired source leases awaiting recovery','active':None,'queued':jobs.get('expired_sampling',0)}],
-        'projection':project_sample(sample,now,agent),'captionProjection':project_sample(caption_sample,now,agent)}
+        'projection':project_sample(sample,now,agent),'captionProjection':project_sample(caption_sample,now,agent),
+        'posterEvidence':poster_overview(db,agent,eligible,args,total,now)}
 
 def project_sample(rows,now,agent):
     # Bounded deterministic sample, one exact stored space; no cross-space geometry.

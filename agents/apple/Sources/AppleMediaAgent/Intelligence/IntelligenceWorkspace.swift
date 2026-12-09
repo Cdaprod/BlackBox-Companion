@@ -10,6 +10,7 @@ struct IntelligenceWorkspace: View {
     let models: ModelRuntimeSnapshot?
     let projection: SemanticProjection?
     let captionProjection: SemanticProjection?
+    let posterEvidence: IntelligenceOverview.PosterEvidence?
     let catalogDiscovery: AgentDiscoveryEvidence?
     let catalogAsset: AgentAssetEvidence?
     let catalogObservedAt: Date?
@@ -36,7 +37,7 @@ struct IntelligenceWorkspace: View {
         }
     }
     @State private var page: Page = .catalog
-    @State private var captionSpace = false
+    @State private var projectionKind = "visual"
     @State private var captionID: String = ""
     private var captions: [PreparedCaptionEvidence] {
         selectedEvidence?.matches(selection) == true ? selectedEvidence?.preparedCaptions ?? [] : []
@@ -87,7 +88,7 @@ struct IntelligenceWorkspace: View {
         switch page {
         case .activity:
             TimelineView(.periodic(from: .now, by: 5)) { context in
-                IntelligenceStudioView(snapshot: snapshot, now: context.date)
+                IntelligenceStudioView(snapshot: snapshot, now: context.date, posterEvidence: posterEvidence)
             }
         case .catalog:
             if client != nil { AgentEvidenceView(reference: selection, discovery: catalogDiscovery, asset: catalogAsset, observedAt: catalogObservedAt, discoveryUnavailable: catalogDiscoveryUnavailable, assetUnavailable: catalogAssetUnavailable, refreshing: catalogRefreshing, refresh: refreshCatalog) }
@@ -95,7 +96,7 @@ struct IntelligenceWorkspace: View {
         case .models:
             TimelineView(.periodic(from: .now, by: 5)) { context in
                 ModelRuntimeView(snapshot: models, now: context.date,
-                                 corpusProjections: [projection, captionProjection].compactMap { $0 },
+                                 corpusProjections: [projection, captionProjection, posterEvidence?.projection].compactMap { $0 },
                                  storedSpace: selectedEvidence?.currentEmbedding(for: selection)?.space,
                                  history: selectedEvidence?.matches(selection) == true ? selectedEvidence?.inferenceHistory ?? [] : [],
                                  preparedCaptions: captions)
@@ -129,11 +130,16 @@ struct IntelligenceWorkspace: View {
             }
         case .universe:
             VStack(spacing: 8) {
-                Picker("Projection space", selection: $captionSpace) {
-                    Text("Direct visual").tag(false)
-                    Text("Prepared caption text").tag(true)
+                Picker("Projection space", selection: $projectionKind) {
+                    Text("Direct visual").tag("visual")
+                    Text("Prepared caption text").tag("caption")
+                    Text("Cached posters").tag("poster")
                 }.pickerStyle(.segmented).padding(12)
-                SemanticSpaceView(projection: captionSpace ? captionProjection : projection)
+                if projectionKind == "poster" {
+                    Text("Poster similarity · no video timestamps or motion claims")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                SemanticSpaceView(projection: projectionKind == "poster" ? posterEvidence?.projection : projectionKind == "caption" ? captionProjection : projection)
             }
         case .temporal:
             TemporalEvidenceView(evidence: selectedEvidence?.currentTemporal(for: selection),
