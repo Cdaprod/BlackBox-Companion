@@ -5,6 +5,7 @@ import io
 import json
 import math
 import time
+from urllib.error import HTTPError
 from PIL import Image
 try:
     from . import prepared_poster_worker as poster
@@ -68,6 +69,7 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
         super().__init__(native)
         self.cursor=''
         self.batch_limit=3
+        self.selection_turn=0
 
     def enabled(self):
         if not self.configured():return False
@@ -123,11 +125,23 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
         n=self.n;items=[];frames=[]
         with n.r.db() as db:
             q=caption.active_qualification(db)
-            rows=db.execute("""SELECT p.id,p.owner,p.asset_id,p.revision,p.derivative_sha256 FROM prepared_poster_lineage p
-                WHERE p.state='active' AND p.id>? AND NOT EXISTS(SELECT 1 FROM prepared_poster_description_lineage d WHERE d.parent=p.id)
-                ORDER BY p.id LIMIT 64""",(self.cursor,)).fetchall()
+            self.selection_turn+=1
+            recent=self.selection_turn%4==1
+            if recent:
+                rows=db.execute("""SELECT p.id,p.owner,p.asset_id,p.revision,p.derivative_sha256
+                    FROM prepared_poster_lineage p JOIN native_assets n ON n.agent_id=p.owner AND n.asset_id=p.asset_id AND n.local_id=p.local_id
+                    WHERE p.state='active' AND json_extract(n.payload,'$.revision')=p.revision
+                    AND json_extract(n.payload,'$.creation_date_ms') BETWEEN ? AND ?
+                    AND NOT EXISTS(SELECT 1 FROM prepared_poster_description_lineage d WHERE d.parent=p.id)
+                    ORDER BY json_extract(n.payload,'$.creation_date_ms') DESC,p.id LIMIT 64""",(int((time.time()-7*86400)*1000),int(time.time()*1000))).fetchall()
+            else:rows=[]
+            if not rows:
+                recent=False
+                rows=db.execute("""SELECT p.id,p.owner,p.asset_id,p.revision,p.derivative_sha256 FROM prepared_poster_lineage p
+                    WHERE p.state='active' AND p.id>? AND NOT EXISTS(SELECT 1 FROM prepared_poster_description_lineage d WHERE d.parent=p.id)
+                    ORDER BY p.id LIMIT 64""",(self.cursor,)).fetchall()
             for parent,owner,asset,rev,original in rows:
-                self.cursor=parent
+                if not recent:self.cursor=parent
                 if not poster.active_lineage(db,parent):continue
                 with n.prepared.db() as cache:
                     row=cache.execute("SELECT data FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='poster' AND state='ready'",(owner,asset,rev)).fetchone()
@@ -140,7 +154,8 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
                 items.append(item);frames.append(base64.b64encode(raw).decode())
                 if len(items)>=self.batch_limit:break
             else:
-                if len(rows)<64:self.cursor=''
+                if not recent and len(rows)<64:self.cursor=''
+        self.metrics['last_scan']={'rows':len(rows),'selected':len(items),'recent':recent}
         return items,frames
 
     def run(self,selection=None):
@@ -200,10 +215,17 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
             self.metrics['batch_limit']=self.batch_limit
             self.metrics['host_failure_streak']=0;self.consecutive_host_failures=0
             self.metrics['single_frame_circuit_open']=False
+            self.next_attempt=time.monotonic()+(2 if published else 20)
             return bool(published)
         except Exception as error:
+            if isinstance(error,HTTPError) and error.code==503 and phase=='host_inference':
+                self.metrics['host_deferrals']=self.metrics.get('host_deferrals',0)+1
+                self.metrics['last_deferral']={'phase':phase,'status':503}
+                self.next_attempt=time.monotonic()+10
+                return False
             self.metrics['errors']+=1
             self.metrics['last_error']={'phase':phase,'type':type(error).__name__}
+            if isinstance(error,HTTPError):self.metrics['last_error']['status']=error.code
             self.consecutive_host_failures+=1
             self.batch_limit=1;self.successful_batches=0
             self.metrics['batch_limit']=1

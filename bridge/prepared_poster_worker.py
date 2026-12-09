@@ -78,7 +78,7 @@ def valid_jpeg(raw):
     if not isinstance(raw,bytes) or not 0<len(raw)<=1_000_000:return False
     try:
         with Image.open(io.BytesIO(raw)) as image:
-            if image.format!='JPEG' or not 640<=max(image.size)<=768 or min(image.size)<1:return False
+            if image.format!='JPEG' or not 320<=max(image.size)<=768 or min(image.size)<96:return False
             image.verify()
         return True
     except (ValueError,OSError):return False
@@ -179,11 +179,13 @@ class PreparedPosterWorker:
                 for item,vector in zip(selected,vectors):
                     if n.maintenance:raise ValueError('Maintenance started')
                     if not self.current(db,item):continue
-                    key,owner,asset,rev,local,sha,_=item
+                    key,owner,asset,rev,local,sha,raw=item
+                    with Image.open(io.BytesIO(raw)) as image:width,height=image.size
                     payload={**provenance,'value':'Photos poster visual evidence; timestamp and video content unverified',
                         'level':'L0','predicate':'poster_image_embedding','coverage':'poster_only',
                         'epistemic_state':'encoded_visual_evidence','representation':'poster',
                         'representation_revision':'prepared-sha256:'+sha,'producer':SPACE,
+                        'poster_width':width,'poster_height':height,'poster_quality':'limited' if max(width,height)<640 else 'retina',
                         'evidence_ids':['sha256:'+sha]}
                     n.retrieval._write(db,key,asset,rev,SPACE_JSON,'L0','apple_photos',payload,vector)
                     db.execute('INSERT INTO prepared_poster_lineage VALUES(?,?,?,?,?,?,?,?)',(key,owner,asset,rev,local,sha,'active',time.time()))

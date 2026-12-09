@@ -80,10 +80,24 @@ import AppleMediaCore
     }
 
     private func image(for asset:PHAsset) async -> NSImage? {
+        let primary = await requestImage(for: asset, size: target, settings: options(), timeout: 6)
+        if let primary, let cg = primary.cgImage(forProposedRect:nil,context:nil,hints:nil),
+           max(cg.width,cg.height) >= 320, min(cg.width,cg.height) >= 96 { return primary }
+        guard !Task.isCancelled else { return nil }
+        // A smaller locally cached representation may exist even when the
+        // exact retina request needs an iCloud transfer. Never enable network.
+        let fallback = PHImageRequestOptions()
+        fallback.isNetworkAccessAllowed = false
+        fallback.deliveryMode = .fastFormat
+        fallback.resizeMode = .fast
+        return await requestImage(for: asset, size: CGSize(width:320,height:320), settings:fallback, timeout:4)
+    }
+
+    private func requestImage(for asset:PHAsset, size:CGSize, settings:PHImageRequestOptions, timeout:UInt64) async -> NSImage? {
         await withCheckedContinuation { continuation in
             let state=ImageRequest(continuation)
-            state.request=manager.requestImage(for:asset,targetSize:target,contentMode:.aspectFit,
-                                               options:options()) { preview,info in
+            state.request=manager.requestImage(for:asset,targetSize:size,contentMode:.aspectFit,
+                                               options:settings) { preview,info in
                 Task { @MainActor in
                     guard !state.completed else {return}
                     if info?[PHImageCancelledKey] as? Bool == true ||
@@ -99,7 +113,7 @@ import AppleMediaCore
                 }
             }
             state.timer=Task { @MainActor in
-                try? await Task.sleep(nanoseconds:6_000_000_000)
+                try? await Task.sleep(nanoseconds:timeout * 1_000_000_000)
                 guard !Task.isCancelled,!state.completed else {return}
                 if let request=state.request {manager.cancelImageRequest(request)}
                 state.finish(state.preview)

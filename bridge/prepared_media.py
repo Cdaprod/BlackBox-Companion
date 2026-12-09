@@ -100,7 +100,7 @@ AND json_extract(n.payload,'$.media_type')='video'"""
             db.execute('BEGIN IMMEDIATE')
             size=db.execute('SELECT coalesce(sum(bytes),0) FROM prepared').fetchone()[0]
             prior=db.execute('SELECT bytes,state,length(data) FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind=?',(owner,asset,revision,kind)).fetchone()
-            if kind=='frames' and prior and prior[1]=='ready' and prior[0]>0 and prior[2]>0:return True
+            if kind in ('frames','poster') and prior and prior[1]=='ready' and prior[0]>0 and prior[2]>0:return True
             if size-(prior[0] if prior else 0)+len(data)>self.budget or shutil.disk_usage(self.path.parent).free<2*1024**3:
                 db.execute("""INSERT INTO prepared(owner,asset,revision,kind,state,next_retry)
 VALUES(?,?,?,?,'capacity',?) ON CONFLICT(owner,asset,revision,kind)
@@ -115,7 +115,7 @@ DO UPDATE SET state='ready',data=excluded.data,bytes=excluded.bytes,job=NULL,nex
         if not self.budget or not self.policy().get('prepared_media'):return False
         try:
             with Image.open(io.BytesIO(raw)) as image:
-                if max(image.size)<640:raise ValueError('Limited-resolution source')
+                if max(image.size)<320 or min(image.size)<96:raise ValueError('Insufficient-resolution source')
             return self.save(owner,asset,revision,'poster',self.jpeg(raw,768,82))
         except (OSError,ValueError):
             self.miss(owner,asset,revision,'poster');return False
@@ -260,23 +260,26 @@ VALUES(?,?,?,?,'queued',1,?,?) ON CONFLICT(owner,asset,revision,kind)
 DO UPDATE SET state='queued',attempts=CASE WHEN prepared.state='queued' AND excluded.job IS NOT NULL AND prepared.job=excluded.job THEN attempts ELSE attempts+1 END,
 next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'""",(owner,asset,revision,kind,time.time()+180,job))
 
-    def recover_legacy_poster(self,agent):
+    def recover_legacy_poster(self,agent,limit=8):
         """Bounded local-only re-evaluation of ambiguous pre-lease failures.
         No repeated resurrection, no blanket reset, no cloud admission.
         """
-        if not self.budget or self.n.maintenance:return 0
+        if not self.budget or self.n.maintenance or not 1<=limit<=8:return 0
+        with self.n.thumbnails.lock:
+            if any(r.agent==agent for r in self.n.thumbnails.requests.values()):return 0
         policy=self.policy()
         if not policy.get('enabled') or not policy.get('prepared_media'):return 0
         now=time.time()
         cursor=self.cursor.get(('poster_legacy',agent),'')
         with self.db() as db:
-            if db.execute('SELECT 1 FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>? LIMIT 1',(agent,now-60)).fetchone():return 0
+            if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=limit:return 0
             rows=db.execute("""SELECT p.asset,p.revision,p.attempts FROM prepared p
                 WHERE p.owner=? AND p.kind='poster' AND p.state='blocked' AND p.job IS NULL
                 AND p.attempts>=3 AND p.next_retry<=? AND p.asset>?
                 AND NOT EXISTS(SELECT 1 FROM prepared_poster_legacy_recovery h
                     WHERE h.owner=p.owner AND h.asset=p.asset AND h.revision=p.revision)
                 ORDER BY p.asset LIMIT 64""",(agent,now,cursor)).fetchall()
+        admitted=0
         for asset,revision,attempts in rows:
             self.cursor[('poster_legacy',agent)]=asset
             if policy.get('asset_ids') and asset not in policy['asset_ids']:continue
@@ -297,7 +300,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                     WHERE r.asset_id=? AND r.revision=? AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",(asset,revision)).fetchone():continue
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
-                if db.execute('SELECT 1 FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>? LIMIT 1',(agent,now-60)).fetchone():return 0
+                if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=limit:return admitted
                 changed=db.execute("""UPDATE prepared SET state='retry_pending',attempts=2,next_retry=?
                     WHERE owner=? AND asset=? AND revision=? AND kind='poster' AND state='blocked' AND job IS NULL AND attempts=?
                     AND NOT EXISTS(SELECT 1 FROM prepared_poster_legacy_recovery WHERE owner=? AND asset=? AND revision=?)""",
@@ -307,9 +310,10 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
             # Ordinary broker requests are restricted to local PhotoKit
             # thumbnails; the durable lease accounting remains authoritative.
             if self.source(asset,revision,agent):self.n.thumbnails.request(agent=agent,asset_id=asset,revision=revision,local_id=local)
-            return 1
+            admitted+=1
+            if admitted>=limit:return admitted
         if len(rows)<64:self.cursor[('poster_legacy',agent)]=''
-        return 0
+        return admitted
 
     def queue_posters(self,agent):
         self.recover_legacy_poster(agent)
@@ -317,7 +321,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
             state=self.n.thumbnails.request(agent=owner,asset_id=asset,revision=revision,local_id=local)
             if state.get('jpeg'):
                 # A cached limited derivative is not another acquisition.
-                if max(state.get('width',0),state.get('height',0))<640:self.defer(owner,asset,revision,'poster')
+                if max(state.get('width',0),state.get('height',0))<320 or min(state.get('width',0),state.get('height',0))<96:self.defer(owner,asset,revision,'poster')
                 else:self.poster(owner,asset,revision,base64.b64decode(state['jpeg']))
             elif state['state'] in ('queued','claimed','not_local','capacity'):
                 # Broker queue/cache state is not a fresh PhotoKit attempt.

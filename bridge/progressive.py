@@ -922,6 +922,32 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 logging.getLogger(__name__).warning('Poster scheduling pending',exc_info=True)
             await asyncio.sleep(1)
 
+    async def poster_description_loop(self):
+        """Independent qualified text enrichment; share the native inference reservation."""
+        worker=self.prepared_poster_descriptions
+        while True:
+            worker.metrics['scheduler_tick_at']=time.time()
+            try:
+                if self.n.maintenance:worker.metrics['scheduler_state']='maintenance'
+                elif self.n.keyword_busy:worker.metrics['scheduler_state']='reservation_busy'
+                elif not self.n.retrieval.governor.background_allowed():worker.metrics['scheduler_state']='foreground_yield'
+                else:
+                    policy=await asyncio.to_thread(self.current_policy)
+                    if not (policy.enabled and policy.semantic_enrichment and policy.prepared_media):
+                        worker.metrics['scheduler_state']='policy_disabled'
+                    elif not await asyncio.to_thread(worker.enabled):
+                        worker.metrics['scheduler_state']='not_activated'
+                    else:
+                        worker.metrics['scheduler_state']='ready_or_cooldown'
+                        await self.prepared_caption_step(policy,worker)
+            except asyncio.CancelledError:raise
+            except Exception as error:
+                worker.metrics['scheduler_state']='scheduler_error'
+                worker.metrics['scheduler_error_type']=type(error).__name__
+                worker.next_attempt=time.monotonic()+10
+                logging.getLogger(__name__).warning('Poster description scheduling pending',exc_info=True)
+            await asyncio.sleep(1)
+
     async def editorial_loop(self):
         while True:
             try:
@@ -937,8 +963,6 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 with self.r.db() as db:policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
                 if policy.enabled and not self.n.maintenance and self.n.retrieval.governor.background_allowed():
                     await self.prepared_caption_step(policy)
-                    if not self.n.maintenance and self.n.retrieval.governor.background_allowed():
-                        await self.prepared_caption_step(policy,self.prepared_poster_descriptions)
                     if policy.temporal_depth:
                         await asyncio.to_thread(self.depth.reconcile_visual_reuse_page,policy)
                     if os.getenv('MEDIA_HISTORICAL_SHORT_SEMANTICS','0')=='1':
@@ -1020,6 +1044,7 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
         relationships=asyncio.create_task(self.relationship_loop()) if self.n.pipeline_enabled else None
         editorial=asyncio.create_task(self.editorial_loop()) if self.n.pipeline_enabled else None
         posters=asyncio.create_task(self.poster_loop()) if self.n.pipeline_enabled else None
+        descriptions=asyncio.create_task(self.poster_description_loop()) if self.n.pipeline_enabled else None
         try:
             while True:
                 try:await self.step()
@@ -1027,7 +1052,7 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                 except Exception:logging.getLogger(__name__).warning('Indexing admission pending',exc_info=True)
                 await asyncio.sleep(2)
         finally:
-            background=[task for task in (relationships,editorial,posters) if task is not None]
+            background=[task for task in (relationships,editorial,posters,descriptions) if task is not None]
             for task in background:task.cancel()
             if background:await asyncio.gather(*background,return_exceptions=True)
 
