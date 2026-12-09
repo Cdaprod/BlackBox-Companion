@@ -1,7 +1,10 @@
 """Text-only L0 backfill from three authoritative prepared-frame captions."""
 import hashlib
 import json
+import math
 import time
+from collections import deque
+from urllib.error import HTTPError
 
 try:
     from .frame_caption_admission import SPACE,PRODUCER,canonical
@@ -17,7 +20,11 @@ SCHEMA="""CREATE TABLE IF NOT EXISTS prepared_caption_summary_lineage(
 id TEXT PRIMARY KEY,owner TEXT NOT NULL,asset_id TEXT NOT NULL,
 revision TEXT NOT NULL,inputs TEXT NOT NULL,state TEXT NOT NULL,created REAL NOT NULL,
 UNIQUE(owner,asset_id,revision));
-CREATE INDEX IF NOT EXISTS prepared_summary_owner ON prepared_caption_summary_lineage(owner,state);"""
+CREATE INDEX IF NOT EXISTS prepared_summary_owner ON prepared_caption_summary_lineage(owner,state);
+CREATE TABLE IF NOT EXISTS prepared_summary_failures(
+id TEXT PRIMARY KEY,owner TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
+reason TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS prepared_summary_failure_scope ON prepared_summary_failures(owner,asset_id,revision,next_attempt);"""
 
 def record(owner,asset,revision,inputs):
     if not isinstance(inputs,list) or len(inputs)!=3:raise ValueError('Three admitted captions required')
@@ -54,7 +61,9 @@ def cohort(db,agent):
     """Consume a materialized, owner-scoped authoritative prepared CTE."""
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_caption_summary_lineage'").fetchone():
         return "summaries AS MATERIALIZED (SELECT id,asset_id FROM prepared WHERE 0)",[]
-    db.create_function('prepared_summary_payload_matches',6,payload_matches,deterministic=True)
+    # Reuse the connection-local function even when other cursors are active.
+    if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='prepared_summary_payload_matches' AND narg=6").fetchone():
+        db.create_function('prepared_summary_payload_matches',6,payload_matches,deterministic=True)
     return """summaries AS MATERIALIZED (
         SELECT s.id,s.asset_id FROM prepared_caption_summary_lineage s
         JOIN retrieval_records r ON r.id=s.id AND r.asset_id=s.asset_id AND r.revision=s.revision
@@ -115,13 +124,14 @@ def select(native,limit=12):
                 SELECT p.asset_id,p.revision FROM prepared p JOIN flags f ON f.id=p.asset_id
                 WHERE NOT f.summary
                 AND NOT EXISTS(SELECT 1 FROM prepared_caption_summary_lineage s WHERE s.owner=? AND s.asset_id=p.asset_id AND s.revision=p.revision)
+                AND NOT EXISTS(SELECT 1 FROM prepared_summary_failures x WHERE x.owner=? AND x.asset_id=p.asset_id AND x.revision=p.revision AND x.next_attempt>?)
                 AND NOT EXISTS(SELECT 1 FROM indexing_progress x WHERE x.asset_id=p.asset_id AND x.revision=p.revision AND x.state='stopped')
                 AND NOT EXISTS(SELECT 1 FROM semantic_enrichment x WHERE x.asset_id=p.asset_id AND x.revision=p.revision AND x.state='stopped')
                 AND NOT EXISTS(SELECT 1 FROM temporal_depth_jobs x WHERE x.asset_id=p.asset_id AND x.revision=p.revision AND x.state='stopped')
                 GROUP BY p.asset_id,p.revision HAVING count(*)=3 AND count(DISTINCT p.seconds)=3
                 ORDER BY p.asset_id,p.revision LIMIT ?)
                 SELECT p.asset_id,p.revision,p.id,p.payload FROM prepared p JOIN targets t
-                ON t.asset_id=p.asset_id AND t.revision=p.revision ORDER BY p.asset_id,p.revision,p.seconds,p.id""",params+[owner,limit-len(work)]).fetchall()
+                ON t.asset_id=p.asset_id AND t.revision=p.revision ORDER BY p.asset_id,p.revision,p.seconds,p.id""",params+[owner,owner,time.time(),limit-len(work)]).fetchall()
             groups={}
             for asset,rev,identity,payload in rows:groups.setdefault((asset,rev),[]).append({'id':identity,'payload':payload})
             for (asset,rev),inputs in groups.items():
@@ -131,17 +141,51 @@ def select(native,limit=12):
             if len(work)>=limit:break
     return work
 
+def embedding_batches(native,model,texts,max_calls=9):
+    """Bounded breadth-first bisection of input-specific rejection.
+    Infrastructure/model failures propagate; never multiply a service outage."""
+    pending=deque([texts]);valid={};rejected={};calls=0
+    while pending and calls<max_calls:
+        batch=pending.popleft()
+        if not batch:continue
+        calls+=1
+        try:
+            result=native.r.ollama('/api/embed',{'model':model,'input':batch,'truncate':False,'keep_alive':-1})
+        except HTTPError as error:
+            if error.code not in (413,422):raise
+            if len(batch)==1:rejected[batch[0]]='input_rejected';continue
+            middle=len(batch)//2
+            pending.extend((batch[:middle],batch[middle:]))
+            continue
+        vectors=result.get('embeddings')
+        if not isinstance(vectors,list) or len(vectors)!=len(batch):raise ValueError('Incomplete embedding response')
+        for value,vector in zip(batch,vectors):
+            try:
+                v=native.normalized(vector)
+                if len(v)!=SPACE['dimensions'] or not all(math.isfinite(x) for x in v) or abs(sum(x*x for x in v)-1)>.002:
+                    raise ValueError('Invalid vector contract')
+            except (TypeError,ValueError,OverflowError):
+                rejected[value]='invalid_vector'
+                continue
+            valid[value]=v
+    return valid,rejected
+
+def defer_input(db,owner,asset,revision,identity,reason,now):
+    attempts=1+int((db.execute('SELECT attempts FROM prepared_summary_failures WHERE id=?',(identity,)).fetchone() or [0])[0])
+    jitter=int(hashlib.sha256((identity+str(attempts)).encode()).hexdigest()[:8],16)/0xffffffff
+    delay=min(86400,900*2**min(attempts-1,7))*(.5+.5*jitter)
+    db.execute("""INSERT INTO prepared_summary_failures VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET reason=excluded.reason,attempts=excluded.attempts,next_attempt=excluded.next_attempt""",
+        (identity,owner,asset,revision,reason,attempts,now+delay))
+
 def publish(native,work):
     if not work or native.maintenance:return 0
     if len(work)>24:raise ValueError('Bounded summary batch required')
     model,digest=native.embedding_space()
     if model!=SPACE['model'] or digest.removeprefix('sha256:')!=SPACE['digest']:raise ValueError('Canonical text model changed')
     texts=list(dict.fromkeys(item[-1]['value'] for item in work))
-    response=native.r.ollama('/api/embed',{'model':model,'input':texts,'truncate':False,'keep_alive':-1})
-    vectors=[native.normalized(v) for v in response['embeddings']]
-    if len(vectors)!=len(texts) or any(len(v)!=SPACE['dimensions'] for v in vectors):raise ValueError('Incomplete summary embeddings')
+    by_text,rejected=embedding_batches(native,model,texts)
     if native.embedding_space()!=(model,digest):raise ValueError('Canonical text model changed during embedding')
-    by_text=dict(zip(texts,vectors))
     try:
         from .native_intelligence_inspection import prepared_caption_query,current_video_coverages
     except ImportError:
@@ -168,9 +212,15 @@ def publish(native,work):
                 if record(owner,asset,rev,inputs)!=(identity,observation):continue
                 if db.execute('SELECT 1 FROM context_nodes WHERE node_id=? AND active=0',(identity,)).fetchone():continue
                 if db.execute("SELECT 1 FROM prepared_caption_summary_lineage WHERE owner=? AND asset_id=? AND revision=?",(owner,asset,rev)).fetchone():continue
+                value=observation['value']
+                if value in rejected:
+                    defer_input(db,owner,asset,rev,identity,rejected[value],time.time())
+                    continue
+                if value not in by_text:continue # split budget exhausted; leave pending
                 db.execute("INSERT INTO prepared_caption_summary_lineage VALUES(?,?,?,?,?,'active',?)",(identity,owner,asset,rev,canonical(inputs),time.time()))
                 native.retrieval._write(db,identity,asset,rev,SPACE_JSON,'L0','apple_photos',observation,by_text[observation['value']])
                 if not active(db,identity):raise ValueError('Summary lineage verification failed')
+                db.execute('DELETE FROM prepared_summary_failures WHERE id=?',(identity,))
                 written+=1
     if written:native.retrieval.reconcile()
     return written

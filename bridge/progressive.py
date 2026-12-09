@@ -5,6 +5,7 @@ import hashlib
 import logging
 import math
 import os
+import random
 import time
 from typing import Literal
 try:
@@ -52,7 +53,7 @@ class ProgressiveIndexing:
         self._local_preference_turn=0
         self._frontier_coverage_cursor=('','')
         self.coverage_metrics={'state':'not_started'}
-        self.summary_backfill_metrics={'runs':0,'published':0,'last':None}
+        self.summary_backfill_metrics={'runs':0,'published':0,'errors':0,'failure_streak':0,'last':None}
         self._summary_backfill_after=0.
         self.prepared_captions=PreparedCaptionWorker(native)
         self.prepared_posters=PreparedPosterWorker(native)
@@ -998,7 +999,17 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             self.summary_backfill_metrics['runs']+=1
             self.summary_backfill_metrics['published']+=written
             self.summary_backfill_metrics['last']={'selected':len(work),'published':written,'at':time.time()}
+            self.summary_backfill_metrics['failure_streak']=0
             self._summary_backfill_after=time.monotonic()+(5 if written else 30)
+        except Exception as error:
+            metrics=self.summary_backfill_metrics
+            metrics['errors']+=1
+            metrics['failure_streak']+=1
+            delay=random.uniform(.5,1)*min(300,10*2**min(metrics['failure_streak']-1,5))
+            metrics['last_error_type']=type(error).__name__
+            metrics['retry_delay_seconds']=round(delay,2)
+            self._summary_backfill_after=time.monotonic()+delay
+            logging.getLogger(__name__).warning('Summary backfill deferred',exc_info=True)
         finally:n.keyword_busy=False
 
     async def relationship_loop(self):
