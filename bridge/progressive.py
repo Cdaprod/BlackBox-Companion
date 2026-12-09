@@ -586,7 +586,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             if lane==3 and await self.depth.step(policy):
                 self.n.retrieval.governor.background_started();return
             if lane==4:
-                if await self.n.perception.quality.advance() or self.n.production.propose_next() or (policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill)) or await asyncio.to_thread(self.n.production.hydrate_related,policy):
+                if await self.n.perception.quality.advance() or await self.propose_next() or (policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill)) or await asyncio.to_thread(self.n.production.hydrate_related,policy):
                     self.n.retrieval.governor.background_started();return
             if await self.base_step(policy):return
             if await self.enrich(policy) or await self.depth.step(policy):
@@ -594,7 +594,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             await asyncio.to_thread(self.checkpoint_if_drained);return
         if await self.n.perception.quality.advance():
             self.n.retrieval.governor.background_started();return
-        if self.n.production.propose_next():return
+        if await self.propose_next():return
         if policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill):
             self.n.retrieval.governor.background_started();return
         if enabled and not await self.refresh_configuration():return
@@ -783,8 +783,17 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                         elif await self.enrich(policy):return
                     if policy.temporal_depth and await self.depth.step(policy,'understanding'):return
         if not pending and not self.n.inflight:
-            if await self.n.perception.quality.advance() or self.n.production.propose_next() or (policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill)):return
+            if await self.n.perception.quality.advance() or await self.propose_next() or (policy.concept_tags and await asyncio.to_thread(self.n.tags.backfill)):return
             await asyncio.to_thread(self.checkpoint_if_drained)
+
+    async def propose_next(self):
+        # Creative reconciliation traverses persisted evidence and may perform
+        # multiple SQLite reads. Do not occupy the HTTP event loop.
+        task=asyncio.create_task(asyncio.to_thread(self.n.production.propose_next))
+        try:return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            await task
+            raise
 
     async def prepared_caption_step(self,policy):
         worker=self.prepared_captions

@@ -53,12 +53,13 @@ print(json.dumps({'vectors':[x[0] for x in d.execute('SELECT id FROM retrieval_r
  d.execute("SELECT count(*) FROM render_requests WHERE cancelled=0").fetchone()[0]]}))""")
 
 def wait_ready():
-    for _ in range(8):
+    for attempt in range(1,9):
         try:
-            if api("/api/health") is not None:
+            if api("/api/health",quiet=True) is not None:
                 return
-        except Exception:
-            time.sleep(3)
+        except (subprocess.CalledProcessError,subprocess.TimeoutExpired,OSError,json.JSONDecodeError) as error:
+            print(f"Bridge readiness pending ({attempt}/8): {type(error).__name__}",flush=True)
+        if attempt<8:time.sleep(3)
     raise RuntimeError("Bridge readiness unverified")
 
 def resume():

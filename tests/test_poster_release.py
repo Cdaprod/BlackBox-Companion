@@ -38,3 +38,14 @@ class PosterReleaseTests(unittest.TestCase):
             release.check_retention(old,new)
             for delta in ({'poster_ids':[]},{'poster_activation':None},{'posters':None}):
                 with self.assertRaises(RuntimeError):release.check_retention(old,{**new,**delta})
+
+
+    def test_readiness_retries_are_concise_and_bounded(self):
+        import subprocess
+        with patch.object(release,'api',side_effect=[subprocess.CalledProcessError(1,['probe']),{'state':'ready'}]) as api, patch.object(release.time,'sleep'),patch('builtins.print') as report:
+            release.wait_ready()
+            self.assertEqual(api.call_count,2)
+            self.assertTrue(all(c.kwargs.get('quiet') for c in api.call_args_list))
+            self.assertIn('readiness pending',report.call_args.args[0])
+        with patch.object(release,'api',side_effect=OSError('not ready')),patch.object(release.time,'sleep'),patch('builtins.print'):
+            with self.assertRaisesRegex(RuntimeError,'readiness unverified'):release.wait_ready()

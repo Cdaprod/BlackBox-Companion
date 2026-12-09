@@ -1257,3 +1257,22 @@ def test_base_reconciliation_does_not_block_async_loop(native,monkeypatch):
             release.set()
             await asyncio.wait_for(task,2)
     asyncio.run(run())
+
+
+def test_creative_reconciliation_does_not_block_async_loop(native,monkeypatch):
+    import threading
+    entered=threading.Event();release=threading.Event()
+    def propose():
+        entered.set()
+        assert release.wait(3)
+        return True
+    monkeypatch.setattr(native.production,'propose_next',propose)
+    async def run():
+        task=asyncio.create_task(native.indexer.propose_next())
+        try:
+            assert await asyncio.to_thread(entered.wait,1)
+            assert not task.done()
+        finally:
+            release.set()
+        assert await asyncio.wait_for(task,2)
+    asyncio.run(run())

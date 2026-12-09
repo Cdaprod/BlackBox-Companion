@@ -21,14 +21,15 @@ REVISION="f9972ac22e696a105c482202646979e33e4b5a1e"
 MODEL=Path.home()/".cache/huggingface/hub/models--google--embeddinggemma-2/snapshots"/REVISION
 SITE=ROOT/".runtime/mvge-mlx-benchmark/venv/lib/python3.13/site-packages"
 
-def bridge(source, data=None, timeout=60):
+def bridge(source, data=None, timeout=60, *, quiet=False):
     return json.loads(subprocess.check_output([DOCKER,"exec","-i",CONTAINER,"python","-c",source],
-        input=None if data is None else json.dumps(data),text=True,timeout=timeout))
+        input=None if data is None else json.dumps(data),text=True,timeout=timeout,
+        stderr=subprocess.PIPE if quiet else None))
 
-def api(path,post=False):
+def api(path,post=False,*,quiet=False):
     return bridge("""import os,json,urllib.request
 r=urllib.request.Request('http://127.0.0.1:8795'+"""+repr(path)+""",headers={'Authorization':'Bearer '+os.environ['BRIDGE_TOKEN']},method="""+repr("POST" if post else "GET")+""")
-print(json.dumps(json.load(urllib.request.urlopen(r,timeout=40))))""")
+print(json.dumps(json.load(urllib.request.urlopen(r,timeout=40))))""",quiet=quiet)
 
 def active():
     return bridge("""import os,sqlite3,json,time
