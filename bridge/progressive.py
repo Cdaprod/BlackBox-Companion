@@ -12,11 +12,13 @@ try:
     from .temporal_depth import TemporalDepth
     from .prepared_caption_worker import PreparedCaptionWorker
     from .prepared_poster_worker import PreparedPosterWorker
+    from .prepared_poster_description import PreparedPosterDescriptionWorker
 except ImportError:
     from native_reference import acquisition_retry_at
     from temporal_depth import TemporalDepth
     from prepared_caption_worker import PreparedCaptionWorker
     from prepared_poster_worker import PreparedPosterWorker
+    from prepared_poster_description import PreparedPosterDescriptionWorker
 from fastapi import HTTPException,Request
 from pydantic import BaseModel,ConfigDict,Field
 
@@ -50,6 +52,7 @@ class ProgressiveIndexing:
         self._local_preference_turn=0
         self.prepared_captions=PreparedCaptionWorker(native)
         self.prepared_posters=PreparedPosterWorker(native)
+        self.prepared_poster_descriptions=PreparedPosterDescriptionWorker(native)
         with self.r.db() as db:
             db.executescript('''CREATE TABLE IF NOT EXISTS indexing_policy(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT);
 CREATE TABLE IF NOT EXISTS indexing_progress(asset_id TEXT,revision TEXT,state TEXT,attempts INTEGER,next_attempt REAL,job_key TEXT,error TEXT,updated REAL,PRIMARY KEY(asset_id,revision));
@@ -795,8 +798,8 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             await task
             raise
 
-    async def prepared_caption_step(self,policy):
-        worker=self.prepared_captions
+    async def prepared_caption_step(self,policy,worker=None):
+        worker=worker or self.prepared_captions
         if not (policy.enabled and policy.semantic_enrichment and policy.prepared_media and worker.enabled()):
             return False
         n=self.n
@@ -934,6 +937,8 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 with self.r.db() as db:policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
                 if policy.enabled and not self.n.maintenance and self.n.retrieval.governor.background_allowed():
                     await self.prepared_caption_step(policy)
+                    if not self.n.maintenance and self.n.retrieval.governor.background_allowed():
+                        await self.prepared_caption_step(policy,self.prepared_poster_descriptions)
                     if policy.temporal_depth:
                         await asyncio.to_thread(self.depth.reconcile_visual_reuse_page,policy)
                     if os.getenv('MEDIA_HISTORICAL_SHORT_SEMANTICS','0')=='1':
@@ -1053,6 +1058,7 @@ def install(app,indexer,require_auth):
             'host_health':indexer.n.perception.host_health,'active_batch_limit':indexer.n.perception.admission_limit(),
             'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics),
             'prepared_posters':dict(indexer.prepared_posters.metrics),
+            'prepared_poster_descriptions':dict(indexer.prepared_poster_descriptions.metrics),
             'discovery_frontier':dict(indexer.frontier_metrics)}
 
     @app.post('/api/media/index/prepared-captions/activation')
@@ -1066,6 +1072,12 @@ def install(app,indexer,require_auth):
         require_auth(req)
         try:return indexer.prepared_posters.activate(enabled,space_digest)
         except (ValueError,OSError,RuntimeError):raise HTTPException(409,'Prepared poster activation unavailable')
+
+    @app.post('/api/media/index/prepared-poster-descriptions/activation')
+    def prepared_poster_description_activation(req:Request,enabled:bool,qualification:str|None=None):
+        require_auth(req)
+        try:return indexer.prepared_poster_descriptions.activate(enabled,qualification)
+        except (ValueError,OSError,RuntimeError):raise HTTPException(409,'Prepared poster description activation unavailable')
 
     @app.post('/api/media/index/maintenance')
     def maintenance(req:Request,enabled:bool):

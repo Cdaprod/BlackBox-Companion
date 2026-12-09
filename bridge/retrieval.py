@@ -19,9 +19,11 @@ from urllib.error import HTTPError
 try:
     from .frame_caption_admission import active_lineage as prepared_caption_active
     from .prepared_poster_worker import SCHEMA as POSTER_SCHEMA, active_lineage as prepared_poster_active
+    from .prepared_poster_description import SCHEMA as POSTER_DESCRIPTION_SCHEMA, active_lineage as prepared_poster_description_active
 except ImportError:
     from frame_caption_admission import active_lineage as prepared_caption_active
     from prepared_poster_worker import SCHEMA as POSTER_SCHEMA, active_lineage as prepared_poster_active
+    from prepared_poster_description import SCHEMA as POSTER_DESCRIPTION_SCHEMA, active_lineage as prepared_poster_description_active
 
 
 def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False)
@@ -171,6 +173,7 @@ CREATE TABLE IF NOT EXISTS asset_geometry(asset_id TEXT PRIMARY KEY,width INTEGE
 CREATE INDEX IF NOT EXISTS geometry_orientation ON asset_geometry(orientation,asset_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,provider,level,asset_id,scope,tokenize='unicode61');''')
             db.executescript(POSTER_SCHEMA)
+            db.executescript(POSTER_DESCRIPTION_SCHEMA)
             if not db.execute('SELECT 1 FROM retrieval_metadata WHERE key="geometry_v1"').fetchone():
                 db.execute("INSERT OR REPLACE INTO asset_geometry SELECT DISTINCT n.asset_id,json_extract(n.payload,'$.width'),json_extract(n.payload,'$.height'),CASE WHEN json_extract(n.payload,'$.width')>json_extract(n.payload,'$.height') THEN 'landscape' WHEN json_extract(n.payload,'$.width')<json_extract(n.payload,'$.height') THEN 'portrait' ELSE 'square' END FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=json_extract(n.payload,'$.revision')")
                 db.execute('UPDATE retrieval_records SET synced=0 WHERE asset_id IN (SELECT asset_id FROM asset_geometry) AND vector IS NOT NULL')
@@ -263,6 +266,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_caption_lineage'").fetchone():
             db.execute("UPDATE prepared_caption_lineage SET state='source_changed' WHERE asset_id=? AND revision!=? AND state='active'",(asset,revision))
         db.execute("UPDATE prepared_poster_lineage SET state='source_changed' WHERE asset_id=? AND revision!=? AND state='active'",(asset,revision))
+        db.execute("UPDATE prepared_poster_description_lineage SET state='source_changed' WHERE asset_id=? AND revision!=? AND state='active'",(asset,revision))
         stale=db.execute('SELECT rowid,id,space FROM retrieval_records WHERE asset_id=? AND revision!=?',(asset,revision)).fetchall()
         for rowid,identity,space in stale:
             if space:db.execute('INSERT OR IGNORE INTO retrieval_deletions VALUES(?,?)',(space,identity))
@@ -401,6 +405,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
                 if not row:continue
                 if identity.endswith(':prepared-caption-v1') and not prepared_caption_active(db,identity):continue
                 if identity.endswith(':prepared-poster-v1') and (audience!='operator' or 'semantic' not in ranks['signals'] or not prepared_poster_active(db,identity)):continue
+                if identity.endswith(':prepared-poster-description-v1') and (audience!='operator' or not prepared_poster_description_active(db,identity)):continue
                 projection=None
                 if identity.endswith(':short-interval-v1'):
                     if not self.short_projection_valid(db,identity):continue

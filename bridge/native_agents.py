@@ -17,6 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator, AliasChoices
 try:
     from .frame_caption_admission import invalidate_owner as invalidate_prepared_caption_owner, supersede_inferred_frame
     from .prepared_poster_worker import invalidate_owner as invalidate_prepared_poster_owner
+    from .prepared_poster_description import invalidate_owner as invalidate_prepared_poster_description_owner
     from .media_intelligence import Observation, analysis_identity
     from .retrieval import Retrieval
     from .curation import Curation
@@ -35,6 +36,7 @@ try:
 except ImportError:
     from frame_caption_admission import invalidate_owner as invalidate_prepared_caption_owner, supersede_inferred_frame
     from prepared_poster_worker import invalidate_owner as invalidate_prepared_poster_owner
+    from prepared_poster_description import invalidate_owner as invalidate_prepared_poster_description_owner
     from media_intelligence import Observation, analysis_identity
     from retrieval import Retrieval
     from curation import Curation
@@ -1186,6 +1188,7 @@ def install(app,native,require_auth):
             invalidate_agent(db,agent)
             invalidate_prepared_caption_owner(db,native.retrieval,agent)
             invalidate_prepared_poster_owner(db,native.retrieval,agent)
+            invalidate_prepared_poster_description_owner(db,native.retrieval,agent)
         native.thumbnails.revoke(agent)
         native.prepared.revoke(agent)
         native.browser_previews.revoke(agent)

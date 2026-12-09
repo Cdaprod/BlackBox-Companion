@@ -483,3 +483,76 @@ def test_cached_limited_poster_does_not_consume_retry_budget(native,monkeypatch)
         with native.prepared.db() as db:
             assert db.execute("SELECT state,attempts FROM prepared WHERE asset=?",(asset,)).fetchone()==('retry_pending',0)
             db.execute('UPDATE prepared SET next_retry=0')
+
+
+def test_poster_description_is_private_exact_and_timestamp_free(native,monkeypatch):
+    import hashlib
+    from bridge import prepared_poster_worker as poster,prepared_poster_description as desc,frame_caption_admission as caption
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    image=io.BytesIO();Image.new('RGB',(768,432),'blue').save(image,'JPEG')
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,semantic_enrichment=True,prepared_media=True,include_screen_media=True).model_dump_json(),))
+    assert native.prepared.poster(agent,asset,'r1',image.getvalue())
+    raw=native.prepared.lookup(asset,'r1','poster',agent);sha=hashlib.sha256(raw).hexdigest()
+    report={'checkpoint':caption.PRODUCER.rsplit(':',1)[1],'sample_count':24,'valid':24,'matched_top1':24,'mean_paired_cosine':.8,'mean_shuffled_cosine':.1}
+    q=caption.qualification_digest(report)
+    with native.r.db() as db:
+        local=db.execute('SELECT local_id FROM native_assets WHERE asset_id=?',(asset,)).fetchone()[0]
+        parent=poster.identity(agent,asset,'r1',local,sha)
+        native.retrieval._write(db,parent,asset,'r1',poster.SPACE_JSON,'L0','apple_photos',{'level':'L0','predicate':'poster_image_embedding','coverage':'poster_only','value':'Poster','representation_revision':'prepared-sha256:'+sha,'evidence_ids':['sha256:'+sha]},[1.]+[0.]*255)
+        db.execute('INSERT INTO prepared_poster_lineage VALUES(?,?,?,?,?,?,?,?)',(parent,agent,asset,'r1',local,sha,'active',time.time()))
+        db.execute('INSERT INTO retrieval_metadata VALUES(?,?)',(caption.ACTIVATION_KEY,q))
+    worker=native.indexer.prepared_poster_descriptions
+    assert worker.select()==([],[])
+    caps={'contract':'independent-frame-caption-v1','producer':caption.PRODUCER,'prompt_digest':caption.PROMPT_DIGEST,'qualification':report,'qualification_digest':q}
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/capabilities':return {'captioning':caps}
+        assert path=='/captions'
+        return {**caps,'frame_sha256':[hashlib.sha256(base64.b64decode(f)).hexdigest() for f in body['frames']],'captions':['A blue rectangle fills the image']*len(body['frames'])}
+    monkeypatch.setattr(native.perception,'call',call)
+    monkeypatch.setattr(native,'vision',lambda *a,**kw:{'models':[]})
+    monkeypatch.setattr(native,'embedding_space',lambda:(caption.SPACE['model'],caption.SPACE['digest']))
+    monkeypatch.setattr(native.r,'ollama',lambda path,body:{'embeddings':[[1.]+[0.]*383 for _ in body['input']]})
+    worker.activate(True,q)
+    selection=worker.select()
+    assert len(selection[0])==1
+    # The host may return a valid caption for the wrong derivative.
+    good_call=native.perception.call
+    def wrong_digest(path,body=None):
+        reply=good_call(path,body)
+        if path=='/captions':reply['frame_sha256']=['0'*64]
+        return reply
+    monkeypatch.setattr(native.perception,'call',wrong_digest)
+    assert not worker.run(selection)
+    with native.r.db() as db:assert db.execute('SELECT count(*) FROM prepared_poster_description_lineage').fetchone()[0]==0
+    monkeypatch.setattr(native.perception,'call',good_call)
+    worker.next_attempt=0
+    assert worker.run(selection),worker.metrics
+    key=selection[0][0][0]
+    with native.r.db() as db:
+        assert desc.active_lineage(db,key)
+        payload=json.loads(db.execute('SELECT payload FROM retrieval_records WHERE id=?',(key,)).fetchone()[0])
+        assert payload['predicate']=='visible_poster_description'
+        assert 'start_seconds' not in payload and 'end_seconds' not in payload
+        assert db.execute('SELECT count(*) FROM semantic_observations').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+    assert [m['node_id'] for m in native.retrieval.search('',[],'blue')['matches']]==[key]
+    native.retrieval.set_scope(asset,'personal')
+    assert not native.retrieval.search('',[],'blue',audience='personal_mcp')['matches']
+    with native.r.db() as db:
+        db.execute("UPDATE media_agents SET revoked=1 WHERE id=?",(agent,))
+        assert not desc.active_lineage(db,key)
+    assert not native.retrieval.search('',[],'blue')['matches']
+    with native.r.db() as db:db.execute("UPDATE media_agents SET revoked=0 WHERE id=?",(agent,))
+    worker.next_attempt=0;worker.cursor=''
+    assert not worker.select()[0]
+    native.discover(agent,reference('r2'))
+    with native.r.db() as db:
+        assert not desc.active_lineage(db,key)
+        assert db.execute('SELECT state FROM prepared_poster_description_lineage WHERE id=?',(key,)).fetchone()[0]=='source_changed'
