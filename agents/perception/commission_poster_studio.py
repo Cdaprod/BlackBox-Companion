@@ -48,6 +48,8 @@ print(json.dumps({'vectors':[x[0] for x in d.execute('SELECT id FROM retrieval_r
  'poster_activation':d.execute("SELECT value FROM retrieval_metadata WHERE key='prepared_poster_visual_v1'").fetchone(),
  'posters':d.execute('SELECT count(*) FROM prepared_poster_lineage').fetchone()[0] if 'prepared_poster_lineage' in tables else None,
  'poster_ids':[x[0] for x in d.execute('SELECT id FROM prepared_poster_lineage')] if 'prepared_poster_lineage' in tables else [],
+ 'poster_description_ids':[x[0] for x in d.execute('SELECT id FROM prepared_poster_description_lineage')] if 'prepared_poster_description_lineage' in tables else [],
+ 'poster_description_activation':d.execute("SELECT value FROM retrieval_metadata WHERE key='prepared_poster_description_v1'").fetchone(),
  'independent':[d.execute("SELECT count(*) FROM playback_sessions WHERE state IN ('queued','claimed','playing')").fetchone()[0],
  d.execute("SELECT count(*) FROM capability_inspections WHERE state IN ('queued','claimed','running')").fetchone()[0],
  d.execute("SELECT count(*) FROM render_requests WHERE cancelled=0").fetchone()[0]]}))""")
@@ -76,6 +78,8 @@ def check_retention(old, new):
         require(set(old[key]) <= set(new[key]), "Lost retained " + key)
     require(old["policy"] == new["policy"], "Indexing policy changed")
     require(old["activation"] == new["activation"], "Caption activation changed")
+    require(set(old.get("poster_description_ids",[])) <= set(new.get("poster_description_ids",[])), "Lost poster description lineage")
+    require(old.get("poster_description_activation") == new.get("poster_description_activation"), "Poster description activation changed")
     if UPGRADE:
         require(old["posters"] is not None and new["posters"] is not None, "Poster lineage schema missing")
         require(set(old["poster_ids"]) <= set(new["poster_ids"]), "Lost poster lineage")
@@ -104,7 +108,9 @@ def preflight():
     print(json.dumps({"source":SOURCE,"running":before["Image"],"candidate":IMAGE,
                       "vectors":len(data["vectors"]),"caption_lineage":len(data["captions"]),
                       "outstanding_jobs":len(data["jobs"]),"poster_rows":data["posters"],
-                      "poster_enabled":data["poster_activation"] is not None}),flush=True)
+                      "poster_enabled":data["poster_activation"] is not None,
+                      "poster_description_rows":len(data["poster_description_ids"]),
+                      "poster_description_enabled":data["poster_description_activation"] is not None}),flush=True)
     return before,compose,config,data
 
 def deploy(before,compose,config):

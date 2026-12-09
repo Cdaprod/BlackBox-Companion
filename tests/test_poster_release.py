@@ -68,3 +68,14 @@ class PosterReleaseTests(unittest.TestCase):
             self.assertEqual(release.BASE,prior_image)
             self.assertEqual(release.IMAGE,next_image)
             self.assertTrue(release.UPGRADE)
+
+
+    def test_upgrade_retains_poster_description_ids_and_activation(self):
+        old={'vectors':['v'],'captions':['c'],'keeps':['k'],'jobs':['j'],'policy':'same','activation':['yes'],
+             'posters':1,'poster_ids':['p'],'poster_activation':['qualified'],
+             'poster_description_ids':['description'],'poster_description_activation':['caption-qualified']}
+        new={**old,'vectors':['v','v2'],'poster_description_ids':['description','description2']}
+        with patch.object(release,'UPGRADE',True),patch.object(release,'bridge',return_value=True):
+            release.check_retention(old,new)
+            for delta in ({'poster_description_ids':[]},{'poster_description_activation':None}):
+                with self.assertRaises(RuntimeError):release.check_retention(old,{**new,**delta})
