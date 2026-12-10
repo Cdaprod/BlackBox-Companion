@@ -138,3 +138,15 @@ def asset_plan(coverage,*,duration,local_observed=False,failures=0,network_requi
     cost,route=shortest_paths(edges,'gap')['sampled_evidence']
     return {'route':route[1],'path':list(route),'cost':cost,'local_cost':local_cost,
             'breadth':breadth,'locality':locality}
+
+
+def frontier_priority(plan, *, cache_offer):
+    """Score a cache opportunity without mispricing native fallback.
+
+    A cached-frame offer uses the shortest admitted path. If it is declined,
+    the asset can only be ranked by its local-only acquisition cost.
+    Neither score conveys source availability or download consent.
+    """
+    if cache_offer and plan['route']=='cached_frame_caption':
+        return plan['cost']
+    return plan['local_cost']

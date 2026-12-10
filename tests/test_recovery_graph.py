@@ -62,3 +62,18 @@ def test_asset_plan_prioritizes_uncovered_and_unfailed_assets():
     known_cloud=g.asset_plan(missing,duration=10,network_required=True,failures=1)
     poster=g.asset_plan({**missing,'poster':True},duration=10)
     assert fresh['local_cost']<poster['local_cost']<known_cloud['local_cost']
+
+def test_frontier_cache_offer_uses_actual_route_cost_without_discounting_native_retry():
+    missing={'poster':False,'description':False,'sampled':False,'summary':False}
+    cached_cloud=g.asset_plan(missing,duration=10,network_required=True,failures=2,
+                              cached_frames=True,caption_enabled=True)
+    local_fresh=g.asset_plan(missing,duration=120)
+    assert cached_cloud['route']=='cached_frame_caption'
+    assert local_fresh['route']=='local_probe'
+    # The cheaper cached derivative should be offered before an expensive
+    # local acquisition; a declined offer must not hide a cloud-dependent retry.
+    assert g.frontier_priority(cached_cloud,cache_offer=True)==cached_cloud['cost']
+    assert g.frontier_priority(cached_cloud,cache_offer=False)==cached_cloud['local_cost']
+    assert g.frontier_priority(cached_cloud,cache_offer=True)<g.frontier_priority(local_fresh,cache_offer=True)
+    assert g.frontier_priority(cached_cloud,cache_offer=False)>g.frontier_priority(local_fresh,cache_offer=False)
+    assert g.frontier_priority(local_fresh,cache_offer=True)==local_fresh['local_cost']

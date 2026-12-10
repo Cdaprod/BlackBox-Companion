@@ -1244,10 +1244,9 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     failures=attempts,network_required=reason=='source_network_required',
                     cached_frames=(owner,asset,rev) in cached,caption_enabled=captions)
                 if plan:
-                    # Prefer the cache worker when it offers a cheaper path,
-                    # but retain a finite native fallback if the cache is unusable.
-                    penalty=2 if plan['route']=='cached_frame_caption' else 1
-                    ranked.append((plan['local_cost']*penalty,asset,rev,owner,plan))
+                    # Offer real cache routes by selected path cost, never by
+                    # the more expensive acquisition fallback cost.
+                    ranked.append((recovery_graph.frontier_priority(plan,cache_offer=True),asset,rev,owner,plan))
         if ranked:
             # Offer at most four exact revision-bound cache routes per page.
             # Do not lease their original media on that turn. If an offer was
@@ -1259,11 +1258,14 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     offered.add((asset,rev))
             if offered:
                 self.frontier_metrics['cache_first_offers']=self.frontier_metrics.get('cache_first_offers',0)+len(offered)
-            remaining=[r for r in ranked if (r[1],r[2]) not in offered]
+            # Unaccepted cache opportunities still require actual local-only
+            # acquisition. Reprice them before choosing the native fallback.
+            remaining=[(recovery_graph.frontier_priority(r[4],cache_offer=False),*r[1:])
+                       for r in ranked if (r[1],r[2]) not in offered]
             if remaining:
                 _,asset,rev,owner,plan=min(remaining,key=lambda item:item[:4])
                 self._frontier_coverage_cursor=(asset,rev)
-                self.frontier_metrics['last_asset_route']={'preferred':plan['route'],'local_cost':round(plan['local_cost'],3),
+                self.frontier_metrics['last_asset_route']={'preferred':'local_probe','local_cost':round(plan['local_cost'],3),
                     'alternatives_considered':len(ranked),'breadth':plan['breadth']}
                 return asset,rev
         self._frontier_coverage_cursor=tuple(rows[-1]) if len(rows)==64 else ('','')
