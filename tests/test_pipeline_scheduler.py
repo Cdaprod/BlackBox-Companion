@@ -5,6 +5,56 @@ from test_native_agents import native,reference,frames
 from bridge.native_agents import Discovery
 from bridge.progressive import IndexingPolicy
 
+def test_base_frontier_reservation_does_not_block_event_loop(native,monkeypatch):
+    import threading
+    entered=threading.Event()
+    release=threading.Event()
+    def reserve(*args):
+        entered.set()
+        assert release.wait(2)
+        return None
+    monkeypatch.setattr(native.indexer,'reserve_base_candidate',reserve)
+    async def run():
+        task=asyncio.create_task(native.indexer.base_step(IndexingPolicy(enabled=True),frontier_only=True))
+        try:
+            assert await asyncio.to_thread(entered.wait,1)
+            assert not task.done()
+            release.set()
+            assert await task is False
+        finally:
+            release.set()
+    asyncio.run(run())
+
+
+def test_base_frontier_rejects_policy_change_during_selection(native,monkeypatch):
+    import threading
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+    entered=threading.Event()
+    release=threading.Event()
+    def select(*args):
+        entered.set()
+        assert release.wait(2)
+        return asset,'r1',policy.model_dump_json()
+    monkeypatch.setattr(native.indexer,'reserve_base_candidate',select)
+    async def run():
+        task=asyncio.create_task(native.indexer.base_step(policy))
+        try:
+            assert await asyncio.to_thread(entered.wait,1)
+            with native.r.db() as db:
+                db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=False).model_dump_json(),))
+            release.set()
+            assert await task is False
+            with native.r.db() as db:
+                assert not db.execute('SELECT 1 FROM indexing_progress WHERE asset_id=?',(asset,)).fetchone()
+        finally:
+            release.set()
+    asyncio.run(run())
+
+
 def test_pipeline_overlaps_distinct_lanes_and_preserves_cancellation(native,monkeypatch):
     native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
     agent=native.pair('Mac')['agent_id']

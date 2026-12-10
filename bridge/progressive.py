@@ -1272,8 +1272,10 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         self._frontier_coverage_cursor=tuple(rows[-1]) if len(rows)==64 else ('','')
         return None
 
-    async def base_step(self,policy,preferred_asset=None,prefer_retry=False,frontier_only=False):
+    def reserve_base_candidate(self,policy,preferred_asset=None,prefer_retry=False,frontier_only=False):
+        """Select a current source on a worker-owned SQLite connection."""
         with self.r.db() as db:
+            policy_snapshot=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0]
             # Page durable references. A disconnected source does not delete indexed knowledge.
             query='''SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
 JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 AND agent.last_seen>?
@@ -1335,8 +1337,27 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                 facts=[f for f in facts if f is not None]
                 if not facts or any(f['sampled'] or f['summary'] for f in facts):
                     row=self.frontier_coverage_candidate(db,query,args)
-            if not row:return False
-            asset,revision=row
+            if not row:return None
+            return row[0],row[1],policy_snapshot
+
+    async def base_step(self,policy,preferred_asset=None,prefer_retry=False,frontier_only=False):
+        # Frontier coverage traverses authoritative evidence cohorts and must
+        # never block the HTTP event loop. Drain the worker on cancellation.
+        reservation=asyncio.create_task(asyncio.to_thread(self.reserve_base_candidate,
+            policy,preferred_asset,prefer_retry,frontier_only))
+        try:row=await asyncio.shield(reservation)
+        except asyncio.CancelledError:
+            await reservation
+            raise
+        if row is None:return False
+        asset,revision,policy_snapshot=row
+        # A policy edit or source invalidation during selection must not
+        # reserve stale work. Cancellation before this point writes no lease.
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            if db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0]!=policy_snapshot:return False
+            if self.n.maintenance or self.n.keyword_busy:return False
+            if not db.execute('SELECT 1 FROM media_assets WHERE id=? AND revision=?',(asset,revision)).fetchone():return False
             db.execute('INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated',(asset,revision,time.time()+60,time.time()))
         self.n.retrieval.governor.background_started()
         try:
