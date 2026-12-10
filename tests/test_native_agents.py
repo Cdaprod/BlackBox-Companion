@@ -50,6 +50,41 @@ def test_scoped_token_cannot_pair_or_read_operator_data(native):
         assert c.delete('/api/media/agents/'+pair['agent_id'],headers={'x-owner':'yes'}).status_code==200
         assert c.post('/api/media/agent/claim',headers=auth).status_code==401
 
+def test_studio_search_uses_existing_index_and_enforces_agent_scope(native):
+    owner=native.pair('Mac')
+    other=native.pair('Other')
+    asset=native.discover(owner['agent_id'],reference())['assets'][0]['asset_id']
+    different=reference().model_dump()
+    different['assets'][0].update(local_identifier='other-local',cloud_identifier='other-cloud',filename='clip-private.mov')
+    native.discover(other['agent_id'],Discovery.model_validate(different))
+    async def run():
+        job=await native.analyze(asset)
+        assert native.claim(owner['agent_id'])['job']['key']==job['key']
+        native.accept(owner['agent_id'],job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+    asyncio.run(run())
+    app=FastAPI()
+    def operator(req):raise HTTPException(401)
+    install(app,native,operator)
+    path='/api/media/agent/intelligence/v1/search'
+    auth={'authorization':'Bearer '+owner['token']}
+    other_auth={'authorization':'Bearer '+other['token']}
+    with TestClient(app) as c:
+        assert c.post(path,json={'query':'tool'}).status_code==401
+        response=c.post(path,headers=auth,json={'query':'tool','level':'L3'})
+        assert response.status_code==200
+        assert response.headers['cache-control']=='private, no-store'
+        hits=response.json()['matches']
+        assert hits and all(x['localIdentifier']=='local1' and x['revision']=='r1' and x['level']=='L3' for x in hits)
+        assert c.post(path,headers=other_auth,json={'query':'tool','level':'L3'}).json()['matches']==[]
+        assert c.get('/api/media/search',headers=auth,params={'query':'tool'}).status_code==401
+        assert c.post(path,headers=auth,json={'query':'clip','agent_id':other['agent_id']}).status_code==422
+        native.discover(owner['agent_id'],reference('r2'))
+        assert c.post(path,headers=auth,json={'query':'tool','level':'L3'}).json()['matches']==[]
+        with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner['agent_id'],))
+        assert c.post(path,headers=auth,json={'query':'tool'}).status_code==401
+
+
 def test_atomic_claim_real_frame_contract_and_persistent_knowledge(native):
     pair=native.pair('Mac');agent=pair['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
     async def run():

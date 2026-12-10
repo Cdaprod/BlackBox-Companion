@@ -16,7 +16,7 @@ struct AgentDiscoveryEvidence: Decodable, Equatable {
     }
 }
 
-struct AgentAssetReference: Encodable, Equatable {
+struct AgentAssetReference: Encodable, Hashable {
     let localIdentifier: String
     let revision: String
     enum CodingKeys: String, CodingKey {

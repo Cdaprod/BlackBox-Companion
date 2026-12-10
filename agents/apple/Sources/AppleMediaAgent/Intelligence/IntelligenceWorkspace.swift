@@ -19,6 +19,7 @@ struct IntelligenceWorkspace: View {
     let catalogAssetUnavailable: Bool
     let catalogRefreshing: Bool
     let refreshCatalog: () -> Void
+    var inspectTarget: ((AgentAssetReference) -> Void)? = nil
 
     private enum Page: String, CaseIterable, Identifiable {
         case activity = "Activity", catalog = "Catalog", models = "Models",
@@ -165,7 +166,7 @@ struct IntelligenceWorkspace: View {
                                  expectedRevision: selection?.revision ?? "")
         case .relationships:
             RelationshipExplorerView(snapshot: selectedEvidence?.currentRelationships(for: selection),
-                                     expectedRevision: selection?.revision ?? "")
+                                     expectedRevision: selection?.revision ?? "", inspectTarget: inspectTarget)
         }
     }
 }

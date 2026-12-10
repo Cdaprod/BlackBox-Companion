@@ -122,6 +122,10 @@ class InspectReference(Strict):
     local_identifier:str=Field(min_length=1,max_length=500)
     revision:str=Field(min_length=1,max_length=200)
 
+class StudioSearch(Strict):
+    query:str=Field(min_length=1,max_length=1000)
+    level:Literal['L0','L1','L2','L3']|None=None
+
 class InspectPage(Strict):
     assets:list[InspectReference]=Field(max_length=50)
 
@@ -1184,6 +1188,68 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         reply=self.retrieval.search(space,vector,query,max(1,min(limit,50)),filters,audience)
         return {'query':query,'space':json.loads(space) if space else None,**reply,'metrics':{'query_cache_hit':cache_hit,'embedding_ms':encoding_ms if space else None,'query_stage_ms':embedding_ms,'model_lookup_ms':lookup_ms,'total_ms':(time.perf_counter()-started)*1000}}
 
+    def studio_search(self,agent,query,level=None):
+        """Bounded existing retrieval shortlist, then exact own-agent evidence authorization."""
+        started=time.perf_counter()
+        result=self.search(query,50,level=level,provider='apple_photos',media_type='video')
+        matches=[]
+        try:
+            from .retrieval import prepared_caption_active,prepared_summary_active,prepared_poster_active,prepared_poster_description_active
+        except ImportError:
+            from retrieval import prepared_caption_active,prepared_summary_active,prepared_poster_active,prepared_poster_description_active
+        validators={'prepared-caption-v1':prepared_caption_active,
+                    'prepared-caption-summary-v1':prepared_summary_active,
+                    'prepared-poster-v1':prepared_poster_active,
+                    'prepared-poster-description-v1':prepared_poster_description_active}
+        lineage={'prepared-caption-v1':'prepared_caption_lineage',
+                 'prepared-caption-summary-v1':'prepared_caption_summary_lineage',
+                 'prepared-poster-v1':'prepared_poster_lineage',
+                 'prepared-poster-description-v1':'prepared_poster_description_lineage'}
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            if not db.execute('SELECT 1 FROM media_agents WHERE id=? AND revoked=0',(agent,)).fetchone():
+                raise ValueError('Agent authorization changed')
+            for hit in result['matches']:
+                key=hit['node_id'];asset=hit['asset_id'];rev=hit['revision']
+                rows=db.execute("""SELECT n.local_id,n.payload,r.payload,r.level FROM native_assets n
+                    JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+                    JOIN retrieval_records r ON r.asset_id=a.id AND r.revision=a.revision AND r.id=?
+                    LEFT JOIN context_nodes c ON c.node_id=r.id
+                    WHERE n.agent_id=? AND a.id=? AND a.source='apple_photos'
+                    AND json_extract(n.payload,'$.revision')=a.revision
+                    AND json_extract(n.payload,'$.local_identifier')=n.local_id
+                    AND r.provider='apple_photos'
+                    AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)
+                    AND json_extract(n.payload,'$.media_type')='video' AND coalesce(c.active,1)=1""",
+                    (rev,key,agent,asset)).fetchall()
+                if len(rows)!=1:continue
+                local,source,raw,layer=rows[0]
+                if level and level!=layer:continue
+                if key=='asset:'+asset:
+                    allowed=True
+                elif key.rsplit(':',1)[-1] in lineage:
+                    table=lineage[key.rsplit(':',1)[-1]]
+                    allowed=db.execute('SELECT 1 FROM '+table+' WHERE id=? AND owner=? AND asset_id=? AND revision=? AND state="active"',
+                        (key,agent,asset,rev)).fetchone() is not None
+                    allowed=allowed and validators[key.rsplit(':',1)[-1]](db,key)
+                else:
+                    allowed=db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                        WHERE j.key=? AND j.agent_id=? AND m.asset_id=? AND m.revision=? AND m.state='completed'
+                        AND json_extract(j.payload,'$.local_identifier')=?
+                        AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0""",
+                        (key.split(':',1)[0],agent,asset,rev,local)).fetchone() is not None
+                if not allowed:continue
+                observation=json.loads(raw);ref=json.loads(source)
+                value=observation.get('value')
+                if not isinstance(value,str):continue
+                matches.append({'id':key,'localIdentifier':local,'revision':rev,'filename':ref.get('filename','Video'),
+                    'level':layer,'predicate':observation.get('predicate') or 'metadata',
+                    'coverage':observation.get('coverage') or 'unknown','text':value[:2000],
+                    'score':hit['score'],'start':observation.get('start_seconds'),'end':observation.get('end_seconds')})
+        return {'matches':matches,'elapsedMs':(time.perf_counter()-started)*1000,
+                'ranking':'Bounded hybrid shortlist; reciprocal rank fusion, not confidence',
+                'degraded':result.get('degraded_reason') is not None}
+
     def index_status(self):
         with self.r.db() as db:
             discovered=db.execute('SELECT count(*) FROM media_assets').fetchone()[0]
@@ -1447,6 +1513,13 @@ def install(app,native,require_auth):
     def cancel(req:Request,key:str):require_auth(req);native.fail(key,'cancelled','Operator cancelled');return native.r.job(key)
     @app.get('/api/media/index/status')
     def index_status(req:Request):require_auth(req);return native.index_status()
+    @app.post('/api/media/agent/intelligence/v1/search')
+    def studio_search(req:Request,b:StudioSearch):
+        agent=native.authenticate(req)
+        try:result=native.studio_search(agent,b.query,b.level)
+        except ValueError:raise HTTPException(422,'Invalid or unavailable scoped query')
+        return Response(json.dumps(result,allow_nan=False),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+
     @app.get('/api/media/search')
     async def search(req:Request,query:str,limit:int=20,level:str|None=None,provider:str|None=None,asset_id:str|None=None,orientation:str|None=None,media_type:str|None=None):
         require_auth(req)

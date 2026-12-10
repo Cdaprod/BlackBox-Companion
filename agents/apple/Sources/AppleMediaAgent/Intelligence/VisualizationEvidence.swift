@@ -50,6 +50,7 @@ struct RelationshipEvidence: Codable, Equatable, Identifiable {
     let id: String
     let sourceRevision: String
     let targetRevision: String
+    var targetLocalIdentifier: String? = nil
     let title: String
     let predicate: String
     let evidenceIDs: [String]

@@ -37,7 +37,46 @@ struct AgentIntelligenceClient: Equatable {
         return value
     }
 
+    func search(_ query: String, level: String?) async throws -> StudioSearchResult {
+        var body: [String: Any] = ["query": query]
+        if let level { body["level"] = level }
+        let result = try await client.post("api/media/agent/intelligence/v1/search", body, timeout: 45)
+        try Task.checkCancellation()
+        let value = try decode(StudioSearchResult.self, result)
+        guard value.matches.count <= 50, value.elapsedMs.isFinite, value.elapsedMs >= 0,
+              Set(value.matches.map(\.id)).count == value.matches.count,
+              value.matches.allSatisfy(\.valid) else { throw SelectedEvidenceEnvelope.ContractError.invalid }
+        return value
+    }
+
     private func decode<T: Decodable>(_ type: T.Type, _ response: [String: Any]) throws -> T {
         try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: response))
     }
+}
+
+struct StudioSearchResult: Decodable {
+    let matches: [StudioSearchHit]
+    let elapsedMs: Double
+    let ranking: String
+    let degraded: Bool
+}
+struct StudioSearchHit: Decodable, Identifiable {
+    let id: String
+    let localIdentifier: String
+    let revision: String
+    let filename: String
+    let level: String
+    let predicate: String
+    let coverage: String
+    let text: String
+    let score: Double
+    let start: Double?
+    let end: Double?
+    var valid: Bool {
+        !id.isEmpty && !localIdentifier.isEmpty && !revision.isEmpty && ["L0","L1","L2","L3"].contains(level) &&
+        score.isFinite && score >= 0 && text.count <= 2000 &&
+        (start.map { $0.isFinite && $0 >= 0 } ?? true) &&
+        (end.map { $0.isFinite && $0 >= (start ?? 0) } ?? true)
+    }
+    var reference: AgentAssetReference { AgentAssetReference(localIdentifier: localIdentifier, revision: revision) }
 }

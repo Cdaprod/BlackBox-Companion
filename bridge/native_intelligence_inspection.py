@@ -354,9 +354,14 @@ def related_evidence(db,agent,asset,revision):
             if not all(isinstance(v,str) and v for v in (target,rev,node)):continue
             if target==asset or target in seen or type(score) not in (float,int) or not math.isfinite(score) or not .65<=score<=1:continue
             if not current(node,target,rev):continue
+            references=db.execute("""SELECT n.local_id FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=?
+                AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)""",
+                (agent,target,rev)).fetchall()
+            target_local=references[0][0] if len(references)==1 else None
             seen.add(target)
             edges.append({'id':hashlib.sha256((seed+':'+node).encode()).hexdigest(),
-                'sourceRevision':revision,'targetRevision':rev,'title':'Related recording · '+target[:12],
+                'sourceRevision':revision,'targetRevision':rev,'targetLocalIdentifier':target_local,'title':'Related recording · '+target[:12],
                 'predicate':'Sampled same-space visual similarity · '+format(score,'.3f'),
                 'evidenceIDs':[seed,node]})
         return {'sourceRevision':revision,'edges':edges}

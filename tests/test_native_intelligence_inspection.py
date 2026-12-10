@@ -82,7 +82,11 @@ def test_relationship_requires_both_current_owned_records():
     relation={'kind':'visual_neighbors','asset_id':'asset','revision':'r1','space':space,'node_id':'key1:visual:0',
               'neighbors':[{'asset_id':'target','revision':'r2','node_id':'key3:visual:0','similarity':.9}]}
     db.execute("INSERT INTO media_relationships VALUES('visual-neighbors:asset',?)",(json.dumps(relation),))
-    assert len(selected_evidence(db,'owner','a','r1')['relationships']['edges'])==1
+    edges=selected_evidence(db,'owner','a','r1')['relationships']['edges']
+    assert len(edges)==1 and edges[0]['targetLocalIdentifier']=='c'
+    db.execute("INSERT INTO native_assets VALUES('owner','duplicate','target',?)",(json.dumps({'revision':'r2'}),))
+    assert selected_evidence(db,'owner','a','r1')['relationships']['edges'][0]['targetLocalIdentifier'] is None
+    db.execute("DELETE FROM native_assets WHERE local_id='duplicate'")
     db.execute("UPDATE native_jobs SET agent_id='other' WHERE key='key3'")
     assert selected_evidence(db,'owner','a','r1')['relationships']['edges']==[]
     db.execute("UPDATE native_jobs SET agent_id='owner' WHERE key='key3'")
