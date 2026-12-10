@@ -208,6 +208,34 @@ def test_caption_lane_does_not_steal_existing_reservation(prepared,monkeypatch):
     finally:n.keyword_busy=False
 
 
+def test_caption_resident_model_deferral_reuses_exact_selection(prepared,monkeypatch):
+    import asyncio
+    n,_,_,_=prepared
+    worker=n.indexer.prepared_captions
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    monkeypatch.setattr(worker,'recovery_due',lambda:True)
+    selection=([{'id':'fixture'}],['fixture'])
+    calls=[]
+    def select():
+        calls.append('select')
+        worker.cursor=('advanced','owner','revision')
+        return selection
+    monkeypatch.setattr(worker,'select',select)
+    monkeypatch.setattr(n,'vision',lambda *a,**kw:{'models':[{'name':'resident'}]})
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,prepared_media=True)
+    assert asyncio.run(n.indexer.prepared_caption_step(policy)) is False
+    assert worker._pending_reservation is selection
+    assert worker.metrics['scheduler_state']=='resident_model'
+    assert not n.keyword_busy
+    monkeypatch.setattr(n,'vision',lambda *a,**kw:{'models':[]})
+    def run(selected):
+        assert selected is selection
+        return True
+    monkeypatch.setattr(worker,'run',run)
+    assert asyncio.run(n.indexer.prepared_caption_step(policy)) is True
+    assert calls==['select']
+    assert worker._pending_reservation is None
+
 def test_caption_reservation_drains_existing_lane_and_releases(prepared,monkeypatch):
     import asyncio
     from bridge.progressive import IndexingPolicy

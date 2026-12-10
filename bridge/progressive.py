@@ -827,48 +827,70 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             return False
         n=self.n
         if n.maintenance or n.keyword_busy:return False
-        if not await asyncio.to_thread(worker.recovery_due):return False
-        # Only reserve capacity for an actual bounded gap. The cursor advances
-        # outside the reservation and source/evidence is rechecked before inference.
-        selection=await asyncio.to_thread(worker.select)
+        if not await asyncio.to_thread(worker.recovery_due):
+            worker.metrics['scheduler_state']='cooldown'
+            return False
+        cursor=worker.cursor
+        turn=getattr(worker,'selection_turn',None)
+        selection=getattr(worker,'_pending_reservation',None)
+        if selection is None:
+            selection=await asyncio.to_thread(worker.select)
         if not selection[0]:
+            worker.metrics['scheduler_state']='no_candidates_in_page'
             worker.next_attempt=time.monotonic()+20
             return False
-        if n.maintenance or n.keyword_busy or not worker.enabled():return False
-        # Do not reserve the lane while a legacy model is resident. Check
-        # residency before the reservation; allow unrelated native work to
-        # progress during natural expiry rather than holding a 45s barrier.
+        started=reserved=False
         try:
-            resident=await asyncio.to_thread(n.vision,'host','/api/ps')
-        except Exception:
-            worker.next_attempt=time.monotonic()+10
-            return False
-        if resident.get('models'):
-            worker.next_attempt=time.monotonic()+5
-            return False
-        if n.maintenance or n.keyword_busy or not worker.enabled():return False
-        n.keyword_busy=True
-        began=time.monotonic()
-        try:
-            deadline=began+5
+            if n.maintenance or n.keyword_busy or not worker.enabled():return False
+            try:
+                resident=await asyncio.to_thread(n.vision,'host','/api/ps')
+            except Exception:
+                worker.metrics['scheduler_state']='residency_unavailable'
+                worker.next_attempt=time.monotonic()+10
+                return False
+            if resident.get('models'):
+                worker.metrics['scheduler_state']='resident_model'
+                worker.next_attempt=time.monotonic()+5
+                return False
+            if n.maintenance or n.keyword_busy or not worker.enabled():return False
+            n.keyword_busy=True;reserved=True
+            began=time.monotonic()
+            # Let an existing native probe drain; block new claims.
+            deadline=began+30
+            worker.metrics['scheduler_state']='draining_native_work'
             while True:
-                if n.maintenance or not worker.enabled():return False
+                if n.maintenance or not worker.enabled() or not n.retrieval.governor.background_allowed():
+                    worker.metrics['scheduler_state']='reservation_yield'
+                    return False
                 with self.r.db() as db:
                     active=db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
                         WHERE m.state='running' OR (m.state='sampling' AND j.lease_until>?) LIMIT 1""",(time.time(),)).fetchone()
                 if not active and not n.active_batches:break
                 if time.monotonic()>=deadline:
                     worker.next_attempt=time.monotonic()+5
+                    worker.metrics['scheduler_state']='reservation_timeout'
                     worker.metrics['reservation_deferrals']=worker.metrics.get('reservation_deferrals',0)+1
                     return False
                 await asyncio.sleep(.25)
             worker.metrics['last_reservation_seconds']=time.monotonic()-began
+            worker.metrics['scheduler_state']='inference'
+            started=True
+            worker._pending_reservation=None
             task=asyncio.create_task(asyncio.to_thread(worker.run,selection))
             try:return await asyncio.shield(task)
             except asyncio.CancelledError:
                 await task
                 raise
-        finally:n.keyword_busy=False
+        finally:
+            if not started:
+                if n.maintenance or not worker.enabled():
+                    worker._pending_reservation=None
+                    worker.cursor=cursor
+                    if turn is not None:worker.selection_turn=turn
+                else:
+                    worker._pending_reservation=selection
+            else:worker.metrics['scheduler_state']='cooldown'
+            if reserved:n.keyword_busy=False
 
     async def prepared_poster_step(self,policy):
         """Bounded private poster indexing; no native source job is created."""
