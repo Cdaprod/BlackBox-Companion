@@ -112,6 +112,43 @@ seconds before; 1.110 / 1.225 / 1.394 seconds after, with identical chosen
 source. Only replay rate/active-work probes were bypassed to exercise the
 expensive branch; production rate, active-work and authorization checks remain.
 
+Second release: source `141ebb27ca4abcc45e4ae97ece73ce5caa2c643a`, image
+`sha256:8f449453e66973676f5eb0767f7e2e744892c5cad2b8cef0661f57105fc8b97d`.
+Guarded commissioning retained 28,290 vectors and existing lineage, policy,
+activations, jobs and service isolation. Both new indexes were independently
+observed in the live saved SQLite schema. Native heartbeat age: 0.515 seconds.
+The long drain was an outstanding native sampling lease, which expired normally;
+no forced job cancellation or evidence deletion was used.
+
+Actual native-authenticated HTTP verification: three selected-evidence requests
+returned 200 with real embeddings in 0.267 / 0.014 / 0.014 seconds and no-store.
+Three aggregate requests still exceeded the two-second SQLite budget and
+returned bounded errors. The read-only microbenchmark did not establish
+aggregate UI reliability; further recovery is required.
+
+## Third iteration: retain already-acquired cloud derivatives
+
+Successful consented cloud samples were rejected by `PreparedMedia.frames`
+solely because the job used network acquisition. This discarded the inputs
+needed by the existing prepared-caption and sampled-summary workers. Their
+recovery routes could repeatedly run successfully without finding new work.
+
+Permit the existing private derivative cache to retain these already-accepted
+three-frame samples, only with the enabled prepared-media policy, an exact
+persisted job payload, active source/owner/revision, the explicit v1 retry
+marker, a finite unexpired grant and the existing 120-second source limit.
+This does not create a source request, retain originals, populate the transient
+source-sharing queue or expand download permissions/rate/duration. Existing
+source revocation and revision invalidation apply to the cached derivatives.
+
+Integration regression exercises actual consented lease claim and frame
+acceptance, forged/expired/missing grants, revoked owner, inference failure,
+retained derivatives, no additional analysis job, and revision invalidation.
+Full isolated suite: **504 passed, 180 subtests passed, one macOS-only skip**.
+That skipped native Swift context test independently passed on macOS (seven
+assertions). Production caption/summary publication from this repair remains
+an explicit release-verification requirement, not a synthetic test claim.
+
 ## Completion and outstanding investigation
 
 Completion must be based on authorized current source revisions and validated

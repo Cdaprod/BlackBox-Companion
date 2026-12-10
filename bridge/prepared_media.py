@@ -3,6 +3,7 @@ import asyncio
 import base64
 import io
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -140,19 +141,27 @@ DO UPDATE SET state='ready',data=excluded.data,bytes=excluded.bytes,job=NULL,nex
 
     def frames(self,key,p,body):
         policy=self.policy()
-        if not self.budget or not policy.get('prepared_media') or (p['sampling'].get('temporal_depth') or 'window_start' in p['sampling'] or p['sampling'].get('network_access')):return False
+        if not self.budget or not policy.get('prepared_media') or (p['sampling'].get('temporal_depth') or 'window_start' in p['sampling']):return False
+        network=p['sampling'].get('network_access',False)
+        if network:
+            # Retain derivatives of an already consented acquisition under the
+            # existing prepared-media policy. Never initiate another source read.
+            expires=p.get('network_retry_expires')
+            if (p['sampling'].get('user_network_retry')!='v1' or not 0<p.get('duration',0)<=120
+                or type(expires) not in (int,float) or not math.isfinite(expires) or expires<time.time()):return False
         if policy.get('asset_ids') and p['asset_id'] not in policy['asset_ids']:return False
         if len(body.frames)!=3:return False
         stamps=[f.actual_seconds for f in body.frames]
         if not stamps[0]<stamps[1]<stamps[2]:return False
         with self.r.db() as db:
-            row=db.execute("""SELECT j.agent_id FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+            row=db.execute("""SELECT j.agent_id,j.payload FROM native_jobs j JOIN media_analysis m ON m.key=j.key
                 JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
                 JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
                 JOIN native_assets n ON n.asset_id=m.asset_id AND n.agent_id=j.agent_id
                 WHERE j.key=? AND m.asset_id=? AND m.revision=? AND m.state IN ('running','completed')
                 AND n.local_id=json_extract(j.payload,'$.local_identifier') AND json_extract(n.payload,'$.revision')=m.revision""",(key,p['asset_id'],p['revision'])).fetchone()
         if not row:return False
+        if network and json.loads(row[1])!=p:return False
         # Do not recompress or overwrite an already prepared current derivative.
         with self.db() as db:
             if db.execute("SELECT 1 FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='frames' AND state='ready' AND bytes>0 AND data IS NOT NULL",(row[0],p['asset_id'],p['revision'])).fetchone():return True

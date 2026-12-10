@@ -261,6 +261,45 @@ def test_failed_inference_retains_validated_local_frames(native,monkeypatch):
             assert db.execute('SELECT count(*) FROM retrieval_records WHERE asset_id=? AND vector IS NOT NULL',(asset,)).fetchone()[0]==0
     asyncio.run(run())
 
+def test_consented_network_samples_feed_existing_cache_without_reacquisition(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+    async def failure(*args):raise RuntimeError('fixture inference failure')
+    monkeypatch.setattr(native.perception,'encode',failure)
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        local=await native.analyze(asset,purpose='perception')
+        native.claim(agent);native.fail_sampling(agent,local['key'],'source_network_required')
+        job=await native.analyze(asset,purpose='perception',expected_owner=agent,expected_revision='r1',network_retry=True)
+        key=job['key']
+        assert native.claim(agent)['job'] is None
+        assert native.claim(agent,key)['job']['key']==key
+        native.accept(agent,key,frames())
+        with native.r.db() as db:
+            p=json.loads(db.execute('SELECT payload FROM native_jobs WHERE key=?',(key,)).fetchone()[0])
+        for change in ({'network_retry_expires':time.time()-1},{'network_retry_expires':float('inf')},
+                       {'duration':121},{'purpose':'forged'}):
+            assert not native.prepared.frames(key,{**p,**change},frames())
+        unsigned=json.loads(json.dumps(p));unsigned['sampling'].pop('user_network_retry')
+        assert not native.prepared.frames(key,unsigned,frames())
+        with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(agent,))
+        assert not native.prepared.frames(key,p,frames())
+        with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=0 WHERE id=?',(agent,))
+        assert native.prepared.frames(key,p,frames())
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(key)['state']=='error'
+        assert len(native.prepared.read_frames(asset,'r1',0,10))==3
+        assert not native.shared_frames, 'One-time acquisition must not create another source lease'
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==2
+        native.discover(agent,reference('r2'))
+        assert native.prepared.read_frames(asset,'r1',0,10)==[]
+    asyncio.run(run())
+
 
 def test_preparation_network_deferral_preserves_attempt_budget(native,monkeypatch):
     monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
