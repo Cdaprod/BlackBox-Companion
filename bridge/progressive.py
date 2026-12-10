@@ -1176,19 +1176,64 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if not rows:
             self._frontier_coverage_cursor=('','')
             rows=db.execute(query+" ORDER BY a.id,a.revision LIMIT 64",args).fetchall()
-        owners={}
+        if not rows:return None
+        owners={};sources={};now=time.time()
         for asset,rev in rows:
-            for owner, in db.execute("""SELECT DISTINCT n.agent_id FROM native_assets n JOIN media_agents g ON g.id=n.agent_id
-                WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND g.revoked=0 AND g.last_seen>?""",(asset,rev,time.time()-45)):
+            for owner,duration,observed,attempts,reason in db.execute("""SELECT n.agent_id,
+                CAST(json_extract(n.payload,'$.duration') AS REAL),coalesce(o.observed,0),
+                coalesce(f.attempts,0),coalesce(f.reason,'')
+                FROM native_assets n JOIN media_agents g ON g.id=n.agent_id
+                LEFT JOIN source_local_observations o ON o.agent_id=n.agent_id AND o.asset_id=n.asset_id AND o.revision=?
+                LEFT JOIN source_acquisition_failures f ON f.agent_id=n.agent_id AND f.asset_id=n.asset_id AND f.revision=?
+                WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND g.revoked=0 AND g.last_seen>?
+                AND coalesce(f.next_attempt,0)<=?""",(rev,rev,asset,rev,now-45,now)):
                 owners.setdefault(owner,[]).append((asset,rev))
+                sources[(owner,asset)]=(duration,observed,attempts,reason)
         facts={}
         for owner,refs in owners.items():
-            for asset,coverage in current_video_coverages(db,owner,refs).items():facts.setdefault(asset,[]).append(coverage)
+            for asset,coverage in current_video_coverages(db,owner,refs).items():
+                facts.setdefault(asset,[]).append((owner,coverage))
+        # Query only cache metadata for the bounded page, not JPEG payloads.
+        cached=set()
+        captions=self.prepared_captions.enabled()
+        if captions:
+            with self.n.prepared.db() as cache:
+                marks=','.join('(?,?)' for _ in rows)
+                cached={tuple(r) for r in cache.execute("SELECT owner,asset,revision FROM prepared WHERE kind='frames' AND state='ready' AND bytes>0 AND (asset,revision) IN (VALUES "+marks+")",[v for row in rows for v in row])}
+        ranked=[]
         for asset,rev in rows:
-            self._frontier_coverage_cursor=(asset,rev)
             current=facts.get(asset,[])
-            if current and not any(x['sampled'] or x['summary'] for x in current):return asset,rev
-        if len(rows)<64:self._frontier_coverage_cursor=('','')
+            if not current or any(x['sampled'] or x['summary'] for _,x in current):continue
+            for owner,coverage in current:
+                duration,observed,attempts,reason=sources[(owner,asset)]
+                if not duration:continue
+                plan=recovery_graph.asset_plan(coverage,duration=duration,local_observed=observed>now-86400,
+                    failures=attempts,network_required=reason=='source_network_required',
+                    cached_frames=(owner,asset,rev) in cached,caption_enabled=captions)
+                if plan:
+                    # Prefer the cache worker when it offers a cheaper path,
+                    # but retain a finite native fallback if the cache is unusable.
+                    penalty=2 if plan['route']=='cached_frame_caption' else 1
+                    ranked.append((plan['local_cost']*penalty,asset,rev,owner,plan))
+        if ranked:
+            # Offer at most four exact revision-bound cache routes per page.
+            # Do not lease their original media on that turn. If an offer was
+            # already made, finite local fallback remains available.
+            offered=set()
+            for _,asset,rev,owner,plan in sorted(ranked,key=lambda item:item[:4]):
+                if len(offered)>=4:break
+                if plan['route']=='cached_frame_caption' and self.prepared_captions.offer_priority(asset,owner,rev):
+                    offered.add((asset,rev))
+            if offered:
+                self.frontier_metrics['cache_first_offers']=self.frontier_metrics.get('cache_first_offers',0)+len(offered)
+            remaining=[r for r in ranked if (r[1],r[2]) not in offered]
+            if remaining:
+                _,asset,rev,owner,plan=min(remaining,key=lambda item:item[:4])
+                self._frontier_coverage_cursor=(asset,rev)
+                self.frontier_metrics['last_asset_route']={'preferred':plan['route'],'local_cost':round(plan['local_cost'],3),
+                    'alternatives_considered':len(ranked),'breadth':plan['breadth']}
+                return asset,rev
+        self._frontier_coverage_cursor=tuple(rows[-1]) if len(rows)==64 else ('','')
         return None
 
     async def base_step(self,policy,preferred_asset=None,prefer_retry=False,frontier_only=False):
@@ -1248,7 +1293,7 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
             db.execute('INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated',(asset,revision,time.time()+60,time.time()))
         self.n.retrieval.governor.background_started()
         try:
-            job=await self.n.analyze(asset,purpose='perception' if policy.mode=='perception' else 'understanding')
+            job=await self.n.analyze(asset,purpose='perception' if policy.mode=='perception' else 'understanding',expected_revision=revision)
             state='indexed' if job['state']=='completed' else 'queued'
             with self.r.db() as db:db.execute('UPDATE indexing_progress SET state=?,job_key=?,error=NULL,updated=? WHERE asset_id=? AND revision=?',(state,job['key'],time.time(),asset,revision))
         except Exception:

@@ -113,3 +113,28 @@ def record(db,name,published,elapsed,failed,now=None):
     db.execute("""INSERT OR REPLACE INTO recovery_route_stats VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (name,h.get('attempts',0)+1,h.get('successes',0)+int(success),h.get('failures',0)+int(failure),
          h.get('deferrals',0)+int(deferred),h.get('published',0)+published,mean_seconds,mean_yield,streak,now,now+delay))
+
+def asset_plan(coverage,*,duration,local_observed=False,failures=0,network_required=False,
+               cached_frames=False,caption_enabled=False,cloud_authorized=False):
+    """Estimate alternative paths to a sampled-evidence gap for ONE revision.
+
+    Cache readiness is a scheduling hint, not an evidence receipt. The existing
+    workers must validate derivatives and permissions again before publishing.
+    A cloud path is NEVER introduced without an explicit authorization input.
+    """
+    if coverage is None or coverage.get('sampled') or coverage.get('summary'):return None
+    if not math.isfinite(duration) or duration<=0:return None
+    breadth=2. if not any(coverage.values()) else 1.
+    locality=.85 if local_observed else (.05 if network_required else .4)
+    locality/=1+min(max(failures,0),8)*.25
+    # Duration is a bounded proxy, not a byte-count or actual execution time.
+    effort=3+min(duration,120)/20
+    local_cost=effort/(locality*breadth)
+    edges=[('gap','local_probe',local_cost),('local_probe','sampled_evidence',0.)]
+    if cached_frames and caption_enabled:
+        edges.extend([('gap','cached_frame_caption',12/breadth),('cached_frame_caption','sampled_evidence',0.)])
+    if cloud_authorized and network_required:
+        edges.extend([('gap','authorized_cloud', (30+duration)/breadth),('authorized_cloud','sampled_evidence',0.)])
+    cost,route=shortest_paths(edges,'gap')['sampled_evidence']
+    return {'route':route[1],'path':list(route),'cost':cost,'local_cost':local_cost,
+            'breadth':breadth,'locality':locality}

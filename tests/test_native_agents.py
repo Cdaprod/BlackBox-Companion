@@ -470,7 +470,7 @@ def test_perception_scheduler_uses_encoder_and_includes_images(native,monkeypatc
     monkeypatch.setattr(native,'analyze',enqueue)
     native.indexer.configure(IndexingPolicy(enabled=True,asset_ids=[asset]))
     asyncio.run(native.indexer.step())
-    assert calls==[(asset,{'purpose':'perception'})]
+    assert calls==[(asset,{'purpose':'perception','expected_revision':'img1'})]
     assert native.indexer.status()['stage']=='direct_visual_indexing'
 
 

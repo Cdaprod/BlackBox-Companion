@@ -35,6 +35,18 @@ def prepared(native,monkeypatch):
 
 def approvals(rows):return [Candidate.parse(r).review_digest for r in rows]
 
+def test_priority_cache_selection_keeps_scan_cursor_and_deduplicates(prepared,monkeypatch):
+    n,agent,asset,rows=prepared
+    worker=n.indexer.prepared_captions
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    worker.cursor=('zzzz','zzzz','zzzz')
+    assert worker.offer_priority(asset,agent,'r1')
+    assert not worker.offer_priority(asset,agent,'r1')
+    candidates,frames=worker.select(limit=3)
+    assert len(candidates)==len(frames)==3
+    assert {c['asset'] for c in candidates}=={asset}
+    assert worker.cursor==('zzzz','zzzz','zzzz')
+
 def test_atomic_publication_and_replay(prepared):
     n,agent,asset,rows=prepared
     assert publish_reviewed(n,rows,approvals(rows),confirmed=True)['published']==3

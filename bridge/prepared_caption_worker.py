@@ -10,6 +10,8 @@ import logging
 import math
 import os
 import time
+from collections import OrderedDict, deque
+from threading import Lock
 try:
     from .frame_caption_admission import Candidate,VERSION,PRODUCER,PROMPT_DIGEST,source,qualification_digest,publish_inferred,active_qualification,ACTIVATION_KEY,matches_prepared
 except ImportError:
@@ -34,6 +36,9 @@ class PreparedCaptionWorker:
     def __init__(self,native):
         self.n=native
         self.cursor=('','','')
+        self._priority_refs=deque(maxlen=16)
+        self._priority_history=OrderedDict()
+        self._priority_lock=Lock()
         self.next_attempt=0.
         self.consecutive_host_failures=0
         self.batch_limit=24
@@ -92,6 +97,20 @@ class PreparedCaptionWorker:
         self.metrics['host_restart_recovery_probes']=self.metrics.get('host_restart_recovery_probes',0)+1
         return True
 
+    def offer_priority(self,asset,owner,revision):
+        """One bounded cache-first opportunity per current revision.
+        A repeated offer is declined so the native frontier retains a fallback.
+        """
+        ref=(asset,owner,revision);now=time.monotonic()
+        with self._priority_lock:
+            if self._priority_history.get(ref,0)>now:return False
+            if len(self._priority_refs)>=self._priority_refs.maxlen:return False
+            self._priority_refs.append(ref)
+            self._priority_history[ref]=now+300
+            self._priority_history.move_to_end(ref)
+            while len(self._priority_history)>256:self._priority_history.popitem(last=False)
+        return True
+
     def select(self,limit=None):
         if limit is None:limit=self.batch_limit
         if not self.enabled() or type(limit) is not int or not 1<=limit<=24:return [],[]
@@ -102,19 +121,27 @@ class PreparedCaptionWorker:
         # next scheduler cooldown. Include revision in the cursor: multiple
         # cache rows can share an asset/owner while only one is current.
         try:
-            for _ in range(4):
+            with self._priority_lock:
+                priority=self._priority_refs.popleft() if self._priority_refs else None
+            for page in range(5 if priority else 4):
+                targeted=priority is not None and page==0
                 with n.prepared.db() as db:
                     db.execute('CREATE INDEX IF NOT EXISTS prepared_caption_scan_v2 ON prepared(kind,state,asset,owner,revision)')
-                    rows=db.execute("""SELECT asset,owner,revision,data FROM prepared
-                        WHERE kind='frames' AND state='ready' AND bytes>0 AND (asset,owner,revision)>(?,?,?)
-                        ORDER BY asset,owner,revision LIMIT 64""",self.cursor).fetchall()
+                    if targeted:
+                        rows=db.execute("""SELECT asset,owner,revision,data FROM prepared
+                            WHERE kind='frames' AND state='ready' AND bytes>0 AND (asset,owner,revision)=(?,?,?)""",priority).fetchall()
+                    else:
+                        rows=db.execute("""SELECT asset,owner,revision,data FROM prepared
+                            WHERE kind='frames' AND state='ready' AND bytes>0 AND (asset,owner,revision)>(?,?,?)
+                            ORDER BY asset,owner,revision LIMIT 64""",self.cursor).fetchall()
                 pages+=1
                 if not rows:
+                    if targeted:continue
                     self.cursor=('','','');break
                 with n.r.db() as db:
                     for asset,owner,revision,raw in rows:
                         scanned+=1
-                        position=(asset,owner,revision)
+                        position=self.cursor if targeted else (asset,owner,revision)
                         if asset in seen:
                             self.cursor=position;continue
                         # Avoid decoding stale or revoked derivatives and
@@ -160,6 +187,9 @@ class PreparedCaptionWorker:
                         if group:seen.add(asset)
                         if len(group)<=remaining:self.cursor=position
                         if len(candidates)==limit:return candidates,encoded
+                if targeted:
+                    if candidates:return candidates,encoded
+                    continue
                 if len(rows)<64:
                     self.cursor=('','','');break
             return candidates,encoded

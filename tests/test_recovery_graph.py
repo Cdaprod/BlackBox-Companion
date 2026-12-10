@@ -44,3 +44,21 @@ def test_recovery_dispatches_existing_worker_and_persists_yield(native,monkeypat
     with native.r.db() as db:assert g.stats(db)['summary']['published']==3
     native.maintenance=True
     assert not asyncio.run(index.recovery_step(policy))
+
+def test_asset_plan_prefers_cache_for_cloud_failure_and_keeps_local_fallback():
+    missing={'poster':False,'description':False,'sampled':False,'summary':False}
+    plan=g.asset_plan(missing,duration=10,network_required=True,failures=2,cached_frames=True,caption_enabled=True)
+    assert plan['route']=='cached_frame_caption'
+    assert plan['local_cost']>plan['cost']
+    assert g.asset_plan(missing,duration=10,network_required=True,failures=2)['route']=='local_probe'
+    assert g.asset_plan(missing,duration=10,network_required=True,failures=2,cloud_authorized=True)['route']=='authorized_cloud'
+    assert g.asset_plan(missing,duration=10,local_observed=True,cached_frames=True,caption_enabled=True)['route']=='local_probe'
+    assert g.asset_plan({**missing,'sampled':True},duration=10) is None
+    assert g.asset_plan(None,duration=10) is None
+
+def test_asset_plan_prioritizes_uncovered_and_unfailed_assets():
+    missing={'poster':False,'description':False,'sampled':False,'summary':False}
+    fresh=g.asset_plan(missing,duration=10)
+    known_cloud=g.asset_plan(missing,duration=10,network_required=True,failures=1)
+    poster=g.asset_plan({**missing,'poster':True},duration=10)
+    assert fresh['local_cost']<poster['local_cost']<known_cloud['local_cost']
