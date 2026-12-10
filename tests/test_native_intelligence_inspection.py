@@ -187,6 +187,23 @@ def test_prepared_publication_without_native_jobs():
     assert overview(db,'other')['captionProjection'] is None
     assert selected_evidence(db,'other',local,rev) is None
 
+def test_batched_caption_slots_share_authority_and_preserve_order():
+    import pytest
+    from bridge.native_intelligence_inspection import caption_timestamps_covered
+    db,asset,local,revision,ids=prepared_fixture()
+    statements=[];db.set_trace_callback(statements.append)
+    slots=[2,5,1,2.0005,5.02]
+    assert caption_timestamps_covered(db,'owner',asset,revision,slots)==[True,True,False,True,False]
+    db.set_trace_callback(None)
+    assert sum(s.startswith('WITH eligible AS') for s in statements)==1
+    assert caption_timestamps_covered(db,'other',asset,revision,slots)==[False]*5
+    assert caption_timestamps_covered(db,'owner',asset,'stale',slots)==[False]*5
+    db.execute('INSERT INTO context_nodes VALUES(?,0)',(ids[0],))
+    assert caption_timestamps_covered(db,'owner',asset,revision,[2,5])==[False,True]
+    assert caption_timestamps_covered(db,'owner',asset,revision,[])==[]
+    for invalid in ([True],[float('nan')],[1]*25):
+        with pytest.raises(ValueError):caption_timestamps_covered(db,'owner',asset,revision,invalid)
+
 def test_prepared_lineage_rejects_stale_revoked_tampered_and_unreceipted():
     db,asset,local,rev,ids=prepared_fixture()
     def excluded():
@@ -297,6 +314,28 @@ def test_current_video_coverage_is_shared_with_aggregate_and_revision_scoped():
     assert overview(db,'owner')['unifiedCoverage']['missing']==1
     assert current_video_coverage(db,'owner','asset','old') is None
     assert current_video_coverages(db,'owner',[('asset','old')])=={}
+
+def test_selected_coverage_work_does_not_grow_with_unrelated_job_history():
+    from bridge.native_intelligence_inspection import current_video_coverage
+    db=fixture()
+    db.execute('CREATE TABLE indexing_policy(id,payload)')
+    db.execute("INSERT INTO indexing_policy VALUES(1,'{}')")
+    db.execute("UPDATE native_assets SET payload=json_set(payload,'$.media_type','video')")
+    db.executescript('CREATE INDEX analysis_asset_revision ON media_analysis(asset_id,revision); CREATE INDEX analysis_key ON media_analysis(key); CREATE INDEX job_key ON native_jobs(key);')
+    db.executemany("INSERT INTO media_analysis(key,asset_id,revision,state) VALUES(?,?,?,'completed')",
+        [(f'noise-{i}',f'unrelated-{i}','old') for i in range(5000)])
+    db.executemany('INSERT INTO native_jobs(key,agent_id,payload) VALUES(?,?,?)',
+        [(f'noise-{i}','owner','{}') for i in range(5000)])
+    ticks=0
+    def bounded():
+        nonlocal ticks
+        ticks+=1
+        return int(ticks>10)
+    db.set_progress_handler(bounded,1000)
+    try:
+        assert current_video_coverage(db,'owner','asset','r1')['sampled']
+    finally:db.set_progress_handler(None,0)
+    assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==5002
 
 
 def test_coverage_history_uses_same_scope_and_timestamp_authority():

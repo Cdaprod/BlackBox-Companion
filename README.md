@@ -1,5 +1,8 @@
 # BlackBox Companion — Portable Creator Dashboard
 
+**Open the installed application:** double-click [Open Companion.command](Open%20Companion.command).
+See the [operating guide](docs/USING-COMPANION.md) for the shared engine, both interfaces, automatic processing and recovery.
+
 ![Standalone desktop dashboard](dashboard-preview-desktop.png)
 
 ![Dashboard with batch queue](dashboard-preview-with-clip.png)

@@ -65,7 +65,8 @@ def cohort(db,agent):
     if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='prepared_summary_payload_matches' AND narg=6").fetchone():
         db.create_function('prepared_summary_payload_matches',6,payload_matches,deterministic=True)
     return """summaries AS MATERIALIZED (
-        SELECT s.id,s.asset_id FROM prepared_caption_summary_lineage s
+        SELECT s.id,s.asset_id FROM (SELECT DISTINCT asset_id,revision FROM prepared) p
+        CROSS JOIN prepared_caption_summary_lineage s ON s.asset_id=p.asset_id AND s.revision=p.revision
         JOIN retrieval_records r ON r.id=s.id AND r.asset_id=s.asset_id AND r.revision=s.revision
         LEFT JOIN context_nodes c ON c.node_id=r.id
         WHERE s.owner=? AND s.state='active' AND coalesce(c.active,1)=1

@@ -24,6 +24,13 @@ def caption_timestamp_covered(db,owner,asset,revision,seconds):
         from native_intelligence_inspection import caption_timestamp_covered as covered
     return covered(db,owner,asset,revision,seconds)
 
+def caption_timestamps_covered(db,owner,asset,revision,seconds):
+    try:
+        from .native_intelligence_inspection import caption_timestamps_covered as covered
+    except ImportError:
+        from native_intelligence_inspection import caption_timestamps_covered as covered
+    return covered(db,owner,asset,revision,seconds)
+
 def timestamp_conflict(db,asset,revision,seconds):
     # An unattached record is not measured knowledge, but publication still
     # refuses collisions. Isolate that sample rather than poison its cohort.
@@ -162,9 +169,10 @@ class PreparedCaptionWorker:
                             if not isinstance(frames,list) or len(frames)!=3:raise ValueError('Prepared frame count')
                             times=[f['seconds'] for f in frames]
                             if any(type(t) not in (int,float) or not math.isfinite(t) or t<0 for t in times) or not times[0]<times[1]<times[2]:raise ValueError('Prepared frame timestamps')
-                            for f in frames:
+                            covered=caption_timestamps_covered(db,owner,asset,revision,times)
+                            for f,already_covered in zip(frames,covered):
                                 seconds=f['seconds']
-                                if caption_timestamp_covered(db,owner,asset,revision,seconds):continue
+                                if already_covered:continue
                                 if timestamp_conflict(db,asset,revision,seconds):
                                     self.metrics["unadmitted_timestamp_conflicts"]=self.metrics.get("unadmitted_timestamp_conflicts",0)+1
                                     continue

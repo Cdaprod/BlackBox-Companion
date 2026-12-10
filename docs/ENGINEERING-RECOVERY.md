@@ -227,6 +227,72 @@ running acquisition were independently observed with retained current frame
 derivatives after the cache repair. This verifies acquisition-to-cache behavior;
 caption/summary publication still awaited the residency repair.
 
+## Delivered engine and operating artifacts
+
+Host release `.runtime/releases/encoder-caption-recovery-fb81414e74ba` is
+verified, sourced from `961b7fcab0512516a5b87c50c264b5448ca5e56a`.
+Seven synthetic captions and repeated bidirectional residency transitions
+passed under normal pressure. Visual/query/sequence cosines versus existing
+qualified spaces: 0.9999379 / 0.9999801 / 1.0000001; repeated visual 0.9999379.
+Bridge image for that source:
+`sha256:86a5f8f6880b59dd0f505487aa2bbe08e095c4a3e9ace52ca924c6cedcab81ff`.
+No native binary, signing identity or Photos permission was replaced.
+
+Fixed interval **1796930635.170–1796930941.966**, 306.796 seconds:
+
+| Stage | New current records or completed sources | Short-window hourly equivalent |
+| --- | ---: | ---: |
+| Cached captions (frame and poster descriptions) | 33 | 387 |
+| Cached sampled summaries | 3 | 35 |
+| Completed local analysis sources | 0 | 0 |
+| Completed cloud analysis sources | 1 | 11.7 |
+| Visual vectors | 3 | 35 |
+| Temporal vectors | 0 | 0 |
+| All current vectors / synchronized | 39 / 39 | 458 |
+
+These categories overlap; do not sum them as independent knowledge. Sources
+count distinct asset/revision completions, not every acquisition attempt.
+No current vector was retired during the interval. Coverage rose by one
+sampled source, three summarized sources and 24 poster descriptions. Summary
+coverage reached **928**, up from 921 at investigation start. Zero caption,
+poster-description or summary worker errors; normal pressure throughout;
+observed native heartbeat ages 0.99–10.03 seconds. This is a five-minute
+observation, not a sustained-hour benchmark or proof of 7,000 meaningful/h.
+
+The nine-frame production caption batch measured 4.209 seconds inference and
+8.249 seconds through publication. That is approximately 7,699 captions/h
+inference-only or 3,928/h active-batch publication capacity, before scheduling
+and source delays. The observed whole-engine rate was 458 current records/h.
+At 9,033 cloud-dependent eligible sources, the 12/hour consent remains a
+31.36-day acquisition lower bound; full-library completion has no established
+finite ETA while inaccessible/out-of-policy sources and temporal gaps remain.
+
+The final scoped-query refactor starts owned-job reads from eligible source
+revisions, restricts caption/summary validation to that source cohort and checks
+the three cached timestamp slots together. Same production read snapshot:
+72 individual checks took 6.360 seconds; 24 equivalent bulk checks took
+0.086 / 0.065 seconds, with exact result and aggregate coverage parity.
+Unrelated-history work is bounded in a 5,000-job regression. Full isolated
+suite: 508 passed, 180 subtests passed, one macOS-only skip; the corresponding
+native Swift test passed separately. The operating launcher passed shell
+syntax, configured-origin and installed-app checks.
+
+Use `Open Companion.command` and `docs/USING-COMPANION.md` when this chat is
+offline. They use the existing shared engine and installed releases, not a
+second scheduler or a fresh checkout.
+
+Actual Chrome verification found a remaining access blocker:
+`ERR_CERT_AUTHORITY_INVALID` for the existing Caddy HTTPS certificate. No
+warning was bypassed or trust store changed. The public Companion CA has been
+exported to ignored `.blackbox/companion-root.crt` for explicit owner approval.
+Native UI, native authenticated APIs, backend search and isolated browser flows
+were verified; authenticated live browser acceptance remains gated by trust.
+
+All three retained recovery branches and both detached worktree commits were
+verified as ancestors of current main; they contain no unintegrated commits.
+They remain untouched. The pre-existing modified dashboard screenshot remains
+excluded from source commits.
+
 ## Completion and outstanding investigation
 
 Completion must be based on authorized current source revisions and validated

@@ -35,7 +35,7 @@ def bound_prepared_candidate(identity,agent,asset,revision,stamp,derivative,revi
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError):pass
     return None
 
-def prepared_caption_query(db,agent):
+def prepared_caption_query(db,agent,*,eligible_only=False):
     """One reusable authorization predicate for selected and aggregate reads.
 
     Admission receipts are historical publication authority, not a request to
@@ -90,6 +90,8 @@ def prepared_caption_query(db,agent):
         AND json_extract(r.payload,'$.producer')=?
         AND json_type(r.payload,'$.value')='text' AND length(trim(json_extract(r.payload,'$.value'))) BETWEEN 1 AND 400
         AND studio_prepared_bound(r.id,p.owner,p.asset_id,p.revision,p.seconds,p.derivative_sha256,p.review_digest,r.payload)=1"""
+    if eligible_only:
+        sql+=" AND (p.asset_id,p.revision) IN (SELECT id,revision FROM eligible)"
     return sql,[agent,json.dumps(SPACE,sort_keys=True),4*SPACE['dimensions'],PRODUCER]
 
 def prepared_caption_evidence(db,agent,asset,local,revision):
@@ -416,9 +418,10 @@ def evidence_cohort(db,agent,eligible,args):
     # Materialize the eligible references and authoritative jobs once.
     # Keep only lightweight identities until the bounded vector sample is read.
     cte="""WITH eligible AS MATERIALIZED ("""+eligible+"""), owned_jobs AS MATERIALIZED (
-        SELECT m.key,m.asset_id,m.revision,m.state,m.updated,j.lease_until FROM native_jobs j
-        CROSS JOIN media_analysis m ON m.key=j.key
-        WHERE j.agent_id=? AND (m.asset_id,m.revision) IN (SELECT id,revision FROM eligible)
+        SELECT m.key,m.asset_id,m.revision,m.state,m.updated,j.lease_until FROM eligible e
+        CROSS JOIN media_analysis m ON m.asset_id=e.id AND m.revision=e.revision
+        CROSS JOIN native_jobs j ON j.key=m.key
+        WHERE j.agent_id=?
         AND EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=j.agent_id
             AND n.asset_id=m.asset_id AND n.local_id=json_extract(j.payload,'$.local_identifier')
             AND json_extract(n.payload,'$.revision')=m.revision)
@@ -439,7 +442,7 @@ def evidence_cohort(db,agent,eligible,args):
         AND r.id NOT LIKE '%:prepared-caption-v1'
     ) """
     params=args+[agent]
-    prepared_sql,prepared_args=prepared_caption_query(db,agent)
+    prepared_sql,prepared_args=prepared_caption_query(db,agent,eligible_only=True)
     if prepared_sql is None:
         cte+=", prepared AS MATERIALIZED (SELECT id,asset_id,'' AS revision,'' AS payload,0 AS seconds FROM owned WHERE 0)"
     else:
@@ -517,11 +520,22 @@ def current_video_coverage(db,agent,asset,revision):
 
 def caption_timestamp_covered(db,agent,asset,revision,seconds):
     """A timestamp is covered only by a currently admitted frame caption."""
+    return caption_timestamps_covered(db,agent,asset,revision,[seconds])[0]
+
+def caption_timestamps_covered(db,agent,asset,revision,seconds):
+    """Check one source's requested slots using one authorization snapshot."""
+    if not seconds:return []
+    if len(seconds)>24 or any(type(s) not in (int,float) or not math.isfinite(s) or s<0 for s in seconds):
+        raise ValueError('Bounded finite caption timestamps required')
     eligible,args=eligible_cohort(db,agent,asset,revision)
     cte,params=evidence_cohort(db,agent,eligible,args)
-    return bool(db.execute(cte+"""SELECT 1 FROM combined c JOIN retrieval_records r ON r.id=c.id
+    slots=','.join('('+str(i)+',?)' for i in range(len(seconds)))
+    rows=db.execute(cte+", requested(position,seconds) AS (VALUES "+slots+") "+"""SELECT EXISTS(
+        SELECT 1 FROM combined c JOIN retrieval_records r ON r.id=c.id
         WHERE c.kind='L3 text' AND json_type(r.payload,'$.start_seconds') IN ('integer','real')
-        AND abs(json_extract(r.payload,'$.start_seconds')-?)<.001 LIMIT 1""",params+[seconds]).fetchone())
+        AND abs(json_extract(r.payload,'$.start_seconds')-t.seconds)<.001)
+        FROM requested t ORDER BY position""",params+list(seconds)).fetchall()
+    return [bool(r[0]) for r in rows]
 
 COVERAGE_HISTORY_SCHEMA="""CREATE TABLE IF NOT EXISTS intelligence_coverage_history(
     owner TEXT NOT NULL,scope TEXT NOT NULL,bucket INTEGER NOT NULL,observed REAL NOT NULL,
