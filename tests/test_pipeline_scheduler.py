@@ -740,6 +740,53 @@ def test_short_visual_window_reuses_exact_baseline_without_inference(native,monk
     asyncio.run(run())
 
 
+def test_short_cloud_visual_reuse_without_baseline_or_new_media_request(native,monkeypatch):
+    import json,time
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    space={'model':'fixture','dimensions':2}
+    def encoder(path,body=None):
+        if path=='/space':return space
+        assert path=='/images'
+        return {'space':space,'vectors':[[1.,0.]]*len(body['frames'])}
+    monkeypatch.setattr(native.perception,'call',encoder)
+    policy=IndexingPolicy(enabled=True,temporal_depth=True,concept_tags=False)
+    async def run():
+        initial=await native.analyze(asset,purpose='perception')
+        assert native.claim(owner)['job']['key']==initial['key']
+        native.fail_sampling(owner,initial['key'],'source_network_required')
+        cloud=await native.analyze(asset,purpose='perception',expected_owner=owner,expected_revision='r1',network_retry=True)
+        key=cloud['key']
+        assert native.claim(owner,key)['job']['key']==key
+        native.accept(owner,key,frames())
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(key)['state']=='completed'
+        with native.r.db() as db:
+            assert not db.execute("SELECT 1 FROM indexing_progress WHERE asset_id=?",(asset,)).fetchone()
+            original=db.execute('SELECT payload FROM native_jobs WHERE key=?',(key,)).fetchone()[0]
+            altered=json.loads(original);altered['sampling'].pop('user_network_retry')
+            db.execute('UPDATE native_jobs SET payload=? WHERE key=?',(json.dumps(altered),key))
+            before=db.execute('SELECT count(*) FROM retrieval_records').fetchone()[0]
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+        with native.r.db() as db:
+            db.execute('UPDATE native_jobs SET payload=? WHERE key=?',(original,key))
+            db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'perception','stopped',0,NULL,0)",(asset,'r1'))
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+        with native.r.db() as db:db.execute("UPDATE temporal_depth_jobs SET state='pending' WHERE asset_id=?",(asset,))
+        def forbidden(*args,**kwargs):raise AssertionError('No new source or inference request')
+        monkeypatch.setattr(native,'analyze',forbidden)
+        monkeypatch.setattr(native.perception,'call',forbidden)
+        assert native.indexer.depth.reconcile_visual_reuse_page(policy)==1
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+        with native.r.db() as db:
+            assert tuple(db.execute("SELECT state,job_key FROM temporal_depth_jobs WHERE kind='perception'").fetchone())==('completed',key)
+            assert db.execute('SELECT count(*) FROM retrieval_records').fetchone()[0]==before
+            assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==2
+        native.discover(owner,reference('r2'))
+        assert native.indexer.depth.reuse_full_window_visual(policy)==0
+    asyncio.run(run())
+
+
 def test_shared_short_semantics_one_inference_both_scopes(native,monkeypatch):
     import json,time
     monkeypatch.setenv('MEDIA_SHARED_SHORT_SEMANTICS','1')

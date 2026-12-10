@@ -104,7 +104,7 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
                 db.execute("UPDATE temporal_depth_jobs SET state=CASE WHEN ?='cancelled' THEN 'stopped' WHEN attempts>=3 THEN 'failed' ELSE 'retry_pending' END,next_attempt=? WHERE asset_id=? AND revision=? AND slot=? AND kind=?",(state,time.time()+60,asset,rev,slot,kind))
 
     def reuse_full_window_visual(self,policy,limit=64,asset_ids=None):
-        """Reuse exact whole-source baseline samples for the sole <=20s window.
+        """Reuse exact whole-source baseline or consented completed samples for the sole <=20s window.
 
         Only current, authorized, active, same-space vectors qualify. Existing
         operator stops, leased jobs and historical evidence are never replaced.
@@ -121,9 +121,9 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
             db.execute('PRAGMA busy_timeout=10000')
             db.execute('BEGIN IMMEDIATE')
             rows=db.execute("""WITH eligible AS ("""+scope+""")
-                SELECT e.id,e.revision,m.key FROM eligible e
-                JOIN indexing_progress p ON p.asset_id=e.id AND p.revision=e.revision AND p.state='indexed'
-                JOIN media_analysis m ON m.key=p.job_key AND m.asset_id=e.id AND m.revision=e.revision AND m.state='completed'
+                SELECT e.id,e.revision,min(m.key) FROM eligible e
+                JOIN media_analysis m ON m.asset_id=e.id AND m.revision=e.revision AND m.state='completed'
+                LEFT JOIN indexing_progress p ON p.asset_id=e.id AND p.revision=e.revision AND p.state='indexed' AND p.job_key=m.key
                 JOIN native_jobs j ON j.key=m.key
                 JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
                 JOIN native_assets n ON n.asset_id=e.id AND n.agent_id=j.agent_id
@@ -139,8 +139,15 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
                 AND abs(json_extract(j.payload,'$.sampling.fractions[0]')-.14)<1e-9
                 AND abs(json_extract(j.payload,'$.sampling.fractions[1]')-.50)<1e-9
                 AND abs(json_extract(j.payload,'$.sampling.fractions[2]')-.84)<1e-9
-                AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0
+                AND ((p.job_key=m.key AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0)
+                    OR (json_extract(j.payload,'$.sampling.network_access')=1
+                        AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
+                        AND json_type(j.payload,'$.network_retry_expires') IN ('integer','real')
+                        AND json_extract(j.payload,'$.network_retry_expires')>=m.updated
+                        AND json_extract(j.payload,'$.network_retry_expires')<1e12))
                 AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
+                AND json_extract(j.payload,'$.sampling.window_start') IS NULL
+                AND json_extract(j.payload,'$.sampling.window_end') IS NULL
                 AND json_extract(j.payload,'$.sampling.temporal_depth') IS NULL
                 AND json_extract(j.payload,'$.sampling.video_sequence') IS NULL
                 AND (d.asset_id IS NULL OR (d.state='pending' AND d.job_key IS NULL))
@@ -156,7 +163,7 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
                     AND (SELECT count(*) FROM json_each(r.space))=(SELECT count(*) FROM json_each(j.payload,'$.space'))
                     AND NOT EXISTS(SELECT 1 FROM json_each(r.space) x WHERE NOT EXISTS(
                         SELECT 1 FROM json_each(j.payload,'$.space') y WHERE x.key=y.key AND x.type=y.type AND x.value IS y.value)))=3
-                ORDER BY e.id LIMIT ?""",args+[min(128,max(1,int(limit)))]).fetchall()
+                GROUP BY e.id,e.revision ORDER BY e.id LIMIT ?""",args+[min(128,max(1,int(limit)))]).fetchall()
             for asset,rev,key in rows:
                 db.execute("""INSERT INTO temporal_depth_jobs VALUES(?,?,0,'perception','completed',0,?,0)
                     ON CONFLICT(asset_id,revision,slot,kind) DO UPDATE SET state='completed',job_key=excluded.job_key
@@ -171,9 +178,13 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
         try:
             if time.monotonic()<self._reuse_after:return 0
             with self.r.db() as db:
-                ids=[r[0] for r in db.execute("""SELECT p.asset_id FROM indexing_progress p
-                    JOIN media_assets a ON a.id=p.asset_id AND a.revision=p.revision
-                    WHERE p.state='indexed' AND p.asset_id>? ORDER BY p.asset_id LIMIT 128""",
+                ids=[r[0] for r in db.execute("""SELECT a.id FROM media_assets a WHERE a.id>? AND (
+                    EXISTS(SELECT 1 FROM indexing_progress p WHERE p.asset_id=a.id AND p.revision=a.revision AND p.state='indexed')
+                    OR EXISTS(SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                        WHERE m.asset_id=a.id AND m.revision=a.revision AND m.state='completed'
+                        AND json_extract(j.payload,'$.sampling.network_access')=1
+                        AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'))
+                    ORDER BY a.id LIMIT 128""",
                     (self._reuse_cursor,)).fetchall()]
             if not ids:
                 self._reuse_cursor=''
