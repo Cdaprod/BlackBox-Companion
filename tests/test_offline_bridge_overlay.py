@@ -22,6 +22,24 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.overlay_files(prefix + b"a.py /app/\nRUN echo no\n")
 
+    def test_current_overlay_includes_both_source_groups_and_policy(self):
+        dockerfile = (Path(__file__).resolve().parents[1] / "bridge/Dockerfile.runtime-overlay").read_bytes()
+        files = module.overlay_files(dockerfile)
+        for expected in ("progressive.py", "recovery_graph.py", "policies/creator-profiles-v1.json"):
+            self.assertIn(expected, files)
+        self.assertEqual(len(files), len(set(files)))
+
+    def test_secondary_copy_rejects_duplicates_and_extra_instructions(self):
+        prefix = b"ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY --chown=10001:10001 a.py /app/\n"
+        second = b"COPY --chown=10001:10001 a.py /app/\n"
+        policy = b"COPY --chown=10001:10001 policies/creator-profiles-v1.json /app/policies/\n"
+        with self.assertRaises(ValueError):
+            module.overlay_files(prefix + second + policy)
+        with self.assertRaises(ValueError):
+            module.overlay_files(prefix + b'RUN echo unsafe\n' + policy)
+        with self.assertRaises(ValueError):
+            module.overlay_files(prefix + second)
+
     def test_tar(self):
         with tarfile.open(fileobj=io.BytesIO(module.archive({"a.py": b"hello"}))) as tar:
             m = tar.getmembers()[0]
