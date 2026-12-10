@@ -3,5 +3,5 @@
 ARG BASE_IMAGE
 FROM ${BASE_IMAGE}
 COPY --chown=10001:10001 frame_caption_admission.py prepared_caption_worker.py prepared_poster_worker.py prepared_poster_description.py browser_previews.py discovery_plans.py transcription.py library_grid.js assets.py metadata_proposals.py native_agents.py native_intelligence_inspection.py native_reference.py perception.py production.py retrieval.py quality.py photo_thumbnails.py prepared_media.py preview_cache.py progressive.py temporal_depth.py server.py /app/
-COPY --chown=10001:10001 prepared_caption_summary.py /app/
+COPY --chown=10001:10001 prepared_caption_summary.py recovery_graph.py /app/
 COPY --chown=10001:10001 policies/creator-profiles-v1.json /app/policies/

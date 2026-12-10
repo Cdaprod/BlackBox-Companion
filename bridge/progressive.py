@@ -14,12 +14,14 @@ try:
     from .prepared_caption_worker import PreparedCaptionWorker
     from .prepared_poster_worker import PreparedPosterWorker
     from .prepared_poster_description import PreparedPosterDescriptionWorker
+    from . import recovery_graph
 except ImportError:
     from native_reference import acquisition_retry_at
     from temporal_depth import TemporalDepth
     from prepared_caption_worker import PreparedCaptionWorker
     from prepared_poster_worker import PreparedPosterWorker
     from prepared_poster_description import PreparedPosterDescriptionWorker
+    import recovery_graph
 from fastapi import HTTPException,Request
 from pydantic import BaseModel,ConfigDict,Field
 
@@ -55,6 +57,7 @@ class ProgressiveIndexing:
         self.coverage_metrics={'state':'not_started'}
         self.summary_backfill_metrics={'runs':0,'published':0,'errors':0,'failure_streak':0,'last':None}
         self._summary_backfill_after=0.
+        self.recovery_metrics={'state':'not_started','last':None}
         self.prepared_captions=PreparedCaptionWorker(native)
         self.prepared_posters=PreparedPosterWorker(native)
         self.prepared_poster_descriptions=PreparedPosterDescriptionWorker(native)
@@ -66,6 +69,7 @@ CREATE INDEX IF NOT EXISTS indexing_pending ON indexing_progress(state,next_atte
 CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=1),updated REAL);''')
             db.execute('CREATE TABLE IF NOT EXISTS indexing_configuration(id INTEGER PRIMARY KEY CHECK(id=1),signature TEXT)')
             db.execute('INSERT OR IGNORE INTO indexing_policy VALUES(1,?)',(IndexingPolicy().model_dump_json(),))
+            db.executescript(recovery_graph.SCHEMA)
 
         self.depth=TemporalDepth(native)
         with self.r.db() as db:
@@ -914,8 +918,8 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         with self.r.db() as db:
             return IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
 
-    async def poster_loop(self):
-        """A dedicated cadence, independent of relationship and repair scans."""
+    async def legacy_poster_loop(self):
+        """Legacy dedicated cadence, retained for diagnostic comparison."""
         worker=self.prepared_posters
         while True:
             worker.metrics['scheduler_tick_at']=time.time()
@@ -965,6 +969,94 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 worker.metrics['scheduler_error_type']=type(error).__name__
                 worker.next_attempt=time.monotonic()+10
                 logging.getLogger(__name__).warning('Poster description scheduling pending',exc_info=True)
+            await asyncio.sleep(1)
+
+    async def repair_recovery_step(self,policy):
+        n=self.n
+        if n.maintenance or n.inflight:return 0
+        n.keyword_busy=True
+        try:
+            task=asyncio.create_task(asyncio.to_thread(n.repair_vectors,policy))
+            try:return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+        finally:n.keyword_busy=False
+
+    def recovery_choice(self,policy,now,monotonic):
+        available=set()
+        if policy.semantic_enrichment and not self.n.inflight:
+            available.add('repair')
+        if policy.prepared_media:
+            if policy.mode=='perception' and monotonic>=self.prepared_posters.next_attempt and self.prepared_posters.enabled():
+                available.add('poster')
+            if policy.semantic_enrichment:
+                if not self.n.inflight and monotonic>=self._summary_backfill_after:available.add('summary')
+                if monotonic>=self.prepared_captions.next_attempt and self.prepared_captions.enabled():
+                    available.add('caption')
+                if monotonic>=self.prepared_poster_descriptions.next_attempt and self.prepared_poster_descriptions.enabled():
+                    available.add('description')
+        with self.r.db() as db:
+            history=recovery_graph.stats(db)
+        return recovery_graph.choose(available,history,now)
+
+    def record_recovery(self,route,published,elapsed,failed):
+        with self.r.db() as db:
+            recovery_graph.record(db,route,published,elapsed,failed)
+            return recovery_graph.stats(db)
+
+    async def recovery_step(self,policy):
+        n=self.n
+        if not policy.enabled or n.maintenance or n.keyword_busy:return False
+        chosen=await asyncio.to_thread(self.recovery_choice,policy,time.time(),time.monotonic())
+        if not chosen:
+            self.recovery_metrics['state']='no_due_route'
+            return False
+        if n.maintenance or n.keyword_busy:return False
+        route=chosen['route']
+        if route in ('summary','repair') and n.inflight:return False
+        metrics={'summary':self.summary_backfill_metrics,'caption':self.prepared_captions.metrics,
+            'poster':self.prepared_posters.metrics,'description':self.prepared_poster_descriptions.metrics}.get(route)
+        before=metrics.get('published',0) if metrics is not None else 0
+        errors=metrics.get('errors',0) if metrics is not None else 0
+        started=time.monotonic();published=0;failed=False
+        self.recovery_metrics.update(state='executing',last=chosen)
+        try:
+            if route=='repair':published=await self.repair_recovery_step(policy)
+            elif route=='summary':await self.prepared_summary_step(policy)
+            elif route=='caption':await self.prepared_caption_step(policy)
+            elif route=='poster':await self.prepared_poster_step(policy)
+            elif route=='description':await self.prepared_caption_step(policy,self.prepared_poster_descriptions)
+        except asyncio.CancelledError:raise
+        except Exception:
+            failed=True
+            logging.getLogger(__name__).warning('Recovery route deferred: %s',route,exc_info=True)
+        if metrics is not None:
+            published=max(0,metrics.get('published',0)-before)
+            failed=failed or metrics.get('errors',0)>errors
+        history=await asyncio.to_thread(self.record_recovery,route,int(published or 0),time.monotonic()-started,failed)
+        self.recovery_metrics.update(state='published' if published else ('failed' if failed else 'deferred'),
+            last={**chosen,'published':published or 0,'failed':failed},routes=history)
+        return bool(published)
+
+    async def poster_loop(self):
+        """Shared recovery arbitration, independent of relationship reconciliation."""
+        while True:
+            now=time.time()
+            for worker in (self.prepared_posters,self.prepared_poster_descriptions,self.prepared_captions):
+                worker.metrics['scheduler_tick_at']=now
+            try:
+                if self.n.maintenance:self.recovery_metrics['state']='maintenance'
+                elif not self.n.retrieval.governor.background_allowed():self.recovery_metrics['state']='foreground_yield'
+                elif not self.n.keyword_busy:
+                    policy=await asyncio.to_thread(self.current_policy)
+                    await self.recovery_step(policy)
+            except asyncio.CancelledError:raise
+            except Exception as error:
+                self.recovery_metrics['state']='scheduler_error'
+                self.recovery_metrics['error_type']=type(error).__name__
+                logging.getLogger(__name__).warning('Recovery graph pending',exc_info=True)
+                await asyncio.sleep(5)
             await asyncio.sleep(1)
 
     async def editorial_loop(self):
@@ -1017,8 +1109,6 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             try:
                 with self.r.db() as db:policy=IndexingPolicy.model_validate_json(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
                 if policy.enabled and not self.n.maintenance and self.n.retrieval.governor.background_allowed():
-                    await self.prepared_summary_step(policy)
-                    await self.prepared_caption_step(policy)
                     if policy.temporal_depth:
                         await asyncio.to_thread(self.depth.reconcile_visual_reuse_page,policy)
                     if os.getenv('MEDIA_HISTORICAL_SHORT_SEMANTICS','0')=='1':
@@ -1027,8 +1117,6 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                         if activated:await asyncio.to_thread(self.depth.reconcile_historical_semantics,policy)
                     if os.getenv('MEDIA_INTELLIGENCE_MANIFEST','0')=='1':
                         await asyncio.to_thread(self.manifest_page,policy)
-                    if policy.semantic_enrichment and not self.n.inflight:
-                        await asyncio.to_thread(self.n.repair_vectors,policy)
                     await asyncio.to_thread(self.n.production.hydrate_related,policy)
                     await asyncio.to_thread(self.n.production.relationship_ledger.step)
             except asyncio.CancelledError:raise
@@ -1175,7 +1263,6 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
         relationships=asyncio.create_task(self.relationship_loop()) if self.n.pipeline_enabled else None
         editorial=asyncio.create_task(self.editorial_loop()) if self.n.pipeline_enabled else None
         posters=asyncio.create_task(self.poster_loop()) if self.n.pipeline_enabled else None
-        descriptions=asyncio.create_task(self.poster_description_loop()) if self.n.pipeline_enabled else None
         coverage=asyncio.create_task(self.coverage_loop()) if self.n.pipeline_enabled else None
         try:
             while True:
@@ -1184,7 +1271,7 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                 except Exception:logging.getLogger(__name__).warning('Indexing admission pending',exc_info=True)
                 await asyncio.sleep(2)
         finally:
-            background=[task for task in (relationships,editorial,posters,descriptions,coverage) if task is not None]
+            background=[task for task in (relationships,editorial,posters,coverage) if task is not None]
             for task in background:task.cancel()
             if background:await asyncio.gather(*background,return_exceptions=True)
 
@@ -1223,6 +1310,7 @@ def install(app,indexer,require_auth):
             'prepared_posters':dict(indexer.prepared_posters.metrics),
             'prepared_poster_descriptions':dict(indexer.prepared_poster_descriptions.metrics),
             'prepared_summaries':dict(indexer.summary_backfill_metrics),
+            'recovery_graph':dict(indexer.recovery_metrics),
             'discovery_frontier':dict(indexer.frontier_metrics),'coverage_measurement':dict(indexer.coverage_metrics)}
 
     @app.post('/api/media/index/prepared-captions/activation')
