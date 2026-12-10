@@ -256,7 +256,11 @@ def test_poster_overview_keeps_timestamp_free_evidence_separate():
         return key
     key=add('owner','a',time.time()-10)
     add('other','b',time.time()-10)
+    statements=[]
+    db.set_trace_callback(statements.append)
     result=overview(db,'owner')
+    db.set_trace_callback(None)
+    assert sum('posters AS MATERIALIZED' in s for s in statements)==1, 'Poster aggregate must share the existing cohort'
     assert all(row['present']==0 for row in result['coverage'])
     poster=result['posterEvidence']
     assert (poster['present'],poster['eligible'],poster['vectors'],poster['committedLastHour'])==(1,1,1,1)

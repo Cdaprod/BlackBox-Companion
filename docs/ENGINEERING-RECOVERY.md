@@ -149,6 +149,23 @@ That skipped native Swift context test independently passed on macOS (seven
 assertions). Production caption/summary publication from this repair remains
 an explicit release-verification requirement, not a synthetic test claim.
 
+## Fourth iteration: actual aggregate HTTP recovery
+
+Profiling the remaining live overview failure measured 2.238 seconds, including
+0.507 seconds rebuilding the poster cohort already materialized in the first
+statement. Remove that second catalog query: poster counts and projection
+identities now come from the same authoritative statement as coverage.
+Same-snapshot replay: 2.084 seconds before; 1.197 / 1.119 / 1.130 seconds after;
+coverage facets and all poster counters identical. A trace regression requires
+exactly one poster-cohort statement. Remove the unused duplicate query helper.
+
+The aggregate route now has a five-second SQLite budget, matching the existing
+coverage collector and providing contention headroom inside the unchanged
+25-second native HTTP deadline. Selected evidence retains its two-second SQL
+and eight-second native HTTP deadlines. Budget failures remain bounded 503s;
+unexpected SQL faults are not disguised as empty telemetry.
+Focused native/inspection/preparation/summary regression: 122 passed.
+
 ## Completion and outstanding investigation
 
 Completion must be based on authorized current source revisions and validated

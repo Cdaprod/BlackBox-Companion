@@ -1342,7 +1342,9 @@ def install(app,native,require_auth):
             from native_intelligence_inspection import overview, query_budget, InspectionBudgetExceeded
         with native.r.db() as db:
             try:
-                with query_budget(db):
+                # Full-catalog aggregates need contention headroom beyond the
+                # selected-reference budget; native HTTP remains bounded at 25s.
+                with query_budget(db,seconds=5):
                     result=overview(db,agent)
             except InspectionBudgetExceeded as error:
                 raise HTTPException(503,str(error)) from error

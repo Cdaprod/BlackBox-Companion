@@ -391,20 +391,6 @@ def poster_cohort(db):
     ) """
     return cohort,[SPACE_JSON]
 
-def poster_overview(db,agent,eligible,args,total,now):
-    result=poster_cohort(db)
-    if result is None:return None
-    cohort,params=result
-    rows=db.execute("WITH eligible AS MATERIALIZED ("+eligible+"), "+cohort+"""SELECT 'counts',count(DISTINCT asset_id),count(*),
-        coalesce(sum(created>? AND created<=?),0) FROM posters
-        UNION ALL SELECT 'sample',id,NULL,NULL FROM (SELECT id FROM posters ORDER BY id LIMIT 256)""",
-        args+[agent]+params+[now-3600,now]).fetchall()
-    _,present,vectors,recent=rows[0]
-    ids=[row[1] for row in rows[1:]]
-    sample=db.execute("SELECT id,space,vector FROM retrieval_records WHERE id IN ("+",".join("?" for _ in ids)+") ORDER BY id",ids).fetchall() if ids else []
-    return {'present':present,'eligible':total,'vectors':vectors,'committedLastHour':recent,
-            'projection':project_sample(sample,now,agent)}
-
 def eligible_cohort(db, agent, asset=None, revision=None):
     policy_row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
     if policy_row is None:raise ValueError('Indexing policy unavailable')
@@ -563,6 +549,7 @@ def coverage_history(db,agent,now):
     return [{'observedAt':at,**json.loads(raw)} for at,raw in reversed(rows)]
 
 def overview(db, agent):
+    now=time.time()
     eligible,args=eligible_cohort(db,agent)
     cte,params=evidence_cohort(db,agent,eligible,args)
     # One statement shares the materialized cohorts across all aggregate
@@ -583,8 +570,11 @@ def overview(db, agent):
             SELECT o.id FROM owned o JOIN retrieval_records r ON r.id=o.id
             WHERE o.kind='L3 visual' AND length(r.vector) BETWEEN 4 AND 16384 ORDER BY o.id LIMIT 256)
         UNION ALL SELECT 'caption',id,NULL FROM (SELECT id FROM prepared ORDER BY id LIMIT 256)
-        """,params+[time.time()]).fetchall()
-    total=0;counts={};jobs={};visual_ids=[];caption_ids=[];partition={};facets={}
+        UNION ALL SELECT 'posterStats',NULL,json_array(count(DISTINCT asset_id),count(*),
+            coalesce(sum(created>? AND created<=?),0)) FROM posters
+        UNION ALL SELECT 'posterSample',id,NULL FROM (SELECT id FROM posters ORDER BY id LIMIT 256)
+        """,params+[now,now-3600,now]).fetchall()
+    total=0;counts={};jobs={};visual_ids=[];caption_ids=[];poster_ids=[];partition={};facets={};poster_counts=None
     for category,key,value in rows:
         if category=='eligible':total=value
         elif category=='coverage':counts[key]=value
@@ -593,11 +583,16 @@ def overview(db, agent):
         elif category=='facet':facets[key]=value
         elif category=='visual':visual_ids.append(key)
         elif category=='caption':caption_ids.append(key)
+        elif category=='posterStats':poster_counts=json.loads(value)
+        elif category=='posterSample':poster_ids.append(key)
     def vectors(ids):
         if not ids:return []
         return db.execute("SELECT id,space,vector FROM retrieval_records WHERE id IN ("+",".join("?" for _ in ids)+") ORDER BY id",ids).fetchall()
     sample=vectors(visual_ids);caption_sample=vectors(caption_ids)
-    now=time.time()
+    poster=None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_lineage'").fetchone():
+        poster={'present':poster_counts[0],'eligible':total,'vectors':poster_counts[1],
+            'committedLastHour':poster_counts[2],'projection':project_sample(vectors(poster_ids),now,agent)}
     return {'schemaVersion':1,'observedAt':now,'eligibleVideos':total,
         'coverage':[{'layer':key,'present':counts.get(key,0),'eligible':total} for key in ('L0','L1','L2','L3 visual','L3 text','L3 union')],
         'stages':[{'id':'queue','title':'Shared waiting queue (source or inference admission)','active':None,'queued':jobs.get('queued',0)},
@@ -605,7 +600,7 @@ def overview(db, agent):
                   {'id':'running','title':'Bridge analysis (reported running)','active':jobs.get('running',0),'queued':None},
                   {'id':'expired_sampling','title':'Expired source leases awaiting recovery','active':None,'queued':jobs.get('expired_sampling',0)}],
         'projection':project_sample(sample,now,agent),'captionProjection':project_sample(caption_sample,now,agent),
-        'posterEvidence':poster_overview(db,agent,eligible,args,total,now),
+        'posterEvidence':poster,
         'unifiedCoverage':{'contract':'current-video-evidence-v1','eligible':total,
             'missing':partition.get('missing',0),'withEvidence':total-partition.get('missing',0),
             'tiers':[{'id':k,'count':partition.get(k,0)} for k in ('missing','posterVisual','posterDescription','summary','sampled')],
