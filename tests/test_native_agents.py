@@ -1404,6 +1404,28 @@ def test_manual_network_retry_recovers_lost_response_without_duplicate(native,mo
         assert granted.json()['job']['network_retry_expires']>time.time()
 
 
+def test_acknowledged_network_grant_is_visible_past_local_frontier(native,monkeypatch):
+    import time
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    local=native.discover(owner,Discovery(assets=[dict(local_identifier='local-backlog',cloud_identifier='local-backlog',revision='r1',filename='local.mov',duration=10,width=1920,height=1080)]))['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        initial=await native.analyze(asset,purpose='perception')
+        assert native.claim(owner)['job']['key']==initial['key']
+        native.fail_sampling(owner,initial['key'],'source_network_required')
+        grant=await native.analyze(asset,purpose='perception',expected_owner=owner,expected_revision='r1',network_retry=True)
+        ordinary=await native.analyze(local,purpose='perception')
+        with native.r.db() as db:
+            for i in range(101):
+                key='local-backlog-'+str(i)
+                db.execute("INSERT INTO media_analysis SELECT ?,asset_id,revision,'queued',?,NULL,NULL FROM media_analysis WHERE key=?",(key,time.time()-200,ordinary['key']))
+                db.execute("INSERT INTO native_jobs SELECT ?,agent_id,payload,0 FROM native_jobs WHERE key=?",(key,ordinary['key']))
+        assert native.claim(owner,grant['key'])['job']['key']==grant['key']
+        assert native.r.job(ordinary['key'])['state']=='queued'
+    asyncio.run(run())
+
+
 def test_automatic_network_frontier_is_scoped_and_bounded(native,monkeypatch):
     import time
     from bridge.progressive import IndexingPolicy

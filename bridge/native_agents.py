@@ -734,7 +734,15 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.execute("""UPDATE media_analysis SET state='cancelled',error='One-time network consent expired',updated=?
                 WHERE state IN ('queued','sampling') AND key IN (SELECT key FROM native_jobs WHERE agent_id=? AND json_extract(payload,'$.sampling.user_network_retry')='v1'
                 AND (json_extract(payload,'$.network_retry_expires')<=? OR (lease_until>0 AND lease_until<=?)))""",(now,agent,now,now))
-            candidates=db.execute('SELECT j.key,j.payload FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.agent_id=? AND (a.state="queued" OR a.state="sampling" AND j.lease_until<?) ORDER BY a.updated LIMIT 100',(agent,now)).fetchall()
+            # Reserve frontier visibility for an acknowledged, time-limited grant.
+            candidates=db.execute("""SELECT j.key,j.payload FROM native_jobs j
+                JOIN media_analysis a ON a.key=j.key
+                WHERE j.agent_id=? AND (a.state='queued' OR (a.state='sampling' AND j.lease_until<?))
+                AND (coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0 OR j.key=?
+                    OR json_extract(j.payload,'$.sampling.automatic_network_retry')='v1')
+                ORDER BY CASE WHEN j.key=? THEN 0
+                    WHEN json_extract(j.payload,'$.sampling.automatic_network_retry')='v1' THEN 1 ELSE 2 END,a.updated LIMIT 100""",
+                (agent,now,network_grant_key,network_grant_key)).fetchall()
             # Automatic retrieval is scoped to the current operator policy even
             # if a consent-bearing offer was issued before that policy changed.
             policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
