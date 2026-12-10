@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import random
+import sqlite3
 import time
 from typing import Literal
 try:
@@ -15,6 +16,7 @@ try:
     from .prepared_poster_worker import PreparedPosterWorker
     from .prepared_poster_description import PreparedPosterDescriptionWorker
     from . import recovery_graph
+    from .native_intelligence_inspection import InspectionBudgetExceeded
 except ImportError:
     from native_reference import acquisition_retry_at
     from temporal_depth import TemporalDepth
@@ -22,6 +24,7 @@ except ImportError:
     from prepared_poster_worker import PreparedPosterWorker
     from prepared_poster_description import PreparedPosterDescriptionWorker
     import recovery_graph
+    from native_intelligence_inspection import InspectionBudgetExceeded
 from fastapi import HTTPException,Request
 from pydantic import BaseModel,ConfigDict,Field
 
@@ -1172,7 +1175,9 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         return written
 
     async def coverage_loop(self):
+        failure_streak=0
         while True:
+            retry_delay=60
             try:
                 if not self.n.maintenance and self.n.retrieval.governor.background_allowed():
                     task=asyncio.create_task(asyncio.to_thread(self.record_coverage))
@@ -1180,12 +1185,18 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     except asyncio.CancelledError:
                         await task
                         raise
+                    failure_streak=0
                 else:self.coverage_metrics['state']='deferred'
             except asyncio.CancelledError:raise
             except Exception as error:
                 self.coverage_metrics['state']='measurement_deferred'
                 self.coverage_metrics['error_type']=type(error).__name__
-            await asyncio.sleep(60)
+                if isinstance(error,InspectionBudgetExceeded):
+                    failure_streak=min(4,failure_streak+1)
+                    retry_delay=min(900,60*2**failure_streak)
+                    self.coverage_metrics['retry_delay_seconds']=retry_delay
+                else:failure_streak=0
+            await asyncio.sleep(retry_delay)
 
     def frontier_coverage_candidate(self,db,query,args):
         """Bounded fallback over current references, retaining retry guards."""
@@ -1378,10 +1389,17 @@ def install(app,indexer,require_auth):
     @app.get('/api/media/index/performance')
     def performance(req:Request):
         require_auth(req)
-        with indexer.r.db() as db:
-            rows=db.execute("SELECT images,jobs,forward_passes,elapsed_ms FROM visual_batch_receipts WHERE created>? ORDER BY created DESC LIMIT 1000",(time.time()-3600,)).fetchall()
-        return {'window_seconds':3600,'receipts':len(rows),'images':sum(r[0] for r in rows),'jobs':sum(r[1] for r in rows),
-            'coalesced_requests':sum(r[1]>1 for r in rows),'forward_passes':sum(r[2] for r in rows),
+        # Bound receipt-store lock waits without hiding unexpected SQL errors.
+        try:
+            with indexer.r.db() as db:
+                db.execute('PRAGMA busy_timeout=250')
+                rows=db.execute("SELECT images,jobs,forward_passes,elapsed_ms FROM visual_batch_receipts WHERE created>? ORDER BY created DESC LIMIT 1000",(time.time()-3600,)).fetchall()
+        except sqlite3.OperationalError as error:
+            if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
+            rows=None
+        return {'window_seconds':3600,'receipt_telemetry_state':'available' if rows is not None else 'busy',
+            'receipts':len(rows) if rows is not None else None,'images':sum(r[0] for r in rows) if rows is not None else None,'jobs':sum(r[1] for r in rows) if rows is not None else None,
+            'coalesced_requests':sum(r[1]>1 for r in rows) if rows is not None else None,'forward_passes':sum(r[2] for r in rows) if rows is not None else None,
             'mean_request_ms':sum(r[3] for r in rows)/len(rows) if rows else None,
             'host_health':indexer.n.perception.host_health,'active_batch_limit':indexer.n.perception.admission_limit(),
             'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics),

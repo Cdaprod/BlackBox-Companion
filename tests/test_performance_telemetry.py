@@ -1,0 +1,115 @@
+"""Authenticated performance telemetry must not report lock deferrals as zero work."""
+from contextlib import contextmanager
+from types import SimpleNamespace
+import sqlite3
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from bridge.progressive import install
+
+
+class ReceiptDatabase:
+    def __init__(self, rows=(), error=None):
+        self.rows = rows
+        self.error = error
+        self.statements = []
+
+    def execute(self, sql, params=()):
+        self.statements.append(sql)
+        if sql.startswith('PRAGMA busy_timeout'):
+            return self
+        if self.error is not None:
+            raise sqlite3.OperationalError(self.error)
+        return self
+
+    def fetchall(self):
+        return self.rows
+
+
+def performance_client(db):
+    @contextmanager
+    def connection():
+        yield db
+
+    worker = SimpleNamespace(metrics={})
+    perception = SimpleNamespace(host_health={'state': 'ready'}, admission_limit=lambda: 2)
+    native = SimpleNamespace(perception=perception, maintenance=False)
+    indexer = SimpleNamespace(
+        r=SimpleNamespace(db=connection), n=native,
+        prepared_captions=worker, prepared_posters=worker,
+        prepared_poster_descriptions=worker, summary_backfill_metrics={},
+        recovery_metrics={}, frontier_metrics={}, coverage_metrics={},
+    )
+    app = FastAPI()
+    install(app, indexer, lambda request: None)
+    return TestClient(app)
+
+
+def test_performance_reports_actual_receipts():
+    db = ReceiptDatabase(rows=[(6, 2, 1, 250.0), (3, 1, 1, 150.0)])
+    with performance_client(db) as client:
+        response = client.get('/api/media/index/performance')
+    assert response.status_code == 200
+    data = response.json()
+    assert data['receipt_telemetry_state'] == 'available'
+    assert [data[k] for k in ('receipts', 'images', 'jobs', 'coalesced_requests',
+                              'forward_passes', 'mean_request_ms')] == [2, 9, 3, 1, 2, 200]
+    assert any('busy_timeout=250' in sql for sql in db.statements)
+
+
+@pytest.mark.parametrize('reason', ['database is locked', 'database is busy'])
+def test_performance_preserves_health_when_receipt_read_is_busy(reason):
+    with performance_client(ReceiptDatabase(error=reason)) as client:
+        response = client.get('/api/media/index/performance')
+    assert response.status_code == 200
+    data = response.json()
+    assert data['receipt_telemetry_state'] == 'busy'
+    for field in ('receipts', 'images', 'jobs', 'coalesced_requests',
+                  'forward_passes', 'mean_request_ms'):
+        assert data[field] is None
+    assert data['maintenance'] is False
+    assert data['host_health']['state'] == 'ready'
+
+
+def test_performance_does_not_suppress_unexpected_database_errors():
+    with performance_client(ReceiptDatabase(error='no such table: visual_batch_receipts')) as client:
+        with pytest.raises(sqlite3.OperationalError, match='no such table'):
+            client.get('/api/media/index/performance')
+
+
+
+def test_coverage_budget_backoff_preserves_latest_success(monkeypatch):
+    import asyncio
+    from bridge.native_intelligence_inspection import InspectionBudgetExceeded
+    from bridge.progressive import ProgressiveIndexing
+
+    attempts = []
+    indexer = SimpleNamespace(
+        n=SimpleNamespace(maintenance=False,
+            retrieval=SimpleNamespace(governor=SimpleNamespace(background_allowed=lambda: True))),
+        coverage_metrics={'last_observed': 100},
+    )
+
+    def measure():
+        attempts.append(1)
+        if len(attempts) < 3:
+            raise InspectionBudgetExceeded('Budgeted catalog scan interrupted')
+        indexer.coverage_metrics = {'state': 'measured', 'last_observed': 200}
+        return 1
+
+    indexer.record_coverage = measure
+    delays = []
+
+    async def intercept_sleep(delay):
+        delays.append(delay)
+        if len(delays) == 3:
+            raise asyncio.CancelledError()
+
+    monkeypatch.setattr('bridge.progressive.asyncio.sleep', intercept_sleep)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(ProgressiveIndexing.coverage_loop(indexer))
+    assert len(attempts) == 3
+    assert delays == [120, 240, 60]
+    assert indexer.coverage_metrics == {'state': 'measured', 'last_observed': 200}
