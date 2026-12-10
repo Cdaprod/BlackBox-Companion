@@ -206,9 +206,14 @@ import Darwin
                                             self.networkRetryGrant=(key,local,rev,ContinuousClock.now.advanced(by:.seconds(300)))
                                             self.automaticNetworkGrant=true
                                         }
-                                    } catch { /* optional lane must not block local work */ }
+                                    } catch { self.agentStatus="Network offer unavailable · retrying" }
                                 }
-                                let reply=try await client.post("api/media/agent/claim")
+                                var claimBody:[String:Any]=[:]
+                                if let grant=self.networkRetryGrant,grant.expires>ContinuousClock.now,
+                                   (!self.automaticNetworkGrant || UserDefaults.standard.bool(forKey:"automaticCloudHydration")) {
+                                    claimBody["network_grant_key"]=grant.key
+                                }
+                                let reply=try await client.post("api/media/agent/claim",claimBody)
                                 self.connectionStatus = "Paired · bridge connected"
                                 if let job=reply["job"] as? [String:Any] {
                                     await self.execute(job,client:client)
