@@ -666,7 +666,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             ORDER BY (f.poster OR f.description),e.duration,e.retry_at,e.id,e.local_id LIMIT 1""",params).fetchone()
         return tuple(row) if row else None
 
-    async def admit_network_candidate(self,agent):
+    def network_offer(self,agent):
+        """Read an existing offer or candidate off the asynchronous HTTP loop."""
         with self.r.db() as db:
             # Recover an unclaimed automatic offer if its HTTP response was lost.
             now=time.time()
@@ -683,8 +684,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 ORDER BY m.updated LIMIT 1""",(agent,now)).fetchone()
             if existing:
                 payload=json.loads(existing[1])
-                return {'job':{'key':existing[0],'local_identifier':payload['local_identifier'],'revision':payload['revision']}}
+                return {'job':{'key':existing[0],'local_identifier':payload['local_identifier'],'revision':payload['revision']}},None
             row=self.network_candidate(db,agent,now)
+        return None,row
+
+    async def admit_network_candidate(self,agent):
+        existing,row=await asyncio.to_thread(self.network_offer,agent)
+        if existing is not None:return existing
         if not row:return {'job':None}
         try:
             job=await self.analyze(row[0],purpose='perception',expected_owner=agent,

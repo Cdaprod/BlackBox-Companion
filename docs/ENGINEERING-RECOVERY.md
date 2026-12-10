@@ -1,0 +1,108 @@
+# Engineering recovery — December 10, 2026
+
+## Objective and baseline
+
+Restore autonomous, useful current-revision intelligence growth while preserving
+the catalog, evidence, pairing, permissions, original media, and unrelated edits.
+The canonical checkout is `/Users/davidcannan/Projects/BlackBox-Companion`,
+`https://github.com/Cdaprod/BlackBox-Companion.git`, branch `main`.
+Initial local and fetched remote HEAD: `2e3480f05bcb10898ac387022c10f92a101f8762`.
+The modified `dashboard-preview-with-clip.png` predates this work and is excluded.
+
+Read-only measurements at Unix time 1796926904 (one-hour window ending then):
+
+| Measure | Observed |
+| --- | ---: |
+| Discovered current native references | 66,063 |
+| Images / videos | 48,996 / 17,067 |
+| Eligible videos with evidence | 10,095 |
+| Poster / description / sampled / summary facets | 6,630 / 5,431 / 3,465 / 921 |
+| New poster / poster-description lineage in hour | 15 / 87 |
+| New prepared captions / prepared summaries in hour | 0 / 0 |
+| Analysis rows updated: completed / error / queued | 6 / 99 / 2 |
+| Network jobs updated: completed / queued | 6 / 1 |
+| Current duration-eligible network-dependent assets | 9,033 |
+| Temporal jobs required by current 20-second-window policy | 85,152 |
+
+Facets overlap. Hourly analysis counts are latest row states by `updated`, not an
+append-only event history. Do not compare them as attempt counters across windows.
+The six network completions are included in the six analysis completions.
+Earlier in this investigation 28,269 non-null vectors were all synchronized:
+L0 13,195; L1 585; L2 469; L3 14,020. Raw retrieval row counts include filename
+metadata without vectors and must not be reported as vector counts.
+
+9,437 source-network-required failure identities existed at another nearby
+snapshot; 9,033 were current and duration-eligible. At the existing, explicitly
+described 12 attempts/hour permission, 9,033 distinct sources require at least
+752.75 hours (31.36 days) with perfect acquisition and continuous operation.
+The native preference explicitly promises this rate and a two-minute maximum;
+neither limit is broadened by this repair.
+
+## Reproduced coordination defects and first repair
+
+* A health response took 36.496 seconds although Docker reported healthy.
+* Automatic cloud offer selection executes catalog SQL inside an async handler;
+  a full read-only candidate replay took 5.986 seconds. Move the read phase to
+  a worker thread; retain transaction-level admission and grant revalidation.
+* Aggregate evidence invoked nested SQL twice per poster description. Reuse
+  already-authorized parent cohorts and a pure immutable-payload validator.
+  Preserve owner, revision, active context, source provider, vector-space,
+  vector-size, input digest, producer, qualification and evidence identity checks.
+* A budget interrupt inside a nested SQLite callback was wrapped as
+  `OperationalError: user-defined function raised exception`, yielding HTTP 500
+  and repeated coverage measurement failures. Track the actual progress-handler
+  interruption to return the existing bounded-inspection error. Unrelated SQL
+  failures remain errors.
+
+Same production SQLite read snapshot, candidate modules loaded in an isolated
+read-only process: coverage counts identical; baseline 1.447 seconds, candidate
+1.118 / 1.016 / 1.115 seconds. Three complete candidate overview queries under
+the existing two-second budget: 1.681 / 1.702 / 1.718 seconds. This is still a
+narrow margin under contention, not proof of reliable UI behavior.
+
+## Validation and release status
+
+Isolated container based on the actual bridge image; no production volumes,
+no network, read-only source mount and executable temporary test workspace.
+Python suite: 501 passed, 180 subtests passed, one macOS-only test skipped.
+The remaining Blender test initially lacked its docs fixture in the temporary
+copy; rerun with the real read-only docs: 2 passed. Earlier harness failures
+were read-only screenshot/bytecode paths, insufficient advertised cache capacity,
+no-exec tmpfs and missing Playwright browser lookup; no product changes were
+made to hide those failures. Existing system Chromium runs the browser tests.
+Source syntax and `git diff --check` passed.
+
+Release verification and source/remote identities are recorded below after
+commissioning. No claim of complete library hydration or 7,000 vectors/hour.
+
+## Completion and outstanding investigation
+
+Completion must be based on authorized current source revisions and validated
+evidence, not raw vector totals or successful worker invocations. Track each
+eligible source's visual samples, admitted descriptions, sampled summary and
+policy-required temporal windows; explicitly account for denied, inaccessible,
+failed, stale and stopped work. Existing automatic policy excludes images.
+Do not silently treat those 48,996 images as processed or grant new image work.
+
+The historical 180,000-vector target is not an authoritative denominator:
+the active temporal policy alone expects 85,152 jobs, with different outputs
+for visual and semantic work and conditional change evidence. Count actual
+missing evidence requirements before calculating a completion ETA.
+
+Qdrant contains persisted points with zero HNSW-indexed vectors and healthy
+optimizers. Its 10,000 threshold is **kilobytes per segment**, not collection
+point count: https://qdrant.tech/documentation/operations/optimizer/ . Inspect
+segment distribution before calling this corruption or rebuilding collections.
+A historical two-dimensional test-space collection is also present; establish
+its provenance and reachability without deleting data speculatively.
+
+Continue profiling synchronous scheduling queries, acquisition/retention
+boundaries and real publication rates separately for cached evidence, local
+sources, cloud sources, visual encoding, captions, temporal work and sync.
+Two seconds for aggregate inspection remains susceptible to contention.
+Confirmed network acquisitions currently bypass durable frame preparation;
+understand the one-time grant/retention contract before changing that behavior.
+
+Recovery refs retained: `recovery/local-progress-b717f50596d4`,
+`recovery/native-update-eb83f963c76b`, `recovery/reconciled-34f96a367f18`.
+Linked detached worktrees at `c855020` and `dce4585` remain untouched.

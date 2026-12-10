@@ -122,12 +122,19 @@ class InspectionBudgetExceeded(RuntimeError):
 def query_budget(db, seconds=2.0):
     """Read transaction with a bounded SQLite VM budget. No persistent changes."""
     deadline=time.monotonic()+seconds
-    db.set_progress_handler(lambda: int(time.monotonic()>deadline),1000)
+    interrupted=False
+    def expired():
+        nonlocal interrupted
+        interrupted=time.monotonic()>deadline
+        return int(interrupted)
+    db.set_progress_handler(expired,1000)
     try:
         db.execute('BEGIN')
         yield
     except sqlite3.OperationalError as error:
-        if 'interrupted' not in str(error).lower():raise
+        # SQLite hides a nested query interruption behind a callback error.
+        # Classify only our own expired budget, preserving other SQL failures.
+        if not interrupted and 'interrupted' not in str(error).lower():raise
         raise InspectionBudgetExceeded('Intelligence inspection exceeded query budget') from error
     finally:
         db.set_progress_handler(None,0)
@@ -471,14 +478,23 @@ def evidence_cohort(db,agent,eligible,args):
     else:cte+=", posters AS MATERIALIZED (SELECT id,asset_id,0 AS created FROM owned WHERE 0) "
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_description_lineage'").fetchone():
         try:
-            from .prepared_poster_description import active_lineage
+            from .prepared_poster_description import payload_matches,SPACE_JSON
         except ImportError:
-            from prepared_poster_description import active_lineage
-        if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='studio_description_active' AND narg=1").fetchone():
-            db.create_function('studio_description_active',1,lambda key:int(active_lineage(db,key)))
+            from prepared_poster_description import payload_matches,SPACE_JSON
+        if not db.execute("SELECT 1 FROM pragma_function_list WHERE name='studio_description_payload' AND narg=7").fetchone():
+            db.create_function('studio_description_payload',7,payload_matches,deterministic=True)
         cte+=""", descriptions AS MATERIALIZED (
             SELECT DISTINCT p.asset_id FROM posters p JOIN prepared_poster_description_lineage d ON d.parent=p.id
-            WHERE d.state='active' AND studio_description_active(d.id)=1) """
+            JOIN prepared_poster_lineage parent ON parent.id=p.id AND parent.owner=d.owner
+                AND parent.asset_id=d.asset_id AND parent.revision=d.revision
+            JOIN media_assets source ON source.id=d.asset_id AND source.revision=d.revision AND source.source='apple_photos'
+            JOIN retrieval_records r ON r.id=d.id AND r.asset_id=d.asset_id AND r.revision=d.revision
+            LEFT JOIN context_nodes c ON c.node_id=r.id
+            WHERE d.state='active' AND coalesce(c.active,1)=1
+                AND r.space=? AND r.level='L0' AND r.provider='apple_photos' AND length(r.vector)=1536
+                AND studio_description_payload(d.id,d.parent,d.input_sha256,d.qualification,
+                    d.payload_digest,r.payload,parent.derivative_sha256)=1) """
+        params.append(SPACE_JSON)
     else:cte+=", descriptions AS MATERIALIZED (SELECT asset_id FROM posters WHERE 0) "
     cte+=""", flags AS MATERIALIZED (
         SELECT e.id,

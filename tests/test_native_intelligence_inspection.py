@@ -130,6 +130,21 @@ def test_query_budget_and_browser_only_exclusion():
     result=selected_evidence(db,'owner','a','r1')
     assert result['embedding'] is None and result['inferenceHistory']==[]
 
+def test_nested_sql_callback_budget_is_classified_and_connection_recovers():
+    import pytest
+    db=sqlite3.connect(':memory:')
+    def nested():
+        return db.execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100000) SELECT sum(i) FROM n').fetchone()[0]
+    db.create_function('nested',0,nested)
+    with pytest.raises(InspectionBudgetExceeded):
+        with query_budget(db,seconds=-1):
+            db.execute('SELECT nested()').fetchone()
+    assert not db.in_transaction and db.execute('SELECT 1').fetchone()==(1,)
+    db.create_function('broken',0,lambda:1/0)
+    with pytest.raises(sqlite3.OperationalError,match='user-defined function'):
+        with query_budget(db):
+            db.execute('SELECT broken()').fetchone()
+
 def prepared_fixture():
     from bridge.frame_caption_admission import SCHEMA, Candidate, VERSION, PRODUCER, PROMPT_DIGEST, SPACE
     import hashlib,time

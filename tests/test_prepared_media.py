@@ -543,6 +543,18 @@ def test_poster_description_is_private_exact_and_timestamp_free(native,monkeypat
     key=selection[0][0][0]
     with native.r.db() as db:
         assert desc.active_lineage(db,key)
+        from bridge.native_intelligence_inspection import current_video_coverage
+        statements=[]
+        db.set_trace_callback(statements.append)
+        assert current_video_coverage(db,agent,asset,'r1')['description']
+        db.set_trace_callback(None)
+        assert not any(s.startswith('-- SELECT') for s in statements), 'Coverage must not issue nested per-description SQL'
+        db.execute("UPDATE prepared_poster_description_lineage SET payload_digest='invalid' WHERE id=?",(key,))
+        assert not current_video_coverage(db,agent,asset,'r1')['description']
+        assert not desc.active_lineage(db,key)
+        raw=db.execute('SELECT payload FROM retrieval_records WHERE id=?',(key,)).fetchone()[0]
+        db.execute('UPDATE prepared_poster_description_lineage SET payload_digest=? WHERE id=?',(caption.digest(json.loads(raw)),key))
+        assert current_video_coverage(db,agent,asset,'r1')['description']
         payload=json.loads(db.execute('SELECT payload FROM retrieval_records WHERE id=?',(key,)).fetchone()[0])
         assert payload['predicate']=='visible_poster_description'
         assert 'start_seconds' not in payload and 'end_seconds' not in payload

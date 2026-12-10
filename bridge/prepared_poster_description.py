@@ -41,6 +41,18 @@ def input_bytes(raw):
 def valid_text(value):
     return isinstance(value,str) and value.strip()==value and 5<=len(value.split())<=60 and len(value)<=400 and not any(ord(c)<32 for c in value) and not value.startswith(('{','[','\x60\x60\x60'))
 
+def payload_matches(key,parent,sha,q,digest,raw,original):
+    """Validate immutable description content after source/parent authorization."""
+    try:
+        value=json.loads(raw)
+        return (isinstance(value,dict) and key==identity(parent,sha,q) and caption.digest(value)==digest
+                and value.get('predicate')=='visible_poster_description' and value.get('coverage')=='poster_only'
+                and value.get('epistemic_state')=='inferred' and value.get('producer')==caption.PRODUCER
+                and value.get('qualification_digest')==q and value.get('prompt_digest')==caption.PROMPT_DIGEST
+                and value.get('evidence_ids')==[parent,'sha256:'+original,'sha256:'+sha]
+                and 'start_seconds' not in value and 'end_seconds' not in value and valid_text(value.get('value')))
+    except (ValueError,TypeError):return False
+
 def active_lineage(db,key):
     row=db.execute("""SELECT d.parent,d.owner,d.asset_id,d.revision,d.input_sha256,d.qualification,d.payload_digest,r.payload,p.derivative_sha256
         FROM prepared_poster_description_lineage d JOIN prepared_poster_lineage p ON p.id=d.parent AND p.owner=d.owner AND p.asset_id=d.asset_id AND p.revision=d.revision
@@ -49,15 +61,7 @@ def active_lineage(db,key):
         WHERE d.id=? AND d.state='active' AND coalesce(c.active,1)=1 AND r.space=? AND r.level='L0' AND r.provider='apple_photos' AND length(r.vector)=1536""",(key,SPACE_JSON)).fetchone()
     if not row:return False
     parent,owner,asset,rev,sha,q,digest,raw,original=row
-    try:
-        value=json.loads(raw)
-        return (key==identity(parent,sha,q) and poster.active_lineage(db,parent) and caption.digest(value)==digest
-                and value.get('predicate')=='visible_poster_description' and value.get('coverage')=='poster_only'
-                and value.get('epistemic_state')=='inferred' and value.get('producer')==caption.PRODUCER
-                and value.get('qualification_digest')==q and value.get('prompt_digest')==caption.PROMPT_DIGEST
-                and value.get('evidence_ids')==[parent,'sha256:'+original,'sha256:'+sha]
-                and 'start_seconds' not in value and 'end_seconds' not in value and valid_text(value.get('value')))
-    except (ValueError,TypeError):return False
+    return bool(poster.active_lineage(db,parent) and payload_matches(key,parent,sha,q,digest,raw,original))
 
 def invalidate_owner(db,retrieval,owner):
     for key, in db.execute("SELECT id FROM prepared_poster_description_lineage WHERE owner=? AND state='active'",(owner,)).fetchall():

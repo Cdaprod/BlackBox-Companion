@@ -1454,6 +1454,21 @@ def test_automatic_network_frontier_is_scoped_and_bounded(native,monkeypatch):
     asyncio.run(run())
 
 
+def test_network_offer_scan_does_not_block_http_event_loop(native,monkeypatch):
+    import threading
+    started=threading.Event();release=threading.Event()
+    def slow_scan(agent):
+        started.set()
+        assert release.wait(2),'Network scan blocked the event loop'
+        return None,None
+    monkeypatch.setattr(native,'network_offer',slow_scan)
+    async def run():
+        task=asyncio.create_task(native.admit_network_candidate('owner'))
+        assert await asyncio.to_thread(started.wait,1)
+        release.set()
+        assert await task=={'job':None}
+    asyncio.run(run())
+
 def test_network_frontier_prioritizes_uncovered_short_sources_and_ignores_orphans(native,monkeypatch):
     import time
     from bridge.progressive import IndexingPolicy
