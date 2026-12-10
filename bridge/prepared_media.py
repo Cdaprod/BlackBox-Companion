@@ -20,12 +20,30 @@ class PreviewAdmissionDeferred(ValueError):
     """A busy preview queue is not a failed media acquisition."""
 
 
+def poster_recovery_rate(states):
+    """A conservative bounded minute budget from observed derivative readiness.
+
+    Pending outcomes are not failures. This is cache readiness, not an
+    inference success estimate, and never authorizes network retrieval.
+    """
+    ready=states.count('ready');blocked=states.count('blocked')
+    pending=len(states)-ready-blocked
+    if pending>=8:return 4
+    if ready+blocked<24:return 8
+    probability=(ready+2)/(ready+blocked+4)
+    if probability<.10:return 4
+    if probability>=.35:return 16
+    if probability>=.20:return 12
+    return 8
+
+
 class PreparedMedia:
     def __init__(self,native):
         self.n=native;self.r=native.r
         self.budget=max(0,min(int(os.getenv('MEDIA_PREPARED_BUDGET_BYTES','0')),3*1024**3))
         self.lock=threading.RLock()
         self.cursor={}
+        self._poster_budget_cache={}
         self.path=Path(self.r.inventory.path).parent/'prepared-media.sqlite3'
         if self.budget:
             with self.db() as db:
@@ -260,11 +278,25 @@ VALUES(?,?,?,?,'queued',1,?,?) ON CONFLICT(owner,asset,revision,kind)
 DO UPDATE SET state='queued',attempts=CASE WHEN prepared.state='queued' AND excluded.job IS NOT NULL AND prepared.job=excluded.job THEN attempts ELSE attempts+1 END,
 next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'""",(owner,asset,revision,kind,time.time()+180,job))
 
-    def recover_legacy_poster(self,agent,limit=8):
+    def poster_recovery_budget(self,agent):
+        now=time.monotonic()
+        cached=self._poster_budget_cache.get(agent)
+        if cached and now<cached[0]:return cached[1]
+        with self.db() as db:
+            rows=db.execute("""SELECT p.state FROM prepared_poster_legacy_recovery h
+                JOIN prepared p ON p.owner=h.owner AND p.asset=h.asset AND p.revision=h.revision AND p.kind='poster'
+                WHERE h.owner=? ORDER BY h.recovered DESC LIMIT 64""",(agent,)).fetchall()
+        budget=poster_recovery_rate([r[0] for r in rows])
+        self._poster_budget_cache[agent]=(now+60,budget)
+        return budget
+
+    def recover_legacy_poster(self,agent,limit=8,*,minute_budget=None):
         """Bounded local-only re-evaluation of ambiguous pre-lease failures.
         No repeated resurrection, no blanket reset, no cloud admission.
         """
         if not self.budget or self.n.maintenance or not 1<=limit<=8:return 0
+        if minute_budget is None:minute_budget=limit
+        if type(minute_budget) is not int or not 1<=minute_budget<=16:return 0
         with self.n.thumbnails.lock:
             if any(r.agent==agent for r in self.n.thumbnails.requests.values()):return 0
         policy=self.policy()
@@ -272,7 +304,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
         now=time.time()
         cursor=self.cursor.get(('poster_legacy',agent),'')
         with self.db() as db:
-            if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=limit:return 0
+            if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=minute_budget:return 0
             rows=db.execute("""SELECT p.asset,p.revision,p.attempts FROM prepared p
                 WHERE p.owner=? AND p.kind='poster' AND p.state='blocked' AND p.job IS NULL
                 AND p.attempts>=3 AND p.next_retry<=? AND p.asset>?
@@ -308,7 +340,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                 if coverage is None or any(coverage.values()):continue
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
-                if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=limit:return admitted
+                if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=minute_budget:return admitted
                 changed=db.execute("""UPDATE prepared SET state='retry_pending',attempts=2,next_retry=?
                     WHERE owner=? AND asset=? AND revision=? AND kind='poster' AND state='blocked' AND job IS NULL AND attempts=?
                     AND NOT EXISTS(SELECT 1 FROM prepared_poster_legacy_recovery WHERE owner=? AND asset=? AND revision=?)""",
@@ -324,7 +356,8 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
         return admitted
 
     def queue_posters(self,agent):
-        self.recover_legacy_poster(agent)
+        if self.budget and not self.n.maintenance and self.enabled():
+            self.recover_legacy_poster(agent,minute_budget=self.poster_recovery_budget(agent))
         for asset,revision,owner,local in self.candidates('poster',agent):
             state=self.n.thumbnails.request(agent=owner,asset_id=asset,revision=revision,local_id=local)
             if state.get('jpeg'):
@@ -390,6 +423,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
         return False
 
     def revoke(self,owner):
+        self._poster_budget_cache.pop(owner,None)
         if self.budget:
             with self.db() as db:
                 db.execute('DELETE FROM prepared WHERE owner=?',(owner,))

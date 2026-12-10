@@ -602,3 +602,27 @@ def test_legacy_poster_recovery_admits_bounded_batch(native,monkeypatch):
     with native.prepared.db() as db:
         assert db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery').fetchone()[0]==8
         assert db.execute("SELECT count(*) FROM prepared WHERE state='blocked'").fetchone()[0]==2
+
+
+def test_poster_recovery_rate_uses_completed_outcomes_and_caps_work():
+    from bridge.prepared_media import poster_recovery_rate
+    assert poster_recovery_rate([])==8
+    assert poster_recovery_rate(['ready']*3+['blocked']*61)==4
+    assert poster_recovery_rate(['ready']*13+['blocked']*51)==12
+    assert poster_recovery_rate(['ready']*40+['blocked']*24)==16
+    assert poster_recovery_rate(['ready']*40+['blocked']*16+['queued']*8)==4
+    assert poster_recovery_rate(['ready']*3+['pending']*4)==8
+
+
+def test_adaptive_poster_budget_is_based_on_retained_owner_outcomes(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    with native.prepared.db() as db:
+        for i in range(64):
+            asset='fixture'+str(i)
+            db.execute("INSERT INTO prepared(owner,asset,revision,kind,state) VALUES(?,?,?,'poster',?)",
+                (agent,asset,'r1','ready' if i<13 else 'blocked'))
+            db.execute('INSERT INTO prepared_poster_legacy_recovery VALUES(?,?,?,?,?)',(agent,asset,'r1',3,time.time()))
+    assert native.prepared.poster_recovery_budget(agent)==12
+    assert native.prepared.poster_recovery_budget('unrelated-owner')==8
