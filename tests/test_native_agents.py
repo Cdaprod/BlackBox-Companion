@@ -1362,7 +1362,9 @@ def test_network_retry_requires_current_owner_and_failure_and_expires(native,mon
         job=await native.analyze(asset,purpose='perception',expected_owner=owner,expected_revision='r1',network_retry=True)
         assert job['key']!=initial['key']
         assert native.claim(other)['job'] is None
-        claimed=native.claim(owner)['job']
+        assert native.claim(owner)['job'] is None
+        assert native.claim(owner,'wrong-key')['job'] is None
+        claimed=native.claim(owner,job['key'])['job']
         assert claimed['sampling']['network_access'] is True
         assert claimed['network_retry_expires']>time.time()
         with native.r.db() as db:
@@ -1371,6 +1373,35 @@ def test_network_retry_requires_current_owner_and_failure_and_expires(native,mon
         assert native.r.job(job['key'])['state']=='cancelled'
         assert native.claim(owner)['job'] is None
     asyncio.run(run())
+
+
+def test_manual_network_retry_recovers_lost_response_without_duplicate(native,monkeypatch):
+    import time
+    pair=native.pair('Mac');owner=pair['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+
+    async def prepare():
+        initial=await native.analyze(asset,purpose='perception')
+        assert native.claim(owner)['job']['key']==initial['key']
+        native.fail_sampling(owner,initial['key'],'source_network_required')
+    asyncio.run(prepare())
+
+    app=FastAPI()
+    install(app,native,lambda req:None)
+    auth={'authorization':'Bearer '+pair['token']}
+    request={'local_identifier':'local1','revision':'r1'}
+    with TestClient(app) as client:
+        first=client.post('/api/media/agent/network-retry',headers=auth,json=request)
+        second=client.post('/api/media/agent/network-retry',headers=auth,json=request)
+        assert first.status_code==200 and second.status_code==200
+        key=first.json()['key']
+        assert second.json()=={'key':key,'state':'queued'}
+        assert client.post('/api/media/agent/claim',headers=auth,json={}).json()['job'] is None
+        assert client.post('/api/media/agent/claim',headers=auth,json={'network_grant_key':'wrong'}).json()['job'] is None
+        granted=client.post('/api/media/agent/claim',headers=auth,json={'network_grant_key':key})
+        assert granted.status_code==200 and granted.json()['job']['key']==key
+        assert granted.json()['job']['network_retry_expires']>time.time()
 
 
 def test_automatic_network_frontier_is_scoped_and_bounded(native,monkeypatch):
@@ -1390,7 +1421,10 @@ def test_automatic_network_frontier_is_scoped_and_bounded(native,monkeypatch):
         assert await native.admit_network_candidate(other)=={'job':None}
         offer=(await native.admit_network_candidate(owner))['job']
         assert offer and offer['revision']=='r1'
-        assert await native.admit_network_candidate(owner)=={'job':None}
+        with native.r.db() as db:
+            db.execute('UPDATE native_jobs SET lease_until=? WHERE key=?',(time.time()+120,offer['key']))
+        assert await native.admit_network_candidate(owner)=={'job':offer}
+        assert native.claim(owner)['job'] is None
         with native.r.db() as db:
             db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=False).model_dump_json(),))
         assert native.claim(owner)['job'] is None

@@ -667,7 +667,24 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         return tuple(row) if row else None
 
     async def admit_network_candidate(self,agent):
-        with self.r.db() as db:row=self.network_candidate(db,agent,time.time())
+        with self.r.db() as db:
+            # Recover an unclaimed automatic offer if its HTTP response was lost.
+            now=time.time()
+            existing=db.execute("""SELECT j.key,j.payload FROM native_jobs j
+                JOIN media_analysis m ON m.key=j.key
+                JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
+                JOIN native_assets n ON n.agent_id=j.agent_id AND n.asset_id=a.id
+                JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
+                WHERE j.agent_id=? AND m.state='queued'
+                AND json_extract(j.payload,'$.sampling.automatic_network_retry')='v1'
+                AND json_extract(j.payload,'$.revision')=a.revision
+                AND json_extract(j.payload,'$.local_identifier')=n.local_id
+                AND json_extract(j.payload,'$.network_retry_expires')>?
+                ORDER BY m.updated LIMIT 1""",(agent,now)).fetchone()
+            if existing:
+                payload=json.loads(existing[1])
+                return {'job':{'key':existing[0],'local_identifier':payload['local_identifier'],'revision':payload['revision']}}
+            row=self.network_candidate(db,agent,now)
         if not row:return {'job':None}
         try:
             job=await self.analyze(row[0],purpose='perception',expected_owner=agent,
@@ -693,7 +710,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 orphaned+=db.execute("UPDATE media_analysis SET state='interrupted',error='Orphaned inference; retry eligible',updated=? WHERE key=? AND state='running'",(now,key)).rowcount
         return {'expired_leases':sampling,'orphaned_inference':orphaned}
 
-    def claim(self,agent):
+    def claim(self,agent,network_grant_key=None):
         if self.maintenance:return {'job':None}
         preview=self.perception.quality.claim_preview(agent)
         if preview:return {'job':preview}
@@ -750,6 +767,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     if coverage is None or coverage['sampled'] or coverage['summary'] or stopped:
                         db.execute("UPDATE media_analysis SET state='cancelled',error='Automatic network gap no longer eligible',updated=? WHERE key=?",(now,key))
                         continue
+                if payload["sampling"].get("network_access"):
+                    if payload.get("network_retry_expires",0)<=now:
+                        db.execute("UPDATE media_analysis SET state='cancelled',error='Network acquisition grant expired',updated=? WHERE key=?",(now,key))
+                        continue
+                    if key!=network_grant_key:continue
                 allowed.append((key,raw))
             candidates=allowed
 
@@ -1357,6 +1379,20 @@ def install(app,native,require_auth):
             source=db.execute("""SELECT n.asset_id FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
                 WHERE n.agent_id=? AND n.local_id=? AND json_extract(n.payload,'$.revision')=?""",(b.revision,agent,b.local_identifier,b.revision)).fetchone()
         if not source:raise HTTPException(404,'Current source unavailable')
+        # A manual opt-in can be retried after a lost HTTP response without
+        # creating another job. A fresh manual request is itself user consent.
+        with native.r.db() as db:
+            pending=db.execute("""SELECT j.key FROM native_jobs j
+                JOIN media_analysis m ON m.key=j.key
+                WHERE j.agent_id=? AND m.asset_id=? AND m.revision=?
+                AND m.state='queued'
+                AND json_extract(j.payload,'$.local_identifier')=?
+                AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
+                AND coalesce(json_extract(j.payload,'$.sampling.automatic_network_retry'),'')!='v1'
+                AND json_extract(j.payload,'$.network_retry_expires')>?
+                ORDER BY m.updated DESC LIMIT 1""",
+                (agent,source[0],b.revision,b.local_identifier,time.time())).fetchone()
+        if pending:return {'key':pending[0],'state':'queued'}
         try:
             result=await native.analyze(source[0],purpose='perception',expected_owner=agent,expected_revision=b.revision,network_retry=True)
             return {'key':result['key'],'state':result['state']}
@@ -1367,7 +1403,10 @@ def install(app,native,require_auth):
         return await native.admit_network_candidate(agent)
 
     @app.post('/api/media/agent/claim')
-    def claim(req:Request):return native.claim(native.authenticate(req))
+    async def claim(req:Request):
+        agent=await asyncio.to_thread(native.authenticate,req)
+        body=await req.json() if req.headers.get("content-length","0")!="0" else {}
+        return await asyncio.to_thread(native.claim,agent,body.get("network_grant_key") if isinstance(body,dict) else None)
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)
     async def frames(req:Request,key:str):
         agent=native.authenticate(req)
