@@ -1000,16 +1000,32 @@ import Darwin
     }
 
     func authorize() {
-        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
-            Task { @MainActor in
-                guard status == .authorized || status == .limited else {
-                    self.refreshLibrary()
-                    return
-                }
-                self.refreshLibrary()
-                await self.startAgent()
+        let existing = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        if existing == .authorized || existing == .limited {
+            // A previously granted authorization must not depend on a new
+            // TCC callback before the background agent can start polling.
+            Task { @MainActor [weak self] in
+                await self?.applyPhotoAuthorization()
+            }
+            return
+        }
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { _ in
+            Task { @MainActor [weak self] in
+                await self?.applyPhotoAuthorization()
             }
         }
+    }
+    private func applyPhotoAuthorization() async {
+        // Re-read the effective OS decision rather than trusting an old
+        // callback after an operator changes access in System Settings.
+        let current = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        guard current == .authorized || current == .limited else {
+            refreshLibrary()
+            return
+        }
+        photosAuthorized = true
+        await startAgent()
+        refreshLibrary()
     }
     func item(_ asset: PHAsset, network: Bool, original: Bool) async -> (AVPlayerItem?, [AnyHashable: Any]?) {
         await MediaAccess.requestVideo(asset,network:network,original:original)
