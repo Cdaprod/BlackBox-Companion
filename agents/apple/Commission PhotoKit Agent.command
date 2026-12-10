@@ -44,6 +44,18 @@ candidate="$stage/CompanionPhotosProbe.app"
 printf '%s\n' "Building and verifying replacement; existing agent stays available."
 /bin/bash "$script_dir/build.sh" --stage "$candidate"
 /usr/bin/codesign --verify --deep --strict "$candidate"
+# A certificate-signed installation must retain its designated requirement.
+# A changed ad-hoc hash may require Photos authorization again.
+old_signature="$(/usr/bin/codesign -dv "$app" 2>&1)"
+if printf '%s\n' "$old_signature" | /usr/bin/grep -qx 'Signature=adhoc'; then
+    printf '%s\n' "Previous build uses ad-hoc identity; check Photos access after relaunch."
+else
+    old_requirement="$(/usr/bin/codesign -d -r- "$app" 2>&1 | /usr/bin/sed -n 's/^designated => //p')"
+    if [[ -z "$old_requirement" ]] || ! /usr/bin/codesign --verify -R="$old_requirement" "$candidate"; then
+        printf '%s\n' "Replacement does not satisfy the installed signing requirement; refusing cutover." >&2
+        exit 5
+    fi
+fi
 if /usr/bin/cmp -s "$binary" "$candidate/Contents/MacOS/CompanionPhotosProbe" && /usr/bin/cmp -s "$app/Contents/Info.plist" "$candidate/Contents/Info.plist"; then
     printf '%s\n' "Installed agent is already current."
     printf '%s\n' "$script_dir/Commission PhotoKit Agent.command" > "$stage/helper-path"

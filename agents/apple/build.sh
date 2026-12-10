@@ -3,9 +3,36 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "$0")/../.." && pwd)"
 agent_root="$HOME/Library/Application Support/BlackBoxCompanion"
 app_path="$agent_root/CompanionPhotosProbe.app"
+installed_app="$app_path"
 if [[ $# -ne 0 ]]; then
     [[ $# -eq 2 && "$1" == "--stage" && "$2" == "$agent_root"/.agent-stage.*/CompanionPhotosProbe.app && ! -e "$2" ]] || { echo "Invalid staging destination" >&2; exit 2; }
     app_path="$2"
+fi
+# Pin a certificate fingerprint locally for repeatable application identity.
+# Never silently fall back when a configured identity is unavailable.
+identity_file="$agent_root/agent-signing-identity"
+signing_identity="-"
+if [[ -e "$identity_file" ]]; then
+    signing_identity="$(/bin/cat "$identity_file")"
+    if [[ ! "$signing_identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+        printf '%s\n' "Invalid agent-signing-identity: expected a 40-digit certificate fingerprint." >&2
+        exit 2
+    fi
+    signing_identity="$(printf '%s' "$signing_identity" | /usr/bin/tr '[:lower:]' '[:upper:]')"
+    identities="$(/usr/bin/security find-identity -v -p codesigning)"
+    if ! printf '%s\n' "$identities" | /usr/bin/awk -v fingerprint="$signing_identity" '$2 == fingerprint { found=1 } END { exit !found }'; then
+        printf '%s\n' "Pinned code-signing identity unavailable; installed agent left unchanged." >&2
+        exit 2
+    fi
+elif [[ -d "$installed_app" ]]; then
+    existing_signature="$(/usr/bin/codesign -dv "$installed_app" 2>&1)" || exit 2
+    if ! printf '%s\n' "$existing_signature" | /usr/bin/grep -qx 'Signature=adhoc'; then
+        printf '%s\n' "Existing agent is certificate-signed. Pin its signing identity before rebuilding." >&2
+        exit 2
+    fi
+fi
+if [[ "$signing_identity" == "-" ]]; then
+    printf '%s\n' "Ad-hoc signing: a changed build may require the owner to grant Photos access again." >&2
 fi
 # Probe public symbols in the selected macOS SDK, without accessing Photos.
 # A plain SwiftPM build remains compatible and uses the unsupported fallback.
@@ -33,6 +60,6 @@ PY
 /usr/libexec/PlistBuddy -c "Print :NSPhotoLibraryUsageDescription" "$app_path/Contents/Info.plist" >/dev/null
 /usr/bin/xattr -dr com.apple.FinderInfo "$app_path" 2>/dev/null || true
 /usr/bin/xattr -dr com.apple.ResourceFork "$app_path" 2>/dev/null || true
-codesign --force --sign - "$app_path"
+/usr/bin/codesign --force --sign "$signing_identity" "$app_path"
 codesign --verify --deep --strict "$app_path"
 printf 'Built: %s\n' "$app_path"
