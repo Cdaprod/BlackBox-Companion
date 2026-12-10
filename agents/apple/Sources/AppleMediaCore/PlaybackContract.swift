@@ -4,10 +4,10 @@ import CoreFoundation
 public enum PlaybackError: Error { case invalidJob, unavailable, unsupported, inactive, deadline, failed }
 
 /// Strict, bounded wire parser shared by the native executor and standalone tests.
-public struct PlaybackJob {
-    public struct Source: Equatable { public let assetID: String; public let revision: String; public let localIdentifier: String }
-    public struct Segment { public let assetID: String; public let revision: String; public let start: Int64; public let end: Int64; public let offset: Int64; public let duration: Int64 }
-    public struct Cue { public let start: Int64; public let end: Int64; public let text: String }
+public struct PlaybackJob: Sendable {
+    public struct Source: Equatable, Sendable { public let assetID: String; public let revision: String; public let localIdentifier: String }
+    public struct Segment: Sendable { public let assetID: String; public let revision: String; public let start: Int64; public let end: Int64; public let offset: Int64; public let duration: Int64 }
+    public struct Cue: Sendable { public let start: Int64; public let end: Int64; public let text: String }
     public let sessionID: String, manifestID: String, compositionRevision: String
     public let deadlineSeconds: Int64, duration: Int64, width: Int64, height: Int64
     public let preserveAudio: Bool

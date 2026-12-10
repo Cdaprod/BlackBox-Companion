@@ -34,6 +34,14 @@ public enum CompositionPlayback {
         }
     }
 
+    // Source assembly is complete before crossing to the UI actor. This
+    // exclusive handoff owns the AVFoundation objects; no other task mutates
+    // them after creation or while AVPlayerItem binds them on MainActor.
+    private struct FinalizedPlaybackHandoff: @unchecked Sendable {
+        let composition: AVMutableComposition
+        let framing: AVMutableVideoComposition
+    }
+
     private struct Loaded {
         let asset: AVAsset
         let video: AVAssetTrack
@@ -117,9 +125,15 @@ public enum CompositionPlayback {
         framing.renderSize = CGSize(width: CGFloat(job.width), height: CGFloat(job.height))
         framing.frameDuration = CMTime(value: 1, timescale: 30)
         framing.instructions = instructions
-        try Task.checkCancellation()
-        let item = AVPlayerItem(asset: composition)
-        item.videoComposition = framing
-        return item
+        // AVPlayerItem initialization and video-composition mutation are
+        // main-actor isolated in modern AVFoundation. Keep source loading and
+        // composition assembly off the UI actor; isolate only final binding.
+        let handoff = FinalizedPlaybackHandoff(composition: composition, framing: framing)
+        return try await MainActor.run {
+            try Task.checkCancellation()
+            let item = AVPlayerItem(asset: handoff.composition)
+            item.videoComposition = handoff.framing
+            return item
+        }
     }
 }
