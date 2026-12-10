@@ -3,6 +3,7 @@ import math
 import time
 import asyncio
 import threading
+import sqlite3
 import json
 from array import array
 try:
@@ -313,25 +314,57 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
             db.execute("INSERT OR IGNORE INTO temporal_depth_jobs VALUES(?,?,0,'perception','pending',0,NULL,0)",(asset,rev))
         return True
 
-    async def step(self,policy,kind_filter=None):
-        if not self.n.pipeline_enabled and kind_filter in (None,'perception'):
-            await asyncio.to_thread(self.reconcile_visual_reuse_page,policy)
+    def select_candidate(self,policy,kind_filter=None):
+        """Reconcile and select off the HTTP event loop; do not reserve a lease."""
         with self.r.db() as db:
+            policy_snapshot=db.execute("SELECT payload FROM indexing_policy WHERE id=1").fetchone()[0]
             self.reconcile(db)
             query,args=self.eligible(policy)
             # Independent temporal workers do not require completed catalog baselines.
             # Slot-zero ordering broadens coverage before deeper windows.
             seeds=db.execute("SELECT e.* FROM ("+query+") e WHERE NOT EXISTS(SELECT 1 FROM temporal_depth_jobs d WHERE d.asset_id=e.id AND d.revision=e.revision) ORDER BY e.id LIMIT 16",args).fetchall()
-            for asset,revision,duration in seeds:
-                for slot,_ in enumerate(windows(duration)):
-                    for kind in ('perception','understanding'):
-                        db.execute("INSERT OR IGNORE INTO temporal_depth_jobs VALUES(?,?,?,?,'pending',0,NULL,0)",(asset,revision,slot,kind))
+            if seeds:
+                db.executemany("INSERT OR IGNORE INTO temporal_depth_jobs VALUES(?,?,?,?,'pending',0,NULL,0)",
+                    ((asset,revision,slot,kind) for asset,revision,duration in seeds
+                     for slot,_ in enumerate(windows(duration)) for kind in ('perception','understanding')))
+        # Release any reconciliation/seed writer lock before ranking the cohort.
+        with self.r.db() as db:
+            query,args=self.eligible(policy)
             row=db.execute("SELECT d.asset_id,d.revision,d.slot,d.kind,e.duration FROM ("+query+") e JOIN temporal_depth_jobs d ON d.asset_id=e.id AND d.revision=e.revision WHERE (d.state='pending' OR (d.state='retry_pending' AND d.attempts<3 AND d.next_attempt<=?)) AND (? IS NULL OR d.kind=?) ORDER BY d.slot,d.asset_id,d.kind LIMIT 1",args+[time.time(),kind_filter,kind_filter]).fetchone()
-            if not row:return False
-            asset,rev,slot,kind,duration=row
-            db.execute("UPDATE temporal_depth_jobs SET state='starting',attempts=attempts+1 WHERE asset_id=? AND revision=? AND slot=? AND kind=?",(asset,rev,slot,kind))
+            return (tuple(row),policy_snapshot) if row else None
+
+    async def step(self,policy,kind_filter=None):
+        if not self.n.pipeline_enabled and kind_filter in (None,'perception'):
+            await asyncio.to_thread(self.reconcile_visual_reuse_page,policy)
+        selection=asyncio.create_task(asyncio.to_thread(self.select_candidate,policy,kind_filter))
+        try:result=await asyncio.shield(selection)
+        except asyncio.CancelledError:
+            await selection
+            raise
+        if result is None:return False
+        (asset,rev,slot,kind,duration),policy_snapshot=result
+        with self.r.db() as db:
+            db.execute('PRAGMA busy_timeout=250')
+            try:db.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as error:
+                if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
+                return False
+            if self.n.maintenance or self.n.keyword_busy:return False
+            if db.execute("SELECT payload FROM indexing_policy WHERE id=1").fetchone()[0]!=policy_snapshot:return False
+            now=time.time()
+            if not db.execute("""SELECT 1 FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 AND g.last_seen>?
+                WHERE a.id=? AND a.revision=? AND json_extract(n.payload,'$.revision')=a.revision
+                AND json_extract(n.payload,'$.media_type')='video' AND CAST(json_extract(n.payload,'$.duration') AS REAL)=?
+                AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording'))
+                AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f WHERE f.agent_id=n.agent_id
+                    AND f.asset_id=a.id AND f.revision=a.revision AND f.next_attempt>?)""",(now-45,asset,rev,duration,policy.include_screen_media,now)).fetchone():return False
+            if not db.execute("""UPDATE temporal_depth_jobs SET state='starting',attempts=attempts+1
+                WHERE asset_id=? AND revision=? AND slot=? AND kind=? AND
+                (state='pending' OR (state='retry_pending' AND attempts<3 AND next_attempt<=?))""",
+                (asset,rev,slot,kind,now)).rowcount:return False
         try:
-            kwargs={'purpose':kind,'depth_window':windows(duration)[slot]}
+            kwargs={'purpose':kind,'depth_window':windows(duration)[slot],'expected_revision':rev}
             if kind=='understanding' and policy.semantic_enrichment and duration<=20:
                 kwargs['shared_semantics']=True
             job=await self.n.analyze(asset,**kwargs)

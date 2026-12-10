@@ -370,3 +370,79 @@ Full isolated suite: 509 passed, one macOS-only skip, 180 subtests passed.
 Recovery refs retained: `recovery/local-progress-b717f50596d4`,
 `recovery/native-update-eb83f963c76b`, `recovery/reconciled-34f96a367f18`.
 Linked detached worktrees at `c855020` and `dce4585` remain untouched.
+
+
+## Continued production recovery after Codex handoff
+
+Canonical checkout was clean at `2f1842da80173bb1d142ade0d4fb040dfb32e266`
+(the Studio and baseline scheduler changes). Previous deployed image remains
+`sha256:bab7877f6eb4304e255e65118f591a67877ac11c2966909b0ac932d6c3279fef`.
+
+Read-only production observation, Unix time 1796934942: 29,991 non-null vectors,
+zero pending synchronization; L0 14,767, L1 585, L2 469, L3 14,170.
+Current video coverage: 10,298/17,067 with evidence, 6,806 poster, 6,806
+description, 3,492 sampled, 941 summary. Approximately one hour earlier,
+description coverage was 5,578 (growth 1,228 in roughly 60 minutes). These
+are coverage facets, not a sustained vector benchmark. Native heartbeat 2s.
+Retained automatic cloud jobs: 38 completed, 3 errors, 1 expired consent.
+Temporal completed jobs remained 2,584; 10,098 source-network-required
+failure identities included 4,767 repeat attempts and 4,083 due records.
+
+### Exact short-window cloud visual reuse
+
+All 38 completed cloud jobs had short sources and accepted direct perception,
+but temporal perception slot zero remained pending. Thirty-seven had
+retry-pending baseline progress; one had no baseline progress. The existing
+whole-window visual reuse required an indexed local baseline and explicitly
+excluded network acquisition. The revised existing recovery path admits only
+completed consented cloud jobs with recorded v1 consent, finite expiry at or
+after recorded completion, exact whole-source fractions, compatible space,
+current authorized source and three active visual records. No extra acquisition,
+inference, duplicate vector or overwrite of stopped temporal work is permitted.
+A bounded keyset sweep now includes those completed cloud jobs even without
+indexed baseline progress. Read-only replay of the exact candidate SQL on
+production selected 38 qualified cloud jobs in 0.6121 seconds. This is
+eligibility verification, not a claim that production has linked them yet.
+
+Commit `614d01ebf0430fd664b450fdb4d167669b864161`; full Python suite 514
+passed, 180 subtests passed, four deprecation warnings. Candidate image
+`sha256:579f5d759859c0fe19abb7b0e9bc7125bfb5290d01bdc4dcd12a8fcee1fc0ec8`
+passed guarded read-only preflight with 29,998 vectors retained and two
+outstanding jobs. This candidate has not been commissioned.
+
+### Temporal admission responsiveness and source-state protection
+
+Read-only production SQL timings: seeding 0.195s, visual selection 0.2478s,
+semantic selection 0.2183s. The previous async temporal scheduler executed
+these catalog reads and reconciliation on the HTTP event loop. Move them
+to a shielded worker, release reconciliation/seed writer transaction before
+ranking, and reserve only after the selection returns. Recheck policy snapshot,
+current source revision, eligible online owner, cooldown, media scope, and
+current temporal job state before reservation. Pass expected revision to
+native analysis. Cancellation during selection must not leave a starting lease.
+
+Bound temporal and baseline reservation writer waits to 250ms, deferring
+rather than masking unexpected database errors. Baseline reservation also
+rechecks current source availability, explicit frontier stops and pending
+work and only updates eligible retry rows; stopped/indexed rows cannot be
+overwritten after selection. Regressions exercise worker responsiveness,
+policy changes, cancellation, concurrent stops and actual competing SQLite
+writer locks. Focused scheduler suite 59 passed; full suite job
+`9a6fb69420e64ca1a83a7004b571b3e4` completed: 518 passed, 180 subtests
+passed, four deprecation warnings, zero failures (104.95s).
+
+Remaining bottleneck: cloud acquisition rate is still bounded by existing
+consent; production has nearly exhausted description backfill over existing
+poster evidence. Temporal understanding remains a separate gap. A read-only
+observation found 20 short assets with active prepared-summary lineage and
+pending or absent temporal understanding. Evaluate exact timestamp,
+producer, parent evidence and scope contracts before any semantic interval
+projection or job reconciliation; do not fabricate a completed native
+analysis. No changes to cloud permissions, policy, model or vector spaces.
+
+Final read-only observation at 1796935675: 30,046 synchronized vectors,
+10,318 videos with evidence, 6,823 posters and 6,823 poster descriptions,
+3,495 sampled and 945 summarized videos; 41 completed cloud acquisitions,
+heartbeat 5s. Temporal jobs: 2,584 completed, 79,641 pending, 2,925 retry
+pending, 11 review required, 6 failed, 1 queued. The pending release has not
+yet affected these counts.

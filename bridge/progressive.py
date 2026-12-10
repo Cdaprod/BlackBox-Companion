@@ -1354,11 +1354,32 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
         # A policy edit or source invalidation during selection must not
         # reserve stale work. Cancellation before this point writes no lease.
         with self.r.db() as db:
-            db.execute('BEGIN IMMEDIATE')
+            db.execute('PRAGMA busy_timeout=250')
+            try:db.execute('BEGIN IMMEDIATE')
+            except sqlite3.OperationalError as error:
+                if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
+                return False
             if db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0]!=policy_snapshot:return False
             if self.n.maintenance or self.n.keyword_busy:return False
-            if not db.execute('SELECT 1 FROM media_assets WHERE id=? AND revision=?',(asset,revision)).fetchone():return False
-            db.execute('INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated',(asset,revision,time.time()+60,time.time()))
+            now=time.time()
+            if not db.execute("""SELECT 1 FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 AND g.last_seen>?
+                WHERE a.id=? AND a.revision=? AND json_extract(n.payload,'$.revision')=a.revision
+                AND json_type(n.payload,'$.capture_kind') IS NOT NULL
+                AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording'))
+                AND (? OR coalesce(json_extract(n.payload,'$.media_type'),'video')='video')
+                AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f WHERE f.agent_id=n.agent_id
+                    AND f.asset_id=a.id AND f.revision=a.revision AND f.next_attempt>?)""",
+                (now-45,asset,revision,policy.include_screen_media,
+                 policy.mode!='understanding' and not frontier_only and (policy.include_images or bool(policy.asset_ids)),now)).fetchone():return False
+            if frontier_only and db.execute("""SELECT 1 FROM media_analysis WHERE asset_id=? AND revision=? AND state IN ('queued','sampling','running','cancelled')
+                UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+                UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped' LIMIT 1""",
+                (asset,revision,asset,revision,asset,revision)).fetchone():return False
+            if not db.execute('''INSERT INTO indexing_progress VALUES(?,?,"starting",1,?,NULL,NULL,?)
+                ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1,updated=excluded.updated
+                WHERE indexing_progress.state="retry_pending" AND indexing_progress.attempts<3
+                AND indexing_progress.next_attempt<=?''',(asset,revision,now+60,now,now)).rowcount:return False
         self.n.retrieval.governor.background_started()
         try:
             job=await self.n.analyze(asset,purpose='perception' if policy.mode=='perception' else 'understanding',expected_revision=revision)

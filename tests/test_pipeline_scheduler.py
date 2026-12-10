@@ -55,6 +55,32 @@ def test_base_frontier_rejects_policy_change_during_selection(native,monkeypatch
     asyncio.run(run())
 
 
+def test_base_reservation_preserves_concurrent_stop_and_defers_writer_lock(native,monkeypatch):
+    import time
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute("INSERT INTO indexing_progress VALUES(?,?, 'stopped',1,0,NULL,NULL,0)",(asset,'r1'))
+    monkeypatch.setattr(native.indexer,'reserve_base_candidate',
+        lambda *args:(asset,'r1',policy.model_dump_json()))
+    async def run():
+        assert await native.indexer.base_step(policy) is False
+        with native.r.db() as db:
+            assert tuple(db.execute('SELECT state,attempts FROM indexing_progress').fetchone())==('stopped',1)
+            db.execute("UPDATE indexing_progress SET state='retry_pending'")
+        with native.r.db() as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            start=time.monotonic()
+            assert await native.indexer.base_step(policy) is False
+            assert time.monotonic()-start<2
+            assert tuple(writer.execute('SELECT state,attempts FROM indexing_progress').fetchone())==('retry_pending',1)
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM native_jobs').fetchone()[0]==0
+    asyncio.run(run())
+
+
 def test_pipeline_overlaps_distinct_lanes_and_preserves_cancellation(native,monkeypatch):
     native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
     agent=native.pair('Mac')['agent_id']
@@ -826,6 +852,92 @@ def test_shared_short_semantics_one_inference_both_scopes(native,monkeypatch):
             assert tuple(row)==('completed',key)
             assert db.execute("SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL AND level='L1'").fetchone()[0]==1
             assert db.execute("SELECT count(*) FROM media_analysis").fetchone()[0]==1
+    asyncio.run(run())
+
+
+def test_temporal_selection_does_not_block_loop_or_reserve_after_policy_change(native,monkeypatch):
+    import threading
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,temporal_depth=True)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','pending',0,NULL,0)",(asset,'r1'))
+    entered=threading.Event()
+    release=threading.Event()
+    def select(*args):
+        entered.set()
+        assert release.wait(2)
+        return ((asset,'r1',0,'understanding',10.),policy.model_dump_json())
+    monkeypatch.setattr(native.indexer.depth,'select_candidate',select)
+    async def run():
+        task=asyncio.create_task(native.indexer.depth.step(policy,'understanding'))
+        try:
+            assert await asyncio.to_thread(entered.wait,1)
+            assert not task.done()
+            with native.r.db() as db:
+                db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=False).model_dump_json(),))
+            release.set()
+            assert await task is False
+            with native.r.db() as db:
+                assert tuple(db.execute('SELECT state,attempts FROM temporal_depth_jobs').fetchone())==('pending',0)
+                assert db.execute('SELECT count(*) FROM native_jobs').fetchone()[0]==0
+        finally:release.set()
+    asyncio.run(run())
+
+
+def test_temporal_selection_cancel_does_not_leave_starting_lease(native,monkeypatch):
+    import threading
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,temporal_depth=True)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','pending',0,NULL,0)",(asset,'r1'))
+    entered=threading.Event()
+    release=threading.Event()
+    def select(*args):
+        entered.set()
+        assert release.wait(2)
+        return ((asset,'r1',0,'understanding',10.),policy.model_dump_json())
+    monkeypatch.setattr(native.indexer.depth,'select_candidate',select)
+    async def run():
+        task=asyncio.create_task(native.indexer.depth.step(policy,'understanding'))
+        try:
+            assert await asyncio.to_thread(entered.wait,1)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
+            release.set()
+            try:await task
+            except asyncio.CancelledError:pass
+            else:raise AssertionError('Cancellation lost')
+            with native.r.db() as db:
+                assert tuple(db.execute('SELECT state,attempts FROM temporal_depth_jobs').fetchone())==('pending',0)
+                assert db.execute('SELECT count(*) FROM native_jobs').fetchone()[0]==0
+        finally:release.set()
+    asyncio.run(run())
+
+
+def test_temporal_reservation_defers_on_database_writer_contention(native,monkeypatch):
+    import time
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,temporal_depth=True)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','pending',0,NULL,0)",(asset,'r1'))
+    monkeypatch.setattr(native.indexer.depth,'select_candidate',
+        lambda *args:((asset,'r1',0,'understanding',10.),policy.model_dump_json()))
+    async def run():
+        with native.r.db() as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            start=time.monotonic()
+            assert await native.indexer.depth.step(policy,'understanding') is False
+            assert time.monotonic()-start<2
+            assert tuple(writer.execute('SELECT state,attempts FROM temporal_depth_jobs').fetchone())==('pending',0)
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM native_jobs').fetchone()[0]==0
     asyncio.run(run())
 
 
