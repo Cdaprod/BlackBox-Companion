@@ -1304,6 +1304,30 @@ def test_recent_capture_priority_respects_cooldown_and_preserves_backlog(native,
     asyncio.run(run())
 
 
+def test_frontier_prefers_fresh_source_over_due_cloud_reprobe(native,monkeypatch):
+    import time
+    agent=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(2):
+        ref=reference().model_dump()
+        ref['assets'][0].update(local_identifier=f'fresh-source{i}',cloud_identifier=f'fresh-cloud{i}',creation_date_ms=int((time.time()-i*3600)*1000))
+        ids.append(native.discover(agent,Discovery.model_validate(ref))['assets'][0]['asset_id'])
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=?',(time.time(),))
+        db.execute('INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)',(agent,ids[0],'r1','source_network_required',1,time.time()-1))
+    async def run():
+        policy=IndexingPolicy(enabled=True)
+        assert await native.indexer.base_step(policy,frontier_only=True)
+        with native.r.db() as db:
+            assert db.execute('SELECT asset_id FROM indexing_progress').fetchone()[0]==ids[1]
+        assert native.indexer.frontier_metrics['fresh_source_turns']==1
+        native.indexer._local_preference_turn=3
+        assert await native.indexer.base_step(policy,frontier_only=True)
+        with native.r.db() as db:
+            assert {r[0] for r in db.execute('SELECT asset_id FROM indexing_progress')}==set(ids)
+    asyncio.run(run())
+
+
 def test_periodic_coverage_measurement_is_durable_and_idempotent(native):
     from bridge.native_intelligence_inspection import coverage_history
     import time

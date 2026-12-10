@@ -1281,6 +1281,17 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                         WHERE state IN ('queued','sampling','running','cancelled'))
                     AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM semantic_enrichment WHERE state='stopped')
                     AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM temporal_depth_jobs WHERE state='stopped')"""
+            # Prefer discovery over repeatedly probing revisions already
+            # known to require iCloud. Keep one unrestricted frontier turn
+            # in four, and fall back when the fresh cohort is exhausted.
+            # This is a selection preference, never a source authorization.
+            if not prefer_retry and not preferred_asset and self._local_preference_turn%4!=3:
+                fresh=query+""" AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f
+                    WHERE f.agent_id=n.agent_id AND f.asset_id=a.id AND f.revision=a.revision
+                    AND f.reason='source_network_required')"""
+                if db.execute(fresh+" LIMIT 1",args).fetchone():
+                    query=fresh
+                    self.frontier_metrics['fresh_source_turns']=self.frontier_metrics.get('fresh_source_turns',0)+1
             row=None
             if prefer_retry:row=db.execute(query+" AND p.state='retry_pending' ORDER BY p.next_attempt,a.id LIMIT 1",args).fetchone()
             if row is None and preferred_asset:
