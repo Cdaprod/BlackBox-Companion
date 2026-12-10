@@ -166,6 +166,67 @@ and eight-second native HTTP deadlines. Budget failures remain bounded 503s;
 unexpected SQL faults are not disguised as empty telemetry.
 Focused native/inspection/preparation/summary regression: 122 passed.
 
+## Fifth iteration: measured model residency contention
+
+Bridge `231a4d254c62d2cc3c6708c3a84f4c92a0d696f2` was commissioned as image
+`sha256:f351f35040eb5c05ca5ab06636d940322b05b11d8b7cba2ab9e3ba40ee1f4f90`.
+The existing native application visibly loaded Studio Activity coverage.
+Native authenticated overview HTTP: 200 in 1.845 / 2.027 / 2.030 seconds;
+selected evidence: 200 in 0.024 / 0.019 / 0.023 seconds. All no-store.
+Health: 0.116 / 0.117 seconds. Search: five results, no degraded reason,
+0.239 seconds first request and 0.137 seconds repeated (not model-cold boot).
+All 28,308 current active vectors passed dimension/finite/norm checks; twelve
+points across three spaces independently matched Qdrant payloads and vectors.
+
+Live PhotoKit UI counts: 48,997 images and 17,072 videos, total 66,069.
+The backend had 66,063 registered references. Its older completed full-scan
+checkpoint still says 66,010; incremental discoveries are not reflected in that
+historical checkpoint total. The exact reason six visible references are not
+registered remains unverified (native discovery excludes invalid dimensions,
+zero-duration videos and other invalid metadata). Do not substitute eligible
+video totals when calculating the actual Photos image count.
+
+Fixed-window observation then found no new captions/summaries despite healthy
+control planes. Host logs identified repeated caption model load/batch errors.
+The poster-description worker misclassified every HTTP 503 as admission busy,
+masking inference failures as error-free deferrals. Distinguish the explicit
+busy/pressure responses from generic inference failure; the latter must drive
+error metrics, batch reduction and bounded backoff.
+
+Controlled synthetic isolation (same pinned model, prompt and runtime):
+
+* Resident visual host present: caption load failed with `host_pressure`,
+  measured warning state; no inference under elevated pressure.
+* Existing visual host temporarily stopped: 3/3 valid synthetic captions,
+  3.538 seconds inference, 5.442 seconds including model load, normal pressure.
+  Original LaunchAgent, capabilities and bridge admission restored afterward.
+
+The initial diagnostic incorrectly used the legacy registration interpreter;
+it failed before loading MLX. The service intentionally re-execs its configured
+isolated MLX environment. The corrected experiment used that exact interpreter;
+this was not registration drift or evidence of model failure.
+
+Candidate consolidation reuses the exclusive inference process after releasing
+visual weights, rather than adding a second Python/Metal runtime. Caption
+weights are released on every exit. Preserve pinned producer, qualification,
+spaces, prompt, pressure guards and the existing inference semaphore. A bounded
+75-second watchdog exits a wedged inference process; the already configured
+KeepAlive LaunchAgent restarts it. The bridge owns durable jobs and evidence.
+The release preflight now requires that supervision and committed host source.
+No new daemon, scheduler, model, port, permission or dependency.
+
+Tests cover hard termination of a real deliberately stuck subprocess, watchdog
+cancellation, no duplicate termination, lossless input object reuse, identity
+validation and inference-failure/busy classification. Local macOS host HTTP and
+release regressions: 23 passed. Candidate runtime commissioning remains required;
+the single-model synthetic experiment alone is not a production release proof.
+
+The next full isolated suite passed **506 tests and 180 subtests** (one
+macOS-only skip). Three completed consented cloud acquisitions and a fourth
+running acquisition were independently observed with retained current frame
+derivatives after the cache repair. This verifies acquisition-to-cache behavior;
+caption/summary publication still awaited the residency repair.
+
 ## Completion and outstanding investigation
 
 Completion must be based on authorized current source revisions and validated

@@ -567,6 +567,23 @@ def test_poster_description_is_private_exact_and_timestamp_free(native,monkeypat
     worker.activate(True,q)
     selection=worker.select()
     assert len(selection[0])==1
+    from urllib.error import HTTPError
+    good_call=native.perception.call
+    def unavailable(message):
+        def call(path,body=None):
+            if path=='/captions':raise HTTPError('http://encoder/captions',503,'unavailable',{},io.BytesIO(json.dumps({'error':message}).encode()))
+            return good_call(path,body)
+        return call
+    monkeypatch.setattr(native.perception,'call',unavailable('Local encoder busy'))
+    assert not worker.run(selection)
+    assert worker.metrics['errors']==0 and worker.metrics['host_deferrals']==1
+    worker.next_attempt=0
+    monkeypatch.setattr(native.perception,'call',unavailable('Local encoder unavailable'))
+    assert not worker.run(selection)
+    assert worker.metrics['errors']==1 and worker.metrics['host_failure_streak']==1
+    assert worker.metrics['last_error']=={'phase':'host_inference','type':'HTTPError','status':503}
+    worker.next_attempt=0
+    monkeypatch.setattr(native.perception,'call',good_call)
     # The host may return a valid caption for the wrong derivative.
     good_call=native.perception.call
     def wrong_digest(path,body=None):

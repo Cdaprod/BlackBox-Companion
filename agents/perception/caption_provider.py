@@ -7,7 +7,6 @@ co-residency with the legacy host VLM. Every result is model-inferred.
 import base64
 import gc
 import os
-import subprocess
 import sys
 import hashlib
 import json
@@ -15,6 +14,29 @@ import math
 import re
 import time
 from pathlib import Path
+from contextlib import contextmanager
+from threading import Lock,Timer
+
+@contextmanager
+def caption_deadline(seconds=75):
+    """Bound a wedged Metal call; launchd restarts the existing supervised host.
+
+    The HTTP service serializes inference. No other model work is interrupted,
+    and durable jobs/evidence live in the separate bridge, not this process.
+    """
+    lock=Lock();armed=True
+    def expired():
+        nonlocal armed
+        with lock:
+            if not armed:return
+            armed=False
+            # Do not wait for logging/cleanup locks held by a wedged worker.
+            os._exit(75)
+    timer=Timer(seconds,expired);timer.daemon=True;timer.start()
+    try:yield
+    finally:
+        with lock:armed=False
+        timer.cancel()
 
 REVISION="93760be4f1f69842a46bc13dbdc0f19e291392a3"
 PRODUCER="mlx-community/Qwen3.5-2B-MLX-4bit:"+REVISION
@@ -151,39 +173,21 @@ class CaptionProvider:
                 'max_frames':self.max_frames,'physical_batch':12}
 
     def generate(self,images):
-        """Use a fresh Metal context; no second model in the resident encoder process."""
+        """Reuse the exclusive host after releasing visual model residency.
+
+        A second Python/Metal runtime exceeded the memory budget on this host
+        even after visual weights were released. Keep one bounded work unit
+        and release caption weights before the next visual request.
+        """
         if not 1<=len(images)<=self.max_frames or any(max(i.size)>384 or min(i.size)<1 for i in images):
             raise ValueError('Bounded prepared frames required')
         if self.pressure()!='normal':raise RuntimeError('Normal host memory pressure required')
-        # Lossless RGB transfer: do not recompress or create a media file.
-        frames=[]
-        for image in images:
-            im=image.convert('RGB')
-            frames.append({'size':list(im.size),'rgb':base64.b64encode(im.tobytes()).decode('ascii')})
-        request=json.dumps({'frames':frames},separators=(',',':')).encode()
-        if len(request)>15_000_000:raise ValueError('Caption IPC request too large')
-        # The child receives no service credential, only the exact pinned
-        # checkpoint and qualification paths. No shell, network or media files.
-        env={k:v for k,v in os.environ.items() if k in ('HOME','PATH','TMPDIR','LANG','LC_ALL','SYSTEMROOT')}
-        env.update(HF_HUB_OFFLINE='1',TRANSFORMERS_OFFLINE='1',PYTHONUNBUFFERED='1')
         started=time.perf_counter()
-        try:
-            process=subprocess.run([sys.executable,str(Path(__file__).resolve()),'--worker',str(self.checkpoint),str(self.qualification_path)],
-                input=request,stdout=subprocess.PIPE,stderr=subprocess.PIPE,env=env,timeout=75,check=False)
-        except subprocess.TimeoutExpired as error:
-            import logging
-            logging.warning('Caption worker deadline: phase=%s',last_worker_phase(error.stderr))
-            raise RuntimeError('Caption subprocess exceeded deadline') from None
-        if process.returncode!=0 or len(process.stdout)>100_000:
-            import logging
-            phase,kind=last_worker_failure(process.stderr)
-            logging.warning('Caption worker failure: status=%d phase=%s cause_phase=%s cause_type=%s',process.returncode,last_worker_phase(process.stderr),phase,kind)
-            raise RuntimeError('Caption subprocess failed')
-        result=json.loads(process.stdout)
+        with caption_deadline():result=self._generate_local(images)
         if not isinstance(result,dict) or any(result.get(k)!=v for k,v in self.capabilities().items()):
             raise ValueError('Caption subprocess identity changed')
         captions=result.get('captions')
-        if not isinstance(captions,list) or len(captions)!=len(frames) or any(x is not None and not valid_caption(x) for x in captions):
+        if not isinstance(captions,list) or len(captions)!=len(images) or any(x is not None and not valid_caption(x) for x in captions):
             raise ValueError('Invalid caption subprocess result')
         for field in ('inference_seconds','elapsed_seconds'):
             if type(result.get(field)) not in (int,float) or not math.isfinite(result[field]) or result[field]<0:raise ValueError('Invalid caption timing')
@@ -191,7 +195,7 @@ class CaptionProvider:
         return {**result,'elapsed_seconds':time.perf_counter()-started}
 
     def _generate_local(self,images):
-        """Only executed in the disposable worker process."""
+        """One model residency, released on every exit; no source or network IO."""
         if not 1<=len(images)<=self.max_frames or any(max(i.size)>384 or min(i.size)<1 for i in images):
             raise ValueError('Bounded prepared frames required')
         if self.pressure()!='normal':raise RuntimeError('Normal host memory pressure required')

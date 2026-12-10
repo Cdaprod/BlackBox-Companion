@@ -10,6 +10,7 @@ import json
 import os
 import plistlib
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -20,7 +21,7 @@ from launchd_registration import unload,bootstrap
 from qualify_mvge import sequence_reference
 
 FILES=('service.py','mlx_provider.py','caption_provider.py')
-BRIDGE='sha256:1829673063462698383f0b56c1624ee6293ae886ed201057e987d55a91a93dea'
+BRIDGE='sha256:f351f35040eb5c05ca5ab06636d940322b05b11d8b7cba2ab9e3ba40ee1f4f90'
 
 def candidate_sources(old):
     data={name:(ROOT/'agents/perception'/name).read_bytes() for name in FILES}
@@ -31,12 +32,16 @@ def candidate_sources(old):
     return data
 
 def preflight():
+    source_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+    for name in FILES:
+        require(subprocess.check_output(['git','show',source_commit+':agents/perception/'+name],cwd=ROOT)==(ROOT/'agents/perception'/name).read_bytes(),'Commit host changes before commissioning')
     before=inspect()
     require(before['Image']==BRIDGE and before['State']['Health']['Status']=='healthy','Expected verified bridge required')
     raw=PLIST.read_bytes();cfg=plistlib.loads(raw)
     require(cfg['Label']==LABEL and cfg['ProcessType']=='Standard','Existing Standard perception registration required')
+    require(cfg.get('KeepAlive') is True,'Supervised restart required for bounded in-process inference')
     old=Path(cfg['ProgramArguments'][1]).resolve()
-    require(old==ROOT/'.runtime/releases/encoder.nhCnP2Og/src/service.py','Unexpected installed host; reassess')
+    require(old==ROOT/'.runtime/releases/encoder-caption-recovery-96aa2d361969/src/service.py','Unexpected installed host; reassess')
     data=candidate_sources(old)
     for marker in ('mlx-runtime.json','caption-runtime.json'):
         config=json.loads(old.with_name(marker).read_text())
@@ -86,7 +91,19 @@ def verify_model(caps,space,prior_sequence):
     require(sequence['space']==prior_sequence['space'] and len(sequence['vector'])==len(prior_sequence['vector'])==256,'Sequence space changed')
     sequence_cosine=cosine(sequence['vector'],prior_sequence['vector'])
     require(sequence_cosine>=.999 and pressure()=='normal','Sequence parity or pressure check failed')
-    return {'visual_cosine':visual,'query_cosine':query,'sequence_cosine':sequence_cosine,'synthetic_captions':4}
+    # Exercise both directions repeatedly in the actual supervised process.
+    # A standalone caption benchmark cannot prove visual/caption residency swaps.
+    reply=local_encoder('/captions',{'frames':frames},timeout=100)
+    require(reply.get('qualification_digest')==caps['captioning']['qualification_digest']
+        and reply.get('frame_sha256')==[hashlib.sha256(base64.b64decode(f)).hexdigest() for f in frames]
+        and len(reply['captions'])==3 and all(valid_caption(c) for c in reply['captions']),
+        'Repeated caption residency transition failed')
+    repeated=reference([fixture(i) for i in range(6)])
+    repeat_cosine=min(cosine(a,b) for a,b in zip(repeated['vectors'],baseline['vectors']))
+    require(repeated['space']==space and len(repeated['vectors'])==6 and repeat_cosine>=.999
+        and pressure()=='normal','Repeated visual residency transition failed')
+    return {'visual_cosine':visual,'query_cosine':query,'sequence_cosine':sequence_cosine,
+        'repeated_visual_cosine':repeat_cosine,'synthetic_captions':7}
 
 def apply():
     with (ROOT/'.runtime/creative-channel-cutover.lock').open('a') as lock:
@@ -101,7 +118,8 @@ def apply():
         for name,content in data.items():atomic(new.with_name(name),content)
         changed_cfg=dict(cfg);changed_cfg['ProgramArguments']=list(cfg['ProgramArguments']);changed_cfg['ProgramArguments'][1]=str(new)
         atomic(release/'prior-launchagent.plist',raw)
-        receipt={'state':'staged','source_digest':digest,'files':{n:hashlib.sha256(data[n]).hexdigest() for n in FILES}}
+        source_commit=subprocess.check_output(['git','rev-parse','HEAD'],cwd=ROOT,text=True).strip()
+        receipt={'state':'staged','source_commit':source_commit,'source_digest':digest,'files':{n:hashlib.sha256(data[n]).hexdigest() for n in FILES}}
         atomic(release/'receipt.json',json.dumps(receipt).encode())
         domain=f'gui/{os.getuid()}';paused=changed=success=False
         try:

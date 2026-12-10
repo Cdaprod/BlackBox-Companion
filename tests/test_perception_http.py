@@ -245,7 +245,7 @@ class IsolatedRuntimeTests(unittest.TestCase):
             marker=root/'mlx-runtime.json';marker.write_text(json.dumps({'site_packages':str(site)}))
             with patch('service.__file__',str(service)),patch('service.sys.prefix',str(root/'legacy')),patch('service.sys.argv',[str(service),'--device','mps']),patch('os.execv') as execv:
                 isolate_runtime()
-                execv.assert_called_once_with(str(python),[str(python),str(service),'--device','mps'])
+                execv.assert_called_once_with(str(python),[str(python),str(service.resolve()),'--device','mps'])
             with patch('service.__file__',str(service)),patch('service.sys.prefix',str(venv)),patch('os.execv') as execv,patch.dict('os.environ',{},clear=True):
                 isolate_runtime()
                 execv.assert_not_called()
@@ -263,7 +263,7 @@ class CommissionRollbackTests(unittest.TestCase):
         from contextlib import ExitStack
         for fail_video in (False,True):
             with tempfile.TemporaryDirectory() as directory:
-                root=Path(directory)
+                root=Path(directory).resolve()
                 release=root/'.runtime/releases/current';release.mkdir(parents=True)
                 candidate=root/'agents/perception';candidate.mkdir(parents=True)
                 originals={'service.py':b'prior service','embedding_provider.py':b'prior provider'}
@@ -308,8 +308,8 @@ class CaptionProcessIsolationTests(unittest.TestCase):
         self.assertEqual(last_worker_phase(b'CAPTION_PHASE:private media\nsecret'),'unknown')
         self.assertEqual(last_worker_phase(None),'unknown')
 
-    def test_child_contract_deadline_and_lossless_transfer(self):
-        import base64, tempfile, subprocess, os
+    def test_exclusive_caption_contract_preserves_input_and_identity(self):
+        import tempfile
         from PIL import Image
         from caption_provider import CaptionProvider,REVISION
         with tempfile.TemporaryDirectory() as directory:
@@ -320,20 +320,40 @@ class CaptionProcessIsolationTests(unittest.TestCase):
             provider=CaptionProvider(checkpoint,receipt,lambda:'normal')
             image=Image.new('RGB',(32,16),(17,29,41))
             expected={**provider.capabilities(),'captions':['A colored rectangle fills the image'],'inference_seconds':1.,'elapsed_seconds':2.}
-            with patch.dict(os.environ,{'BRIDGE_TOKEN':'fixture-secret'}),patch('caption_provider.subprocess.run',return_value=subprocess.CompletedProcess([],0,json.dumps(expected).encode())) as run:
+            with patch.object(provider,'_generate_local',return_value=expected) as run:
                 result=provider.generate([image])
                 self.assertEqual(result['captions'],expected['captions'])
-                kw=run.call_args.kwargs
-                self.assertNotIn('BRIDGE_TOKEN',kw['env'])
-                self.assertEqual(kw['timeout'],75)
-                self.assertEqual(kw['env']['HF_HUB_OFFLINE'],'1')
-                raw=json.loads(kw['input'])['frames'][0]
-                self.assertEqual(base64.b64decode(raw['rgb']),image.tobytes())
-                self.assertEqual(raw['size'],[32,16])
-            with patch('caption_provider.subprocess.run',side_effect=subprocess.TimeoutExpired([],75)):
-                with self.assertRaisesRegex(RuntimeError,'deadline'):provider.generate([image])
-            with patch('caption_provider.subprocess.run',return_value=subprocess.CompletedProcess([],0,json.dumps({**expected,'producer':'wrong'}).encode())):
+                self.assertIs(run.call_args.args[0][0],image)
+            with patch.object(provider,'_generate_local',side_effect=RuntimeError('pressure')):
+                with self.assertRaisesRegex(RuntimeError,'pressure'):provider.generate([image])
+            with patch.object(provider,'_generate_local',return_value={**expected,'producer':'wrong'}):
                 with self.assertRaisesRegex(ValueError,'identity'):provider.generate([image])
+
+    def test_caption_deadline_terminates_only_active_work_and_cancels(self):
+        from caption_provider import caption_deadline
+        timers=[]
+        class FakeTimer:
+            def __init__(self,seconds,callback):
+                self.seconds=seconds;self.callback=callback;self.cancelled=False;timers.append(self)
+            def start(self):pass
+            def cancel(self):self.cancelled=True
+        with patch('caption_provider.Timer',FakeTimer),patch('caption_provider.os._exit') as terminate:
+            with caption_deadline():
+                self.assertEqual(timers[-1].seconds,75)
+                timers[-1].callback()
+                timers[-1].callback()
+            terminate.assert_called_once_with(75)
+            self.assertTrue(timers[-1].cancelled)
+            terminate.reset_mock()
+            with caption_deadline():pass
+            timers[-1].callback()
+            terminate.assert_not_called()
+
+    def test_caption_deadline_recovers_a_real_stuck_process(self):
+        import subprocess
+        code="import sys,time;sys.path.insert(0,sys.argv[1]);from caption_provider import caption_deadline\nwith caption_deadline(.05):time.sleep(5)"
+        result=subprocess.run([sys.executable,'-c',code,str(Path(__file__).resolve().parents[1]/'agents/perception')],capture_output=True,timeout=3)
+        self.assertEqual(result.returncode,75)
 
 
     def test_worker_causal_failure_survives_cleanup(self):

@@ -41,6 +41,19 @@ def input_bytes(raw):
 def valid_text(value):
     return isinstance(value,str) and value.strip()==value and 5<=len(value.split())<=60 and len(value)<=400 and not any(ord(c)<32 for c in value) and not value.startswith(('{','[','\x60\x60\x60'))
 
+def host_deferral(error):
+    """Only explicit admission/pressure responses are temporary deferrals.
+    Inference failures also use HTTP 503 and must drive error/backoff metrics.
+    """
+    if not isinstance(error,HTTPError) or error.code!=503:return False
+    try:
+        raw=error.read(4097)
+        if not isinstance(raw,bytes) or len(raw)>4096:return False
+        reply=json.loads(raw)
+        return isinstance(reply,dict) and reply.get('error') in (
+            'Local encoder busy','Normal host memory pressure required')
+    except (ValueError,TypeError,OSError,AttributeError):return False
+
 def payload_matches(key,parent,sha,q,digest,raw,original):
     """Validate immutable description content after source/parent authorization."""
     try:
@@ -228,7 +241,7 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
             self.next_attempt=time.monotonic()+(2 if published else 20)
             return bool(published)
         except Exception as error:
-            if isinstance(error,HTTPError) and error.code==503 and phase=='host_inference':
+            if phase=='host_inference' and host_deferral(error):
                 self.metrics['host_deferrals']=self.metrics.get('host_deferrals',0)+1
                 self.metrics['last_deferral']={'phase':phase,'status':503}
                 self.next_attempt=time.monotonic()+10
