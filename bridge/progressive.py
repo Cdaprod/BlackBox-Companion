@@ -508,7 +508,8 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             # Preserve the original ordering on ordinary turns and when the
             # preferred scope has no candidates; long videos cannot be starved.
             if row is None:row=db.execute(query+""" ORDER BY CASE WHEN EXISTS(SELECT 1 FROM media_analysis h WHERE h.asset_id=a.id AND h.revision!=a.revision AND h.state='completed' AND json_extract(h.result,'$.observations[0].predicate')='sampled_video_description') THEN 0 ELSE 1 END, CASE WHEN s.state='completed' THEN 0 ELSE 1 END, CASE WHEN EXISTS(SELECT 1 FROM virtual_clips c
-                WHERE json_extract(c.payload,'$.asset_id')=a.id AND json_extract(c.payload,'$.revision')=a.revision) THEN 0 ELSE 1 END,
+                WHERE json_valid(c.payload) AND CAST(json_extract(c.payload,'$.asset_id') AS TEXT)=a.id
+                AND CAST(json_extract(c.payload,'$.revision') AS TEXT)=a.revision) THEN 0 ELSE 1 END,
                 a.id LIMIT 1""",args).fetchone()
             if not row:return False
             asset,revision=row

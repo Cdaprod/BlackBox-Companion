@@ -75,6 +75,43 @@ Source syntax and `git diff --check` passed.
 Release verification and source/remote identities are recorded below after
 commissioning. No claim of complete library hydration or 7,000 vectors/hour.
 
+First release: source `86ce2b3f18ee5ac03bc8fd091d1660b16b5d5185`, image
+`sha256:0db891cc2c5e160e716d724a358334180e9b8714a1bddc25a62bf3037c2edeb2`.
+Guarded bridge-only commissioning verified retention of 28,281 vectors, 753
+caption lineage identities, 6,633 poster identities, 5,432 poster descriptions,
+pending job identity, policy, activations, mounts, environment and other service
+identities. Existing PhotoKit binary/signing and host encoder were unchanged.
+The release receipt is private under `.runtime/mvge-caption-20261208/`.
+
+## Second iteration: eliminate repeated priority scans
+
+Read-only execution of ordinary semantic candidate selection exceeded 30
+seconds. `EXPLAIN QUERY PLAN` identified the historical-priority subquery
+using the state/time index, scanning completed jobs for each candidate asset.
+The saved-clip priority also scanned all 1,111 JSON clip records per candidate.
+Neither was inference, media acquisition or a slow Qdrant query.
+
+Add `(asset_id,state,revision)` for historical analysis lookup, and a partial
+JSON expression index for valid saved clip source/revision identities. The clip
+expressions must explicitly carry TEXT affinity; without it SQLite scans the
+expression index instead of searching it when joined to TEXT source identities.
+Keep malformed historical clip rows stored but exclude them from priority hints.
+The bounded-VM regression caught this affinity problem during implementation.
+
+Production records copied only into connection-local temporary tables, with
+the new indexes: full semantic selection 0.275 / 0.243 / 0.228 seconds; both
+historical and clip subqueries independently verified as index SEARCH plans.
+Replay holds owner references eligible regardless of heartbeat to measure the
+full workload rather than an artificially empty stale-agent result. No
+persistent production database changes occurred in these benchmarks.
+
+Cloud selection also joined materialized eligible and flag cohorts with an
+unindexed nested loop. Carry existing source columns through the authoritative
+flags CTE and select directly. Same-snapshot full selection replay: 8.296
+seconds before; 1.110 / 1.225 / 1.394 seconds after, with identical chosen
+source. Only replay rate/active-work probes were bypassed to exercise the
+expensive branch; production rate, active-work and authorization checks remain.
+
 ## Completion and outstanding investigation
 
 Completion must be based on authorized current source revisions and validated

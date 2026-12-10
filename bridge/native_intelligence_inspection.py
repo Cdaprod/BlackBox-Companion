@@ -497,7 +497,7 @@ def evidence_cohort(db,agent,eligible,args):
         params.append(SPACE_JSON)
     else:cte+=", descriptions AS MATERIALIZED (SELECT asset_id FROM posters WHERE 0) "
     cte+=""", flags AS MATERIALIZED (
-        SELECT e.id,
+        SELECT e.*,
             EXISTS(SELECT 1 FROM posters p WHERE p.asset_id=e.id) AS poster,
             EXISTS(SELECT 1 FROM descriptions d WHERE d.asset_id=e.id) AS description,
             EXISTS(SELECT 1 FROM combined c WHERE c.asset_id=e.id AND c.kind IN ('L3 visual','L3 text','L1','L2')) AS sampled,

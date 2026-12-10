@@ -96,6 +96,7 @@ class Runtime:
             db.executescript('''CREATE TABLE IF NOT EXISTS media_assets(id TEXT PRIMARY KEY, source TEXT, locator TEXT, filename TEXT, revision TEXT, size INTEGER, UNIQUE(source,locator));
 CREATE TABLE IF NOT EXISTS media_analysis(key TEXT PRIMARY KEY, asset_id TEXT, revision TEXT, state TEXT, updated REAL, result TEXT, error TEXT);
 CREATE INDEX IF NOT EXISTS media_analysis_asset_revision_state ON media_analysis(asset_id,revision,state);
+CREATE INDEX IF NOT EXISTS media_analysis_asset_state_revision ON media_analysis(asset_id,state,revision);
 CREATE INDEX IF NOT EXISTS media_analysis_state_updated ON media_analysis(state,updated);
 CREATE TABLE IF NOT EXISTS media_representations(asset_id TEXT, kind TEXT, payload TEXT, PRIMARY KEY(asset_id,kind));
 CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);''')

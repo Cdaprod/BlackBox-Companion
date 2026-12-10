@@ -219,6 +219,9 @@ CREATE TABLE IF NOT EXISTS native_jobs(key TEXT PRIMARY KEY,agent_id TEXT,payloa
 CREATE TABLE IF NOT EXISTS media_nodes(id TEXT PRIMARY KEY,asset_id TEXT,analysis_key TEXT,parent_id TEXT,level TEXT,start REAL,end REAL,payload TEXT);
 CREATE TABLE IF NOT EXISTS media_embeddings(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,space TEXT,dimensions INTEGER,vector TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
+            db.execute("""CREATE INDEX IF NOT EXISTS virtual_clips_asset_revision
+                ON virtual_clips(CAST(json_extract(payload,'$.asset_id') AS TEXT),CAST(json_extract(payload,'$.revision') AS TEXT))
+                WHERE json_valid(payload)""")
             db.execute('CREATE INDEX IF NOT EXISTS native_assets_agent_local ON native_assets(agent_id,local_id)')
             db.execute("""CREATE TABLE IF NOT EXISTS source_acquisition_failures(
                 agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
@@ -661,9 +664,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         # Never spend a cloud acquisition on already sampled or summarized
         # evidence. Close distinct-video gaps before deepening poster-only
         # knowledge; duration is only a proxy for acquisition cost.
-        row=db.execute(cte+"""SELECT e.id,e.revision,e.local_id FROM eligible e JOIN flags f ON f.id=e.id
-            WHERE NOT f.sampled AND NOT f.summary
-            ORDER BY (f.poster OR f.description),e.duration,e.retry_at,e.id,e.local_id LIMIT 1""",params).fetchone()
+        # Carry reference columns through flags. Rejoining two materialized
+        # catalog-sized CTEs can select a quadratic nested-loop plan in SQLite.
+        row=db.execute(cte+"""SELECT id,revision,local_id FROM flags
+            WHERE NOT sampled AND NOT summary
+            ORDER BY (poster OR description),duration,retry_at,id,local_id LIMIT 1""",params).fetchone()
         return tuple(row) if row else None
 
     def network_offer(self,agent):

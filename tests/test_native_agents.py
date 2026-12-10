@@ -1469,6 +1469,35 @@ def test_network_offer_scan_does_not_block_http_event_loop(native,monkeypatch):
         assert await task=={'job':None}
     asyncio.run(run())
 
+def test_historical_semantic_priority_has_bounded_database_work(native):
+    # Reproduce the catalog-wide historical-priority lookup. A state-only
+    # index scans every completed job for every candidate source revision.
+    with native.r.db() as db:
+        db.executemany('INSERT INTO media_assets(id,source,locator,filename,revision) VALUES(?,?,?,?,?)',
+            [(f'asset-{i}','test',str(i),'fixture','current') for i in range(200)])
+        db.executemany('INSERT INTO media_analysis(key,asset_id,revision,state,result) VALUES(?,?,?,?,?)',
+            [(str(i),f'asset-{i}','old','completed',json.dumps({'observations':[{'predicate':'visible_frame_description'}]})) for i in range(200)])
+        db.executemany('INSERT INTO virtual_clips VALUES(?,?)',
+            [(str(i),json.dumps({'asset_id':f'other-{i}','revision':'current'})) for i in range(200)])
+        db.execute("INSERT INTO virtual_clips VALUES('corrupt','invalid-json')")
+        ticks=0
+        def bounded():
+            nonlocal ticks
+            ticks+=1
+            return int(ticks>100)
+        db.set_progress_handler(bounded,1000)
+        try:
+            row=db.execute("""SELECT a.id FROM media_assets a ORDER BY CASE WHEN EXISTS(
+                SELECT 1 FROM media_analysis h WHERE h.asset_id=a.id AND h.revision!=a.revision
+                AND h.state='completed' AND json_extract(h.result,'$.observations[0].predicate')='sampled_video_description'
+                ) THEN 0 ELSE 1 END,CASE WHEN EXISTS(SELECT 1 FROM virtual_clips c
+                    WHERE json_valid(c.payload) AND CAST(json_extract(c.payload,'$.asset_id') AS TEXT)=a.id
+                    AND CAST(json_extract(c.payload,'$.revision') AS TEXT)=a.revision) THEN 0 ELSE 1 END,a.id LIMIT 1""").fetchone()
+        finally:db.set_progress_handler(None,0)
+        assert tuple(row)==('asset-0',)
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==200
+        assert db.execute('SELECT count(*) FROM virtual_clips').fetchone()[0]==201
+
 def test_network_frontier_prioritizes_uncovered_short_sources_and_ignores_orphans(native,monkeypatch):
     import time
     from bridge.progressive import IndexingPolicy
@@ -1719,10 +1748,10 @@ def test_cut_preference_rank_and_replacement(native):
 def test_scheduler_hot_path_uses_revision_and_active_state_indexes(native):
     with native.r.db() as db:
         queries=[
-            ("SELECT count(*) FROM media_analysis WHERE asset_id=? AND revision=? AND state='completed'",('fixture','r1'),'media_analysis_asset_revision_state'),
-            ("SELECT count(*) FROM media_analysis WHERE state IN ('queued','sampling','running') AND updated>?",(0,),'media_analysis_state_updated'),
-            ("SELECT count(*) FROM editorial_candidates WHERE profile='personal_story'",(),'editorial_candidates_profile_asset'),
+            ("SELECT count(*) FROM media_analysis WHERE asset_id=? AND revision=? AND state='completed'",('fixture','r1'),('media_analysis_asset_revision_state','media_analysis_asset_state_revision')),
+            ("SELECT count(*) FROM media_analysis WHERE state IN ('queued','sampling','running') AND updated>?",(0,),('media_analysis_state_updated',)),
+            ("SELECT count(*) FROM editorial_candidates WHERE profile='personal_story'",(),('editorial_candidates_profile_asset',)),
         ]
         for query,args,index in queries:
             plan=' '.join(str(r[3]) for r in db.execute('EXPLAIN QUERY PLAN '+query,args))
-            assert index in plan and 'SEARCH' in plan,plan
+            assert any(name in plan for name in index) and 'SEARCH' in plan,plan
