@@ -632,6 +632,65 @@ def test_poster_description_is_private_exact_and_timestamp_free(native,monkeypat
         assert db.execute('SELECT state FROM prepared_poster_description_lineage WHERE id=?',(key,)).fetchone()[0]=='source_changed'
 
 
+def test_poster_descriptions_grow_to_physical_batch_without_duplicate_publication(native,monkeypatch):
+    import hashlib
+    from bridge import prepared_poster_worker as poster,prepared_poster_description as desc,frame_caption_admission as caption
+    from bridge.native_agents import Discovery
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    base=reference().assets[0].model_dump()
+    refs=Discovery(assets=[{**base,'local_identifier':f'local{i}','cloud_identifier':f'cloud{i}'} for i in range(39)])
+    assets=native.discover(agent,refs)['assets']
+    image=io.BytesIO();Image.new('RGB',(768,432),'blue').save(image,'JPEG')
+    report={'checkpoint':caption.PRODUCER.rsplit(':',1)[1],'sample_count':24,'valid':24,'matched_top1':24,'mean_paired_cosine':.8,'mean_shuffled_cosine':.1}
+    q=caption.qualification_digest(report)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,semantic_enrichment=True,prepared_media=True,include_screen_media=True).model_dump_json(),))
+        db.execute('INSERT INTO retrieval_metadata VALUES(?,?)',(caption.ACTIVATION_KEY,q))
+        db.execute('INSERT INTO retrieval_metadata VALUES(?,?)',(desc.ACTIVATION,q))
+    for asset in assets:
+        asset=asset['asset_id']
+        assert native.prepared.poster(agent,asset,'r1',image.getvalue())
+        sha=hashlib.sha256(native.prepared.lookup(asset,'r1','poster',agent)).hexdigest()
+        with native.r.db() as db:
+            local=db.execute('SELECT local_id FROM native_assets WHERE asset_id=?',(asset,)).fetchone()[0]
+            parent=poster.identity(agent,asset,'r1',local,sha)
+            native.retrieval._write(db,parent,asset,'r1',poster.SPACE_JSON,'L0','apple_photos',{'level':'L0','predicate':'poster_image_embedding','coverage':'poster_only','value':'Poster','representation_revision':'prepared-sha256:'+sha,'evidence_ids':['sha256:'+sha]},[1.]+[0.]*255)
+            db.execute('INSERT INTO prepared_poster_lineage VALUES(?,?,?,?,?,?,?,?)',(parent,agent,asset,'r1',local,sha,'active',time.time()))
+    calls=[]
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        assert path=='/captions'
+        calls.append(len(body['frames']))
+        return {'contract':'independent-frame-caption-v1','producer':caption.PRODUCER,'prompt_digest':caption.PROMPT_DIGEST,'qualification':report,'qualification_digest':q,
+                'frame_sha256':[hashlib.sha256(base64.b64decode(f)).hexdigest() for f in body['frames']],
+                'captions':['A blue rectangle fills the image']*len(body['frames'])}
+    monkeypatch.setattr(native.perception,'call',call)
+    monkeypatch.setattr(native,'vision',lambda *a,**kw:{'models':[]})
+    monkeypatch.setattr(native,'embedding_space',lambda:(caption.SPACE['model'],caption.SPACE['digest']))
+    monkeypatch.setattr(native.r,'ollama',lambda path,body:{'embeddings':[[1.]+[0.]*383 for _ in body['input']]})
+    worker=native.indexer.prepared_poster_descriptions
+    for count in (3,3,3,6,6,6,12):
+        worker.next_attempt=0
+        selection=worker.select()
+        assert len(selection[0])==count
+        assert worker.run(selection),worker.metrics
+    assert calls==[3,3,3,6,6,6,12]
+    assert worker.batch_limit==12 and worker.metrics['published']==39
+    worker.next_attempt=0
+    assert not worker.run((selection[0]+selection[0][:1],selection[1]+selection[1][:1]))
+    assert len(calls)==7
+    worker.next_attempt=0;worker.cursor=''
+    assert worker.select()==([],[])
+    with native.r.db() as db:
+        keys=[r[0] for r in db.execute('SELECT id FROM prepared_poster_description_lineage')]
+        assert len(keys)==39 and all(desc.active_lineage(db,key) for key in keys)
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+
+
 def test_limited_poster_is_admitted_without_upscaling_or_overwriting(native,monkeypatch):
     from bridge.prepared_poster_worker import valid_jpeg
     monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')

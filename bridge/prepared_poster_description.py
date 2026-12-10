@@ -17,6 +17,9 @@ except ImportError:
     from prepared_caption_worker import PreparedCaptionWorker
 
 VERSION='prepared-poster-description-v1'
+# Use one already-qualified physical caption batch. Start conservatively and
+# grow only after repeated complete publications; host failures still reset to 1.
+MAX_BATCH=12
 ACTIVATION='prepared_poster_description_v1'
 SPACE_JSON=json.dumps(caption.SPACE,sort_keys=True)
 SCHEMA="""CREATE TABLE IF NOT EXISTS prepared_poster_description_lineage(
@@ -192,13 +195,14 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
             self.observe_host(health,time.monotonic())
             if n.vision('host','/api/ps').get('models'):return False
             items,frames=selection if selection is not None else self.select()
-            if not items or len(items)!=len(frames) or not 1<=len(items)<=3:return False
+            if not items or len(items)!=len(frames) or not 1<=len(items)<=MAX_BATCH:return False
             valid=[]
             with n.r.db() as db:
                 for item,encoded in zip(items,frames):
                     raw=self.exact_input(item)
                     if raw and self.eligible(db,item) and base64.b64decode(encoded,validate=True)==raw:valid.append((item,encoded))
             if not valid:return False
+            began=time.perf_counter()
             phase='host_inference'
             response=n.perception.call('/captions',{'frames':[f for _,f in valid]})
             q=caption.qualification_digest(response.get('qualification'))
@@ -229,11 +233,12 @@ class PreparedPosterDescriptionWorker(PreparedCaptionWorker):
                     if not active_lineage(db,key):raise ValueError('Description lineage verification failed')
                     published+=1
             self.metrics['runs']+=1;self.metrics['published']+=published
-            self.metrics['last']={'requested':len(valid),'published':published}
+            self.metrics['last']={'requested':len(valid),'published':published,
+                'seconds':time.perf_counter()-began,'inference_seconds':response.get('inference_seconds')}
             if published==len(valid)==self.batch_limit:
                 self.successful_batches+=1
                 if self.successful_batches>=3:
-                    self.batch_limit=min(3,self.batch_limit+1);self.successful_batches=0
+                    self.batch_limit=min(MAX_BATCH,next(v for v in (1,3,6,12,24) if v>self.batch_limit));self.successful_batches=0
             else:self.successful_batches=0
             self.metrics['batch_limit']=self.batch_limit
             self.metrics['host_failure_streak']=0;self.consecutive_host_failures=0

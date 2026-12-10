@@ -317,9 +317,55 @@ its provenance and reachability without deleting data speculatively.
 Continue profiling synchronous scheduling queries, acquisition/retention
 boundaries and real publication rates separately for cached evidence, local
 sources, cloud sources, visual encoding, captions, temporal work and sync.
-Two seconds for aggregate inspection remains susceptible to contention.
-Confirmed network acquisitions currently bypass durable frame preparation;
-understand the one-time grant/retention contract before changing that behavior.
+The aggregate inspection SQL budget is now five seconds; native HTTP remains
+25 seconds. Confirmed, bounded cloud acquisitions now retain their existing
+accepted frame derivatives under the prepared-media policy and exact grant
+validation described above.
+
+## Recovered MLX performance and remaining scheduling gap
+
+Bridge source `52a75d14ee020efddc21b8ecd06896469b3df642` was commissioned
+with verified image
+`sha256:af7fd34748750693d4414326bea7378e12f2266442b03421b240a5a41b1a5c74`.
+Its receipt retained all 28,590 vectors, restored normal admission and preserved
+the existing activation and indexing policies. Health measured 0.116 seconds;
+host ready, normal memory pressure. Host source remains `961b7fc` above.
+
+Historical receipts corroborate the operator's compute benchmarks:
+
+| Scope | Measured work and time | Hourly equivalent | Publication? |
+| --- | --- | ---: | --- |
+| Warm MLX HTTP visual | 6 images / 3.059 s | 7,061 | No |
+| Warm staged visual | 6 images / 3.01435 s | 7,166 | No |
+| Real-frame caption qualification | 24 captions / 11.19281 s | 7,719 | No |
+| Real-catalog staging compute | 144 candidates / 68.466 s | 7,572 | No |
+| Real-catalog staging wall time | 144 candidates / 127.594 s | 4,063 | No |
+
+The local qualification receipt independently retains six real visual inputs,
+3.60328 s MLX versus 59.68947 s reference, minimum cosine 0.9999343, query
+0.9999801 and sequence 0.9999601. The private caption review retains 24 valid
+captions, 22/24 same-cohort top-one matches; this is producer qualification,
+not human truth. Private captions, identifiers and vectors remain outside Git.
+See the dated receipts in `COMPANION-CONVERGENCE-AND-HYDRATION.md` for job IDs.
+The supplied 4,320 and 1,651 rates have not yet been independently matched to
+their exact historical observation intervals.
+
+After the scoped-query release, an actual nine-frame production caption run
+reported 3.81875 s inference and 8.30787 s through publication: approximately
+8,484/h compute and 3,900/h active-batch publication. These are batch capacity,
+not sustained system throughput. No encoder checkpoint, visual token budget,
+embedding space or mathematical implementation was changed.
+
+A separate confirmed restriction capped poster descriptions at three frames,
+despite using the same qualified caption service with physical batches of 12.
+The next increment retains a three-frame start, grows 3 → 6 → 12 only after
+three complete publications at each size, and resets to one on failure with
+the existing bounded backoff. All exact-derivative, source-revision, consent,
+stopped-state and publication rechecks remain. Batch timing is now reported
+alongside publication counts. A regression publishes 39 unique authorized
+descriptions through the complete growth sequence, rejects 13-frame requests,
+checks every lineage and proves no media acquisition jobs were created.
+Full isolated suite: 509 passed, one macOS-only skip, 180 subtests passed.
 
 Recovery refs retained: `recovery/local-progress-b717f50596d4`,
 `recovery/native-update-eb83f963c76b`, `recovery/reconciled-34f96a367f18`.
