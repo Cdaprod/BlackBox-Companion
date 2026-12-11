@@ -446,3 +446,30 @@ Final read-only observation at 1796935675: 30,046 synchronized vectors,
 heartbeat 5s. Temporal jobs: 2,584 completed, 79,641 pending, 2,925 retry
 pending, 11 review required, 6 failed, 1 queued. The pending release has not
 yet affected these counts.
+
+## Native library retrieval increment — December 11
+
+Source `e67ea7da4a02a147618e73fbbade064df74037e3` is pushed and its
+bridge image `sha256:c550aee755a2ba7d79759cc8afe6bf442032817144af39397ccb636679054989`
+is deployed with 31,037 vectors retained. Full isolated Python suite: 519
+passed, one macOS-specific skip, 180 subtests passed. Swift built and linked.
+Native search now routes the existing text and shared visual spaces, fuses
+ranks (not cosine values), preserves scoped authorization and lineage checks,
+and falls back with a degraded indicator when visual inference is busy.
+Sixteen representative natural-language requests each returned authorized hits
+from both routes in a short production check (107–608 ms); this verifies routing,
+not semantic relevance or supported metadata/temporal interpretation. Search is
+bounded to 50 evidence hits and 20 visual candidates; date and duration filters
+are not implemented. Sequence relevance remains unvalidated.
+
+Native changes reuse the existing grid/list and Studio selection, but the new
+ad-hoc-signed build lost existing Photos access upon relaunch. The prior bundle
+was restored and visibly showed 17,127 authorized videos and a live bridge
+connection. The new build remains at `~/Library/Application Support/BlackBoxCompanion/agent-search-e67ea7d.app`;
+it is not the installed running app. End-to-end UI search/playback and relevance
+verification remain outstanding. A stable signing identity or explicit renewed
+Photos authorization is needed before replacing the working bundle.
+
+The owner-approved local Caddy CA is trusted in the user keychain. Chrome reached
+Companion's sign-in screen without a certificate warning; authenticated web
+flows remain unverified. The previous host inference release remains unchanged.
