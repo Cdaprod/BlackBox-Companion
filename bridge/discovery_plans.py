@@ -406,7 +406,8 @@ class RelationshipLedger:
         db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind=? AND partition_key=? AND id!=? AND state='current'",(payload['kind'],partition,key))
         return key
 
-    def valid(self,db,payload,policy):
+    @staticmethod
+    def valid(db,payload,policy):
         if payload['scope']!=relationship_scope(policy):return False
         for item in payload['sources']:
             asset,rev=item['asset_id'],item['revision']

@@ -1907,3 +1907,26 @@ def test_search_interest_requires_independent_recording_support():
     rows=[hit('a','text',.7),hit('b','text',.7),hit('a','visual',.6),hit('b','visual',.1),
           hit('c','text',.9,'metadata'),hit('c','visual',.9),hit('d','text',.9),hit('d','visual',.9)]
     assert [r['localIdentifier'] for r in qualified_search_interest(rows)]==['a']
+
+
+def test_capture_session_projection_connects_deferred_sources_without_analysis(native):
+    from datetime import datetime,timezone
+    from bridge.native_intelligence_inspection import related_evidence
+    owner=native.pair('Mac')['agent_id'];foreign=native.pair('Other')['agent_id']
+    stamp=int(datetime(2026,12,10,20,tzinfo=timezone.utc).timestamp()*1000)
+    base=reference().model_dump()['assets'][0]
+    items=[{**base,'local_identifier':f'session{i}','cloud_identifier':f'session{i}','creation_date_ms':stamp+i*60000} for i in range(3)]
+    assets=native.discover(owner,Discovery(assets=items))['assets']
+    ledger=native.production.relationship_ledger
+    ledger.reconcile_capture_year(2026)
+    a=assets[0]['asset_id']
+    with native.r.db() as db:
+        evidence=related_evidence(db,owner,a,'r1')
+        assert len(evidence['edges'])==2
+        assert all('event not confirmed' in e['predicate'] for e in evidence['edges'])
+        assert {e['targetLocalIdentifier'] for e in evidence['edges']}=={'session1','session2'}
+        assert related_evidence(db,foreign,a,'r1') is None
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]==0
+        db.execute("UPDATE media_assets SET revision='changed' WHERE id=?",(assets[1]['asset_id'],))
+        assert related_evidence(db,owner,a,'r1') is None

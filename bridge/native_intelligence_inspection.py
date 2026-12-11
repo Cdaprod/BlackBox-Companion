@@ -322,7 +322,60 @@ def inference_history(db,agent,asset,local,revision):
         except (ValueError,TypeError,AttributeError,OverflowError):continue
     return observations
 
+def session_related_evidence(db,agent,asset,revision):
+    """Resolve existing capture-session candidates without copying asset evidence."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='contextual_relationships' AND type='table'").fetchone():return []
+    try:
+        from .discovery_plans import RelationshipLedger,relationship_policy,relationship_scope,identity
+    except ImportError:
+        from discovery_plans import RelationshipLedger,relationship_policy,relationship_scope,identity
+    policy=relationship_policy(db);scope=relationship_scope(policy)
+    rows=db.execute("""SELECT id,payload FROM contextual_relationships
+        WHERE state='current' AND kind IN ('recording_session_candidate','spatiotemporal_session_candidate')
+        AND partition_key LIKE ? AND EXISTS(SELECT 1 FROM json_each(CASE WHEN json_valid(payload) THEN payload ELSE '{}' END,'$.sources') s
+            WHERE json_extract(s.value,'$.asset_id')=? AND json_extract(s.value,'$.revision')=?)
+        ORDER BY updated DESC,id LIMIT 4""",(scope+':%',asset,revision)).fetchall()
+    def owned(target,rev):
+        refs=db.execute("""SELECT n.local_id FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+            JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+            WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision
+            AND json_extract(n.payload,'$.local_identifier')=n.local_id
+            AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)""",
+            (rev,agent,target)).fetchall()
+        return refs[0][0] if len(refs)==1 else None
+    if owned(asset,revision) is None:return []
+    edges=[];seen=set()
+    for key,raw in rows:
+        try:
+            payload=json.loads(raw)
+            if identity(payload)!=key or not RelationshipLedger.valid(db,payload,policy):continue
+            sources=payload['sources']
+            origin=next(x['capture_time_ms'] for x in sources if x['asset_id']==asset and x['revision']==revision)
+            # Closest chronological neighbors, not generic visual similarity.
+            for source in sorted(sources,key=lambda x:(abs(x['capture_time_ms']-origin),x['asset_id'])):
+                target,rev=source['asset_id'],source['revision']
+                if target==asset or target in seen:continue
+                local=owned(target,rev)
+                if local is None:continue
+                seen.add(target)
+                edges.append({'id':hashlib.sha256((key+':'+asset+':'+target).encode()).hexdigest(),
+                    'sourceRevision':revision,'targetRevision':rev,'targetLocalIdentifier':local,
+                    'title':'Nearby recording · '+str(abs(source['capture_time_ms']-origin)//60000)+' min',
+                    'predicate':'Inferred capture-session proximity · event not confirmed',
+                    'evidenceIDs':[key,'capture:'+asset+':'+revision,'capture:'+target+':'+rev]})
+                if len(edges)==8:return edges
+        except (ValueError,KeyError,TypeError,StopIteration):continue
+    return edges
+
+
 def related_evidence(db,agent,asset,revision):
+    visual=visual_related_evidence(db,agent,asset,revision)
+    sessions=session_related_evidence(db,agent,asset,revision)
+    if not sessions:return visual
+    return {'sourceRevision':revision,'edges':(visual['edges'] if visual else [])+sessions}
+
+
+def visual_related_evidence(db,agent,asset,revision):
     row=db.execute("SELECT payload FROM media_relationships WHERE id=?",('visual-neighbors:'+asset,)).fetchone()
     if row is None:return None
     try:
