@@ -52,10 +52,12 @@ else
 fi
 mkdir -p "$app_path/Contents/MacOS"
 cp "$agent_root/build/debug/CompanionPhotosProbe" "$app_path/Contents/MacOS/CompanionPhotosProbe"
-python3 - "$app_path/Contents/Info.plist" <<'PY'
+source_revision="$(git -C "$repo_root" rev-parse HEAD)"
+source_dirty="$(git -C "$repo_root" status --porcelain --untracked-files=no)"
+python3 - "$app_path/Contents/Info.plist" "$source_revision" "$source_dirty" <<'PY'
 import plistlib,sys
 from pathlib import Path
-Path(sys.argv[1]).write_bytes(plistlib.dumps({'CFBundleExecutable':'CompanionPhotosProbe','CFBundleIdentifier':'dev.cdaprod.companion.photosprobe','CFBundleName':'Companion Photos Probe','CFBundlePackageType':'APPL','CFBundleVersion':'10','NSPhotoLibraryUsageDescription':'Companion catalogs authorized photo and video references, reads explicitly selected asset metadata, and reviews media without exporting originals.','NSPrincipalClass':'NSApplication','LSMinimumSystemVersion':'15.0'}))
+Path(sys.argv[1]).write_bytes(plistlib.dumps({'CFBundleExecutable':'CompanionPhotosProbe','CFBundleIdentifier':'dev.cdaprod.companion.photosprobe','CFBundleName':'Companion Photos Probe','CFBundlePackageType':'APPL','CFBundleVersion':'10','CompanionSourceRevision':sys.argv[2],'CompanionSourceDirty':bool(sys.argv[3]),'NSPhotoLibraryUsageDescription':'Companion catalogs authorized photo and video references, reads explicitly selected asset metadata, and reviews media without exporting originals.','NSPrincipalClass':'NSApplication','LSMinimumSystemVersion':'15.0'}))
 PY
 /usr/libexec/PlistBuddy -c "Print :NSPhotoLibraryUsageDescription" "$app_path/Contents/Info.plist" >/dev/null
 /usr/bin/xattr -dr com.apple.FinderInfo "$app_path" 2>/dev/null || true

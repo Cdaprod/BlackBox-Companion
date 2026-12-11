@@ -75,3 +75,15 @@ The encoder retains the configured launchd KeepAlive supervision.
 For the exact release, tests, measured throughput, retained recovery refs and
 remaining constraints, see [ENGINEERING-RECOVERY.md](ENGINEERING-RECOVERY.md).
 Full hydration and 7,000 meaningful vectors/hour are **not** established.
+
+## Native update identity
+
+`python3 agents/apple/local_signing.py` prints the read-only local signing plan.
+With explicit owner approval, `--install` creates a non-extractable signing key
+in the login keychain, trusts its certificate only for code signing, and pins
+its fingerprint for existing build/commission helpers. It leaves the installed
+app and Photos permissions untouched. The first transition from ad-hoc signing
+can require Photos authorization; continuity must be checked across a subsequent
+changed build before calling it verified. This identity is for this Mac, not an
+Apple-notarized distribution release. Native diagnostics display the Git source
+revision and whether the build included modified tracked source.

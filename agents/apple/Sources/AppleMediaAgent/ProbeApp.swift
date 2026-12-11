@@ -1308,6 +1308,7 @@ struct LibraryBrowser: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Companion Library Agent").font(.title2.bold())
                     Text(probe.status).font(.caption).foregroundStyle(.secondary)
+                    Text("Native source · " + ((Bundle.main.object(forInfoDictionaryKey: "CompanionSourceRevision") as? String).map { String($0.prefix(12)) } ?? "unidentified build") + ((Bundle.main.object(forInfoDictionaryKey: "CompanionSourceDirty") as? Bool) == true ? " · modified source" : "")).font(.caption2).foregroundStyle(.secondary)
                     Text(probe.connectionStatus).font(.caption).accessibilityIdentifier("native-connection-status")
                     Text(probe.agentStatus).font(.caption)
                     if !probe.updateStatus.isEmpty { Text(probe.updateStatus).font(.caption).accessibilityIdentifier("native-update-status") }
