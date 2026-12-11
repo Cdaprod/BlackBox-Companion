@@ -132,7 +132,7 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
     identities=[]
     for discovery_type in CONTEXT_DISCOVERY_TYPES:
         with native.r.db() as db:
-            result=contextual_candidates(db,channels,discovery_type=discovery_type)
+            result=contextual_candidates(db,channels,discovery_type=discovery_type,query='CNC cabinet')
             key=ledger.save_context(db,result,'CNC cabinet')
             assert ledger.save_context(db,result,'CNC cabinet')==key
         identities.append(key)
@@ -169,6 +169,8 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert preview.status_code==200,preview.text
         assert preview.json()['modality_coverage']['speech_sources']==2
         assert preview.json()['discovery_type']=='project'
+        unsupported=client.get('/api/media/discoveries/context',params=dict(params,query='recital'),headers=headers)
+        assert unsupported.json()['sources']==[] and unsupported.json()['scene_intervals']==[]
         persisted=client.post('/api/media/relationships/context',params=params,headers=headers)
         assert persisted.status_code==200,persisted.text
         assert persisted.json()['relationship_id']==identities[CONTEXT_DISCOVERY_TYPES.index('project')]

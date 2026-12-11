@@ -1494,7 +1494,7 @@ def install(app,production,require_auth):
             except (ValueError,OSError):pass
         with production.r.db() as db:
             db.execute('BEGIN IMMEDIATE' if persist else 'BEGIN')
-            result=contextual_candidates(db,channels,limit,discovery_type=discovery_type)
+            result=contextual_candidates(db,channels,limit,discovery_type=discovery_type,query=query)
             relationship_id=production.relationship_ledger.save_context(db,result,query) if persist else None
         return {**result,'title':query.strip()[:120],'title_basis':'query_label',
                 'channels':list(channels),'query':query,'visual_requested':visual,'relationship_id':relationship_id}

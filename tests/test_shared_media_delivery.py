@@ -153,11 +153,12 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
     assets=[dict(asset_id=c*64,revision='r1',source='apple_photos',media_type='video',filename=name,duration=90,
                  context=dict(description=description)) for c,name,description in [('a','explanation.mov','Controller explanation'),('b','wiring.mov','Cabinet wiring')]]
     intervals=[dict(asset_id=a['asset_id'],revision='r1',start_us=start,end_us=start+7000000,evidence_id='e'+str(i),evidence_modality='speech' if i==0 else 'visual') for i,(a,start) in enumerate(zip(assets,[61000000,21000000]))]
+    intervals[1].update(end_us=24000000,interval_basis='sampled_frame_review_context',excerpt='CNC controller wiring diagram')
     speech='GRBL connects the controller to the stepper drivers. <script>unsafe()</script>'
     sources=[dict(asset_id=a['asset_id'],revision='r1',capture_time_ms=1700000000000+i*86400000*60,
-                  evidence=[dict(record_id='e'+str(i),modality='speech' if i==0 else 'visual',channel='text',start_seconds=intervals[i]['start_us']/1000000,
-                                 end_seconds=intervals[i]['end_us']/1000000,excerpt=speech if i==0 else 'Terminal blocks and wiring')],scene_intervals=[intervals[i]]) for i,a in enumerate(assets)]
-    group=dict(kind='contextual_collection_candidate',discovery_type='project',title='CNC controller',title_basis='query_label',sources=sources,scene_intervals=intervals,
+                  evidence=[dict(record_id='e'+str(i),modality='speech' if i==0 else 'visual',channel='text',start_seconds=intervals[i]['start_us']/1000000 if i==0 else 22.5,
+                                 end_seconds=intervals[i]['end_us']/1000000 if i==0 else 22.5,excerpt=speech if i==0 else 'Terminal blocks and wiring')],scene_intervals=[intervals[i]]) for i,a in enumerate(assets)]
+    group=dict(kind='contextual_collection_candidate',discovery_type='project',title='CNC controller',title_basis='query_label',sources=sources,scene_intervals=intervals+[intervals[0]],
                modality_coverage=dict(speech_sources=1,visual_sources=1,multimodal_sources=0,source_count=2),basis='Current retrieved evidence',requires_review=True)
     calls=[];errors=[]
     defaults={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),'/api/media/card-context':dict(assets=list(reversed(assets))),
@@ -176,6 +177,8 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                 if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
                 if path.endswith('/preview-frames'):return r.fulfill(json=dict(frames=[dict(seconds=0,jpeg='wrong-scene'),dict(seconds=63 if '/'+assets[0]['asset_id']+'/' in path else 23,jpeg=poster)]))
                 if path in ['/api/media/discoveries/context','/api/media/relationships/context']:
+                    if params.get('query')==['unrecorded project']:
+                        return r.fulfill(json=dict(group,sources=[],relationship_id=None))
                     return r.fulfill(json=dict(group,discovery_type=params['discovery_type'][0],relationship_id='saved-project' if r.request.method=='POST' else None))
                 if path=='/api/media/relationships/collections':
                     return r.fulfill(json=dict(relationships=[dict(group,discovery_type=params['discovery_type'][0],relationship_id='saved-project')]))
@@ -195,12 +198,18 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
             expect(strip.locator('.scene-preview')).to_have_count(2)
             assert panel.locator('.scene-deliverable').evaluate('el=>el.getBoundingClientRect().width>el.parentElement.getBoundingClientRect().width*.95')
             expect(strip.locator('.scene-copy strong').first).to_have_text('Controller explanation')
+            expect(strip.locator('.scene-copy strong').nth(1)).to_have_text('CNC controller wiring diagram')
+            expect(strip.locator('.scene-copy small').nth(1)).to_contain_text('sampled-frame review window')
+            strip.locator('.scene-preview').nth(1).evaluate('(card,asset)=>card.updateContext({...asset,context:{description:"Unrelated whole-asset context refreshed"}})',assets[1])
+            expect(strip.locator('.scene-copy strong').nth(1)).to_have_text('CNC controller wiring diagram')
+            expect(panel.get_by_text('Sampled visual frames support nearby review windows.',exact=False)).to_be_visible()
             strip.locator('.scene-preview').first.scroll_into_view_if_needed()
             expect(strip.locator('.scene-preview img').first).to_have_attribute('data-source-seconds','63')
             evidence=panel.locator('.scene-details').last
             evidence.locator('summary').click()
             expect(evidence.locator('blockquote')).to_have_text(speech)
             expect(evidence.get_by_text('Recorded speech · 61.00s–68.00s',exact=True)).to_be_visible()
+            expect(evidence.get_by_text('Visual sampled frame · 22.50s',exact=True)).to_be_visible()
             assert evidence.locator('script').count()==0
             if os.getenv('SCENE_REVIEW_CAPTURE'):
                 panel.screenshot(path='/tmp/scene-review-'+str(width)+'.png')
@@ -209,6 +218,13 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
             panel.get_by_label('Discovery type').select_option('tutorial')
             expect(panel.get_by_role('status')).to_contain_text('1 saved tutorial groups')
             expect(panel.get_by_text('tutorial candidate · 2 sources · 1 with speech · 1 with visual evidence · 0 with both')).to_be_visible()
+            panel.get_by_label('Project or topic to discover').fill('unrecorded project')
+            panel.get_by_role('button',name='Find related recordings',exact=True).click()
+            expect(panel.get_by_role('status')).to_contain_text('No supported recordings found')
+            expect(panel.get_by_text('No supported recordings found for this query in current evidence.',exact=False)).to_be_visible()
+            expect(panel.locator('.scene-preview')).to_have_count(0)
+            expect(panel.get_by_role('button',name='Save discovered group',exact=True)).to_be_disabled()
+            expect(panel.get_by_role('button',name='Review retrieved sequence',exact=True)).to_have_count(0)
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
             page.close()
         browser.close()

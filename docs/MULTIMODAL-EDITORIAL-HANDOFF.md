@@ -2,6 +2,38 @@
 
 Updated 2026-12-11. This is the continuation contract for the existing BlackBox Companion implementation, not a second media pipeline. Inspect current Git and runtime state before acting; telemetry below is a dated observation.
 
+## December 11 browser delivery increment (supersedes older commissioning observations below)
+
+- Reviewed the actual canonical working files and committed all seven previously pending paths in `813280bdd86d08c4cd82606cf2854da772d90489`; pushed and fetched remote equality. Local Handoff metadata was stale; its native checkpoint matched the seven-path inventory. No source was reconstructed from checkpoint patches. Existing recovery refs/worktrees remain preserved.
+- Projects now has typed project/topic/story/tutorial/collection search, explicit save and persistent recall on the existing contextual relationship ledger. Current authorized speech excerpts and visual evidence participate together across capture dates. Titles are query labels, membership remains a candidate, and selected-evidence coverage does not claim full-library coverage. This is query-backed grouping, not autonomous project identification.
+- Scene playback and posters are pinned to source revision and selected interval. Discovery ordering follows saved source order; duplicate scene intervals collapse in presentation. Titles use interval evidence and survive context refresh. Single visual frame observations produce explicitly labeled, bounded three-second review contexts; surrounding action is not asserted as observed. Spoken passages retain exact recognized bounds. Current evidence must support every explicit query concept; uncalibrated neighbors and partial matches such as gaming-controller footage for a CNC-controller query cannot independently establish membership.
+- Native guards recheck live Photos/audio/speech consent and active lease after acquisition, serialize grant changes, honor low-power cancellation, and check task cancellation before ASR. A single bounded recognition window now spans separated confidently classified speech passages within its existing 30-second lease, rather than discarding all but the strongest window. No cloud speech fallback or new acquisition grant.
+- Backend release `813280b` passed guarded drain/retention/readiness; image `sha256:3a62e24431354b298b395c09250d21cfe22564cf5cffbd495075acd46413c45f`. Later source/release receipts and Handoff checkpoint identify the follow-up relevance correction. Hosted mobile/desktop tests loaded real source posters; live inspection caught unrelated partial query matches and prompted the correction above.
+
+### Hydration evidence and remaining resource blocker
+
+Observed 31,518 persistent vectors before release and 31,521 afterward, with zero pending synchronization and zero missing text-vector backfills. This is measured incremental advancement, not a sustained throughput benchmark. Initial backfill remains incomplete: 17,122 eligible videos, 13,743 visual-pending and 16,415 semantic-pending at inspection. Twelve of twelve configured hourly cloud jobs completed successfully. Local-only retries and semantic repairs respect source cooldowns; unavailable local media is not a vector publication failure. Existing cloud authorization and its 12/hour bound were retained.
+
+Caption backfill has a separate resource blocker. A bounded synthetic-only probe under maintenance loaded the current checkpoint successfully, then observed memory pressure rise from normal to warning; the post-load guard refused inference. Repeated production caption attempts had fixed `load:RuntimeError` / HTTP 503 markers. The probe establishes a pressure-sensitive failure mechanism, not that every historical error had that cause. No caption was published by the probe; maintenance returned false and the host returned ready/normal. Retain memory safeguards and bounded cooldowns. Do not claim semantic hydration complete or treat a bridge restart's reset counters as a fix.
+
+### Native signing and owner step
+
+The installed app was already a dirty `4269477` build when this session inspected it, differing from the older staged-only checkpoint. It remains installed and running; audio/speech switches were off. A clean-source corrected candidate is staged at `~/Library/Application Support/BlackBoxCompanion/.agent-stage.editorial-813280b/CompanionPhotosProbe.app`; compiled, signature-verified, not installed.
+
+The owner explicitly approved local code-signing provisioning and installation in this session. Two provisioning bugs were corrected: a nonempty private PKCS12 transport password and `trustRoot` for the self-signed certificate, restricted to per-user `codeSign`. The single imported public certificate fingerprint is `1CF54262A09AF9FF1AA27F404638784A9DEF13DA`. Trust approval timed out while the Mac was locked; no signing pin exists. Do not create another identity. Once the owner unlocks the Mac, resume the exact imported identity with:
+
+```sh
+python3 agents/apple/local_signing.py --resume-trust 1CF54262A09AF9FF1AA27F404638784A9DEF13DA
+```
+
+Validate `security find-identity`, pin and staged signature before guarded installation. Preserve the existing app as a meaningful rollback checkpoint, pairing, Photos access and acknowledged discovery state. Then verify actual Photos permission; audio and separate on-device Speech still need owner-controlled opt-in and OS authorization. Live speech receipt → vector → grouped scene acceptance remains unverified while those switches are off. No final render or external publication was authorized or performed.
+
+### Validation scope
+
+The final integrated source suite passed **580 Python tests and 180 subtests**; all JavaScript suites and two native AudioEvidence tests passed. Tests cover exact query anchors, unrelated neighbors, duplicate intervals, source-specific title refresh, explicit point review, speech provenance/revocation, exact-fingerprint signing recovery and diagnostic redaction. Final revisions and deployment receipt belong in the latest Handoff checkpoint. Synthetic tests are not live speech or musical-continuity acceptance.
+
+Remaining larger roadmap: autonomous multimodal project refinement, channel/publication memory, speech/B-roll editorial planning, Companion editorial MCP, and rendered deliverables are still open; this increment does not claim the entire roadmap completed.
+
 ## Verified baseline
 
 - Repository: Cdaprod/BlackBox-Companion; local checkout ~/Projects/BlackBox-Companion; branch main.

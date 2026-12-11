@@ -293,23 +293,36 @@ def contextual_delivery(sources):
         duration=source.get('duration_seconds')
         for entry in source['evidence']:
             start,end=entry.get('start_seconds'),entry.get('end_seconds')
-            if not all(type(x) in (int,float) and math.isfinite(x) for x in (start,end,duration)) or not 0<=start<end<=duration:continue
+            if not all(type(x) in (int,float) and math.isfinite(x) for x in (start,end,duration)):continue
+            basis='observed_interval';observed_start,observed_end=start,end
+            if entry['modality']=='visual' and 0<=start==end<duration:
+                # A single sampled frame supports a bounded review window,
+                # never a claim that the surrounding footage was analyzed.
+                start,end=max(0,start-1.5),min(duration,end+1.5)
+                basis='sampled_frame_review_context'
+            if not 0<=start<end<=duration:continue
             left,right=round(start*1_000_000),round(end*1_000_000)
             if left>=right:continue
             intervals.append({'asset_id':source['asset_id'],'revision':source['revision'],'start_us':left,'end_us':right,
                 'evidence_id':entry['record_id'],'evidence_modality':entry['modality'],
+                'interval_basis':basis,'evidence_start_seconds':observed_start,'evidence_end_seconds':observed_end,
                 'excerpt':entry['excerpt'],'provenance':entry['provenance']})
         source['scene_intervals']=intervals
         scenes.extend(intervals)
     return {'scene_intervals':scenes,'modality_coverage':{'source_count':len(sources),'speech_sources':speech,
         'visual_sources':visual,'multimodal_sources':multimodal,'scope':'selected_retrieved_evidence','complete_library_coverage':False}}
 
-def contextual_candidates(db, channels, limit=20, *, discovery_type='collection'):
+def contextual_candidates(db, channels, limit=20, *, discovery_type='collection',query=None):
     """Fuse per-asset evidence from existing retrieval channels, not raw scores.
     No assertion of same event, project, identity or verified relevance.
     """
     if type(limit) is not int or not 2<=limit<=50:raise ValueError('Invalid candidate limit')
     if discovery_type not in CONTEXT_DISCOVERY_TYPES:raise ValueError('Invalid contextual discovery type')
+    # An uncalibrated nearest-neighbor rank is not evidence of a project.
+    # Ground typed queries in their explicit concepts in current text;
+    # visual matches can then corroborate those already supported sources.
+    anchors=set(re.findall(r'[^\W_]+',query.casefold())) if isinstance(query,str) else set()
+    anchors={word for word in anchors if len(word)>=3 and word not in {'the','and','with','for','from','this','that','video','videos','project','footage','about'}}
     from collections import defaultdict
     try:
         from .frame_caption_admission import active_lineage
@@ -362,6 +375,10 @@ def contextual_candidates(db, channels, limit=20, *, discovery_type='collection'
             ranks[key].setdefault(channel,rank)
             if len(entry['evidence'])<6 and not any(e['record_id']==node for e in entry['evidence']):
                 entry['evidence'].append(contextual_evidence(obs,node,channel))
+    if query is not None:
+        assets={key:entry for key,entry in assets.items() if anchors and anchors <= {
+            word for evidence in entry['evidence'] if evidence['channel']=='text'
+            for word in re.findall(r'[^\W_]+',(evidence.get('excerpt') or '').casefold())}}
     chosen=sorted(assets,key=lambda k:(-sum(1/(60+r) for r in ranks[k].values()),k))[:limit]
     members=[{**assets[k],'rank_signals':ranks[k]} for k in chosen]
     timeline=sorted(members,key=lambda x:(x['capture_time_ms'] is None,x['capture_time_ms'] or 0,x['asset_id']))

@@ -986,7 +986,7 @@ function decorateSceneGroup(group,strip,{basis='',assets=[]}={}){
   const index=document.createElement('span');index.className='scene-index';index.textContent='SCENE '+String(i+1).padStart(2,'0');
   const copy=document.createElement('div');copy.className='scene-copy';
   const title=document.createElement('strong'),time=document.createElement('small'),progress=document.createElement('span');
-  const sync=()=>{title.textContent=card.mediaBody?.querySelector('strong')?.textContent||semanticMediaTitle(assets[i]?.context,assets[i]?.filename);time.textContent=card.sourceTimeline?.querySelector('small')?.textContent?.replace(' · no clip selected','')||'Source interval not selected'};
+  const sync=()=>{title.textContent=card.mediaBody?.querySelector('strong')?.textContent||semanticMediaTitle(assets[i]?.context,assets[i]?.filename);time.textContent=(card.sourceTimeline?.querySelector('small')?.textContent?.replace(' · no clip selected','')||'Source interval not selected')+(card.intervalBasis==='sampled_frame_review_context'?' · sampled-frame review window':'')};
   progress.className='scene-progress';progress.setAttribute('aria-hidden','true');sync();copy.append(title,time,progress);card.append(index,copy);
   const update=card.updateContext;if(update)card.updateContext=data=>{update(data);sync()};
   const play=card.querySelector('.immersive-tools button[aria-label^="Play original video"]');if(play)play.dataset.scenePlay='true';
@@ -1332,7 +1332,8 @@ function initContextualDiscoveries(){
  let generation=0,reviewedQuery=null;
  const params=()=>new URLSearchParams({query:query.value.trim(),discovery_type:type.value,visual:String(visual.checked),limit:'16'});
  const time=value=>Number.isFinite(value)?value.toFixed(2)+'s':'time unavailable';
- async function render(groups,token){
+ async function render(groups,token,emptyMessage='No current saved group of this type. Search existing evidence to discover one.'){
+  groups=groups.filter(group=>Array.isArray(group.sources)&&group.sources.length>0);
   const ids=[...new Set(groups.flatMap(group=>(group.sources||[]).map(source=>source.asset_id)))],contexts=new Map();
   for(let i=0;i<ids.length;i+=16){
    const reply=await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.slice(i,i+16).join(',')));
@@ -1347,13 +1348,19 @@ function initContextualDiscoveries(){
    summary.textContent=(group.discovery_type||'collection')+' candidate · '+(group.sources||[]).length+' sources · '+(coverage.speech_sources||0)+' with speech · '+(coverage.visual_sources||0)+' with visual evidence · '+(coverage.multimodal_sources||0)+' with both';
    const basis=document.createElement('p');basis.textContent=(group.basis||'Query-retrieved evidence; candidate membership requires review')+'. Coverage describes selected evidence, not the entire library. Capture order where known; narrative continuity unverified.';
    const strip=document.createElement('div');strip.className='relationship-sources';
-   const intervals=(group.scene_intervals||[]).filter(interval=>contexts.has(interval.asset_id+':'+interval.revision));
+   const seenIntervals=new Set();
+   const intervals=(group.scene_intervals||[]).filter(interval=>{
+    const key=JSON.stringify([interval.asset_id,interval.revision,interval.start_us,interval.end_us]);
+    if(!contexts.has(interval.asset_id+':'+interval.revision)||seenIntervals.has(key))return false;
+    seenIntervals.add(key);return true
+   });
    const assets=[];
    for(const interval of intervals.slice(0,12)){
     const asset=contexts.get(interval.asset_id+':'+interval.revision);
     try{strip.append(mediaAssetCard(asset,interval));assets.push(asset)}catch{}
    }
    card.append(title,summary,basis);
+   if(intervals.some(interval=>interval.interval_basis==='sampled_frame_review_context')){const disclosure=document.createElement('p');disclosure.textContent='Sampled visual frames support nearby review windows. Surrounding action and continuity are unverified; speech intervals retain their recorded timing.';card.append(disclosure)}
    if(assets.length){card.append(strip);decorateSceneGroup(card,strip,{basis:basis.textContent,assets});}
    else{const empty=document.createElement('p');empty.textContent='No current source interval available for preview. No replacement footage was chosen.';card.append(empty)}
    if(intervals.length>12){const bounded=document.createElement('p');bounded.textContent='Showing 12 of '+intervals.length+' retrieved intervals. All supporting passages are listed below.';card.append(bounded)}
@@ -1370,14 +1377,14 @@ function initContextualDiscoveries(){
     const speech=(source.evidence||[]).filter(value=>value.modality==='speech');
     if(!speech.length){const absent=document.createElement('p');absent.textContent='No speech passage in the selected evidence for this source.';item.append(absent)}
     for(const observation of source.evidence||[]){
-     const range=document.createElement('p');range.textContent=(observation.modality==='speech'?'Recorded speech':'Visual evidence')+' · '+time(observation.start_seconds)+'–'+time(observation.end_seconds);item.append(range);
+     const range=document.createElement('p');range.textContent=observation.modality!=='speech'&&observation.start_seconds===observation.end_seconds?'Visual sampled frame · '+time(observation.start_seconds):(observation.modality==='speech'?'Recorded speech':'Visual evidence')+' · '+time(observation.start_seconds)+'–'+time(observation.end_seconds);item.append(range);
      if(observation.excerpt){const excerpt=document.createElement(observation.modality==='speech'?'blockquote':'p');excerpt.textContent=observation.excerpt;item.append(excerpt)}
     }
     evidence.append(item)
    }
    card.append(evidence);results.append(card)
   }
-  if(!groups.length){const empty=document.createElement('p');empty.textContent='No current saved group of this type. Search existing evidence to discover one.';results.append(empty)}
+  if(!groups.length){const empty=document.createElement('p');empty.textContent=emptyMessage;results.append(empty)}
  }
  async function search(persist=false){
   if(!query.value.trim()){status.textContent='Enter a project, topic or spoken concept.';return}
@@ -1385,9 +1392,9 @@ function initContextualDiscoveries(){
   try{
    const group=await requestBridge((persist?'/api/media/relationships/context':'/api/media/discoveries/context')+'?'+request,persist?{method:'POST'}:{});
    if(token!==generation)return;
-   await render([group],token);if(token!==generation)return;
+   await render([group],token,'No supported recordings found for this query in current evidence. Try another concept or recall a saved group. New speech and visual evidence may improve discovery.');if(token!==generation)return;
    reviewedQuery=request;save.disabled=request!==params().toString()||(group.sources||[]).length<2;
-   status.textContent=(persist?'Saved current group. ':'Reviewable candidate group. ')+(group.sources||[]).length+' sources returned. No media copied or acquired.';
+   status.textContent=(group.sources||[]).length?(persist?'Saved current group. ':'Reviewable candidate group. ')+(group.sources||[]).length+' sources returned. No media copied or acquired.':'No supported recordings found in current evidence. No group was saved or media acquired.';
   }catch(error){if(token===generation){status.textContent='Contextual discovery unavailable: '+error.message;reviewedQuery=null}}
   finally{if(token===generation)find.disabled=false}
  }
@@ -1816,11 +1823,13 @@ function mediaAssetCard(asset,selection=null){
   interval={start:selection.start_us/1000000,end:selection.end_us/1000000};
  }
  const selectedFrames=items=>(Array.isArray(items)?items:[]).filter(frame=>Number.isFinite(frame?.seconds)&&(!interval||(frame.seconds>=interval.start&&frame.seconds<interval.end)));
+ const selectionDescription=[selection?.excerpt,selection?.description].find(value=>typeof value==='string'&&value.trim())?.trim()||'';
  const card=document.createElement('article');
+ card.intervalBasis=selection?.interval_basis||'';
  card.addEventListener('click',()=>signalMediaInterest(asset,'select'));
  card.addEventListener('play',()=>signalMediaInterest(asset,'play'),true);
  card.addEventListener('toggle',event=>{if(event.target.open)signalMediaInterest(asset,'inspect')},true);
- card.className=asset.media_type==='image'?'media-card':'media-card story-card';const visual=document.createElement('div');visual.className='media-visual';const image=document.createElement('img');image.hidden=true;image.alt='Source-resolved preview of '+asset.filename;const state=document.createElement('span');state.textContent='Preview waiting for visibility';const caption=document.createElement('div');caption.className='media-caption';const parts=asset.filename.split(' · ');caption.textContent=(parts.length>1&&!isNaN(Date.parse(parts[0]))?new Date(parts[0]).toLocaleDateString():'Capture date unavailable')+' · '+(asset.duration?asset.duration.toFixed(1)+'s':asset.media_type||'Media');if(asset.geometry?.height>asset.geometry?.width*1.1)visual.classList.add('portrait');visual.append(state,image,caption);const body=document.createElement('div');body.className='media-body';const title=document.createElement('strong');title.textContent=semanticMediaTitle(asset.context,asset.filename);const sourceName=document.createElement('small');sourceName.className='semantic-source-name';sourceName.textContent='Source file: '+parts.at(-1);body.append(title);if(asset.geometry){const geometry=document.createElement('p');geometry.textContent=asset.geometry.width+' × '+asset.geometry.height+' · '+asset.geometry.orientation;body.append(geometry)}const description=document.createElement('p');const concepts=document.createElement('p');concepts.className='media-concepts';const coverage=document.createElement('small');const intelligence=document.createElement('details');intelligence.className='media-evidence';intelligence.hidden=true;body.append(description,concepts,coverage,intelligence,sourceName);card.sourceId=asset.asset_id;card.updateContext=data=>{if(data.revision!==asset.revision){if(activeMetadataInspector?.card===card)closeMetadataInspector();card.clearMedia?.();coverage.textContent='Source changed · refresh this view';intelligence.hidden=true;intelligence.replaceChildren();return}card.metadataContext=data;renderIntelligenceEvidence(intelligence,data.context?.intelligence,data.revision);if(activeMetadataInspector?.card===card)activeMetadataInspector.showContext(data);const desc=data.context?.description||'';title.textContent=semanticMediaTitle(data.context?.description||data.context?.keywords?.length||data.context?.concept_candidates?.length?data.context:asset.context,asset.filename);sourceName.hidden=false;const historical=data.context?.historical_context;const review=data.context?.description_state==='competing_sampled_descriptions';
+ card.className=asset.media_type==='image'?'media-card':'media-card story-card';const visual=document.createElement('div');visual.className='media-visual';const image=document.createElement('img');image.hidden=true;image.alt='Source-resolved preview of '+asset.filename;const state=document.createElement('span');state.textContent='Preview waiting for visibility';const caption=document.createElement('div');caption.className='media-caption';const parts=asset.filename.split(' · ');caption.textContent=(parts.length>1&&!isNaN(Date.parse(parts[0]))?new Date(parts[0]).toLocaleDateString():'Capture date unavailable')+' · '+(asset.duration?asset.duration.toFixed(1)+'s':asset.media_type||'Media');if(asset.geometry?.height>asset.geometry?.width*1.1)visual.classList.add('portrait');visual.append(state,image,caption);const body=document.createElement('div');body.className='media-body';const title=document.createElement('strong');title.textContent=semanticMediaTitle(selectionDescription?{description:selectionDescription}:asset.context,asset.filename);const sourceName=document.createElement('small');sourceName.className='semantic-source-name';sourceName.textContent='Source file: '+parts.at(-1);body.append(title);if(asset.geometry){const geometry=document.createElement('p');geometry.textContent=asset.geometry.width+' × '+asset.geometry.height+' · '+asset.geometry.orientation;body.append(geometry)}const description=document.createElement('p');const concepts=document.createElement('p');concepts.className='media-concepts';const coverage=document.createElement('small');const intelligence=document.createElement('details');intelligence.className='media-evidence';intelligence.hidden=true;body.append(description,concepts,coverage,intelligence,sourceName);card.sourceId=asset.asset_id;card.updateContext=data=>{if(data.revision!==asset.revision){if(activeMetadataInspector?.card===card)closeMetadataInspector();card.clearMedia?.();coverage.textContent='Source changed · refresh this view';intelligence.hidden=true;intelligence.replaceChildren();return}card.metadataContext=data;renderIntelligenceEvidence(intelligence,data.context?.intelligence,data.revision);if(activeMetadataInspector?.card===card)activeMetadataInspector.showContext(data);const desc=data.context?.description||'';title.textContent=semanticMediaTitle(selectionDescription?{description:selectionDescription}:data.context?.description||data.context?.keywords?.length||data.context?.concept_candidates?.length?data.context:asset.context,asset.filename);sourceName.hidden=false;const historical=data.context?.historical_context;const review=data.context?.description_state==='competing_sampled_descriptions';
  description.textContent=desc.length>180?desc.slice(0,177).trimEnd()+'…':desc;
  description.hidden=!desc;
  if(desc.length>180){

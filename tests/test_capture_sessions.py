@@ -76,9 +76,28 @@ def test_context_fuses_distinct_current_assets_across_years():
     assert len(result['sources'][1]['evidence'])==2
     assert result['sources'][0]['rank_signals']=={'text':3,'visual':1}
     assert not result['event_verified'] and not result['execution_authorized']
+    # Nearest neighbors alone must not turn unrelated scenes into a named project.
+    db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.value','A kitchen guest wearing a gaming controller shirt') WHERE asset_id='new'")
+    db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.value','Wiring a CNC controller cabinet') WHERE id='o1'")
+    grounded=contextual_candidates(db,{'text':{'matches':hits},'visual':{'matches':[{'asset_id':'new','revision':'r1','node_id':'n1'}]}},discovery_type='project',query='CNC controller')
+    assert [s['asset_id'] for s in grounded['sources']]==['old']
+    assert contextual_candidates(db,{'text':{'matches':hits}},discovery_type='project',query='recital')['sources']==[]
     db.execute("INSERT INTO context_nodes VALUES('o1',0),('o:visual:0',0)")
     result=contextual_candidates(db,{'text':{'matches':hits},'visual':{'matches':[{'asset_id':'old','revision':'r1','node_id':'o:visual:0'}]}})
     assert [x['asset_id'] for x in result['sources']]==['new']
+
+def test_sampled_frame_review_context_is_explicit_and_speech_is_not_extended():
+    from bridge.discovery_plans import contextual_delivery
+    sources=[dict(asset_id='a',revision='r1',duration_seconds=10,evidence=[
+        dict(record_id='frame',channel='text',modality='visual',start_seconds=2,end_seconds=2,excerpt='CNC controller',provenance='sampled_frame'),
+        dict(record_id='speech',channel='text',modality='speech',start_seconds=6,end_seconds=8,excerpt='Original words',provenance='apple_speech_on_device')])]
+    scenes=contextual_delivery(sources)['scene_intervals']
+    assert (scenes[0]['start_us'],scenes[0]['end_us'])==(500000,3500000)
+    assert scenes[0]['interval_basis']=='sampled_frame_review_context'
+    assert scenes[0]['evidence_start_seconds']==scenes[0]['evidence_end_seconds']==2
+    assert (scenes[1]['start_us'],scenes[1]['end_us'])==(6000000,8000000)
+    assert scenes[1]['interval_basis']=='observed_interval'
+
 
 def test_durable_capture_collections_revalidate_on_read(tmp_path):
     from contextlib import contextmanager
