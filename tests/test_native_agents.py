@@ -1930,3 +1930,21 @@ def test_capture_session_projection_connects_deferred_sources_without_analysis(n
         assert db.execute('SELECT count(*) FROM retrieval_records WHERE vector IS NOT NULL').fetchone()[0]==0
         db.execute("UPDATE media_assets SET revision='changed' WHERE id=?",(assets[1]['asset_id'],))
         assert related_evidence(db,owner,a,'r1') is None
+
+
+def test_browser_interest_requires_operator_and_current_source(native):
+    from fastapi import HTTPException
+    pair=native.pair('Mac');asset=native.discover(pair['agent_id'],reference())['assets'][0]['asset_id']
+    app=FastAPI()
+    def owner(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install(app,native,owner)
+    body={'asset_id':asset,'revision':'r1','action':'inspect'}
+    with TestClient(app) as c:
+        assert c.post('/api/media/interest',json=body).status_code==401
+        assert c.post('/api/media/interest',json=body,headers={'Authorization':'Bearer '+pair['token']}).status_code==401
+        assert c.post('/api/media/interest',json={**body,'revision':'old'},headers={'x-owner':'yes'}).json()=={'priority_recorded':False}
+        assert c.post('/api/media/interest',json=body,headers={'x-owner':'yes'}).json()=={'priority_recorded':True}
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==1
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0

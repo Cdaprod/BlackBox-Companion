@@ -125,6 +125,11 @@ class InspectReference(Strict):
 class Interest(InspectReference):
     action:Literal['select','play','inspect']
 
+class AssetInterest(Strict):
+    asset_id:str=Field(min_length=32,max_length=64,pattern='^[0-9a-f]+$')
+    revision:str=Field(min_length=1,max_length=200)
+    action:Literal['select','play','inspect']
+
 class StudioSearch(Strict):
     query:str=Field(min_length=1,max_length=1000)
     level:Literal['L0','L1','L2','L3']|None=None
@@ -1519,6 +1524,16 @@ def install(app,native,require_auth):
         body=json.dumps(native.inspect_page(agent,b),allow_nan=False,separators=(',',':'))
         return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store'})
     # Candidate read-only extension; explicitly enabled only after scoped commissioning.
+    @app.post('/api/media/interest')
+    def asset_interest(req:Request,b:AssetInterest):
+        require_auth(req)
+        with native.r.db() as db:
+            source=db.execute("""SELECT n.agent_id,n.local_id FROM native_assets n
+                JOIN media_assets a ON a.id=n.asset_id AND a.revision=? AND a.source='apple_photos'
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE a.id=? AND json_extract(n.payload,'$.revision')=a.revision
+                ORDER BY g.last_seen DESC,n.agent_id LIMIT 1""",(b.revision,b.asset_id)).fetchone()
+        return {'priority_recorded':bool(source and native.record_interest(source[0],source[1],b.revision,b.action))}
     @app.post('/api/media/agent/intelligence/v1/interest')
     def intelligence_interest(req:Request,b:Interest):
         agent=native.authenticate(req)
