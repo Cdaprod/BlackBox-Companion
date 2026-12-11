@@ -122,6 +122,9 @@ class InspectReference(Strict):
     local_identifier:str=Field(min_length=1,max_length=500)
     revision:str=Field(min_length=1,max_length=200)
 
+class Interest(InspectReference):
+    action:Literal['select','play','inspect']
+
 class StudioSearch(Strict):
     query:str=Field(min_length=1,max_length=1000)
     level:Literal['L0','L1','L2','L3']|None=None
@@ -211,6 +214,18 @@ def migrate_network_reprobe_cooldown(db):
             WHERE reason='source_network_required' AND attempts>=1""")
 
 
+def qualified_search_interest(matches):
+    """Independent route support for at most three ranked recordings."""
+    assets={}
+    for hit in matches:
+        entry=assets.setdefault(hit['localIdentifier'],{'hit':hit,'routes':set()})
+        if hit['predicate']=='metadata':continue
+        for name,route in hit.get('routes',{}).items():
+            score=route.get('signals',{}).get('semantic')
+            if type(score) in (float,int) and math.isfinite(score) and score>=.45:
+                entry['routes'].add(name)
+    return [e['hit'] for e in list(assets.values())[:3] if e['routes']=={'text','visual'}]
+
 class NativeAgents:
     analysis_version=VERSION
     def __init__(self,runtime):
@@ -236,6 +251,10 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 reason TEXT NOT NULL,attempts INTEGER NOT NULL,next_attempt REAL NOT NULL,
                 PRIMARY KEY(agent_id,asset_id,revision))""")
             migrate_network_reprobe_cooldown(db)
+            db.executescript("""CREATE TABLE IF NOT EXISTS intelligence_demand(
+                owner TEXT,asset_id TEXT,revision TEXT,strength INTEGER,first_requested REAL,updated REAL,expires REAL,
+                PRIMARY KEY(owner,asset_id,revision));
+                CREATE INDEX IF NOT EXISTS intelligence_demand_due ON intelligence_demand(expires,strength);""")
             db.execute("""CREATE TABLE IF NOT EXISTS source_local_observations(
                 agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
                 observed REAL NOT NULL,PRIMARY KEY(agent_id,asset_id,revision))""")
@@ -1024,6 +1043,63 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             body.frames.clear()
             self.active_batches.pop(key,None)
 
+    def demand_metrics(self):
+        """Observed timestamp latency for the retained demand cohort, not coverage."""
+        with self.r.db() as db:
+            db.execute('PRAGMA busy_timeout=250')
+            rows=db.execute("""SELECT d.first_requested,
+                (SELECT min(p.created) FROM prepared_poster_lineage p JOIN retrieval_records r ON r.id=p.id
+                    WHERE p.owner=d.owner AND p.asset_id=d.asset_id AND p.revision=d.revision
+                    AND p.state='active' AND r.vector IS NOT NULL),
+                (SELECT min(m.updated) FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                    JOIN retrieval_records r ON r.id=m.key||':0'
+                    LEFT JOIN context_nodes c ON c.node_id=r.id
+                    WHERE m.asset_id=d.asset_id AND m.revision=d.revision AND j.agent_id=d.owner
+                    AND m.state='completed' AND json_extract(j.payload,'$.purpose')='understanding'
+                    AND coalesce(json_extract(j.payload,'$.sampling.browser_only'),0)=0
+                    AND r.asset_id=d.asset_id AND r.revision=d.revision AND r.vector IS NOT NULL
+                    AND coalesce(c.active,1)=1 AND json_extract(r.payload,'$.predicate')='sampled_video_description')
+                FROM intelligence_demand d JOIN media_assets a ON a.id=d.asset_id AND a.revision=d.revision
+                JOIN media_agents g ON g.id=d.owner AND g.revoked=0
+                WHERE EXISTS(SELECT 1 FROM native_assets n WHERE n.agent_id=d.owner AND n.asset_id=d.asset_id
+                    AND json_extract(n.payload,'$.revision')=d.revision)""").fetchall()
+        def latency(slot):
+            values=[max(0,r[slot]-r[0]) for r in rows if r[slot] is not None]
+            return {'observed':len(values),'pending_or_unmeasured':len(rows)-len(values),
+                    'mean_seconds':sum(values)/len(values) if values else None}
+        return {'state':'available','retained_requests':len(rows),'ttfi_poster':latency(1),'direct_sampled_understanding':latency(2),
+                'basis':'persisted lineage/job timestamps; pre-existing evidence is zero; bounded retained cohort'}
+
+    def record_interest(self,agent,local,revision,action):
+        """An expiring priority hint, never permission or a job reservation."""
+        strength={'search':1,'select':2,'play':3,'inspect':4}.get(action)
+        if strength is None:return False
+        now=time.time()
+        with self.r.db() as db:
+            db.execute('PRAGMA busy_timeout=50')
+            try:db.execute('BEGIN IMMEDIATE')
+            except __import__('sqlite3').OperationalError as error:
+                if 'locked' in str(error).lower() or 'busy' in str(error).lower():return False
+                raise
+            row=db.execute("""SELECT a.id FROM native_assets n JOIN media_assets a ON a.id=n.asset_id
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE n.agent_id=? AND n.local_id=? AND a.revision=? AND json_extract(n.payload,'$.revision')=a.revision
+                AND json_extract(n.payload,'$.media_type')='video'""",(agent,local,revision)).fetchall()
+            if len(row)!=1:return False
+            asset=row[0][0]
+            # Hints are bounded per owner and never accumulate repeated click scores.
+            db.execute('DELETE FROM intelligence_demand WHERE expires<?',(now-86400,))
+            db.execute("""INSERT INTO intelligence_demand VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(owner,asset_id,revision) DO UPDATE SET
+                strength=CASE WHEN expires<? THEN excluded.strength ELSE max(strength,excluded.strength) END,
+                first_requested=CASE WHEN expires<? THEN excluded.first_requested ELSE first_requested END,
+                updated=excluded.updated,expires=max(expires,excluded.expires)""",
+                (agent,asset,revision,strength,now,now,now+(300 if action=='search' else 1800),now,now))
+            db.execute("""DELETE FROM intelligence_demand WHERE owner=? AND rowid NOT IN
+                (SELECT rowid FROM intelligence_demand WHERE owner=? ORDER BY strength DESC,updated DESC LIMIT 128)""",(agent,agent))
+        self.indexer.prepared_captions.offer_priority(asset,agent,revision)
+        return True
+
     def reconcile_recent_acquisition(self,db,now):
         """Reprice recent local-only failures from recorded attempt time, never now.
         Repeated reconciliation cannot move a retry later or reset its attempts.
@@ -1304,6 +1380,10 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     'coverage':observation.get('coverage') or 'unknown','text':value[:2000],
                     'score':candidate['score'],'routes':candidate['routes'],'start':observation.get('start_seconds'),'end':observation.get('end_seconds')})
                 if len(matches)>=50:break
+        # Submitted queries only: top three independently supported hits, not
+        # every semantic neighbor. RRF is a ranking signal, never confidence.
+        for hit in qualified_search_interest(matches):
+            self.record_interest(agent,hit['localIdentifier'],hit['revision'],'search')
         return {'matches':matches,'elapsedMs':(time.perf_counter()-started)*1000,
                 'ranking':'Rank fusion of text, lexical and visual shortlists; not confidence',
                 'degraded':result.get('degraded_reason') is not None or visual is None or visual.get('degraded_reason') is not None,
@@ -1439,6 +1519,10 @@ def install(app,native,require_auth):
         body=json.dumps(native.inspect_page(agent,b),allow_nan=False,separators=(',',':'))
         return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store'})
     # Candidate read-only extension; explicitly enabled only after scoped commissioning.
+    @app.post('/api/media/agent/intelligence/v1/interest')
+    def intelligence_interest(req:Request,b:Interest):
+        agent=native.authenticate(req)
+        return {'priority_recorded':native.record_interest(agent,b.local_identifier,b.revision,b.action)}
     @app.post('/api/media/agent/intelligence/v1/selected')
     def intelligence_selected(req:Request,b:InspectReference):
         agent=native.authenticate(req)
@@ -1455,6 +1539,7 @@ def install(app,native,require_auth):
             except InspectionBudgetExceeded as error:
                 raise HTTPException(503,str(error)) from error
         if result is None:raise HTTPException(404,'Current agent reference unavailable')
+        native.record_interest(agent,b.local_identifier,b.revision,'inspect')
         return Response(json.dumps(result,allow_nan=False,separators=(',',':')),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'})
     @app.post('/api/media/agent/intelligence/v1/overview')

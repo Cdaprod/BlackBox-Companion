@@ -60,6 +60,11 @@ import Darwin
             }
         }
     }
+    func signalInterest(_ action: String, asset: PHAsset) {
+        guard photosAuthorized, asset.mediaType == .video, let client else { return }
+        let body: [String:Any] = ["local_identifier":asset.localIdentifier,"revision":AssetDiscovery.revision(asset),"action":action]
+        Task { _ = try? await client.post("api/media/agent/intelligence/v1/interest", body, timeout: 3) }
+    }
     func selectReference(_ reference: AgentAssetReference) {
         guard let asset = AssetDiscovery.asset(localIdentifier: reference.localIdentifier), AssetDiscovery.revision(asset) == reference.revision else { return }
         if let index = rankedAssets?.firstIndex(where: { $0.localIdentifier == reference.localIdentifier }) {
@@ -72,7 +77,9 @@ import Darwin
         guard let library, index >= 0, index < (rankedAssets?.count ?? library.count), !compositionPlayback else { return }
         let page = (index / Self.pageSize) * Self.pageSize
         if page != pageOffset { loadPage(page) }
-        select((rankedAssets?[index] ?? library.object(at: index)).localIdentifier)
+        let asset = rankedAssets?[index] ?? library.object(at: index)
+        select(asset.localIdentifier)
+        signalInterest("select", asset: asset)
     }
     private var contextTask: Task<Void,Never>?
     private var contextGeneration = UUID()
@@ -927,6 +934,7 @@ import Darwin
 
     func preview() {
         guard !updateRequested, photosAuthorized, !busy, !previewLoading, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
+        signalInterest("play", asset: asset)
         previewLoading = true
         let generation = UUID()
         previewGeneration = generation
@@ -993,6 +1001,10 @@ import Darwin
         refreshContext()
     }
 
+    func refreshDemandContext() {
+        guard rankedAssets != nil, !contextLoading, NSApp.isActive else { return }
+        refreshContext()
+    }
     func refreshContext() {
         guard !updateRequested else { return }
         contextTask?.cancel()
@@ -1339,7 +1351,15 @@ struct LibraryBrowser: View {
                 Button("Search") { probe.submitSearch() }.disabled(!probe.photosAuthorized)
                 Button("Clear") { probe.clearSearch() }.disabled(probe.searchQuery.isEmpty && probe.rankedAssets == nil)
             }
-            if !probe.searchStatus.isEmpty { Text(probe.searchStatus).font(.caption).foregroundStyle(.secondary) }
+            if !probe.searchStatus.isEmpty {
+                Text(probe.searchStatus).font(.caption).foregroundStyle(.secondary)
+                    .task {
+                        while !Task.isCancelled {
+                            do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                            probe.refreshDemandContext()
+                        }
+                    }
+            }
             Text(probe.contextStatus).font(.caption).foregroundStyle(.secondary)
             Divider()
             HSplitView {
@@ -1361,6 +1381,7 @@ struct LibraryBrowser: View {
                         List(probe.videos, id: \.localIdentifier) { asset in
                             Button {
                                 probe.select(asset.localIdentifier)
+                                probe.signalInterest("select", asset: asset)
                             } label: {
                                 HStack(alignment: .top, spacing: 10) {
                                     LibraryThumbnail(asset: asset)

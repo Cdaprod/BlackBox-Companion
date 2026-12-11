@@ -449,7 +449,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             # The manifest is a scheduling hint, not authority. Reserve only a
             # bounded share of semantic turns for high-yield shared short jobs.
             # Recheck live vectors, current revision, stops and concurrent work.
-            row=None
+            row=self.demand_candidate(db,query+" AND NOT EXISTS(SELECT 1 FROM retrieval_records r WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL AND json_extract(r.payload,'$.predicate')='sampled_video_description')",args,'semantic') if not preferred_asset and not prefer_retry else None
             if prefer_retry:
                 row=db.execute(query+" AND s.state='retry_pending' ORDER BY s.next_attempt,a.id LIMIT 1",args).fetchone()
             if row is None and preferred_asset:
@@ -1273,6 +1273,18 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         self._frontier_coverage_cursor=tuple(rows[-1]) if len(rows)==64 else ('','')
         return None
 
+    def demand_candidate(self,db,query,args,lane):
+        turns=getattr(self,'_demand_turns',{})
+        turn=turns.get(lane,0);turns[lane]=turn+1;self._demand_turns=turns
+        # At most one priority turn in four; all existing eligibility predicates
+        # stay in the caller query, including cooldown, stops and queued work.
+        if turn%4:return None
+        return db.execute(query+""" AND EXISTS(SELECT 1 FROM intelligence_demand d
+            WHERE d.owner=n.agent_id AND d.asset_id=a.id AND d.revision=a.revision AND d.expires>?)
+            ORDER BY (SELECT max(d.strength) FROM intelligence_demand d WHERE d.owner=n.agent_id
+                AND d.asset_id=a.id AND d.revision=a.revision AND d.expires>?) DESC,a.id LIMIT 1""",
+            args+[time.time(),time.time()]).fetchone()
+
     def reserve_base_candidate(self,policy,preferred_asset=None,prefer_retry=False,frontier_only=False):
         """Select a current source on a worker-owned SQLite connection."""
         with self.r.db() as db:
@@ -1298,18 +1310,19 @@ AND (p.asset_id IS NULL OR (p.state='retry_pending' AND p.attempts<3 AND p.next_
                         WHERE state IN ('queued','sampling','running','cancelled'))
                     AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM semantic_enrichment WHERE state='stopped')
                     AND (a.id,a.revision) NOT IN (SELECT asset_id,revision FROM temporal_depth_jobs WHERE state='stopped')"""
+            demand=self.demand_candidate(db,query,args,'base') if not preferred_asset and not prefer_retry else None
             # Prefer discovery over repeatedly probing revisions already
             # known to require iCloud. Keep one unrestricted frontier turn
             # in four, and fall back when the fresh cohort is exhausted.
             # This is a selection preference, never a source authorization.
-            if not prefer_retry and not preferred_asset and self._local_preference_turn%4!=3:
+            if demand is None and not prefer_retry and not preferred_asset and self._local_preference_turn%4!=3:
                 fresh=query+""" AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f
                     WHERE f.agent_id=n.agent_id AND f.asset_id=a.id AND f.revision=a.revision
                     AND f.reason='source_network_required')"""
                 if db.execute(fresh+" LIMIT 1",args).fetchone():
                     query=fresh
                     self.frontier_metrics['fresh_source_turns']=self.frontier_metrics.get('fresh_source_turns',0)+1
-            row=None
+            row=demand
             if prefer_retry:row=db.execute(query+" AND p.state='retry_pending' ORDER BY p.next_attempt,a.id LIMIT 1",args).fetchone()
             if row is None and preferred_asset:
                 row=db.execute(query+" AND a.id=? LIMIT 1",args+[preferred_asset]).fetchone()
@@ -1443,11 +1456,16 @@ def install(app,indexer,require_auth):
         except sqlite3.OperationalError as error:
             if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
             rows=None
+        try:demand=indexer.n.demand_metrics() if rows is not None else {'state':'busy'}
+        except sqlite3.OperationalError as error:
+            if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
+            demand={'state':'busy'}
         return {'window_seconds':3600,'receipt_telemetry_state':'available' if rows is not None else 'busy',
             'receipts':len(rows) if rows is not None else None,'images':sum(r[0] for r in rows) if rows is not None else None,'jobs':sum(r[1] for r in rows) if rows is not None else None,
             'coalesced_requests':sum(r[1]>1 for r in rows) if rows is not None else None,'forward_passes':sum(r[2] for r in rows) if rows is not None else None,
             'mean_request_ms':sum(r[3] for r in rows)/len(rows) if rows else None,
             'host_health':indexer.n.perception.host_health,'active_batch_limit':indexer.n.perception.admission_limit(),
+            'demand':demand,
             'maintenance':indexer.n.maintenance,'prepared_captions':dict(indexer.prepared_captions.metrics),
             'prepared_posters':dict(indexer.prepared_posters.metrics),
             'prepared_poster_descriptions':dict(indexer.prepared_poster_descriptions.metrics),

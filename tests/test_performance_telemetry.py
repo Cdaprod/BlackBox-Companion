@@ -35,7 +35,7 @@ def performance_client(db):
 
     worker = SimpleNamespace(metrics={})
     perception = SimpleNamespace(host_health={'state': 'ready'}, admission_limit=lambda: 2)
-    native = SimpleNamespace(perception=perception, maintenance=False)
+    native = SimpleNamespace(perception=perception, maintenance=False,demand_metrics=lambda:{'state':'available','retained_requests':0})
     indexer = SimpleNamespace(
         r=SimpleNamespace(db=connection), n=native,
         prepared_captions=worker, prepared_posters=worker,
@@ -71,6 +71,7 @@ def test_performance_preserves_health_when_receipt_read_is_busy(reason):
         assert data[field] is None
     assert data['maintenance'] is False
     assert data['host_health']['state'] == 'ready'
+    assert data['demand']['state']=='busy'
 
 
 def test_performance_does_not_suppress_unexpected_database_errors():

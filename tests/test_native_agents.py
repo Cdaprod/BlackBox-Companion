@@ -1855,3 +1855,55 @@ def test_recent_acquisition_reprobes_are_bounded_and_reconciliation_preserves_st
             native.reconcile_recent_acquisition(db,now+62)
             assert tuple(db.execute('SELECT attempts,next_attempt FROM source_acquisition_failures').fetchone())==(1,deadline)
     asyncio.run(run())
+
+
+def test_interest_is_scoped_bounded_and_never_reserves_or_clears_backoff(native):
+    import time
+    owner=native.pair('Mac')['agent_id'];other=native.pair('Other')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    assert not native.record_interest(other,'local1','r1','play')
+    assert not native.record_interest(owner,'local1','stale','play')
+    assert native.record_interest(owner,'local1','r1','search')
+    assert native.record_interest(owner,'local1','r1','inspect')
+    assert native.record_interest(owner,'local1','r1','search')
+    with native.r.db() as db:
+        r=db.execute('SELECT strength,first_requested,expires FROM intelligence_demand').fetchone()
+        assert r[0]==4 and 1700<r[2]-r[1]<1810
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+        db.execute('INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)',(owner,asset,'r1','source_network_required',1,time.time()+3600))
+    assert native.record_interest(owner,'local1','r1','play')
+    metrics=native.demand_metrics()
+    assert metrics['retained_requests']==1
+    assert metrics['ttfi_poster']['mean_seconds'] is None
+    assert metrics['direct_sampled_understanding']['pending_or_unmeasured']==1
+    with native.r.db() as db:
+        assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]>time.time()+3500
+        db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner,))
+    assert not native.record_interest(owner,'local1','r1','select')
+
+
+def test_demand_priority_retains_eligibility_and_fairness(native):
+    import time
+    owner=native.pair('Mac')['agent_id'];asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    assert native.record_interest(owner,'local1','r1','inspect')
+    query="SELECT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id WHERE a.id=?"
+    with native.r.db() as db:
+        choose=lambda:native.indexer.demand_candidate(db,query,[asset],'fixture')
+        assert tuple(choose())==(asset,'r1')
+        assert [choose(),choose(),choose()]==[None,None,None]
+        assert tuple(choose())==(asset,'r1')
+        db.execute('UPDATE intelligence_demand SET expires=0')
+        native.indexer._demand_turns={}
+        assert choose() is None
+        db.execute('UPDATE intelligence_demand SET expires=?',(time.time()+100,))
+        native.indexer._demand_turns={}
+        assert native.indexer.demand_candidate(db,query+' AND 0',[asset],'fixture') is None
+
+
+def test_search_interest_requires_independent_recording_support():
+    from bridge.native_agents import qualified_search_interest
+    def hit(local,route,score,predicate='description'):
+        return {'localIdentifier':local,'revision':'r1','predicate':predicate,'routes':{route:{'signals':{'semantic':score}}}}
+    rows=[hit('a','text',.7),hit('b','text',.7),hit('a','visual',.6),hit('b','visual',.1),
+          hit('c','text',.9,'metadata'),hit('c','visual',.9),hit('d','text',.9),hit('d','visual',.9)]
+    assert [r['localIdentifier'] for r in qualified_search_interest(rows)]==['a']
