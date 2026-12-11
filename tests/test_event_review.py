@@ -1,0 +1,90 @@
+from bridge.discovery_plans import event_review_manifest
+
+
+def fixture():
+    sources=[dict(asset_id=str(i),revision='r1',capture_time_ms=i*60_000,duration_seconds=40)
+             for i in range(51)]
+    evidence={(s['asset_id'],'r1'):dict(start=5,end=35,description='Sampled evidence',id='e'+s['asset_id'],fingerprint='f')
+              for s in sources if int(s['asset_id'])%2==0}
+    return dict(sources=sources),evidence
+
+
+def test_event_archive_preserves_all_51_recordings_without_render():
+    group,evidence=fixture()
+    plan=event_review_manifest(group,evidence,mode='archive')
+    assert plan['membership_count']==plan['source_count']==51
+    assert plan['duration_us']==51*40_000_000
+    assert len(plan['chapters'])==5
+    assert not plan['render_authorized'] and not plan['publishing_allowed']
+    beats=[b for c in plan['chapters'] for b in c['beats']]
+    assert [b['asset_id'] for b in beats]==[str(i) for i in range(51)]
+    assert all(b['start_us']==0 and b['end_us']==40_000_000 for b in beats)
+    assert not plan['audio_continuity_verified']
+
+
+def test_highlights_sample_only_evidenced_intervals_across_event():
+    group,evidence=fixture()
+    plan=event_review_manifest(group,evidence)
+    beats=[b for c in plan['chapters'] for b in c['beats']]
+    assert len(beats)==12 and plan['duration_us']<=300_000_000
+    assert beats[0]['asset_id']=='0' and beats[-1]['asset_id']=='50'
+    assert all(b['start_us']==5_000_000 and b['end_us']==30_000_000 for b in beats)
+    assert all((b['asset_id'],b['revision']) in evidence for b in beats)
+    assert event_review_manifest(group,{})['chapters']==[]
+
+
+def test_long_sources_partition_to_browser_review_budget_without_loss():
+    group=dict(sources=[dict(asset_id='long',revision='r1',capture_time_ms=0,duration_seconds=8000)])
+    plan=event_review_manifest(group,{},mode='archive')
+    assert plan['duration_us']==8_000_000_000
+    assert len(plan['chapters'])==3
+    for c in plan['chapters']:
+        assert sum((b['end_us']-b['start_us']+29_999_999)//30_000_000 for b in c['beats'])<=120
+    beats=[b for c in plan['chapters'] for b in c['beats']]
+    assert beats[0]['start_us']==0 and beats[-1]['end_us']==8_000_000_000
+    assert all(a['end_us']==b['start_us'] for a,b in zip(beats,beats[1:]))
+
+
+def test_event_workspace_shows_private_review_modes():
+    import os
+    from pathlib import Path
+    from urllib.parse import urlsplit
+    from playwright.sync_api import sync_playwright,expect
+    group,evidence=fixture()
+    event=dict(start_ms=group['sources'][0]['capture_time_ms'],sources=group['sources'],described_count=len(evidence),
+               located_together_count=0,basis='Capture time candidate',highlights=event_review_manifest(group,evidence),
+               archive=event_review_manifest(group,evidence,mode='archive'))
+    assets=[dict(asset_id=s['asset_id'],revision=s['revision'],source='apple_photos',media_type='video',filename='scene-'+s['asset_id']+'.mov',duration=40,context=dict(description='Fixture scene '+s['asset_id'])) for s in group['sources']]
+    root=Path(__file__).resolve().parents[1]
+    calls=[]
+    with sync_playwright() as p:
+        browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+        page=browser.new_page(viewport={'width':390,'height':844})
+        errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
+        def route(r):
+            path=urlsplit(r.request.url).path
+            calls.append((r.request.method,path))
+            if path=='/':return r.fulfill(body=(root/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
+            if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
+            payload={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),
+                '/api/media/discoveries/event-reviews':dict(events=[event]),'/api/media/card-context':dict(assets=assets),
+                '/api/media/interval-suggestions':dict(suggestions=[]),'/api/media/relationships':dict(relationships=[]),
+                '/api/media/narratives':dict(narratives=[]),'/api/media/discoveries':dict(discoveries=[]),
+                '/api/media/compositions':dict(compositions=[]),'/api/media/index/status':dict(progressive=dict(policy=dict(enabled=True)))}
+            return r.fulfill(json=payload.get(path,dict(state='pending',frames=[])))
+        page.route('**/*',route)
+        page.goto('https://companion.test/')
+        page.locator('#open-media-library').click()
+        page.get_by_role('button',name='Discover events',exact=True).click()
+        card=page.locator('#event-reviews .event-deliverable')
+        expect(card).to_have_count(1)
+        expect(card.get_by_text('51 video references',exact=False)).to_be_visible()
+        expect(card.locator('.scene-strip .scene-panel')).to_have_count(4)
+        card.get_by_text('Full event review',exact=False).click()
+        expect(card.get_by_role('button',name='Play chapter')).to_have_count(5)
+        card.get_by_role('button',name='Explore scenes').first.click()
+        expect(card.locator('.event-chapter .scene-strip .scene-panel')).to_have_count(12)
+        assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+        assert not [x for x in calls if x[0]=='POST' and ('browser-previews' in x[1] or '/api/portal/sync' in x[1])]
+        assert not errors,errors
+        browser.close()

@@ -1501,6 +1501,43 @@ def install(app,production,require_auth):
                 return capture_sessions(db,start_ms,end_ms,limit=limit,gap_minutes=gap_minutes)
             except ValueError as error:raise HTTPException(422,str(error)) from error
 
+    @app.get('/api/media/discoveries/event-reviews')
+    def event_reviews(req:Request,start_ms:int,end_ms:int,limit:int=6):
+        require_auth(req)
+        if not 1<=limit<=10 or not 0<end_ms-start_ms<=3*86400000:
+            raise HTTPException(422,'Choose a capture range of at most three days')
+        try:
+            from .discovery_plans import event_review_manifest
+        except ImportError:
+            from discovery_plans import event_review_manifest
+        with production.r.db() as db:
+            db.execute('BEGIN')
+            try:
+                report=capture_sessions(db,start_ms,end_ms,limit=limit,_geo=True)
+                policy=production.editorial._policy(db)
+                events=[]
+                geo_sets=[{s['asset_id'] for s in g['sources']} for g in report['geographic']['sessions']]
+                for group in report['sessions']:
+                    evidence={}
+                    for source in group['sources']:
+                        key=(source['asset_id'],source['revision'])
+                        observed=production.editorial._evidence(db,*key,policy)
+                        if observed:
+                            ref,visibility,items=observed
+                            usable=[o for o in items if o['end']>o['start']]
+                            if usable:evidence[key]=max(usable,key=lambda o:(o['end']-o['start'],len(o['description']),o['id']))
+                    ids={s['asset_id'] for s in group['sources']}
+                    located=max((len(ids&g) for g in geo_sets),default=0)
+                    events.append({'event_id':group['session_id'],'kind':'event_candidate','start_ms':group['start_ms'],
+                        'end_ms':group['end_ms'],'sources':group['sources'],'located_together_count':located,
+                        'described_count':len(evidence),'basis':'Capture-time proximity; location corroboration when available. Event identity and continuity require review.',
+                        'highlights':event_review_manifest(group,evidence,mode='highlights'),
+                        'archive':event_review_manifest(group,evidence,mode='archive'),
+                        'event_verified':False,'publishing_allowed':False})
+                return {'events':events,'session_count':report['session_count'],'truncated':report['truncated'],
+                        'scope':report['scope'],'execution_authorized':False}
+            except ValueError as error:raise HTTPException(422,str(error)) from error
+
     @app.get('/api/media/discoveries')
     def discoveries(req:Request):
         require_auth(req)

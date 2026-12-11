@@ -139,6 +139,57 @@ def capture_timestamp(payload):
         return round(date.timestamp()*1000), 'legacy_provider_display_prefix'
     except (ValueError, OverflowError, OSError):return None
 
+def event_review_manifest(group, observations, *, mode='highlights'):
+    """Produce private review instructions, not an export or verified narrative.
+    
+    Full-event review retains each source in chronological chapters. Highlights
+    use only positive evidence windows; unknown material remains in membership.
+    Each chapter fits the existing browser review budget (120 thirty-second windows).
+    """
+    if mode not in ('highlights','archive'):raise ValueError('Invalid event review mode')
+    sources=sorted(group['sources'],key=lambda x:(x['capture_time_ms'],x['asset_id']))
+    chapters=[];beats=[];windows=0;previous=None;remaining=300_000_000
+    def flush():
+        nonlocal beats,windows
+        if beats:
+            chapters.append({'index':len(chapters)+1,'beats':beats,
+                             'duration_us':sum(b['end_us']-b['start_us'] for b in beats)})
+        beats=[];windows=0
+    # Evenly represent capture order, avoiding a highlights reel consisting only of the first few recordings.
+    eligible=[s for s in sources if observations.get((s['asset_id'],s['revision']))]
+    selected=eligible if len(eligible)<=12 else [eligible[round(i*(len(eligible)-1)/11)] for i in range(12)]
+    selected_keys={(s['asset_id'],s['revision']) for s in selected}
+    for source in sources:
+        key=(source['asset_id'],source['revision']);evidence=observations.get(key) or {}
+        duration=round(source['duration_seconds']*1_000_000)
+        if duration<=0:continue
+        if mode=='highlights':
+            if key not in selected_keys:continue
+            left=max(0,round(evidence['start']*1_000_000));right=min(duration,round(evidence['end']*1_000_000),left+25_000_000,left+remaining)
+            if right<=left:continue
+            remaining-=right-left
+        else:left,right=0,duration
+        stamp=source['capture_time_ms']
+        if previous is not None and stamp-previous>10*60_000:flush()
+        previous=stamp
+        # Large recordings are split only at chapter review boundaries.
+        while left<right:
+            if windows>=120 or len(beats)>=12:flush()
+            end=min(right,left+(120-windows)*30_000_000)
+            count=(end-left+29_999_999)//30_000_000
+            beats.append({'asset_id':key[0],'revision':key[1],'start_us':left,'end_us':end,
+                          'capture_time_ms':stamp,'description':evidence.get('description'),
+                          'evidence_id':evidence.get('id'),'evidence_fingerprint':evidence.get('fingerprint'),
+                          'selection_basis':'sampled_evidence_window' if mode=='highlights' else 'complete_source'})
+            windows+=count;left=end
+        if mode=='highlights' and remaining<=0:break
+    flush()
+    return {'mode':mode,'chapters':chapters,'duration_us':sum(c['duration_us'] for c in chapters),
+            'source_count':len({b['asset_id'] for c in chapters for b in c['beats']}),
+            'membership_count':len(sources),'requires_review':True,'render_authorized':False,
+            'publishing_allowed':False,'audio_continuity_verified':False}
+
+
 def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=False, _geo=False):
     """Bounded, read-only temporal discovery without vector prerequisites."""
     if type(start_ms) is not int or type(end_ms) is not int or not -62135596800000 <= start_ms < end_ms <= 253402300799999 or end_ms-start_ms>366*86400000:
