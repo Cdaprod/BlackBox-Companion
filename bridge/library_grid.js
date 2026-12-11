@@ -12,13 +12,14 @@ function mount(){
  host.id='library-overview';host.style.cssText='margin:12px 0;min-width:0';
  bar.style.cssText='display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0';
  const filter=el('select','input'),zoom=el('input'),label=el('span'),refresh=el('button','btn small','Refresh grid');
+ const help=el('p','muted','Select any tile to inspect or play the original. Posters load only for visible media; missing previews never trigger a cloud download.');
  filter.setAttribute('aria-label','Media type');
  for(const [v,t] of [['all','All media'],['video','Videos'],['image','Images']])filter.add(new Option(t,v));
- zoom.type='range';zoom.min='0';zoom.max='5';zoom.value='2';zoom.setAttribute('aria-label','Grid zoom');
+ zoom.type='range';zoom.min='0';zoom.max='5';zoom.value='4';zoom.setAttribute('aria-label','Grid zoom');
  viewport.style.cssText='position:relative;overflow:auto;height:66vh;min-height:320px;border-radius:10px;background:#20252c;overscroll-behavior:contain;touch-action:pan-y';
  viewport.tabIndex=0;viewport.setAttribute('aria-label','Media library viewport');extent.style.cssText='width:1px;pointer-events:none';
  canvas.style.cssText='position:absolute;left:0;display:block;touch-action:pan-y';summary.style.display='block';
- bar.append(filter,label,zoom,refresh);viewport.append(extent,canvas);host.append(bar,summary,viewport,detail);results.append(host);
+ bar.append(filter,label,zoom,refresh);viewport.append(extent,canvas);host.append(bar,help,summary,viewport,detail);results.append(host);
  const ctx=canvas.getContext('2d',{alpha:false});
  if(!ctx){host.remove();$('library-grid-status').textContent='Grid rendering unavailable on this device.';return}
  let active=false,total=0,epoch=0,raf=0,cell=48,cols=1,width=0,height=0,selected='',focus=0,pinch=null;
@@ -118,6 +119,7 @@ function mount(){
     if(e?.ready[j]==='1'){ctx.drawImage(e.bitmap,(j%8)*tier,Math.floor(j/8)*tier,tier,tier,x+pad,y+pad,cell-2*pad,cell-2*pad);readyCount++}
    }else{
     const e=poster(a);if(e){const b=e.bitmap,s=Math.min(1,(cell-2*pad)/b.width,(cell-2*pad)/b.height),w=b.width*s,h=b.height*s;ctx.drawImage(b,x+(cell-w)/2,y+(cell-h)/2,w,h);readyCount++}
+    if(!e&&cell>=80){ctx.fillStyle='#b6c3ce';ctx.font='11px system-ui';ctx.textAlign='center';ctx.fillText(a.media_type==='video'?'Video · poster pending':'Photo · poster pending',x+cell/2,y+cell/2);ctx.textAlign='start'}
     if(cell>=100){ctx.fillStyle='rgba(0,0,0,.65)';ctx.fillRect(x+1,y+cell-20,cell-2,19);ctx.fillStyle='white';ctx.font='10px system-ui';ctx.save();ctx.beginPath();ctx.rect(x+3,y+cell-20,cell-6,19);ctx.clip();ctx.fillText(a.filename,x+4,y+cell-7);ctx.restore()}
    }
   }
@@ -140,11 +142,8 @@ function mount(){
    if(!active||generation!==epoch||selected!==a.asset_id)return;
    const data=r.assets?.[0];if(!data||data.revision!==a.revision)throw Error('Source changed; refresh grid');
    const asset={...a,...data},card=mediaAssetCard(asset);detail.replaceChildren(card);card.mediaVisible=true;enqueueMediaCard?.(card);
-   if(asset.source!=='apple_photos'){
-    const play=el('button','btn small','Play source');play.onclick=async()=>{try{const p=await requestBridge('/api/assets/'+asset.asset_id+'/playback');let player=detail.querySelector('video[data-library-player]');if(!player){player=document.createElement('video');player.dataset.libraryPlayer='true';player.controls=true;player.playsInline=true;player.style.width='100%';detail.append(player)}player.src=p.url;await player.play()}catch(e){summary.textContent=e.message}};
-    card.mediaBody.append(play)
-   }
-   const context=el('button','btn small','Context & privacy');context.onclick=()=>assetContextEditor(asset,card).catch(e=>summary.textContent=e.message);card.mediaBody.append(context)
+   // All providers use the shared media card inspector and verified playback path.
+   const context=el('button','btn small','Context & privacy');context.onclick=()=>assetContextEditor(asset,card).catch(e=>summary.textContent=e.message);card.mediaBody.append(context);detail.scrollIntoView({block:'nearest',behavior:'smooth'})
   }catch(e){status.textContent=e.message}
  }
  function clear(){epoch++;for(const c of pending.values())c.abort();pending.clear();pages.clear();retry.clear();for(const k of [...images.keys()])evict(k);total=0;selected='';focus=0;viewport.scrollTop=0;resetMediaCollection(detail)}

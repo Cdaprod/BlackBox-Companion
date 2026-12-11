@@ -234,6 +234,19 @@ class PhotoKitProvider(MediaProvider):
         if disk:
             cached=disk.read(source[0],asset)
             if cached:return cached,'ready'
+        # Reuse the same current-revision sampled evidence as the Assets cards.
+        # This is a read-only fallback, never an inference or download request.
+        if asset.get('media_type') != 'image':
+            previews=getattr(getattr(runtime.native,'perception',None),'previews',None)
+            if previews:
+                frames=previews.get(asset['asset_id'],asset['revision'],0,86400)
+                if frames:
+                    raw=frames[0].get('jpeg')
+                    try:
+                        if raw and len(raw)<=500_000 and max(poster_dimensions(raw))<=1024:
+                            return raw,'ready'
+                    except (ValueError,OSError,TypeError):
+                        pass
         if not admit:return None,prepared.state(asset['asset_id'],asset['revision'],'poster') if managed else 'missing'
         if managed:return None,prepared.state(asset['asset_id'],asset['revision'],'poster')
         if time.time()-source[2]>120:return None,'agent_offline'
