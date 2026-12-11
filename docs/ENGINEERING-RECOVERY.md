@@ -473,3 +473,40 @@ Photos authorization is needed before replacing the working bundle.
 The owner-approved local Caddy CA is trusted in the user keychain. Chrome reached
 Companion's sign-in screen without a certificate warning; authenticated web
 flows remain unverified. The previous host inference release remains unchanged.
+
+## December 11 runtime verification and remaining work
+
+The installed and running Mac app binary now has the same SHA-256 as the
+staged `agent-search-e67ea7d.app`, showing the local update installed the
+search build. Photos access was present and the library displayed 17,127 videos.
+A native search for a holiday band recital returned 29 recordings from 50
+evidence hits, including relevant recordings and unrelated holiday results.
+Selecting a relevant recording updated the inspector, playback advanced, and
+Studio received matching evidence. This verifies a specific path, not search
+precision or the requested event-cluster acceptance criteria.
+
+Four selected recent video revisions each had one current
+`source_network_required` failure from local-only sampling. Their observed
+next local reprobes ranged from approximately 78 minutes to five hours.
+PhotoKit's network-required response does not prove permanent unavailability.
+A separate selected video played through the user-initiated preview path, which
+allows Apple-managed network access; that does not establish local availability
+for automatic sampling. The current fixed first network reprobe is six hours.
+Recency-aware scheduling, truthful retry progress, event-level inference and
+invalidation remain to be designed and verified against the existing contracts.
+
+The web operator login handler clears the password after POST success before
+confirming the cookie via `/auth/operator/check`; the polling function can
+return early if another poll is in flight. These are code-level hypotheses for
+the reported loop, not a reproduced root cause. The saved password is separately
+stored and cannot be derived from configuration. Preserve credentials and
+reproduce the failure in a controlled browser session before releasing a fix.
+
+The running bridge remains source `e67ea7d`, image
+`sha256:c550aee755a2ba7d79759cc8afe6bf442032817144af39397ccb636679054989`.
+Maintenance is off and the encoder reported ready with normal memory pressure.
+The native app is ad-hoc signed and no valid code-signing identity is installed;
+future rebuilds can trigger renewed Photos authorization. Existing trust and
+catalog data were preserved. Product-wide commissioning, authenticated browser
+acceptance, retrieval precision, full event reasoning and lifecycle repairs
+remain outstanding.
