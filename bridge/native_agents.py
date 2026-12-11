@@ -1450,7 +1450,21 @@ def install(app,native,require_auth):
             w,h=poster_dimensions(prepared)
             return Response(json.dumps({'state':'ready','width':w,'height':h,'quality':'retina','source':'prepared_photokit_thumbnail','jpeg':base64.b64encode(prepared).decode('ascii'),'continuous_video':False}),media_type='application/json',headers={'Cache-Control':'private, no-store'})
         if native.prepared.managed(asset_id,revision):
-            return Response(json.dumps({'state':native.prepared.state(asset_id,revision,'poster'),'retry_after':15}),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+            # Share the library's revision-checked, local-only poster delivery.
+            presentation=getattr(native.r,'presentation',None)
+            if presentation is not None:
+                try: ref=presentation.asset_ref(asset_id)
+                except (ValueError,KeyError): raise HTTPException(404,'Asset not available')
+                if ref['revision']!=revision:raise HTTPException(409,'Source revision changed')
+                data,state=presentation.providers['apple_photos'].read(ref,native.r,True)
+                if data:
+                    w,h=poster_dimensions(data)
+                    return Response(json.dumps({'state':'ready','width':w,'height':h,
+                        'quality':'retina' if max(w,h)>=640 else 'limited',
+                        'source':'cached_source_derivative','jpeg':base64.b64encode(data).decode('ascii'),
+                        'continuous_video':False}),media_type='application/json',headers={'Cache-Control':'private, no-store'})
+            else:state=native.prepared.state(asset_id,revision,'poster')
+            return Response(json.dumps({'state':state,'retry_after':15}),media_type='application/json',headers={'Cache-Control':'private, no-store'})
         with native.r.db() as db:
             source=db.execute('''SELECT n.agent_id,n.local_id FROM native_assets n
                 JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0

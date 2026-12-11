@@ -248,7 +248,15 @@ class PhotoKitProvider(MediaProvider):
                     except (ValueError,OSError,TypeError):
                         pass
         if not admit:return None,prepared.state(asset['asset_id'],asset['revision'],'poster') if managed else 'missing'
-        if managed:return None,prepared.state(asset['asset_id'],asset['revision'],'poster')
+        if managed:
+            state=prepared.request_visible_poster(source[0],asset['asset_id'],asset['revision'],source[1])
+            if state=='ready':
+                saved=prepared.lookup(asset['asset_id'],asset['revision'],'poster',source[0])
+                if saved:return saved,'ready'
+                with broker.lock:
+                    cached=broker.images.get(key)
+                    if cached:return cached[1],'ready'
+            return None,state
         if time.time()-source[2]>120:return None,'agent_offline'
         result=broker.request(agent=source[0],asset_id=asset['asset_id'],revision=asset['revision'],local_id=source[1])
         if result.get('jpeg'):

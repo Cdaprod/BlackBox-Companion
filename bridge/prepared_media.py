@@ -45,6 +45,7 @@ class PreparedMedia:
         self.lock=threading.RLock()
         self.cursor={}
         self._poster_budget_cache={}
+        self._visible_poster_admissions=[]
         self.path=Path(self.r.inventory.path).parent/'prepared-media.sqlite3'
         if self.budget:
             with self.db() as db:
@@ -363,6 +364,49 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
             if admitted>=limit:return admitted
         if len(rows)<64:self.cursor[('poster_legacy',agent)]=''
         return admitted
+
+    def request_visible_poster(self,owner,asset,revision,local):
+        """Bound visible local-only poster admission; preserve durable retry state."""
+        policy=self.policy()
+        if not self.budget or self.n.maintenance or not policy.get('enabled') or not policy.get('prepared_media'):
+            return 'pending'
+        if policy.get('asset_ids') and asset not in policy['asset_ids']:
+            return 'policy_excluded'
+        now=time.time()
+        with self.r.db() as db:
+            source=db.execute("""SELECT n.payload FROM native_assets n
+                JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 AND g.last_seen>?
+                WHERE n.agent_id=? AND n.asset_id=? AND n.local_id=?
+                AND json_extract(n.payload,'$.revision')=?
+                AND json_extract(n.payload,'$.media_type')='video'""",
+                (revision,now-120,owner,asset,local,revision)).fetchone()
+            if not source:return 'agent_offline'
+            payload=json.loads(source[0])
+            if not policy.get('include_screen_media') and payload.get('capture_kind') in ('screenshot','screen_recording'):
+                return 'policy_excluded'
+            if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
+                UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+                UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",
+                (asset,revision,asset,revision,asset,revision)).fetchone():return 'policy_excluded'
+        with self.lock:
+            with self.db() as db:
+                row=db.execute("SELECT state,attempts,next_retry FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='poster'",
+                    (owner,asset,revision)).fetchone()
+                if row and (row[0] in ('ready','blocked','queued') or row[1]>=3 or row[2]>now):
+                    return row[0]
+                self._visible_poster_admissions=[t for t in self._visible_poster_admissions if now-t<15]
+                if len(self._visible_poster_admissions)>=4:return 'capacity'
+                db.execute("""INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry)
+                    VALUES(?,?,?,'poster','retry_pending',0,?) ON CONFLICT(owner,asset,revision,kind)
+                    DO UPDATE SET state='retry_pending',next_retry=excluded.next_retry""",
+                    (owner,asset,revision,now+30))
+                self._visible_poster_admissions.append(now)
+            result=self.n.thumbnails.request(agent=owner,asset_id=asset,revision=revision,local_id=local)
+        if result.get('jpeg'):
+            self.poster(owner,asset,revision,base64.b64decode(result['jpeg']))
+            return 'ready'
+        return result['state']
 
     def queue_posters(self,agent):
         if self.budget and not self.n.maintenance and self.enabled():
