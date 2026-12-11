@@ -569,6 +569,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         # Each invocation owns its SQLite connection and transaction.
         with self.r.db() as db:enabled=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])['enabled']
         with self.r.db() as db:
+            self.n.reconcile_recent_acquisition(db,time.time())
             # Recover exhausted legacy acquisition-only attempts once; current owner/revision evidence is required.
             for asset,revision,key,error in db.execute("""SELECT p.asset_id,p.revision,m.key,m.error FROM indexing_progress p
                 JOIN media_analysis m ON m.key=p.job_key AND m.asset_id=p.asset_id AND m.revision=p.revision

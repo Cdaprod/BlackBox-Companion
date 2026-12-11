@@ -189,9 +189,13 @@ class VisionResult(Strict):
         self.keywords=unique
         return self
 
-def source_retry_delay(reason,attempts):
+def source_retry_delay(reason,attempts,created_ms=None,now=None):
     """Confirmed network dependency merits a slower local-only reprobe.
     Explicit network acquisition is separately authorized and unaffected."""
+    now=time.time() if now is None else now
+    if (reason in ('source_network_required','source_unavailable','source_locality_unverified')
+            and type(created_ms) is int and (now-2*86400)*1000<=created_ms<=now*1000
+            and 1<=attempts<=3):return (300,1800,7200)[attempts-1]
     if reason=='unknown':return 300
     delays=(21600,86400,259200) if reason=='source_network_required' else (3600,14400,86400)
     return delays[min(max(1,attempts)-1,2)]
@@ -377,9 +381,14 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     item['understanding_state']='deferred screen media' if deferred else 'paused' if not policy.get('enabled') else 'outside selected scope' if outside else 'deep reasoning off' if policy.get('mode','perception')=='perception' and not policy.get('semantic_enrichment',False) else 'awaiting detailed understanding'
                     if image:item['understanding_state']='visual indexing only' if not image_deferred else 'still image deferred'
                     excluded=deferred or outside or image_deferred or not policy.get('enabled')
-                    failure=db.execute('SELECT reason,next_attempt FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,source[0],ref.revision)).fetchone()
+                    failure=db.execute('SELECT reason,next_attempt,attempts FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?',(agent,source[0],ref.revision)).fetchone()
                     recent=db.execute('SELECT observed FROM source_local_observations WHERE agent_id=? AND asset_id=? AND revision=?',(agent,source[0],ref.revision)).fetchone()
                     item['acquisition_state']='outside automatic policy' if excluded else 'local access previously verified' if recent and recent[0]>time.time()-86400 else 'local availability unknown'
+                    if not excluded and failure:
+                        item['acquisition_reason']=failure[0]
+                        item['acquisition_attempts']=failure[2]
+                        item['acquisition_retry_at']=failure[1]
+                        if failure[1]<=time.time():item['acquisition_state']='retry eligible · '+failure[0]
                     if not excluded and failure and failure[1]>time.time():
                         item['acquisition_state']='network required · deferred' if failure[0]=='source_network_required' else 'local acquisition deferred'
                         item['acquisition_retry_at']=failure[1]
@@ -1015,6 +1024,34 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             body.frames.clear()
             self.active_batches.pop(key,None)
 
+    def reconcile_recent_acquisition(self,db,now):
+        """Reprice recent local-only failures from recorded attempt time, never now.
+        Repeated reconciliation cannot move a retry later or reset its attempts.
+        """
+        if now-getattr(self,'_recent_acquisition_checked',0)<60:return
+        self._recent_acquisition_checked=now
+        rows=db.execute("""SELECT f.agent_id,f.asset_id,f.revision,f.reason,f.attempts,f.next_attempt,
+            json_extract(n.payload,'$.creation_date_ms'),max(m.updated)
+            FROM source_acquisition_failures f
+            JOIN native_assets n ON n.agent_id=f.agent_id AND n.asset_id=f.asset_id
+            JOIN media_assets a ON a.id=f.asset_id AND a.revision=f.revision
+            JOIN media_agents g ON g.id=f.agent_id AND g.revoked=0
+            JOIN media_analysis m ON m.asset_id=f.asset_id AND m.revision=f.revision AND m.state='error'
+            JOIN native_jobs j ON j.key=m.key AND j.agent_id=f.agent_id
+            WHERE f.attempts BETWEEN 1 AND 3 AND json_extract(n.payload,'$.revision')=f.revision
+            AND json_type(n.payload,'$.creation_date_ms')='integer'
+            AND json_extract(n.payload,'$.creation_date_ms') BETWEEN ? AND ?
+            AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0
+            AND m.error='Photos sampling: '||f.reason||'; previous observations preserved'
+            GROUP BY f.agent_id,f.asset_id,f.revision ORDER BY max(m.updated) DESC LIMIT 128""",
+            (int((now-2*86400)*1000),int(now*1000))).fetchall()
+        for owner,asset,rev,reason,attempts,old,created,last in rows:
+            deadline=last+source_retry_delay(reason,attempts,created,now)
+            if deadline>=old:continue
+            db.execute('UPDATE source_acquisition_failures SET next_attempt=? WHERE agent_id=? AND asset_id=? AND revision=?',(deadline,owner,asset,rev))
+            for table in ('indexing_progress','semantic_enrichment'):
+                db.execute("UPDATE "+table+" SET next_attempt=min(next_attempt,?) WHERE asset_id=? AND revision=? AND state='retry_pending' AND job_key IN (SELECT key FROM native_jobs WHERE agent_id=?)",(deadline,asset,rev,owner))
+
     def fail_sampling(self,agent,key,reason='unknown'):
         # A late failed acknowledgement cannot invalidate accepted inference.
         reason=SamplingFailure(reason=reason).reason
@@ -1034,7 +1071,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute('DELETE FROM source_local_observations WHERE agent_id=? AND asset_id=? AND revision=?',(agent,row[2],row[3]))
                 prior=db.execute("SELECT attempts FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?",(agent,row[2],row[3])).fetchone()
                 attempts=1+(prior[0] if prior else 0)
-                delay=source_retry_delay(reason,attempts)
+                meta=db.execute('SELECT payload FROM native_assets WHERE agent_id=? AND asset_id=?',(agent,row[2])).fetchone()
+                created=json.loads(meta[0]).get('creation_date_ms') if meta else None
+                delay=source_retry_delay(reason,attempts,created,now)
                 db.execute("""INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)
                     ON CONFLICT(agent_id,asset_id,revision) DO UPDATE SET reason=excluded.reason,attempts=excluded.attempts,next_attempt=excluded.next_attempt""",
                     (agent,row[2],row[3],reason,attempts,now+delay))

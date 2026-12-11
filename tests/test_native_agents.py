@@ -1826,3 +1826,32 @@ def test_scheduler_hot_path_uses_revision_and_active_state_indexes(native):
         for query,args,index in queries:
             plan=' '.join(str(r[3]) for r in db.execute('EXPLAIN QUERY PLAN '+query,args))
             assert any(name in plan for name in index) and 'SEARCH' in plan,plan
+
+
+def test_recent_acquisition_reprobes_are_bounded_and_reconciliation_preserves_stops(native,monkeypatch):
+    import time
+    from bridge.native_agents import source_retry_delay
+    now=time.time();created=int((now-3600)*1000)
+    assert [source_retry_delay('source_network_required',n,created,now) for n in (1,2,3,4)]==[300,1800,7200,259200]
+    assert source_retry_delay('source_network_required',1,int((now-3*86400)*1000),now)==21600
+    assert source_retry_delay('source_network_required',1,int((now+3600)*1000),now)==21600
+    owner=native.pair('Mac')['agent_id'];ref=reference();ref.assets[0].creation_date_ms=created
+    asset=native.discover(owner,ref)['assets'][0]['asset_id']
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        job=await native.analyze(asset,purpose='perception');key=job['key']
+        assert native.claim(owner)['job']['key']==key
+        assert native.fail_sampling(owner,key,'source_network_required')['failure_recorded']
+        with native.r.db() as db:
+            deadline=db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]
+            assert now+290<deadline<time.time()+310
+            db.execute('UPDATE source_acquisition_failures SET next_attempt=?',(now+21600,))
+            db.execute("INSERT OR REPLACE INTO indexing_progress VALUES(?,?,'retry_pending',1,?,?,'source deferred',?)",(asset,'r1',now+21600,key,now))
+            db.execute("INSERT OR REPLACE INTO semantic_enrichment VALUES(?,?,'stopped',1,?,?)",(asset,'r1',key,now+21600))
+            native.reconcile_recent_acquisition(db,now+1)
+            assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]==deadline
+            assert db.execute('SELECT next_attempt FROM indexing_progress').fetchone()[0]==deadline
+            assert tuple(db.execute('SELECT state,next_attempt FROM semantic_enrichment').fetchone())==('stopped',now+21600)
+            native.reconcile_recent_acquisition(db,now+62)
+            assert tuple(db.execute('SELECT attempts,next_attempt FROM source_acquisition_failures').fetchone())==(1,deadline)
+    asyncio.run(run())
