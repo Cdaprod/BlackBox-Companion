@@ -11,10 +11,8 @@ import threading
 import time
 try:
     from .render_plan import digest
-    from .render_executor import probe, file_digest
 except ImportError:
     from render_plan import digest
-    from render_executor import probe, file_digest
 
 
 def speech_payload(segment,receipt):
@@ -144,6 +142,9 @@ class Transcription:
 
     def _run(self, record):
         try:
+            # The native evidence lane does not require rendering at startup.
+            try:from .render_executor import probe,file_digest
+            except ImportError:from render_executor import probe,file_digest
             asset,revision=record['asset_id'],record['revision']
             if not self.authorize(asset,revision):raise PermissionError('Audio analysis grant expired')
             path=Path(self.resolve({'asset_id':asset,'revision':revision})).resolve(strict=True)
