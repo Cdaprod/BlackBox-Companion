@@ -534,3 +534,27 @@ Restarting the existing Caddy container remounted the page, with unchanged image
 configuration and volumes. The hosted page SHA now matches the committed source.
 Bridge remains source e67ea7d; native app and model releases were not changed.
 M2–M4 remain active work, not delivered by this authentication increment.
+
+## Recent-source recovery — consolidated processing increment
+
+Source `8bfc4fcd558737a06aee19c0f8b4ea5a22befb86` is deployed as image
+`sha256:08576848df0b4cfbc198a140d6d3f4cdab7e47c459caa5f8bcb3c92f87b57edd`.
+523 Python tests and 180 subtests passed, one macOS-only skip. The release
+retained all 31,113 existing vectors and activation policies.
+
+Recent captures (48 hours, excluding future timestamps) receive bounded
+local-only reprobes at 5 minutes, 30 minutes and 2 hours, then the established
+historical backoff. The existing controller reconciles up to 128 current,
+owned revisions once per minute, using recorded failure time, preserving attempts
+and stopped work. Production candidate selection found 55 revisions in 150ms.
+All four investigated recent recordings subsequently had eligible reprobe
+deadlines rather than future multi-hour deferrals. Acquisition completion is
+not established by this observation. Heartbeat age 4.6s, encoder ready,
+maintenance false, zero pending vector sync at verification.
+
+Inspection now exposes acquisition reason, attempt count and retry eligibility.
+Existing recent-priority/fairness and cloud consent limits remain in force.
+No model, native binary, Photos grant, original download or database was added.
+Next: observe actual retry recovery, render the existing retry fields in both
+interfaces, and extend existing RelationshipLedger session candidates with
+query-time contextual expansion. Event intelligence and delivery are unfinished.
