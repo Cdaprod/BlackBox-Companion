@@ -198,7 +198,7 @@ CREATE INDEX IF NOT EXISTS editorial_candidates_profile_asset ON editorial_candi
             return ref,visibility
         return None
 
-    def _evidence(self,db,asset,revision,policy):
+    def _evidence(self,db,asset,revision,policy,*,event_review=False):
         source=self._source(db,asset,revision,policy)
         if not source:return None
         ref,visibility=source
@@ -209,7 +209,8 @@ CREATE INDEX IF NOT EXISTS editorial_candidates_profile_asset ON editorial_candi
         for key,raw in rows:
             value=safe_json_object(raw)
             if not value or value.get('coverage') not in ('sampled_frames','continuous_interval','operator_attestation'):continue
-            if value.get('predicate') not in EDITORIAL_PREDICATES:continue
+            predicate=value.get('predicate')
+            if predicate not in EDITORIAL_PREDICATES and not (event_review and predicate=='sampled_frame_caption_summary' and key.endswith(':prepared-caption-summary-v1')):continue
             caption=value.get('value');left=value.get('start_seconds');right=value.get('end_seconds')
             if type(caption) is not str or not caption.strip() or value.get('level') not in ('L0','L1','L2','L3'):continue
             if type(left) not in (int,float) or type(right) not in (int,float) or not 0<=left<=right<=ref['duration']+.2:continue
@@ -1518,10 +1519,17 @@ def install(app,production,require_auth):
                 events=[]
                 geo_sets=[{s['asset_id'] for s in g['sources']} for g in report['geographic']['sessions']]
                 for group in report['sessions']:
-                    evidence={}
+                    evidence={};network_required=0;deferred=0
+                    now=time.time()
                     for source in group['sources']:
                         key=(source['asset_id'],source['revision'])
-                        observed=production.editorial._evidence(db,*key,policy)
+                        observed=production.editorial._evidence(db,*key,policy,event_review=True)
+                        failure=db.execute("""SELECT max(next_attempt) FROM source_acquisition_failures f
+                            JOIN media_agents g ON g.id=f.agent_id AND g.revoked=0
+                            WHERE f.asset_id=? AND f.revision=? AND f.reason='source_network_required'""",key).fetchone()
+                        if failure and failure[0] is not None:
+                            network_required+=1
+                            deferred+=int(failure[0]>now)
                         if observed:
                             ref,visibility,items=observed
                             usable=[o for o in items if o['end']>o['start']]
@@ -1531,12 +1539,54 @@ def install(app,production,require_auth):
                     events.append({'event_id':group['session_id'],'kind':'event_candidate','start_ms':group['start_ms'],
                         'end_ms':group['end_ms'],'sources':group['sources'],'located_together_count':located,
                         'described_count':len(evidence),'basis':'Capture-time proximity; location corroboration when available. Event identity and continuity require review.',
+                        'network_required_count':network_required,'network_retry_deferred_count':deferred,
+                        'short':event_review_manifest(group,evidence,mode='short'),
                         'highlights':event_review_manifest(group,evidence,mode='highlights'),
                         'archive':event_review_manifest(group,evidence,mode='archive'),
                         'event_verified':False,'publishing_allowed':False})
                 return {'events':events,'session_count':report['session_count'],'truncated':report['truncated'],
                         'scope':report['scope'],'execution_authorized':False}
             except ValueError as error:raise HTTPException(422,str(error)) from error
+
+    @app.post('/api/media/discoveries/event-reviews/{event_id}/interest')
+    def event_interest(req:Request,event_id:str,start_ms:int,end_ms:int):
+        """Bounded operator demand, not an acquisition or cloud permission."""
+        require_auth(req)
+        if not re.fullmatch(r'[a-f0-9]{64}',event_id) or not 0<end_ms-start_ms<=3*86400000:
+            raise HTTPException(422,'Invalid event scope')
+        with production.r.db() as db:
+            db.execute('BEGIN')
+            policy=production.editorial._policy(db)
+            if not policy.get('enabled') or not policy.get('semantic_enrichment'):
+                return {'priority_recorded':0,'reason':'enrichment_disabled'}
+            report=capture_sessions(db,start_ms,end_ms,limit=10)
+            group=next((g for g in report['sessions'] if g['session_id']==event_id),None)
+            if not group:raise HTTPException(409,'Event membership changed; refresh events')
+            now=time.time()
+            candidates=[]
+            for source in group['sources']:
+                asset,rev=source['asset_id'],source['revision']
+                observed=production.editorial._evidence(db,asset,rev,policy,event_review=True)
+                if observed and any(o['end']>o['start'] for o in observed[2]):continue
+                if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
+                    UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+                    UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",
+                    (asset,rev,asset,rev,asset,rev)).fetchone():continue
+                row=db.execute("""SELECT n.agent_id,n.local_id,coalesce(d.updated,0),coalesce(d.expires,0)
+                    FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                    LEFT JOIN intelligence_demand d ON d.owner=n.agent_id AND d.asset_id=n.asset_id AND d.revision=?
+                    WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=?
+                    ORDER BY g.last_seen DESC,n.agent_id LIMIT 1""",(rev,asset,rev)).fetchone()
+                if row and row[3]<=now:candidates.append((row[2],source['capture_time_ms'],asset,rev,row[0],row[1]))
+            candidates.sort()
+            # Spread first demand across the event rather than only its opening.
+            count=min(12,len(candidates))
+            selected=[candidates[round(i*(len(candidates)-1)/max(1,count-1))] for i in range(count)]
+        recorded=0
+        for _,_,asset,rev,owner,local in selected:
+            recorded+=int(production.r.native.record_interest(owner,local,rev,'select'))
+        return {'priority_recorded':recorded,'remaining_candidates':max(0,len(candidates)-recorded),
+                'basis':'Existing bounded scheduler hints; no override of consent, stopped work, cooldowns or resource budgets'}
 
     @app.get('/api/media/discoveries')
     def discoveries(req:Request):

@@ -1,4 +1,5 @@
 from bridge.discovery_plans import event_review_manifest
+from test_native_agents import native, reference
 
 
 def fixture():
@@ -31,6 +32,8 @@ def test_highlights_sample_only_evidenced_intervals_across_event():
     assert all(b['start_us']==5_000_000 and b['end_us']==30_000_000 for b in beats)
     assert all((b['asset_id'],b['revision']) in evidence for b in beats)
     assert event_review_manifest(group,{})['chapters']==[]
+    short=event_review_manifest(group,evidence,mode='short')
+    assert short['source_count']==4 and short['duration_us']==60_000_000
 
 
 def test_long_sources_partition_to_browser_review_budget_without_loss():
@@ -52,7 +55,7 @@ def test_event_workspace_shows_private_review_modes():
     from playwright.sync_api import sync_playwright,expect
     group,evidence=fixture()
     event=dict(start_ms=group['sources'][0]['capture_time_ms'],sources=group['sources'],described_count=len(evidence),
-               located_together_count=0,basis='Capture time candidate',highlights=event_review_manifest(group,evidence),
+               located_together_count=0,basis='Capture time candidate',short=event_review_manifest(group,evidence,mode='short'),highlights=event_review_manifest(group,evidence),
                archive=event_review_manifest(group,evidence,mode='archive'))
     assets=[dict(asset_id=s['asset_id'],revision=s['revision'],source='apple_photos',media_type='video',filename='scene-'+s['asset_id']+'.mov',duration=40,context=dict(description='Fixture scene '+s['asset_id'])) for s in group['sources']]
     root=Path(__file__).resolve().parents[1]
@@ -81,10 +84,53 @@ def test_event_workspace_shows_private_review_modes():
         expect(card.get_by_text('51 video references',exact=False)).to_be_visible()
         expect(card.locator('.scene-strip .scene-panel')).to_have_count(4)
         card.get_by_text('Full event review',exact=False).click()
-        expect(card.get_by_role('button',name='Play chapter')).to_have_count(5)
-        card.get_by_role('button',name='Explore scenes').first.click()
+        expect(card.get_by_role('button',name='Play full event')).to_be_visible()
+        expect(card.locator('details').filter(has=page.get_by_text('Full event review',exact=False)).get_by_role('button',name='Play chapter')).to_have_count(5)
+        card.locator('details').filter(has=page.get_by_text('Full event review',exact=False)).get_by_role('button',name='Explore scenes').first.click()
         expect(card.locator('.event-chapter .scene-strip .scene-panel')).to_have_count(12)
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
         assert not [x for x in calls if x[0]=='POST' and ('browser-previews' in x[1] or '/api/portal/sync' in x[1])]
         assert not errors,errors
         browser.close()
+
+
+def test_event_priority_requires_operator_and_is_bounded(native):
+    import time
+    from fastapi import FastAPI, HTTPException
+    from fastapi.testclient import TestClient
+    from bridge.native_agents import Discovery
+    from bridge.production import install
+    from bridge.progressive import IndexingPolicy
+    owner=native.pair('Mac')['agent_id']
+    now=int(time.time()*1000)-3600000
+    refs=reference().model_dump()['assets']
+    rows=[dict(refs[0],local_identifier='event'+str(i),cloud_identifier='event'+str(i),creation_date_ms=now+i*60000) for i in range(20)]
+    assets=native.discover(owner,Discovery(assets=rows))['assets']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,semantic_enrichment=True).model_dump_json(),))
+        db.execute("INSERT INTO semantic_enrichment(asset_id,revision,state) VALUES(?,?,'stopped')",(assets[0]['asset_id'],'r1'))
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install(app,native.production,auth)
+    query='?start_ms='+str(now-1000)+'&end_ms='+str(now+3600000)
+    url='/api/media/discoveries/event-reviews'
+    with TestClient(app) as c:
+        h={'x-owner':'yes'}
+        result=c.get(url+query,headers=h)
+        assert result.status_code==200,result.text
+        event=result.json()['events'][0]
+        assert len(event['sources'])==20 and event['described_count']==0
+        interest=url+'/'+event['event_id']+'/interest'+query
+        assert c.post(interest).status_code==401
+        first=c.post(interest,headers=h)
+        assert first.status_code==200,first.text
+        assert first.json()['priority_recorded']==12
+        assert c.post(interest,headers=h).json()['priority_recorded']==7
+        assert c.post(interest,headers=h).json()['priority_recorded']==0
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==19
+            assert not db.execute('SELECT 1 FROM intelligence_demand WHERE asset_id=?',(assets[0]['asset_id'],)).fetchone()
+            assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+            db.execute("UPDATE media_agents SET revoked=1 WHERE id=?",(owner,))
+        assert c.post(interest,headers=h).status_code==409

@@ -146,9 +146,10 @@ def event_review_manifest(group, observations, *, mode='highlights'):
     use only positive evidence windows; unknown material remains in membership.
     Each chapter fits the existing browser review budget (120 thirty-second windows).
     """
-    if mode not in ('highlights','archive'):raise ValueError('Invalid event review mode')
+    if mode not in ('short','highlights','archive'):raise ValueError('Invalid event review mode')
     sources=sorted(group['sources'],key=lambda x:(x['capture_time_ms'],x['asset_id']))
-    chapters=[];beats=[];windows=0;previous=None;remaining=300_000_000
+    chapters=[];beats=[];windows=0;previous=None;remaining=60_000_000 if mode=='short' else 300_000_000
+    max_scenes,max_interval=(4,15_000_000) if mode=='short' else (12,25_000_000)
     def flush():
         nonlocal beats,windows
         if beats:
@@ -157,15 +158,15 @@ def event_review_manifest(group, observations, *, mode='highlights'):
         beats=[];windows=0
     # Evenly represent capture order, avoiding a highlights reel consisting only of the first few recordings.
     eligible=[s for s in sources if observations.get((s['asset_id'],s['revision']))]
-    selected=eligible if len(eligible)<=12 else [eligible[round(i*(len(eligible)-1)/11)] for i in range(12)]
+    selected=eligible if len(eligible)<=max_scenes else [eligible[round(i*(len(eligible)-1)/(max_scenes-1))] for i in range(max_scenes)]
     selected_keys={(s['asset_id'],s['revision']) for s in selected}
     for source in sources:
         key=(source['asset_id'],source['revision']);evidence=observations.get(key) or {}
         duration=round(source['duration_seconds']*1_000_000)
         if duration<=0:continue
-        if mode=='highlights':
+        if mode!='archive':
             if key not in selected_keys:continue
-            left=max(0,round(evidence['start']*1_000_000));right=min(duration,round(evidence['end']*1_000_000),left+25_000_000,left+remaining)
+            left=max(0,round(evidence['start']*1_000_000));right=min(duration,round(evidence['end']*1_000_000),left+max_interval,left+remaining)
             if right<=left:continue
             remaining-=right-left
         else:left,right=0,duration
@@ -180,9 +181,9 @@ def event_review_manifest(group, observations, *, mode='highlights'):
             beats.append({'asset_id':key[0],'revision':key[1],'start_us':left,'end_us':end,
                           'capture_time_ms':stamp,'description':evidence.get('description'),
                           'evidence_id':evidence.get('id'),'evidence_fingerprint':evidence.get('fingerprint'),
-                          'selection_basis':'sampled_evidence_window' if mode=='highlights' else 'complete_source'})
+                          'selection_basis':'sampled_evidence_window' if mode!='archive' else 'complete_source'})
             windows+=count;left=end
-        if mode=='highlights' and remaining<=0:break
+        if mode!='archive' and remaining<=0:break
     flush()
     return {'mode':mode,'chapters':chapters,'duration_us':sum(c['duration_us'] for c in chapters),
             'source_count':len({b['asset_id'] for c in chapters for b in c['beats']}),
@@ -369,6 +370,10 @@ def evidence_fingerprint(db,asset,rev,record_id):
         try:from .frame_caption_admission import active_lineage
         except ImportError:from frame_caption_admission import active_lineage
         if not active_lineage(db,record_id):return None
+    if record_id.endswith(':prepared-caption-summary-v1'):
+        try:from .prepared_caption_summary import active
+        except ImportError:from prepared_caption_summary import active
+        if not active(db,record_id):return None
     if ':speech:' in record_id:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts'").fetchone():return None
         if not db.execute("SELECT 1 FROM transcripts WHERE id=? AND asset_id=? AND revision=? AND state='completed'",(record_id.split(':speech:',1)[0],asset,rev)).fetchone():return None
