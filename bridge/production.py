@@ -1032,6 +1032,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                             len(set(shared))!=len(shared) or not isinstance(sources,list) or len(sources)!=2):
                         continue
                     valid=[]
+                    scene_intervals=[]
                     for source in sources:
                         asset_id=source['asset_id']
                         revision=source['revision']
@@ -1068,10 +1069,12 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                         else:
                             if all(sorted(support[label])==expected.get(label) and len(support[label])>=2 for label in shared):
                                 valid.append(asset_id)
+                                scene_intervals.append({'asset_id':asset_id,'revision':revision,
+                                    'selection_id':source['selection_id'],'start_us':ticks(start),'end_us':ticks(end)})
                                 continue
                         break
                     if len(valid)==2 and len(set(valid))==2:
-                        eligible.append((key,relation))
+                        eligible.append((key,{**relation,'scene_intervals':scene_intervals}))
                 except (AttributeError,KeyError,TypeError,ValueError,IndexError,sqlite3.Error):
                     continue
         result=[]
@@ -1461,9 +1464,9 @@ def install(app,production,require_auth):
         production.discover_related()
         return production.relationships()
     @app.get('/api/media/relationships/collections')
-    def relationship_collections(req:Request,kind:str|None=None,limit:int=20):
+    def relationship_collections(req:Request,kind:str|None=None,limit:int=20,discovery_type:str|None=None):
         require_auth(req)
-        try:return production.relationship_ledger.list(kind,limit)
+        try:return production.relationship_ledger.list(kind,limit,discovery_type=discovery_type)
         except ValueError as error:raise HTTPException(422,str(error)) from error
 
     @app.post('/api/media/relationships/capture-year')
@@ -1473,15 +1476,16 @@ def install(app,production,require_auth):
         except ValueError as error:raise HTTPException(422,str(error)) from error
 
     @app.get('/api/media/discoveries/context')
-    def discovery_context(req:Request,query:str,limit:int=20,visual:bool=False):
-        return build_context(req,query,limit,visual,False)
+    def discovery_context(req:Request,query:str,limit:int=20,visual:bool=False,discovery_type:str='collection'):
+        return build_context(req,query,limit,visual,False,discovery_type)
 
     @app.post('/api/media/relationships/context')
-    def persist_context(req:Request,query:str,limit:int=20,visual:bool=False):
-        return build_context(req,query,limit,visual,True)
+    def persist_context(req:Request,query:str,limit:int=20,visual:bool=False,discovery_type:str='collection'):
+        return build_context(req,query,limit,visual,True,discovery_type)
 
-    def build_context(req,query,limit,visual,persist):
+    def build_context(req,query,limit,visual,persist,discovery_type):
         require_auth(req)
+        if discovery_type not in ('collection','project','topic','story','tutorial'):raise HTTPException(422,'Invalid discovery type')
         if not query.strip() or len(query)>1000 or not 2<=limit<=50:raise HTTPException(422,'Invalid contextual discovery query')
         native=production.r.native
         channels={'text':native.search(query,limit=50,provider='apple_photos',media_type='video')}
@@ -1490,9 +1494,10 @@ def install(app,production,require_auth):
             except (ValueError,OSError):pass
         with production.r.db() as db:
             db.execute('BEGIN IMMEDIATE' if persist else 'BEGIN')
-            result=contextual_candidates(db,channels,limit)
+            result=contextual_candidates(db,channels,limit,discovery_type=discovery_type)
             relationship_id=production.relationship_ledger.save_context(db,result,query) if persist else None
-        return {**result,'channels':list(channels),'query':query,'visual_requested':visual,'relationship_id':relationship_id}
+        return {**result,'title':query.strip()[:120],'title_basis':'query_label',
+                'channels':list(channels),'query':query,'visual_requested':visual,'relationship_id':relationship_id}
 
     @app.get('/api/media/discoveries/capture-sessions')
     def discovery_capture_sessions(req:Request,start_ms:int,end_ms:int,limit:int=30,gap_minutes:int=30):

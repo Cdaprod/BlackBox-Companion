@@ -4,6 +4,7 @@ import AppKit
 import Photos
 import AVFoundation
 import AppleMediaCore
+import Speech
 import CryptoKit
 import Darwin
 
@@ -97,6 +98,10 @@ import Darwin
     private var networkRetryGrant: (key:String,local:String,revision:String,expires:ContinuousClock.Instant)?
     private var automaticNetworkGrant = false
     private var nextNetworkAdmission=ContinuousClock.now
+    private var audioGrantSynced:String?
+    private var audioGrantUpdate:Task<(enabled:Bool,speech:Bool),Error>?
+    private var audioGrantGeneration=UUID()
+    private var nextAudioPoll=ContinuousClock.now
     let studioCache = IntelligenceSessionCache()
     var studioClient: AgentIntelligenceClient? { photosAuthorized ? client.map { AgentIntelligenceClient(client: $0) } : nil }
     var studioSelection: AgentAssetReference? {
@@ -275,6 +280,7 @@ import Darwin
                                 } else {
                                     idleDelay=min(4_000_000_000,max(500_000_000,idleDelay*2))
                                     delay=idleDelay
+                                    await self.pollAudio(client)
                                 }
                             } else if handled {
                                 idleDelay=500_000_000
@@ -290,6 +296,90 @@ import Darwin
                     try? await Task.sleep(nanoseconds:delay)
                 }
             }
+    }
+    private func audioConsent()->(enabled:Bool,speech:Bool) {
+        let authorization=PHPhotoLibrary.authorizationStatus(for:.readWrite)
+        let enabled=UserDefaults.standard.bool(forKey:"localAudioIntelligence") && photosAuthorized &&
+            (authorization == .authorized || authorization == .limited)
+        return (enabled,enabled && UserDefaults.standard.bool(forKey:"localSpeechIntelligence") && SFSpeechRecognizer.authorizationStatus() == .authorized)
+    }
+    private func audioWorkPermitted(speech:Bool)->Bool {
+        let consent=audioConsent()
+        return consent.enabled && (!speech || consent.speech) && !Task.isCancelled && !updateRequested && !previewLoading &&
+            !ProcessInfo.processInfo.isLowPowerModeEnabled && [.nominal,.fair].contains(ProcessInfo.processInfo.thermalState)
+    }
+    private func syncAudioGrant(_ client:CompanionClient) async throws -> (enabled:Bool,speech:Bool) {
+        let previous=audioGrantUpdate,generation=UUID()
+        let update=Task { @MainActor in
+            _=try? await previous?.value
+            // Read current consent after preceding writes finish, never a captured toggle value.
+            let consent=self.audioConsent()
+            let key="\(consent.enabled):\(consent.speech)"
+            if self.audioGrantSynced != key {
+                do {
+                    _=try await client.post("api/media/agent/audio/grant",["enabled":consent.enabled,"speech":consent.speech],timeout:5)
+                    self.audioGrantSynced=key
+                } catch {self.audioGrantSynced=nil;throw error}
+            }
+            return consent
+        }
+        audioGrantUpdate=update;audioGrantGeneration=generation
+        defer {if audioGrantGeneration == generation {audioGrantUpdate=nil}}
+        return try await update.value
+    }
+    private func pollAudio(_ client:CompanionClient) async {
+        guard nextAudioPoll<=ContinuousClock.now else {return}
+        nextAudioPoll=ContinuousClock.now.advanced(by:.seconds(15))
+        do {
+            let consent=try await syncAudioGrant(client)
+            guard consent.enabled,audioWorkPermitted(speech:consent.speech) else {return}
+            let reply=try await client.post("api/media/agent/audio/claim",timeout:5)
+            guard let job=reply["job"] as? [String:Any],let lease=job["lease"] as? String,
+                  let local=job["local_identifier"] as? String,let rev=job["revision"] as? String,
+                  let start=job["start_us"] as? Int64,let end=job["end_us"] as? Int64,
+                  job["network_allowed"] as? Bool == false else {return}
+            let speech=consent.speech && (job["speech"] as? Bool == true)
+            var result:[String:Any]=["state":"unavailable"]
+            if let asset=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(asset)==rev,audioWorkPermitted(speech:speech) {
+                let (source,cloud)=await MediaAccess.localCurrentVideo(asset,timeout:8)
+                if let source,audioWorkPermitted(speech:speech) {
+                    let active=try? await client.post("api/media/agent/audio/"+lease+"/active",timeout:3)
+                    if active?["active"] as? Bool == true,audioWorkPermitted(speech:speech),AssetDiscovery.revision(asset)==rev {
+                        let classify=(job["classify"] as? Bool ?? false) || speech
+                        let worker=Task.detached(priority:.utility) {try await AudioEvidence.analyze(source,start:start,end:end,classify:classify,speech:speech)}
+                        let watchdog=Task {
+                            while !Task.isCancelled {
+                                try? await Task.sleep(nanoseconds:1_000_000_000)
+                                if Task.isCancelled {return}
+                                let permitted=audioWorkPermitted(speech:speech)
+                                let active=permitted ? (try? await client.post("api/media/agent/audio/"+lease+"/active",timeout:3)) : nil
+                                if active?["active"] as? Bool != true {worker.cancel();return}
+                            }
+                        }
+                        defer{watchdog.cancel()}
+                        do {result=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})}
+                        catch {result=["state":worker.isCancelled ? "cancelled":"unavailable"]}
+                    } else {result=["state":"cancelled"]}
+                } else if source != nil {result=["state":"cancelled"]}
+                else if cloud {result=["state":"network_required"]}
+                if AssetDiscovery.revision(asset) != rev {result=["state":"cancelled"]}
+            }
+            let current=audioConsent()
+            if !current.enabled || (speech && !current.speech) {
+                _=try await syncAudioGrant(client)
+                return
+            }
+            if Task.isCancelled || updateRequested {result=["state":"cancelled"]}
+            _=try await client.post("api/media/agent/audio/"+lease+"/receipt",result,timeout:8)
+        } catch {audioGrantSynced=nil}
+    }
+    func updateAudioSettings() {
+        guard let client else {return}
+        audioGrantSynced=nil
+        Task {
+            do {_=try await syncAudioGrant(client)}
+            catch {audioGrantSynced=nil}
+        }
     }
     private func pollBrowserPreview(_ client: CompanionClient) async -> Bool {
         guard photosAuthorized, !updateRequested, !busy, !previewLoading else {return false}
@@ -1509,6 +1599,9 @@ struct LibraryBrowser: View {
 @main struct PhotosProbeApp: App {
     @AppStorage("collectVideoLocations") private var collectVideoLocations=false
     @AppStorage("automaticCloudHydration") private var automaticCloudHydration=false
+    @AppStorage("localAudioIntelligence") private var localAudioIntelligence=false
+    @AppStorage("localSpeechIntelligence") private var localSpeechIntelligence=false
+    @State private var speechPermission="Not checked"
     @StateObject private var probe = Probe()
     var body: some Scene {
         WindowGroup("Companion — Library Agent") {
@@ -1526,9 +1619,20 @@ struct LibraryBrowser: View {
             Form {
                 Toggle("Automatically retrieve deferred iCloud videos",isOn:$automaticCloudHydration)
                 Text("Off by default. Apple may download video data. Fast representations, one request at a time, up to 12 per hour and two minutes per video. Turning this off prevents new automatic retrievals.").font(.caption)
+                Toggle("Analyze locally available audio",isOn:$localAudioIntelligence)
+                Text("Off by default. Uses idle visual-worker capacity for bounded audio measurements and selected sound classification. No iCloud retrieval or audio export.").font(.caption)
+                Toggle("Recognize speech on this Mac",isOn:$localSpeechIntelligence).disabled(!localAudioIntelligence)
+                Button("Request Speech permission") {
+                    SFSpeechRecognizer.requestAuthorization { status in
+                        DispatchQueue.main.async {speechPermission=status == .authorized ? "Authorized" : "Not authorized"}
+                    }
+                }.disabled(!localAudioIntelligence || !localSpeechIntelligence)
+                Text("Speech: "+speechPermission+" · on-device only, no cloud fallback.").font(.caption)
                 Toggle("Use video capture locations for discovery",isOn:$collectVideoLocations)
                 Text("Optional rounded coordinates from existing Photos metadata. No reverse geocoding or original media reads. Changing this setting refreshes the catalog metadata; previous observations are replaced as pages arrive.").font(.caption)
             }.padding(20).frame(width:440)
+            .onChange(of:localAudioIntelligence){_,_ in probe.updateAudioSettings()}
+            .onChange(of:localSpeechIntelligence){_,_ in probe.updateAudioSettings()}
         }
     }
 }

@@ -40,6 +40,11 @@ def test_persisted_discovery_real_runtime_api_cache_rotation_and_invalidation(na
         first=client.post('/api/media/discoveries/reconcile',headers=owner).json()
         assert first['inserted']==1,first
         plan=first['discoveries'][0];key=plan['opportunity_id']
+        assert plan['scene_intervals']==[dict(s,start_us=1000000,end_us=7000000) for s in plan['sources']]
+        # Presentation intervals are derived from the same validated selections,
+        # without changing the persistent opportunity identity.
+        from bridge.discovery_plans import identity
+        assert identity({k:v for k,v in plan.items() if k not in ('opportunity_id','assets','scene_intervals')})==key
         assert not plan['render_authorized']
         assert client.post('/api/media/discoveries/reconcile',headers=owner).json()['inserted']==0
         with native.r.db() as db:db.execute('DELETE FROM media_relationships')

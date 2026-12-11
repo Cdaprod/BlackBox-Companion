@@ -60,6 +60,7 @@ def test_sync_state_and_failure_recovery(tmp_path):
         db=Inventory(tmp_path/'test.sqlite3')
         db.sync(sample('submitted'))
         svc=PortalService(db)
+        svc.enabled=True
         class Page:
             url='https://portal.blackbox.global/dashboard'
             async def goto(self,*a,**k): pass
@@ -284,29 +285,22 @@ def test_detail_cache_isolated_expires_and_rejects_changed_rows(tmp_path):
     assert other.cached_details('asset-1','fingerprint-1') is None
 
 
-def test_metadata_rate_limit_retries_without_changing_inventory(tmp_path):
+def test_metadata_rate_limit_suspends_without_retry(tmp_path):
     async def run():
-        from unittest.mock import AsyncMock,patch
-        import time
+        from types import SimpleNamespace
+        import pytest
         svc=PortalService(Inventory(tmp_path/'isolated.sqlite3'))
-        class View:
-            async def count(self): return 1
-        class Row:
-            def nth(self,*a): return self
-            def locator(self,*a): return self
-            def get_by_text(self,*a,**k): return View()
-        calls=[]
-        async def capture(*args):
-            calls.append(1)
-            if len(calls)==1:
-                svc.rate_limit_until=time.monotonic()+60
-                raise RuntimeError('Rate-limited fixture')
-            return {'fields':{'keywords':'nature'}}
-        svc.capture_details_once=capture
-        with patch('portal.asyncio.sleep',new_callable=AsyncMock) as sleep:
-            result=await svc.capture_details(Row(),0,'test.mov')
-            assert result['fields']['keywords']=='nature'
-            sleep.assert_awaited_once()
-            assert sleep.await_args.args[0]>59
-        assert svc.store.list()['total']==0
+        svc.store.sync(sample('submitted'))
+        svc.enabled=True
+        response=SimpleNamespace(url='https://portal.blackbox.global/api/details',status=429,
+            headers={'retry-after':'120'},request=SimpleNamespace(method='GET'))
+        await svc.observe_response(response)
+        with pytest.raises(ValueError, match='rate_limited'):
+            await svc.capture_details(None,0,'test.mov')
+        svc.queue_sync()
+        assert svc.task is None
+        assert svc.store.list()['total']==1
+        restarted=PortalService(svc.store)
+        assert restarted.cooldown_active()
+        assert restarted.status()['sync_policy']['suspended_reason']=='rate_limited'
     asyncio.run(run())

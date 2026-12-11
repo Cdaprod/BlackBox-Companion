@@ -1,10 +1,21 @@
 import Foundation
 import AVFoundation
 import XCTest
-import AppleMediaCore
+@testable import AppleMediaCore
 
 // Standalone native DSP test; synthetic signal, no Photos permission required.
 final class AudioEvidenceTests: XCTestCase {
+    func testSpeechWindowRetainsSeparatedPassagesWithinLease() {
+        let labels:[[String:Any]]=[
+            ["label":"speech","confidence":0.98,"start_us":Int64(1_000_000),"end_us":Int64(3_000_000)],
+            ["label":"conversation","confidence":0.7,"start_us":Int64(21_000_000),"end_us":Int64(29_500_000)],
+            ["label":"music","confidence":0.99,"start_us":Int64(0),"end_us":Int64(30_000_000)],
+            ["label":"speech","confidence":0.99,"start_us":Int64(30_000_000),"end_us":Int64(35_000_000)]]
+        let window=AudioEvidence.speechWindow(labels,start:0,end:30_000_000)
+        XCTAssertEqual(window?.0,1_000_000)
+        XCTAssertEqual(window?.1,30_000_000)
+        XCTAssertNil(AudioEvidence.speechWindow([],start:0,end:30_000_000))
+    }
     func testTimestampedPCM() async throws {
         let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".wav")
         defer {try? FileManager.default.removeItem(at:url)}

@@ -36,8 +36,10 @@ public enum AudioEvidence {
         }
     }
     public static func analyze(_ asset:AVAsset,start:Int64,end:Int64,classify:Bool=false,speech:Bool=false) async throws -> [String:Any] {
+        try Task.checkCancellation()
         guard start>=0,end>start,end-start<=30_000_000 else {throw NSError(domain:"Companion.Audio",code:1)}
         let tracks=try await asset.loadTracks(withMediaType:.audio)
+        try Task.checkCancellation()
         guard let track=tracks.first else {return ["state":"no_track"]}
         let reader=try AVAssetReader(asset:asset)
         let output=AVAssetReaderTrackOutput(track:track,outputSettings:[
@@ -94,20 +96,19 @@ public enum AudioEvidence {
         if classify || speech {
             if contiguous,pcmForAnalysis.count>=rate,abs(pcmForAnalysis.count-expected)<=2 {
                 let labels=await classifyPCM(pcmForAnalysis,start:start,end:end)
+                try Task.checkCancellation()
                 receipt["classifications"]=labels
                 receipt["classification_state"]=labels.isEmpty ? "unavailable":"completed"
                 if speech {
-                    // Only a confidently recognized speech interval is routed to ASR.
-                    let candidates=labels.filter { label in
-                        let name=(label["label"] as? String ?? "").lowercased()
-                        return ["speech","conversation","narration","speaking"].contains(name) && (label["confidence"] as? Double ?? 0)>=0.6
-                    }
-                    if let chosen=candidates.max(by:{($0["confidence"] as? Double ?? 0)<($1["confidence"] as? Double ?? 0)}),
-                       let left=chosen["start_us"] as? Int64,let right=chosen["end_us"] as? Int64 {
+                    // Keep all selected speech in its original temporal context;
+                    // choosing only the strongest classifier window loses dialogue.
+                    if let (left,right)=speechWindow(labels,start:start,end:end) {
                         let lo=max(0,Int((left-start)*Int64(rate)/1_000_000))
-                        let hi=min(pcmForAnalysis.count,Int((min(end,right+1_000_000)-start)*Int64(rate)/1_000_000))
+                        let hi=min(pcmForAnalysis.count,Int((right-start)*Int64(rate)/1_000_000))
                         if hi>lo {
+                            try Task.checkCancellation()
                             let recognized=await recognize(Array(pcmForAnalysis[lo..<hi]),offset:start+Int64(lo)*1_000_000/Int64(rate),end:end)
+                            try Task.checkCancellation()
                             receipt["speech_state"]=recognized.0;receipt["words"]=recognized.1
                         }
                     }
@@ -116,6 +117,20 @@ public enum AudioEvidence {
             } else {receipt["classification_state"]="unavailable";if speech {receipt["speech_state"]="unavailable"}}
         }
         return receipt
+    }
+
+    static func speechWindow(_ labels:[[String:Any]],start:Int64,end:Int64)->(Int64,Int64)? {
+        guard start>=0,end>start,end-start<=30_000_000 else {return nil}
+        let candidates=labels.compactMap { label -> (Int64,Int64)? in
+            let name=(label["label"] as? String ?? "").lowercased()
+            guard ["speech","conversation","narration","speaking"].contains(name),
+                  let confidence=label["confidence"] as? Double,confidence.isFinite,confidence>=0.6,
+                  let left=label["start_us"] as? Int64,let right=label["end_us"] as? Int64,
+                  start<=left,left<right,right<=end else {return nil}
+            return (left,right)
+        }
+        guard let left=candidates.map({$0.0}).min(),let right=candidates.map({$0.1}).max() else {return nil}
+        return (left,min(end,right+min(1_000_000,end-right)))
     }
 
     private static func buffer(_ pcm:[Float])->AVAudioPCMBuffer? {
@@ -175,12 +190,14 @@ public enum AudioEvidence {
         func snapshot()->(String,[[String:Any]])?{lock.lock();defer{lock.unlock()};return value}
     }
     private static func recognize(_ pcm:[Float],offset:Int64,end:Int64) async -> (String,[[String:Any]]) {
+        guard !Task.isCancelled else {return ("failed",[])}
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {return ("not_authorized",[])}
         guard let recognizer=SFSpeechRecognizer(locale:Locale(identifier:"en-US")),
               recognizer.supportsOnDeviceRecognition,recognizer.isAvailable,let b=buffer(pcm) else {return ("unavailable",[])}
         let request=SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition=true;request.shouldReportPartialResults=false
         let collector=SpeechCollector()
+        guard !Task.isCancelled else {return ("failed",[])}
         let task=recognizer.recognitionTask(with:request) {result,error in
             if let result,result.isFinal {
                 var words:[[String:Any]]=[]

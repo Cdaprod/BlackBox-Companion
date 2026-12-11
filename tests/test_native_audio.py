@@ -96,3 +96,94 @@ def test_native_speech_receipt_and_event_audio_evidence(native):
     with native.r.db() as db:
         assert not speech_record_active(db,identity,asset,'r1',__import__('json').loads(payload))
         assert event_audio_evidence(db,sources)['observed_sources']==0
+
+
+@pytest.mark.parametrize('invalidation',['speech_disabled','source_revision','agent_revoked','speech_replaced'])
+def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,invalidation,monkeypatch):
+    import json
+    from bridge.discovery_plans import contextual_candidates,CONTEXT_DISCOVERY_TYPES
+    from bridge.transcription import NativeAudio,AudioGrant,AudioReceipt
+    owner=native.pair('Synthetic editorial context')['agent_id']
+    assets=[]
+    for index,stamp in enumerate((1_617_444_000_000,1_775_210_400_000)):
+        body=reference()
+        body.assets[0].local_identifier='editorial-'+str(index)
+        body.assets[0].cloud_identifier='editorial-'+str(index)
+        body.assets[0].creation_date_ms=stamp
+        assets.append(native.discover(owner,body)['assets'][0]['asset_id'])
+    lane=NativeAudio(native)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+    lane.grant(owner,AudioGrant(enabled=True,speech=True))
+    for _ in assets:
+        with native.r.db() as db:db.execute('UPDATE audio_admission SET updated=0')
+        job=lane.claim(owner)['job']
+        lane.receive(owner,job['lease'],AudioReceipt(state='completed',
+            bins=[dict(start_us=0,end_us=1_000_000,rms=.3,zero_crossing=.2,bands=[.125]*8)],
+            speech_state='completed',words=[dict(start_us=1_000_000,end_us=3_000_000,text='CNC cabinet wiring')]))
+    with native.r.db() as db:
+        speech=db.execute("SELECT id,asset_id,revision FROM retrieval_records WHERE id LIKE '%:speech:%' ORDER BY asset_id").fetchall()
+        assert len(speech)==2
+        native.retrieval._write(db,'editorial-visual',assets[0],'r1','','L3','apple_photos',
+            {'predicate':'sampled_video_description','value':'Wiring terminal blocks','start_seconds':4,'end_seconds':6},None)
+    channels={'text':{'matches':[{'node_id':node,'asset_id':asset,'revision':rev} for node,asset,rev in speech]+
+        [dict(node_id='editorial-visual',asset_id=assets[0],revision='r1')]}}
+    ledger=native.production.relationship_ledger
+    identities=[]
+    for discovery_type in CONTEXT_DISCOVERY_TYPES:
+        with native.r.db() as db:
+            result=contextual_candidates(db,channels,discovery_type=discovery_type)
+            key=ledger.save_context(db,result,'CNC cabinet')
+            assert ledger.save_context(db,result,'CNC cabinet')==key
+        identities.append(key)
+        group=ledger.list(discovery_type=discovery_type)['relationships'][0]
+        assert group['relationship_id']==key and group['discovery_type']==discovery_type
+        assert group['title']=='CNC cabinet' and group['title_basis']=='query_label'
+        assert not group['project_verified'] and not group['execution_authorized']
+        assert [s['asset_id'] for s in group['sources']]==assets
+        assert group['modality_coverage']==dict(source_count=2,speech_sources=2,visual_sources=1,
+            multimodal_sources=1,scope='selected_retrieved_evidence',complete_library_coverage=False)
+        clips=[s for s in group['scene_intervals'] if s['evidence_modality']=='speech']
+        assert len(clips)==2
+        assert all((s['start_us'],s['end_us'],s['excerpt'],s['provenance'])==
+            (1_000_000,3_000_000,'CNC cabinet wiring','apple_speech_on_device') for s in clips)
+        with native.r.db() as db:
+            stored=json.loads(db.execute('SELECT payload FROM contextual_relationships WHERE id=?',(key,)).fetchone()[0])
+            assert any(e['modality']=='speech' and e['provenance']=='apple_speech_on_device'
+                for s in stored['sources'] for e in s['evidence'])
+    assert len(set(identities))==len(CONTEXT_DISCOVERY_TYPES)
+    with pytest.raises(ValueError):ledger.list(discovery_type='invented')
+    with native.r.db() as db:
+        with pytest.raises(ValueError):contextual_candidates(db,channels,discovery_type='invented')
+    from bridge.production import install as install_production
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    monkeypatch.setattr(native,'search',lambda *args,**kwargs:channels['text'])
+    install_production(app,native.production,auth)
+    headers={'x-owner':'yes'}
+    params={'query':'CNC cabinet','discovery_type':'project'}
+    with TestClient(app) as client:
+        assert client.get('/api/media/discoveries/context',params=params).status_code==401
+        preview=client.get('/api/media/discoveries/context',params=params,headers=headers)
+        assert preview.status_code==200,preview.text
+        assert preview.json()['modality_coverage']['speech_sources']==2
+        assert preview.json()['discovery_type']=='project'
+        persisted=client.post('/api/media/relationships/context',params=params,headers=headers)
+        assert persisted.status_code==200,persisted.text
+        assert persisted.json()['relationship_id']==identities[CONTEXT_DISCOVERY_TYPES.index('project')]
+        assert len(client.get('/api/media/relationships/collections',params={'discovery_type':'project'},headers=headers).json()['relationships'])==1
+        assert client.get('/api/media/discoveries/context',params=dict(params,discovery_type='invented'),headers=headers).status_code==422
+    if invalidation=='speech_disabled':lane.grant(owner,AudioGrant(enabled=True,speech=False))
+    else:
+        with native.r.db() as db:
+            if invalidation=='source_revision':db.execute('UPDATE media_assets SET revision=? WHERE id=?',('r2',assets[0]))
+            elif invalidation=='agent_revoked':db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner,))
+            else:db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.value','forged replacement') WHERE id=?",(speech[0][0],))
+    assert ledger.list('contextual_collection_candidate')['relationships']==[]
+    with TestClient(app) as client:
+        assert client.get('/api/media/relationships/collections',params={'discovery_type':'project'},headers=headers).json()['relationships']==[]
+        assert client.get('/api/media/discoveries/context',params=params,headers=headers).json()['modality_coverage']['speech_sources']<2
+    with native.r.db() as db:
+        fresh=contextual_candidates(db,channels,discovery_type='project')
+    assert fresh['modality_coverage']['speech_sources']<2

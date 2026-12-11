@@ -144,10 +144,21 @@ def test_context_collection_rejects_changed_evidence(tmp_path):
     group=RelationshipLedger(r).list('contextual_collection_candidate')['relationships'][0]
     assert group['relationship_id']==key
     assert [x['asset_id'] for x in group['sources']]==['old','new']
-    assert 'excerpt' not in group['sources'][0]['evidence'][0]
+    assert group['sources'][0]['evidence'][0]['excerpt']=='fixture project'
+    assert group['sources'][0]['scene_intervals']==[]  # No timestamp means no invented scene.
     with r.db() as db:
         db.execute("UPDATE retrieval_records SET vector=? WHERE id='old'",(b'changed',))
     assert ledger.list()['relationships']==[]
+
+
+@pytest.mark.parametrize('start,end,duration',[(True,2,10),(1,float('nan'),10),(1,11,10),(1,2,None)])
+def test_context_scenes_require_valid_source_bounded_intervals(start,end,duration):
+    from bridge.discovery_plans import contextual_evidence,contextual_delivery
+    source={'asset_id':'a','revision':'r1','duration_seconds':duration,'evidence':[contextual_evidence(
+        {'modality':'audio','start_seconds':start,'end_seconds':end,'value':'An authentic complete passage'},'receipt:speech:0','text')]}
+    delivered=contextual_delivery([source])
+    assert delivered['scene_intervals']==[] and source['scene_intervals']==[]
+    assert source['evidence'][0]['excerpt']=='An authentic complete passage'
 
 
 def test_location_contract_rejects_invalid_or_nonvideo_metadata():

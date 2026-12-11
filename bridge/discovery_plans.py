@@ -99,7 +99,7 @@ class DiscoveryPlans:
             for relation in self.production.relationships(list(snapshots.items()))['relationships']:
                 try:
                     plan=candidate(relation)
-                    if plan:valid[identity(plan)]=(plan,relation.get('assets',[]))
+                    if plan:valid[identity(plan)]=(plan,relation.get('assets',[]),relation.get('scene_intervals',[]))
                 except (KeyError,TypeError,ValueError):continue
             for key,plan in batch:
                 try:
@@ -107,7 +107,10 @@ class DiscoveryPlans:
                     for source in plan['sources']:
                         a=self.r.get(source['asset_id'])
                         if a['revision']!=source['revision'] or (a.get('source')=='apple_photos' and a.get('media_type')!='video'):break
-                    else:result.append({'opportunity_id':key,**plan,'assets':valid[key][1]})
+                    else:
+                        intervals={s['selection_id']:s for s in valid[key][2]}
+                        result.append({'opportunity_id':key,**plan,'assets':valid[key][1],
+                            'scene_intervals':[intervals[s['selection_id']] for s in plan['sources'] if s['selection_id'] in intervals]})
                 except (KeyError,TypeError,ValueError):continue
                 if limit is not None and len(result)>=limit:break
             if limit is not None and len(result)>=limit:break
@@ -264,11 +267,49 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=Fal
             'truncated':len(groups)>limit,'scope':'current authorized video references in indexing scope; no vector prerequisite',
             'time_zone':'UTC','earliest_capture_ms':min(all_stamps,default=None),'latest_capture_ms':max(all_stamps,default=None),'execution_authorized':False}
 
-def contextual_candidates(db, channels, limit=20):
+CONTEXT_DISCOVERY_TYPES=('collection','project','topic','story','tutorial')
+
+def contextual_evidence(observation,record_id,channel):
+    """A private source excerpt; recognition is evidence, never verified project identity."""
+    modality='speech' if observation.get('modality')=='audio' else 'visual'
+    return {'record_id':record_id,'channel':channel,'modality':modality,'predicate':observation.get('predicate'),
+            'start_seconds':observation.get('start_seconds'),'end_seconds':observation.get('end_seconds'),
+            'excerpt':observation.get('value','')[:400] if type(observation.get('value')) is str else None,
+            'provenance':observation.get('provenance') or ('apple_speech_on_device' if modality=='speech' else 'query_retrieved_visual_evidence')}
+
+def contextual_duration(references):
+    values=[ref.get('duration') for ref in references]
+    if not values or any(type(x) not in (int,float) or not math.isfinite(x) or not 0<x<=86400 for x in values):return None
+    return values[0] if len(set(values))==1 else None
+
+def contextual_delivery(sources):
+    """Expose exact observed intervals without extending a transcript or inventing a scene."""
+    speech=visual=multimodal=0;scenes=[]
+    for source in sources:
+        modalities={entry['modality'] for entry in source['evidence']}
+        speech+=int('speech' in modalities);visual+=int('visual' in modalities)
+        multimodal+=int({'speech','visual'}<=modalities)
+        intervals=[]
+        duration=source.get('duration_seconds')
+        for entry in source['evidence']:
+            start,end=entry.get('start_seconds'),entry.get('end_seconds')
+            if not all(type(x) in (int,float) and math.isfinite(x) for x in (start,end,duration)) or not 0<=start<end<=duration:continue
+            left,right=round(start*1_000_000),round(end*1_000_000)
+            if left>=right:continue
+            intervals.append({'asset_id':source['asset_id'],'revision':source['revision'],'start_us':left,'end_us':right,
+                'evidence_id':entry['record_id'],'evidence_modality':entry['modality'],
+                'excerpt':entry['excerpt'],'provenance':entry['provenance']})
+        source['scene_intervals']=intervals
+        scenes.extend(intervals)
+    return {'scene_intervals':scenes,'modality_coverage':{'source_count':len(sources),'speech_sources':speech,
+        'visual_sources':visual,'multimodal_sources':multimodal,'scope':'selected_retrieved_evidence','complete_library_coverage':False}}
+
+def contextual_candidates(db, channels, limit=20, *, discovery_type='collection'):
     """Fuse per-asset evidence from existing retrieval channels, not raw scores.
     No assertion of same event, project, identity or verified relevance.
     """
     if type(limit) is not int or not 2<=limit<=50:raise ValueError('Invalid candidate limit')
+    if discovery_type not in CONTEXT_DISCOVERY_TYPES:raise ValueError('Invalid contextual discovery type')
     from collections import defaultdict
     try:
         from .frame_caption_admission import active_lineage
@@ -312,21 +353,22 @@ def contextual_candidates(db, channels, limit=20):
                 if not speech_record_active(db,node,asset,rev,obs):continue
             key=(asset,rev)
             if key not in assets:
-                times=[v for (raw,) in refs if (v:=capture_timestamp(json.loads(raw))) is not None]
+                references=[json.loads(raw) for (raw,) in refs]
+                times=[v for ref in references if (v:=capture_timestamp(ref)) is not None]
                 stamp=times[0] if times and len({t[0]//1000 for t in times})==1 else (None,None)
-                assets[key]={'asset_id':asset,'revision':rev,'capture_time_ms':stamp[0],'time_basis':stamp[1],'evidence':[]}
+                assets[key]={'asset_id':asset,'revision':rev,'capture_time_ms':stamp[0],'time_basis':stamp[1],
+                    'duration_seconds':contextual_duration(references),'evidence':[]}
             entry=assets[key]
             ranks[key].setdefault(channel,rank)
             if len(entry['evidence'])<6 and not any(e['record_id']==node for e in entry['evidence']):
-                entry['evidence'].append({'record_id':node,'channel':channel,'predicate':predicate,
-                    'start_seconds':obs.get('start_seconds'),'end_seconds':obs.get('end_seconds'),
-                    'excerpt':obs.get('value','')[:400] if type(obs.get('value')) is str else None})
+                entry['evidence'].append(contextual_evidence(obs,node,channel))
     chosen=sorted(assets,key=lambda k:(-sum(1/(60+r) for r in ranks[k].values()),k))[:limit]
     members=[{**assets[k],'rank_signals':ranks[k]} for k in chosen]
     timeline=sorted(members,key=lambda x:(x['capture_time_ms'] is None,x['capture_time_ms'] or 0,x['asset_id']))
-    return {'kind':'cross_asset_query_candidate','sources':timeline,'ranked_asset_count':len(members),
+    return {'kind':'cross_asset_query_candidate','discovery_type':discovery_type,'sources':timeline,'ranked_asset_count':len(members),
+            **contextual_delivery(timeline),
             'basis':'distinct current video assets with query-retrieved visual or textual evidence; chronology where known',
-            'requires_review':True,'event_verified':False,'render_authorized':False,'execution_authorized':False,
+            'requires_review':True,'event_verified':False,'project_verified':False,'render_authorized':False,'execution_authorized':False,
             'coverage':'retrieved evidence only; unexplored assets are not ruled out'}
 
 RELATIONSHIP_SCHEMA = """
@@ -445,6 +487,9 @@ class RelationshipLedger:
         finally:self.lock.release()
 
     def save_context(self,db,result,query):
+        discovery_type=result.get('discovery_type','collection')
+        if discovery_type not in CONTEXT_DISCOVERY_TYPES:raise ValueError('Invalid contextual discovery type')
+        if type(query) is not str or not query.strip() or len(query)>1000:raise ValueError('Invalid contextual discovery query')
         if len(result['sources'])<2:return None
         policy=relationship_policy(db);scope=relationship_scope(policy)
         sources=[]
@@ -453,14 +498,19 @@ class RelationshipLedger:
             for entry in item['evidence']:
                 fp=evidence_fingerprint(db,item['asset_id'],item['revision'],entry['record_id'])
                 if fp is None:raise ValueError('Relationship evidence changed')
-                evidence.append({'record_id':entry['record_id'],'channel':entry['channel'],'fingerprint':fp})
+                observation=json.loads(db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()[0])
+                evidence.append({**contextual_evidence(observation,entry['record_id'],entry['channel']),'fingerprint':fp})
             if not evidence:raise ValueError('Missing contextual evidence')
-            sources.append({**{k:item[k] for k in ('asset_id','revision','capture_time_ms','time_basis')},'evidence':evidence})
+            refs=current_source(db,item['asset_id'],item['revision'],policy)
+            if not refs:raise ValueError('Relationship source changed')
+            sources.append({**{k:item[k] for k in ('asset_id','revision','capture_time_ms','time_basis')},
+                'duration_seconds':contextual_duration(refs),'evidence':evidence})
         query_hash=identity(query.strip().casefold())
         payload={'schema_version':1,'kind':'contextual_collection_candidate','scope':scope,
+                 'discovery_type':discovery_type,'title':query.strip()[:120],'title_basis':'query_label',
                  'query_digest':query_hash,'sources':sources,'basis':result['basis'],
-                 'requires_review':True,'event_verified':False}
-        now=time.time();partition=scope+':'+query_hash
+                 'requires_review':True,'event_verified':False,'project_verified':False}
+        now=time.time();partition=scope+':'+discovery_type+':'+query_hash
         key=self._save(db,payload['kind'],partition,payload,now)
         db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind=? AND partition_key=? AND id!=? AND state='current'",(payload['kind'],partition,key))
         return key
@@ -484,18 +534,23 @@ class RelationshipLedger:
                     loc=consistent_location([location_value(ref) for ref in refs])
                     if loc is None or identity(loc)!=item['location_fingerprint']:return False
             else:
+                if 'duration_seconds' in item and contextual_duration(refs)!=item['duration_seconds']:return False
                 for evidence in item['evidence']:
                     if evidence_fingerprint(db,asset,rev,evidence['record_id'])!=evidence['fingerprint']:return False
         return True
 
-    def list(self,kind=None,limit=20):
+    def list(self,kind=None,limit=20, *, discovery_type=None):
         if kind not in (None,'recording_session_candidate','contextual_collection_candidate','spatiotemporal_session_candidate') or not 1<=limit<=50:raise ValueError('Invalid relationship filter')
+        if discovery_type is not None and discovery_type not in CONTEXT_DISCOVERY_TYPES:raise ValueError('Invalid contextual discovery type')
         with self.r.db() as db:
             db.execute('BEGIN')
             policy=relationship_policy(db);scope=relationship_scope(policy)
             sql="SELECT id,payload FROM contextual_relationships WHERE state='current' AND partition_key LIKE ?"
             args=[scope+':%']
             if kind:sql+=' AND kind=?';args.append(kind)
+            if discovery_type is not None:
+                sql+=" AND kind='contextual_collection_candidate' AND coalesce(json_extract(payload,'$.discovery_type'),'collection')=?"
+                args.append(discovery_type)
             rows=db.execute(sql+' ORDER BY updated DESC,id LIMIT ?',args+[limit*2]).fetchall()
             result=[]
             for key,raw in rows:
@@ -504,6 +559,14 @@ class RelationshipLedger:
                     if identity(payload)!=key or not self.valid(db,payload,policy):continue
                     if payload['kind']=='spatiotemporal_session_candidate':
                         for item in payload['sources']:item.pop('location_fingerprint',None)
+                    if payload['kind']=='contextual_collection_candidate':
+                        payload.setdefault('discovery_type','collection');payload.setdefault('project_verified',False)
+                        for source in payload['sources']:
+                            source.setdefault('duration_seconds',contextual_duration(current_source(db,source['asset_id'],source['revision'],policy)))
+                            for entry in source['evidence']:
+                                observation=json.loads(db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()[0])
+                                entry.update(contextual_evidence(observation,entry['record_id'],entry['channel']))
+                        payload.update(contextual_delivery(payload['sources']))
                     result.append({'relationship_id':key,**payload,'execution_authorized':False,'render_authorized':False})
                     if len(result)>=limit:break
                 except (ValueError,KeyError,TypeError,AttributeError):continue

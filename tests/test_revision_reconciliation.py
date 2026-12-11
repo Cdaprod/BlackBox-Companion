@@ -7,6 +7,7 @@ import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from bridge.production import ticks
 
 ROOT = Path(__file__).resolve().parents[1] / 'bridge'
 
@@ -69,7 +70,7 @@ class ReconciliationTests(unittest.TestCase):
         self.availability = extract_method('retrieval.py','Retrieval','availability',
                                            {'time':SimpleNamespace(time=lambda:self.now)})
         self.relationships = extract_method('production.py','Production','relationships',
-                                            {'json':json,'sqlite3':sqlite3})
+                                            {'json':json,'sqlite3':sqlite3,'ticks':ticks})
         self.service = SimpleNamespace(r=self.r)
         self.r.native = SimpleNamespace(perception=SimpleNamespace(enrich_cards=lambda cards:cards))
         for asset in ('a','b'):

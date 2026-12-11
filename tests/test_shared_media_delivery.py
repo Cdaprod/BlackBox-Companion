@@ -1,6 +1,7 @@
 """Shared media card delivery in the creative feed and library."""
 import base64
 import io
+import json
 import os
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -38,17 +39,28 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
     aid='a'*64
     asset=dict(asset_id=aid,revision='r1',source='apple_photos',media_type='video',filename='fixture.mov',duration=15,context=dict(description='Fixture recording'))
     beat=dict(asset_id=aid,revision='r1',filename='fixture.mov',start_us=1000000,end_us=8000000)
-    cut=dict(cut_id='fixture',manifest=dict(title='Fixture cut',director_note='Review evidence',duration_us=7000000,producer='destination_review',beats=[beat]),source_states=['current_reference'],role_hypotheses=[])
+    cut=dict(cut_id='fixture',manifest=dict(title='Cdaprod YouTube long-form',director_note='A video showing a CNC control cabinet. Review evidence',duration_us=7000000,producer='destination_review',beats=[beat]),source_states=['current_reference'],role_hypotheses=[])
+    second=dict(asset,asset_id='b'*64,filename='second.mov',duration=90,context=dict(description='Second fixture scene'))
+    second_beat=dict(beat,asset_id=second['asset_id'],filename=second['filename'],start_us=61000000,end_us=68000000)
+    cut['manifest']['beats'].append(second_beat)
+    cut['manifest']['duration_us']=14000000
+    cut['source_states'].append('current_reference')
     payloads={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),
        '/api/media/interval-suggestions':dict(suggestions=[]),'/api/media/relationships':dict(relationships=[]),
        '/api/media/narratives':dict(narratives=[]),'/api/media/production-opportunities':dict(opportunities=[]),
-       '/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[]),
+       '/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[dict(name='Fixture sequence',evidence_basis='Shared concepts',sequence_basis='Proposed order',opportunity_id='fixture-plan',scene_intervals=[beat,second_beat],assets=[second,asset])]),
        '/api/media/index/status':dict(analyzed_assets=1,discovered_assets=1,progressive=dict(policy=dict(enabled=True))),
-       '/api/media/card-context':dict(assets=[asset]),'/api/media/cuts/feed':dict(cuts=[cut],next_offset=None)}
-    calls=[]; errors=[]
+       '/api/media/card-context':dict(assets=[asset,second]),'/api/media/cuts/feed':dict(cuts=[cut],next_offset=None)}
+    event_plan=dict(chapters=[dict(index=1,beats=[second_beat],duration_us=7000000)],duration_us=7000000,source_count=1)
+    payloads['/api/media/discoveries/event-reviews']=dict(events=[dict(event_id='fixture-event',start_ms=1796947200000,
+        sources=[dict(asset_id=second['asset_id'],capture_time_ms=1796947200000,duration_seconds=90)],
+        described_count=1,highlight_eligible_count=1,located_together_count=0,basis='Fixture event evidence',
+        archive=event_plan,highlights=event_plan)])
+    calls=[]; previews=[]; errors=[]
     with sync_playwright() as p:
         browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
-        for width in [390,1440]:
+        for width in [390,844,1440]:
+            previews.clear();calls.clear()
             page=browser.new_page(viewport={'width':width,'height':900})
             page.on('pageerror',lambda e:errors.append(str(e)))
             def route(r):
@@ -57,6 +69,13 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
                 if path=='/':return r.fulfill(body=(ROOT/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
                 if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
                 if path.endswith('/thumbnail'):return r.fulfill(json=dict(state='ready',jpeg=poster,quality='retina'))
+                if path.endswith('/preview-frames'):
+                    seconds=3 if aid in path else 63
+                    return r.fulfill(json=dict(frames=[dict(seconds=0,jpeg='outside-interval'),dict(seconds=seconds,jpeg=poster),dict(seconds=89,jpeg='outside-interval')]))
+                if path=='/api/media/browser-previews' and r.request.method=='POST':
+                    body=json.loads(r.request.post_data)
+                    previews.append(body)
+                    return r.fulfill(json=dict(**body,session_id='f'*48,state='unavailable',network_allowed=False,original_export=False))
                 return r.fulfill(json=payloads.get(path,dict(state='pending',frames=[])))
             page.route('**/*',route)
             page.goto('https://companion.test/')
@@ -65,9 +84,134 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
             card=page.locator('.cut-source-card').first
             card.scroll_into_view_if_needed()
             expect(card.locator('.media-visual img')).to_be_visible()
+            expect(card.locator('.media-visual img')).to_have_attribute('data-source-seconds','3')
             expect(card.get_by_role('button',name='Play original video: fixture.mov')).to_be_visible()
+            expect(page.locator('#cut-channel .cut-proposal>strong')).to_have_text('A CNC control cabinet')
+            expect(page.locator('#cut-channel .cut-proposal').get_by_text('Destination: Cdaprod YouTube long-form',exact=True)).to_be_visible()
+            strip=page.locator('#cut-channel .cut-proposal .scene-strip').first
+            expect(strip.locator('.cut-source-card')).to_have_count(2)
+            assert strip.evaluate("el=>getComputedStyle(el).display==='flex'")
+            assert strip.evaluate("el=>{const a=el.children[0].getBoundingClientRect(),b=el.children[1].getBoundingClientRect();return b.x>a.x&&Math.abs(a.y-b.y)<2}")
+            assert strip.locator('.scene-panel').nth(1).evaluate("el=>getComputedStyle(el).clipPath.startsWith('polygon')")
+            assert strip.evaluate("el=>{const a=el.children[0].getBoundingClientRect(),b=el.children[1].getBoundingClientRect(),s=el.getBoundingClientRect();return a.right>b.left&&Math.abs(b.right-s.right)<3&&Math.abs(a.height-b.height)<2}")
+            expect(strip.get_by_text('SCENE 01',exact=True)).to_be_visible()
+            expect(strip.get_by_text('SCENE 02',exact=True)).to_be_visible()
+            expect(strip.locator('.scene-copy strong').nth(1)).to_have_text('Second fixture scene')
+            expect(card.locator('.media-body')).not_to_be_visible()
+            assert card.locator('[data-scene-play]').evaluate("el=>{const a=el.getBoundingClientRect(),b=el.closest('.scene-preview').getBoundingClientRect();return Math.abs((a.left+a.width/2)-(b.left+b.width/2))<3}")
+            if os.getenv('SCENE_REVIEW_CAPTURE') and width in [390,1440]:
+                strip.screenshot(path='/tmp/scene-review-'+str(width)+'.png')
+            details=page.locator('.cut-proposal .scene-details')
+            expect(details).to_have_count(1)
+            details.locator('summary').click()
+            expect(details.get_by_text('Second fixture scene').first).to_be_visible()
             assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
-            assert not [x for x in calls if x[0]=='POST' and ('browser-previews' in x[1] or '/api/portal/sync' in x[1])]
+            assert not previews
+            assert not [x for x in calls if x[0]=='POST' and '/api/portal/sync' in x[1]]
+            second_card=strip.locator('.cut-source-card').nth(1)
+            second_card.scroll_into_view_if_needed()
+            expect(second_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
+            second_card.get_by_role('button',name='Play original video: second.mov').click()
+            expect(page.locator('dialog .inspector-playback-status')).to_contain_text('unavailable')
+            assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
+            page.locator('dialog').get_by_role('button',name='Close',exact=True).click()
+            page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
+            plan=page.locator('#discovery-plans .scene-strip').first
+            expect(plan.locator('.scene-preview')).to_have_count(2)
+            expect(plan.get_by_text('SCENE 02',exact=True)).to_be_visible()
+            assert plan.evaluate("el=>{const a=el.children[0].getBoundingClientRect(),b=el.children[1].getBoundingClientRect(),s=el.getBoundingClientRect();return a.right>b.left&&Math.abs(b.right-s.right)<3&&Math.abs(a.height-b.height)<2}")
+            expect(plan.locator('.media-body').first).not_to_be_visible()
+            assert plan.locator('[data-scene-play]').first.evaluate("el=>getComputedStyle(el,'::after').borderLeftWidth==='14px'")
+            expect(plan.locator('.scene-copy strong').first).to_have_text('Fixture recording')
+            plan_card=plan.locator('.scene-preview').nth(1)
+            plan_card.scroll_into_view_if_needed()
+            expect(plan_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
+            plan_card.get_by_role('button',name='Play original video: second.mov').click()
+            expect(page.locator('dialog .inspector-playback-status')).to_contain_text('unavailable')
+            assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
+            page.locator('dialog').get_by_role('button',name='Close',exact=True).click()
+            page.locator('#view-assets .asset-nav a[href="#asset-discoveries"]').click()
+            page.locator('#event-reviews').get_by_role('button',name='Discover events',exact=True).click()
+            event_card=page.locator('#event-reviews .scene-preview').first
+            event_card.scroll_into_view_if_needed()
+            expect(event_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
+            event_card.get_by_role('button',name='Play original video: second.mov').click()
+            expect(page.locator('dialog .inspector-playback-status')).to_contain_text('unavailable')
+            assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
+            page.locator('dialog').get_by_role('button',name='Close',exact=True).click()
             page.close()
         browser.close()
+    assert not errors,errors
+
+
+def test_projects_retrieve_and_recall_typed_multimodal_groups():
+    """Project grouping uses saved speech evidence and exact cross-date intervals."""
+    from urllib.parse import parse_qs
+    image=io.BytesIO()
+    Image.new('RGB',(768,432),(90,120,100)).save(image,'JPEG')
+    poster=base64.b64encode(image.getvalue()).decode()
+    assets=[dict(asset_id=c*64,revision='r1',source='apple_photos',media_type='video',filename=name,duration=90,
+                 context=dict(description=description)) for c,name,description in [('a','explanation.mov','Controller explanation'),('b','wiring.mov','Cabinet wiring')]]
+    intervals=[dict(asset_id=a['asset_id'],revision='r1',start_us=start,end_us=start+7000000,evidence_id='e'+str(i),evidence_modality='speech' if i==0 else 'visual') for i,(a,start) in enumerate(zip(assets,[61000000,21000000]))]
+    speech='GRBL connects the controller to the stepper drivers. <script>unsafe()</script>'
+    sources=[dict(asset_id=a['asset_id'],revision='r1',capture_time_ms=1700000000000+i*86400000*60,
+                  evidence=[dict(record_id='e'+str(i),modality='speech' if i==0 else 'visual',channel='text',start_seconds=intervals[i]['start_us']/1000000,
+                                 end_seconds=intervals[i]['end_us']/1000000,excerpt=speech if i==0 else 'Terminal blocks and wiring')],scene_intervals=[intervals[i]]) for i,a in enumerate(assets)]
+    group=dict(kind='contextual_collection_candidate',discovery_type='project',title='CNC controller',title_basis='query_label',sources=sources,scene_intervals=intervals,
+               modality_coverage=dict(speech_sources=1,visual_sources=1,multimodal_sources=0,source_count=2),basis='Current retrieved evidence',requires_review=True)
+    calls=[];errors=[]
+    defaults={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),'/api/media/card-context':dict(assets=list(reversed(assets))),
+              '/api/media/interval-suggestions':dict(suggestions=[]),'/api/media/relationships':dict(relationships=[]),'/api/media/narratives':dict(narratives=[]),
+              '/api/media/production-opportunities':dict(opportunities=[]),'/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[]),
+              '/api/media/index/status':dict(analyzed_assets=2,discovered_assets=2,progressive=dict(policy=dict(enabled=True)))}
+    with sync_playwright() as p:
+        browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+        for width in [390,1440]:
+            page=browser.new_page(viewport=dict(width=width,height=900))
+            page.on('pageerror',lambda error:errors.append(str(error)))
+            def route(r):
+                path=urlsplit(r.request.url).path;params=parse_qs(urlsplit(r.request.url).query)
+                calls.append((r.request.method,path,params))
+                if path=='/':return r.fulfill(body=(ROOT/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
+                if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
+                if path.endswith('/preview-frames'):return r.fulfill(json=dict(frames=[dict(seconds=0,jpeg='wrong-scene'),dict(seconds=63 if '/'+assets[0]['asset_id']+'/' in path else 23,jpeg=poster)]))
+                if path in ['/api/media/discoveries/context','/api/media/relationships/context']:
+                    return r.fulfill(json=dict(group,discovery_type=params['discovery_type'][0],relationship_id='saved-project' if r.request.method=='POST' else None))
+                if path=='/api/media/relationships/collections':
+                    return r.fulfill(json=dict(relationships=[dict(group,discovery_type=params['discovery_type'][0],relationship_id='saved-project')]))
+                return r.fulfill(json=defaults.get(path,dict(state='pending',frames=[])))
+            page.route('**/*',route)
+            page.goto('https://companion.test/')
+            page.locator('#open-media-library').click()
+            page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
+            panel=page.locator('#contextual-discoveries')
+            expect(panel.get_by_label('Discovery type').locator('option')).to_have_count(5)
+            expect(panel.get_by_text('CNC controller',exact=True)).to_be_visible()
+            panel.get_by_label('Project or topic to discover').fill('CNC controller')
+            panel.get_by_role('button',name='Find related recordings',exact=True).click()
+            expect(panel.get_by_role('status')).to_contain_text('Reviewable candidate group')
+            expect(panel.get_by_text('project candidate · 2 sources · 1 with speech · 1 with visual evidence · 0 with both')).to_be_visible()
+            strip=panel.locator('.scene-strip')
+            expect(strip.locator('.scene-preview')).to_have_count(2)
+            assert panel.locator('.scene-deliverable').evaluate('el=>el.getBoundingClientRect().width>el.parentElement.getBoundingClientRect().width*.95')
+            expect(strip.locator('.scene-copy strong').first).to_have_text('Controller explanation')
+            strip.locator('.scene-preview').first.scroll_into_view_if_needed()
+            expect(strip.locator('.scene-preview img').first).to_have_attribute('data-source-seconds','63')
+            evidence=panel.locator('.scene-details').last
+            evidence.locator('summary').click()
+            expect(evidence.locator('blockquote')).to_have_text(speech)
+            expect(evidence.get_by_text('Recorded speech · 61.00s–68.00s',exact=True)).to_be_visible()
+            assert evidence.locator('script').count()==0
+            if os.getenv('SCENE_REVIEW_CAPTURE'):
+                panel.screenshot(path='/tmp/scene-review-'+str(width)+'.png')
+            panel.get_by_role('button',name='Save discovered group',exact=True).click()
+            expect(panel.get_by_role('status')).to_contain_text('Saved current group')
+            panel.get_by_label('Discovery type').select_option('tutorial')
+            expect(panel.get_by_role('status')).to_contain_text('1 saved tutorial groups')
+            expect(panel.get_by_text('tutorial candidate · 2 sources · 1 with speech · 1 with visual evidence · 0 with both')).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
+            page.close()
+        browser.close()
+    assert any(method=='POST' and path=='/api/media/relationships/context' and params.get('discovery_type')==['project'] for method,path,params in calls)
+    assert not any(method=='POST' and ('browser-previews' in path or 'preview-frames' in path or 'portal' in path) for method,path,params in calls)
     assert not errors,errors

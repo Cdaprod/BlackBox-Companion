@@ -11,6 +11,81 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 COOKIE = 'blackbox_operator'
+SESSION_MAX_AGE = 365 * 86400
+SESSION_RENEW_WINDOW = 30 * 86400
+
+
+def session_digest(secret, value):
+    return hmac.new(secret.encode(), ('session:' + value).encode(), hashlib.sha256).hexdigest()
+
+
+def credential_generation(db, secret):
+    row = db.execute('SELECT digest FROM credential WHERE id=1').fetchone()
+    if row:
+        return row[0].hex()
+    return hmac.new(secret.encode(), ('configured:' + os.getenv('OPERATOR_PASSWORD', '')).encode(), hashlib.sha256).hexdigest()
+
+
+def issue_session(secret, legacy=None):
+    value = 'v2.' + secrets.token_urlsafe(40)
+    stamp = int(time.time())
+    db = database()
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('DELETE FROM operator_sessions WHERE expires<=?', (stamp,))
+            legacy_digest = session_digest(secret, legacy) if legacy else None
+            if legacy_digest and db.execute('SELECT 1 FROM operator_legacy_revocations WHERE digest=? AND expires>?', (legacy_digest, stamp)).fetchone():
+                raise HTTPException(401, 'Sign in to Companion first')
+            db.execute('INSERT INTO operator_sessions VALUES(?,?,?,?)',
+                       (session_digest(secret, value), credential_generation(db, secret), stamp + SESSION_MAX_AGE, legacy_digest))
+    finally:
+        db.close()
+    return value
+
+
+def session_expiry(secret, value, renew=False):
+    if len(secret) < 24 or not value.startswith('v2.') or len(value) > 100:
+        return None
+    stamp = int(time.time())
+    db = database()
+    try:
+        with db:
+            if renew:
+                db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT generation,expires FROM operator_sessions WHERE digest=?',
+                             (session_digest(secret, value),)).fetchone()
+            if not row or row[1] <= stamp or not hmac.compare_digest(row[0], credential_generation(db, secret)):
+                return None
+            expires = row[1]
+            if renew and expires - stamp < SESSION_RENEW_WINDOW:
+                expires = stamp + SESSION_MAX_AGE
+                db.execute('UPDATE operator_sessions SET expires=? WHERE digest=?',
+                           (expires, session_digest(secret, value)))
+            return expires
+    finally:
+        db.close()
+
+
+def revoke_session(secret, value):
+    if len(secret) < 24 or not value or len(value) > 200:
+        return
+    db = database()
+    try:
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            digest = session_digest(secret, value)
+            row = db.execute('SELECT legacy_digest FROM operator_sessions WHERE digest=?', (digest,)).fetchone()
+            legacy_digest = (row[0] if row else None) if value.startswith('v2.') else digest
+            db.execute('DELETE FROM operator_sessions WHERE digest=?', (digest,))
+            if legacy_digest:
+                stamp = int(time.time())
+                db.execute('DELETE FROM operator_legacy_revocations WHERE expires<=?', (stamp,))
+                db.execute('INSERT OR REPLACE INTO operator_legacy_revocations VALUES(?,?)',
+                           (legacy_digest, stamp + 43201))
+                db.execute('DELETE FROM operator_sessions WHERE legacy_digest=?', (legacy_digest,))
+    finally:
+        db.close()
 
 
 def signed_cookie(secret, expires):
@@ -26,11 +101,20 @@ def signed_cookie(secret, expires):
 
 def authorized(req: Request, secret: str):
     value = req.cookies.get(COOKIE, '')
+    if value.startswith('v2.'):
+        return session_expiry(secret, value) is not None
     try:
         expires = int(value.split('.')[0])
     except ValueError:
         return False
-    return len(secret) >= 24 and int(time.time()) < expires <= int(time.time()) + 43201 and hmac.compare_digest(value, signed_cookie(secret, expires))
+    if not (len(secret) >= 24 and int(time.time()) < expires <= int(time.time()) + 43201 and hmac.compare_digest(value, signed_cookie(secret, expires))):
+        return False
+    db = database()
+    try:
+        return not db.execute('SELECT 1 FROM operator_legacy_revocations WHERE digest=? AND expires>?',
+                              (session_digest(secret, value), int(time.time()))).fetchone()
+    finally:
+        db.close()
 
 
 def same_origin(req):
@@ -55,6 +139,8 @@ def database():
     db = sqlite3.connect(path, timeout=15)
     db.execute('CREATE TABLE IF NOT EXISTS invitations (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
     db.execute('CREATE TABLE IF NOT EXISTS credential (id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB, digest BLOB)')
+    db.execute('CREATE TABLE IF NOT EXISTS operator_sessions (digest TEXT PRIMARY KEY, generation TEXT NOT NULL, expires INTEGER NOT NULL, legacy_digest TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS operator_legacy_revocations (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
     path.chmod(0o600)
     return db
 
@@ -72,11 +158,15 @@ def password_valid(password):
     return len(configured) >= 24 and hmac.compare_digest(password.encode(), configured.encode())
 
 
-def login_response(secret):
-    response = JSONResponse({'authenticated': True})
-    response.set_cookie(COOKIE, signed_cookie(secret, int(time.time()) + 43200), httponly=True,
-                        secure=os.getenv('COOKIE_SECURE', 'true').lower() == 'true', samesite='strict', max_age=43200, path='/')
+def session_response(value, max_age=SESSION_MAX_AGE):
+    response = JSONResponse({'authenticated': True}, headers={'Cache-Control': 'no-store'})
+    response.set_cookie(COOKIE, value, httponly=True,
+                        secure=os.getenv('COOKIE_SECURE', 'true').lower() == 'true', samesite='strict', max_age=max_age, path='/')
     return response
+
+
+def login_response(secret, legacy=None):
+    return session_response(issue_session(secret, legacy))
 
 
 def install(app, get_secret):
@@ -144,12 +234,26 @@ def install(app, get_secret):
 
     @app.get('/auth/operator/check')
     async def check(req: Request):
-        if not authorized(req, get_secret()): raise HTTPException(401, 'Sign in to Companion first')
-        return {'authenticated': True}
+        key = get_secret()
+        if not authorized(req, key): raise HTTPException(401, 'Sign in to Companion first')
+        value = req.cookies.get(COOKIE, '')
+        if not value.startswith('v2.'):
+            return login_response(key, legacy=value)
+        expires = session_expiry(key, value)
+        if expires is None: raise HTTPException(401, 'Sign in to Companion first')
+        if expires - int(time.time()) < SESSION_RENEW_WINDOW:
+            renewed = session_expiry(key, value, renew=True)
+            if renewed is None: raise HTTPException(401, 'Sign in to Companion first')
+            return session_response(value, renewed - int(time.time()))
+        return JSONResponse({'authenticated': True}, headers={'Cache-Control': 'no-store'})
 
     @app.post('/auth/operator/logout')
     async def logout(req: Request):
         same_origin(req)
-        response = JSONResponse({'authenticated': False})
-        response.delete_cookie(COOKIE, path='/')
+        key = get_secret()
+        if authorized(req, key):
+            revoke_session(key, req.cookies.get(COOKIE, ''))
+        response = JSONResponse({'authenticated': False}, headers={'Cache-Control': 'no-store'})
+        response.delete_cookie(COOKIE, path='/', httponly=True,
+                               secure=os.getenv('COOKIE_SECURE', 'true').lower() == 'true', samesite='strict')
         return response
