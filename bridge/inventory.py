@@ -61,6 +61,7 @@ class Inventory:
                       payload TEXT NOT NULL, observed_at TEXT NOT NULL, synced_at TEXT NOT NULL, present INTEGER NOT NULL);
                     CREATE TABLE IF NOT EXISTS syncs (id INTEGER PRIMARY KEY, source TEXT, collection TEXT,
                       observed_at TEXT, synced_at TEXT, count INTEGER);
+                    CREATE TABLE IF NOT EXISTS portal_sync_policy (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS earnings (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT,
                       observed_at TEXT, source TEXT);
                     ''')
@@ -158,6 +159,37 @@ class Inventory:
             if not r:
                 raise ValueError('Video not found')
             return dict(json.loads(r['payload']), present=bool(r['present']), observed_at=r['observed_at'], synced_at=r['synced_at'])
+        finally:
+            db.close()
+
+    def portal_sync_state(self):
+        db = self.connect()
+        try:
+            row = db.execute('SELECT payload FROM portal_sync_policy WHERE id=1').fetchone()
+            return json.loads(row['payload']) if row else {}
+        finally:
+            db.close()
+
+    def save_portal_sync_state(self, state):
+        db = self.connect()
+        try:
+            with db:
+                db.execute('INSERT OR REPLACE INTO portal_sync_policy VALUES(1,?)', (json.dumps(state),))
+        finally:
+            db.close()
+
+    def update_portal_earnings(self, values, observed_at):
+        # Account-only observations never change portfolio membership or freshness.
+        if not values:
+            return
+        db = self.connect()
+        try:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                previous = db.execute('SELECT observed_at FROM earnings WHERE id=1').fetchone()
+                if not previous or observed_at >= previous['observed_at']:
+                    db.execute('INSERT OR REPLACE INTO earnings VALUES(1,?,?,?)',
+                               (json.dumps(values), observed_at, 'authenticated BlackBox account summary'))
         finally:
             db.close()
 

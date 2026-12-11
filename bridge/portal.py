@@ -10,6 +10,7 @@ import logging
 import time
 import re
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs, unquote
 try:
@@ -77,6 +78,54 @@ class PortalService:
         self.network_diagnostics = []
         self.rate_limit_until = 0
         self.next_detail_at = 0
+        self.auto_sync = os.getenv('PORTAL_AUTO_SYNC_ENABLED', 'false').lower() == 'true'
+        try:
+            self.sync_interval = max(86400, int(os.getenv('PORTAL_SYNC_INTERVAL_SECONDS', '86400')))
+        except ValueError:
+            self.sync_interval = 86400
+            self.auto_sync = False
+        self._policy = None
+        self._sync_active = False
+        self._blocked_reason = None
+        self._request_count = 0
+
+    def policy(self):
+        if self._policy is None:
+            self._policy = self.store.portal_sync_state()
+        return self._policy
+
+    def save_policy(self, **updates):
+        state = {**self.policy(), **updates}
+        self.store.save_portal_sync_state(state)
+        self._policy = state
+
+    def suspend(self, reason, delay=0):
+        self._blocked_reason = reason
+        self.save_policy(suspended_reason=reason, retry_after=max(
+            float(self.policy().get('retry_after', 0)), time.time()+delay if delay else 0))
+
+    def require_remote_allowed(self):
+        if self._blocked_reason:
+            raise ValueError('BlackBox access paused: ' + self._blocked_reason)
+
+    def observe_request(self, request):
+        if self._sync_active and remote_url(request.url):
+            self._request_count += 1
+
+    def cooldown_active(self):
+        return float(self.policy().get('retry_after', 0)) > time.time()
+
+    async def close_browser(self):
+        if self.context:
+            await self.context.close()
+            self.context = None
+        self.page = None
+        if self.playwright:
+            await self.playwright.stop()
+            self.playwright = None
+        if self.profile_guard:
+            self.profile_guard.close()
+            self.profile_guard = None
 
     def report(self, stage, **details):
         self.progress.update(stage=stage, **details)
@@ -88,6 +137,7 @@ class PortalService:
             history = self.store.list(limit=1)['sync_history']
             if history:
                 self.last_success = history[0]['synced_at']
+        policy = self.policy()
         progress = dict(self.progress)
         if self.state == 'synchronizing' and hasattr(self, 'started'):
             progress['duration_seconds'] = round(time.monotonic() - self.started, 1)
@@ -97,7 +147,12 @@ class PortalService:
                 'portal_connected': self.last_authenticated and self.state not in ('disconnected', 'expired', 'awaiting_login'),
                 'last_success': self.last_success, 'browser_url': '/browser/vnc.html?autoconnect=1&resize=scale&path=browser/websockify',
                 'session_private': True, 'production_inventory': True, 'error_kind': self.error_kind,
-                'login_page_ready': self.login_page_ready, 'progress': progress}
+                'login_page_ready': self.login_page_ready, 'progress': progress,
+                'sync_policy': {'mode': 'scheduled_account_summary' if self.auto_sync else 'manual',
+                    'interval_seconds': self.sync_interval, 'next_sync_at': policy.get('next_sync_at') if self.auto_sync else None,
+                    'suspended_reason': policy.get('suspended_reason'), 'retry_after': policy.get('retry_after'),
+                    'last_request_count': policy.get('last_request_count'), 'last_summary_success': policy.get('last_summary_success'),
+                    'current_request_count': self._request_count if self._sync_active else None}}
 
     def set_state(self, state, message, error_kind=None):
         self.state, self.message = state, message
@@ -106,9 +161,11 @@ class PortalService:
     async def start(self):
         if not self.enabled:
             return
-        # Restore session automatically; task failure never prevents serving cached inventory.
-        self.task = asyncio.create_task(self.restore())
-        self.timer = asyncio.create_task(self.schedule())
+        # Startup is local-only. A saved session marker is not a verified session.
+        if self.auto_sync:
+            if not self.policy().get('next_sync_at'):
+                self.save_policy(next_sync_at=time.time()+self.sync_interval)
+            self.timer = asyncio.create_task(self.schedule())
         self.monitor = asyncio.create_task(self.watch_authentication())
 
     async def stop(self):
@@ -119,13 +176,7 @@ class PortalService:
             if task:
                 try: await task
                 except asyncio.CancelledError: pass
-        if self.context:
-            await self.context.close()
-        if self.playwright:
-            await self.playwright.stop()
-        if self.profile_guard:
-            self.profile_guard.close()
-            self.profile_guard = None
+        await self.close_browser()
 
     def acquire_profile(self):
         self.profile.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -166,19 +217,29 @@ class PortalService:
         self.context = await self.playwright.chromium.launch_persistent_context(str(self.profile), **options)
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         self.page.set_default_timeout(20000)
+        self.page.on('request', self.observe_request)
         self.page.on('response', self.observe_response)
 
     async def observe_response(self, response):
         # Retain transport diagnostics only: never headers, cookies, query strings,
         # or response bodies (the portal's inventory payload is opaque).
-        if not remote_url(response.url) or not urlparse(response.url).path.startswith('/api/'):
+        if not remote_url(response.url):
             return
         retry_after = response.headers.get('retry-after', '')
         if response.status == 429:
-            try: delay = max(1, int(retry_after))
-            except ValueError: delay = 60
+            try:
+                delay = max(1, int(retry_after))
+            except ValueError:
+                try: delay = max(1, int(parsedate_to_datetime(retry_after).timestamp()-time.time()))
+                except (ValueError, TypeError, OverflowError): delay = 3600
             self.rate_limit_until = max(self.rate_limit_until, time.monotonic() + delay)
+            self.suspend('rate_limited', delay)
             logger.warning('portal_rate_limit retry_after_seconds=%s', delay)
+        elif self._sync_active and response.status in (401, 403) and (
+                urlparse(response.url).path.startswith('/api/') or response.request.is_navigation_request()):
+            self.suspend('authentication_required' if response.status == 401 else 'access_restricted')
+        if not urlparse(response.url).path.startswith('/api/'):
+            return
         self.network_diagnostics.append({'retry_after': retry_after if retry_after.isdigit() else None, 'path': urlparse(response.url).path,
             'status': response.status, 'method': response.request.method})
         self.network_diagnostics = self.network_diagnostics[-30:]
@@ -214,39 +275,39 @@ class PortalService:
             return False
         # Visible positive account markers required; a non-login URL alone proves nothing.
         text = await self.page.locator('body').inner_text()
+        if re.search(r'verify (?:that )?you are human|access denied|too many requests|unusual activity|request blocked', text, re.I):
+            self.suspend('access_restricted')
+            return False
         return bool(re.search(r'total revenue to date|inventory and status of my own assets|submitted\s+content', text, re.I))
 
     async def verify_locked(self):
+        self.require_remote_allowed()
         await self.ensure_browser()
         await self.page.goto(PORTAL + '/dashboard', wait_until='domcontentloaded')
+        self.require_remote_allowed()
         try:
             await self.page.get_by_text(re.compile(r'total revenue to date|submitted\s+content|Username', re.I)).first.wait_for(timeout=15000)
         except Exception:
             pass
         if not await self.is_authenticated():
+            if self._sync_active and not self._blocked_reason:
+                self.suspend('authentication_required')
+            self.require_remote_allowed()
             self.set_state('expired' if self.last_authenticated or (self.profile / '.authenticated').exists() else 'awaiting_login',
                            'Sign in directly to BlackBox in the embedded browser, then Verify session')
             return False
+        self.require_remote_allowed()
         self.last_authenticated = True
         (self.profile / '.authenticated').touch(mode=0o600)
         self.set_state('authenticated', 'BlackBox session verified; inventory can be synchronized')
         return True
 
-    async def restore(self):
-        try:
-            async with self.lock:
-                valid = await self.verify_locked()
-            if valid:
-                await self.synchronize()
-        except Exception as exc:
-            if self.login_task and not self.login_task.done(): return
-            self.set_state('error', 'BlackBox did not respond during connection recovery. Connect your account to retry; cached inventory is preserved.', 'connection')
-
     async def login(self):
         if not self.enabled:
             raise ValueError('Private account browser is not available')
-        if self.login_task and not self.login_task.done():
+        if self.cooldown_active() or self._sync_active or (self.task and not self.task.done()) or (self.login_task and not self.login_task.done()):
             return self.status()
+        self._blocked_reason = None
         self.login_page_ready = False
         self.set_state('awaiting_login', 'Opening BlackBox securely. Complete login in the private browser.')
         self.login_task = asyncio.create_task(self.open_login_page())
@@ -265,49 +326,76 @@ class PortalService:
                 self.set_state('error', 'BlackBox could not be opened. Please reconnect; your saved portfolio is preserved.', 'connection')
 
     async def verify(self):
+        if self.cooldown_active() or self._sync_active or self.lock.locked() or (self.task and not self.task.done()):
+            return self.status()
+        self._blocked_reason = None
         async with self.lock:
-            await self.verify_locked()
+            if await self.verify_locked():
+                self.save_policy(suspended_reason=None, retry_after=0, next_sync_at=time.time()+self.sync_interval)
+                if self.status()['last_success']:
+                    await self.close_browser()
         return self.status()
 
     async def disconnect(self):
+        if self._sync_active or (self.task and not self.task.done()):
+            return self.status()
         async with self.lock:
+            # Clear the saved session even if its browser was closed after the last sync.
+            if not self.context and (self.profile / '.authenticated').exists() and self.enabled:
+                await self.ensure_browser()
             if self.context:
                 await self.context.clear_cookies()
                 # Clear portal-local session tokens as well as cookies through a fresh profile context.
                 if remote_url(self.page.url):
                     await self.page.evaluate('localStorage.clear(); sessionStorage.clear()')
-                await self.context.close()
-                self.context = None
+                # Clear portal-origin storage without navigating to the remote site.
+                session = await self.context.new_cdp_session(self.page)
+                try:
+                    await session.send('Storage.clearDataForOrigin', {'origin': PORTAL, 'storageTypes': 'local_storage'})
+                finally:
+                    await session.detach()
+                await self.close_browser()
             (self.profile / '.authenticated').unlink(missing_ok=True)
             self.last_authenticated = False
+            self.save_policy(suspended_reason='disconnected')
             self.set_state('disconnected', 'BlackBox session disconnected; last successful inventory retained')
         return self.status()
 
     async def watch_authentication(self):
         while True:
             await asyncio.sleep(3)
-            if self.state not in ('awaiting_login', 'expired') or self.lock.locked() or not self.page:
+            if self.state != 'awaiting_login' or self.cooldown_active() or self._blocked_reason or self.lock.locked() or not self.page:
                 continue
             try:
                 # Observe the existing page; never navigate away while a person is typing.
                 if remote_url(self.page.url) and re.search(r'/auth/|/login', urlparse(self.page.url).path, re.I):
                     self.login_page_ready = await self.page.locator('input[type=password]').count() > 0
-                if await self.is_authenticated():
+                if await self.is_authenticated() and not self._blocked_reason:
                     self.last_authenticated = True
                     (self.profile / '.authenticated').touch(mode=0o600)
-                    self.set_state('authenticated', 'Account connected. Importing your portfolio…')
-                    self.queue_sync()
+                    self.save_policy(suspended_reason=None, retry_after=0, next_sync_at=time.time()+self.sync_interval)
+                    self.set_state('authenticated', 'Account connected; saved portfolio available')
+                    if not self.status()['last_success']:
+                        self.queue_sync()
+                    else:
+                        async with self.lock:
+                            await self.close_browser()
             except Exception:
                 pass
 
     async def schedule(self):
-        interval = max(60, int(os.getenv('PORTAL_SYNC_INTERVAL_SECONDS', '3600')))
         while True:
-            await asyncio.sleep(interval)
-            if self.state == 'authenticated' and not self.lock.locked():
-                await self.synchronize()
+            await asyncio.sleep(60)
+            policy = self.policy()
+            if (self.auto_sync and not policy.get('suspended_reason') and not self.cooldown_active()
+                    and time.time() >= policy.get('next_sync_at', float('inf'))
+                    and (self.profile / '.authenticated').exists()
+                    and self.state not in ('awaiting_login', 'expired')
+                    and not self.lock.locked() and not (self.task and not self.task.done())):
+                await self.synchronize(summary_only=True)
 
     async def navigate_collection(self, collection, config):
+        self.require_remote_allowed()
         url = config.get('url')
         if url:
             if not remote_url(url):
@@ -327,30 +415,29 @@ class PortalService:
             await first.first.click()
 
     async def capture_details(self, table, row_index, filename):
+        self.require_remote_allowed()
         if not await table.locator('tbody tr').nth(row_index).get_by_text('View', exact=True).count():
             return {}
-        for attempt in range(3):
-            delay = max(self.rate_limit_until, self.next_detail_at)-time.monotonic()
-            if delay > 0:
-                reason = 'BlackBox rate limit; waiting to retry' if self.rate_limit_until > time.monotonic() else 'Waiting before the next metadata request'
-                self.report('extract_metadata', waiting_reason=reason, retry_after_seconds=round(delay))
-                await asyncio.sleep(delay)
-            self.report('extract_metadata', waiting_reason=None, retry_after_seconds=None)
-            try:
-                details = await self.capture_details_once(table, row_index, filename)
-                self.next_detail_at = time.monotonic()+6
-                return details
-            except Exception:
-                if self.rate_limit_until <= time.monotonic() or attempt == 2: raise
-                self.next_detail_at = self.rate_limit_until
-        raise ValueError('BlackBox metadata could not be retrieved after rate-limit recovery')
+        self.require_remote_allowed()
+        delay = self.next_detail_at-time.monotonic()
+        if delay > 0:
+            self.report('extract_metadata', waiting_reason='Waiting before the next metadata request', retry_after_seconds=round(delay))
+            await asyncio.sleep(delay)
+        self.require_remote_allowed()
+        self.report('extract_metadata', waiting_reason=None, retry_after_seconds=None)
+        details = await self.capture_details_once(table, row_index, filename)
+        self.require_remote_allowed()
+        self.next_detail_at = time.monotonic()+6
+        return details
 
     async def capture_details_once(self, table, row_index, filename):
         row = table.locator('tbody tr').nth(row_index)
         view = row.get_by_text('View', exact=True)
         if not await view.count():
             return {}
+        self.require_remote_allowed()
         await view.click()
+        self.require_remote_allowed()
         detail = self.page.locator('app-footage-details')
         await detail.wait_for(state='visible')
         try:
@@ -358,6 +445,7 @@ class PortalService:
             more = detail.get_by_text('Click to see metadata details.', exact=True)
             if not await detail.locator('textarea[name=keywords]').count():
                 await more.wait_for(state='visible')
+                self.require_remote_allowed()
                 await more.click()
             await detail.locator('textarea[name=keywords]').wait_for(state='visible')
             return await detail.evaluate(r"""el => ({
@@ -370,8 +458,9 @@ class PortalService:
             raise
         finally:
             close = detail.get_by_role('button', name='Close', exact=True)
-            if await close.count(): await close.click()
-            await detail.wait_for(state='hidden')
+            if not self._blocked_reason:
+                if await close.count(): await close.click()
+                await detail.wait_for(state='hidden')
 
     async def capture_collection(self, collection, config):
         await self.navigate_collection(collection, config)
@@ -390,6 +479,7 @@ class PortalService:
             if not re.search(r'no (?:matching )?(?:records|data)|no .*found', text, re.I):
                 raise ValueError('Empty collection lacks a visible empty-state confirmation')
         for page_index in range(1000 if total else 0):
+            self.require_remote_allowed()
             raw = await table.evaluate('''table => {
               const norm = s => s.toLowerCase().replace(/[^a-z0-9]/g,'');
               const headers = [...table.querySelectorAll('thead th')].map(x=>norm(x.innerText));
@@ -406,6 +496,7 @@ class PortalService:
             if page_index == 0:
                 self.report('extract_metadata', expected_pages=(total+len(raw)-1)//len(raw))
             for row_index, row in enumerate(raw):
+                self.require_remote_allowed()
                 asset_id = stable_id(row)
                 image = table.locator('tbody tr').nth(row_index).locator('img').first
                 if await image.count() and await image.is_visible():
@@ -451,6 +542,7 @@ class PortalService:
             label = ' '.join([await next_button.first.inner_text(), await next_button.first.get_attribute('aria-label') or '', await next_button.first.get_attribute('title') or '']).strip()
             if not re.fullmatch(r'(?:Next(?:\s+page)?|[›>»])(?:\s+(?:Next(?:\s+page)?|[›>»]))?', label, re.I):
                 raise ValueError('Pagination control is not visibly labeled Next; refusing an unknown action')
+            self.require_remote_allowed()
             await next_button.first.click()
             await self.page.wait_for_function('(old) => [...document.querySelectorAll("table")].some(t => /File\\s*Name/i.test(t.innerText) && t.innerText !== old)', arg=previous)
             await self.page.wait_for_timeout(300)
@@ -469,34 +561,57 @@ class PortalService:
             if match: earnings[key] = match[1].replace(',', '')
         return earnings or None
 
-    async def synchronize(self):
-        if self.lock.locked():
+    async def synchronize(self, summary_only=False):
+        if not self.enabled or self._sync_active or self.lock.locked() or self.cooldown_active():
             return self.status()
+        if summary_only and (not self.auto_sync or self.policy().get('suspended_reason')):
+            return self.status()
+        if self.policy().get('suspended_reason') in ('authentication_required', 'access_restricted', 'disconnected'):
+            return self.status()
+        self._blocked_reason = None
+        self._sync_active = True
+        self._request_count = 0
         self.started = time.monotonic()
         self.progress = {'pages_retrieved': 0, 'records_discovered': 0, 'expected_count': None}
         try:
             async with self.lock:
+                self.save_policy(next_sync_at=time.time()+self.sync_interval, suspended_reason=None, retry_after=0)
                 self.report('verify_session')
                 if not await self.verify_locked():
                     return self.status()
-                self.set_state('synchronizing', 'Reading all portal pages; previous inventory remains available')
+                self.set_state('synchronizing', 'Refreshing account totals' if summary_only else 'Reading portal pages; previous inventory remains available')
                 self.report('retrieve_earnings')
                 earnings = await self.dashboard_earnings()
+                self.require_remote_allowed()
+                if summary_only:
+                    stamp = datetime.now(timezone.utc).isoformat()
+                    if not earnings:
+                        raise ValueError('No verified account totals; saved data preserved')
+                    self.store.update_portal_earnings(earnings, stamp)
+                    self.save_policy(last_summary_success=stamp)
+                    self.report('complete')
+                    self.set_state('authenticated', 'Account totals refreshed; saved portfolio unchanged')
+                    return self.status()
                 config = json.loads(self.config_path.read_text()) if self.config_path.exists() else {}
                 captures = []
                 # Capture every collection before committing either, preserving data on auth/network failure.
                 for collection in ('submitted', 'workspace'):
                     self.report('discover_content', collection=collection, page=None)
+                    self.require_remote_allowed()
                     await self.page.goto(PORTAL + '/dashboard', wait_until='domcontentloaded')
+                    self.require_remote_allowed()
                     captures.append(await self.capture_collection(collection, config.get(collection, {})))
                 captures[0].earnings = earnings
                 self.report('reconcile_inventory')
+                self.require_remote_allowed()
                 self.store.sync_batch(captures)
                 self.report('complete')
                 self.last_success = datetime.now(timezone.utc).isoformat()
                 self.set_state('authenticated', 'Inventory synchronized successfully, including every captured page')
         except Exception as exc:
             logger.exception('sync_failed stage=%s exception=%s', self.progress.get('stage'), type(exc).__name__)
+            if not self.policy().get('suspended_reason'):
+                self.suspend('synchronization_failed')
             failed_stage = self.progress.get('stage')
             reason = str(exc) if isinstance(exc, ValueError) else ('BlackBox did not finish loading in time' if type(exc).__name__ == 'TimeoutError' else type(exc).__name__)
             self.report('failed', failed_stage=failed_stage, failure_reason=reason)
@@ -504,10 +619,20 @@ class PortalService:
                 self.set_state('expired', 'BlackBox session expired; sign in again. Previous inventory retained')
             else:
                 self.set_state('error', 'Import stopped during ' + str(failed_stage).replace('_', ' ') + ': ' + reason + '. Your saved portfolio is preserved. Try again to resume a fresh import.', 'synchronization')
+        finally:
+            try:
+                await self.close_browser()
+            finally:
+                self._sync_active = False
+                self.save_policy(last_request_count=self._request_count)
         return self.status()
 
     def queue_sync(self):
-        if self.task and not self.task.done():
+        if (not self.enabled or self._sync_active or self.lock.locked() or (self.task and not self.task.done())
+                or (self.login_task and not self.login_task.done())):
+            return self.status()
+        if self.cooldown_active() or self.policy().get('suspended_reason') in ('authentication_required', 'access_restricted', 'disconnected'):
+            self.set_state('error', 'BlackBox synchronization paused; check Account settings before retrying.', 'synchronization')
             return self.status()
         self.set_state('synchronizing', 'Inventory synchronization queued')
         self.task = asyncio.create_task(self.synchronize())

@@ -429,7 +429,7 @@ def install(app, require_auth):
     async def portal_verify(req: Request):
         require_auth(req)
         result = await portal_action(portal.verify)
-        return portal.queue_sync() if result['state'] == 'authenticated' else result
+        return portal.queue_sync() if result['state'] == 'authenticated' and not result.get('last_success') else result
 
     @app.post('/auth/disconnect')
     async def portal_disconnect(req: Request):
