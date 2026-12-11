@@ -22,12 +22,57 @@ import Darwin
     @Published private(set) var browsingImages = false
     @Published private(set) var oldestFirst = false
     private var library: PHFetchResult<PHAsset>?
+    @Published var searchQuery = ""
+    @Published private(set) var searchStatus = ""
+    @Published private(set) var searchResult: StudioSearchResult?
+    @Published private(set) var rankedAssets: [PHAsset]?
+    private var searchTask: Task<Void,Never>?
+    private var searchGeneration = UUID()
     var gridSnapshot: PHFetchResult<PHAsset>? { library }
+    func clearSearch() {
+        searchTask?.cancel(); searchGeneration = UUID(); searchQuery = ""; searchResult = nil; rankedAssets = nil; searchStatus = ""
+        if let library { libraryCount = library.count; loadPage(0) }
+    }
+    func submitSearch() {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { clearSearch(); return }
+        guard query.count <= 1000, let client = studioClient else { searchStatus = "Agent unavailable or query too long"; return }
+        searchTask?.cancel(); let generation = UUID(); searchGeneration = generation
+        searchStatus = "Searching existing evidence…"
+        searchTask = Task { @MainActor in
+            do {
+                let result = try await client.search(query, level: nil)
+                let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+                guard !Task.isCancelled, self.searchGeneration == generation, self.studioClient == client,
+                      authorization == .authorized || authorization == .limited else { return }
+                var seen = Set<String>(); var assets: [PHAsset] = []
+                for hit in result.matches where seen.insert(hit.localIdentifier).inserted {
+                    guard let asset = AssetDiscovery.asset(localIdentifier: hit.localIdentifier), asset.mediaType == .video,
+                          AssetDiscovery.revision(asset) == hit.revision else { continue }
+                    assets.append(asset)
+                }
+                self.searchResult = result; self.rankedAssets = assets; self.libraryCount = assets.count
+                self.loadPage(0)
+                self.searchStatus = "\(assets.count) recordings · \(result.matches.count) evidence hits · \(Int(result.elapsedMs)) ms · " + (result.degraded ? "degraded retrieval" : "hybrid retrieval") + " · ranking is not confidence"
+            } catch {
+                guard !Task.isCancelled, self.searchGeneration == generation else { return }
+                self.searchStatus = "Search unavailable; try again."
+            }
+        }
+    }
+    func selectReference(_ reference: AgentAssetReference) {
+        guard let asset = AssetDiscovery.asset(localIdentifier: reference.localIdentifier), AssetDiscovery.revision(asset) == reference.revision else { return }
+        if let index = rankedAssets?.firstIndex(where: { $0.localIdentifier == reference.localIdentifier }) {
+            let page = (index / Self.pageSize) * Self.pageSize
+            if page != pageOffset { loadPage(page) }
+        }
+        select(reference.localIdentifier)
+    }
     func selectGridAsset(_ index: Int) {
-        guard let library, index >= 0, index < library.count, !compositionPlayback else { return }
+        guard let library, index >= 0, index < (rankedAssets?.count ?? library.count), !compositionPlayback else { return }
         let page = (index / Self.pageSize) * Self.pageSize
         if page != pageOffset { loadPage(page) }
-        select(library.object(at: index).localIdentifier)
+        select((rankedAssets?[index] ?? library.object(at: index)).localIdentifier)
     }
     private var contextTask: Task<Void,Never>?
     private var contextGeneration = UUID()
@@ -48,7 +93,7 @@ import Darwin
     let studioCache = IntelligenceSessionCache()
     var studioClient: AgentIntelligenceClient? { photosAuthorized ? client.map { AgentIntelligenceClient(client: $0) } : nil }
     var studioSelection: AgentAssetReference? {
-        guard photosAuthorized, let asset = videos.first(where: { $0.localIdentifier == selected }) else { return nil }
+        guard photosAuthorized, let asset = videos.first(where: { $0.localIdentifier == selected }) ?? AssetDiscovery.asset(localIdentifier: selected) else { return nil }
         return AgentAssetReference(localIdentifier: asset.localIdentifier, revision: AssetDiscovery.revision(asset))
     }
     private var poller: Task<Void,Never>?
@@ -897,6 +942,7 @@ import Darwin
 
     func refreshLibrary(images: Bool? = nil, oldest: Bool? = nil) {
         guard !compositionPlayback else { stopPlayback(); return }
+        searchTask?.cancel(); searchGeneration = UUID()
         contextTask?.cancel()
         contextLoading = false
         contextGeneration = UUID()
@@ -906,6 +952,7 @@ import Darwin
         photosAuthorized = auth == .authorized || auth == .limited
         if !photosAuthorized { studioCache.bind(nil) }
         guard photosAuthorized else {
+            searchQuery = ""; searchResult = nil; rankedAssets = nil; searchStatus = ""
             contexts = [:]; identities = [:]
             library = nil; videos = []; libraryCount = 0; pageOffset = 0
             contextStatus = "Photos authorization required"
@@ -917,8 +964,9 @@ import Darwin
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: oldestFirst)]
         library = PHAsset.fetchAssets(with: browsingImages ? .image : .video, options: options)
-        libraryCount = library?.count ?? 0
+        libraryCount = rankedAssets?.count ?? library?.count ?? 0
         loadPage(0)
+        if !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { submitSearch() }
         status = "Browse authorized Photos references. Thumbnails are local-only; video preview may use Apple-managed network access."
     }
 
@@ -931,9 +979,10 @@ import Darwin
         contextLoading = false
         contextGeneration = UUID()
         select("")
-        let last = max(0, (library.count - 1) / Self.pageSize * Self.pageSize)
+        let count = rankedAssets?.count ?? library.count
+        let last = max(0, (count - 1) / Self.pageSize * Self.pageSize)
         pageOffset = max(0, min(offset, last))
-        videos = (pageOffset..<min(pageOffset + Self.pageSize, library.count)).map { library.object(at: $0) }
+        videos = (pageOffset..<min(pageOffset + Self.pageSize, count)).map { rankedAssets?[$0] ?? library.object(at: $0) }
         let revisions = Dictionary(uniqueKeysWithValues: videos.map { ($0.localIdentifier, AssetDiscovery.revision($0)) })
         contexts = contexts.filter { revisions[$0.key] == $0.value.revision && revisions[$0.key] != nil }
         identities = identities.filter { revisions[$0.key] != nil && revisions[$0.key] == ($0.value["revision"] as? String) }
@@ -1276,10 +1325,21 @@ struct LibraryBrowser: View {
                     Text("Oldest first").tag(true)
                 }.frame(maxWidth: 245)
                 Spacer()
-                Text("\(probe.libraryCount.formatted()) authorized \(probe.browsingImages ? "images" : "videos")")
+                Text(probe.rankedAssets == nil ? "\(probe.libraryCount.formatted()) authorized \(probe.browsingImages ? "images" : "videos")" : "\(probe.libraryCount.formatted()) matching videos")
                     .font(.subheadline.monospacedDigit())
                 Button("Refresh context", action: probe.refreshContext).disabled(!probe.photosAuthorized)
             }
+            HStack {
+                TextField("Search your videos and evidence", text: $probe.searchQuery)
+                    .onSubmit { probe.submitSearch() }
+                    .onChange(of: probe.searchQuery) { _, value in
+                        if value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                           probe.rankedAssets != nil || !probe.searchStatus.isEmpty { probe.clearSearch() }
+                    }
+                Button("Search") { probe.submitSearch() }.disabled(!probe.photosAuthorized)
+                Button("Clear") { probe.clearSearch() }.disabled(probe.searchQuery.isEmpty && probe.rankedAssets == nil)
+            }
+            if !probe.searchStatus.isEmpty { Text(probe.searchStatus).font(.caption).foregroundStyle(.secondary) }
             Text(probe.contextStatus).font(.caption).foregroundStyle(.secondary)
             Divider()
             HSplitView {
@@ -1292,7 +1352,7 @@ struct LibraryBrowser: View {
                         }
                     }
                     if gridMode, let snapshot = probe.gridSnapshot {
-                        PhotoLibraryGrid(snapshot: snapshot, size: gridSize, selected: probe.selected,
+                        PhotoLibraryGrid(snapshot: snapshot, ranked: probe.rankedAssets, size: gridSize, selected: probe.selected,
                                          onSelect: probe.selectGridAsset, onZoom: { gridSize = $0 })
                     } else if probe.videos.isEmpty {
                         ContentUnavailableView("No media on this page", systemImage: "photo.on.rectangle",
@@ -1418,7 +1478,7 @@ struct LibraryBrowser: View {
                     Button("Done") { showIntelligence = false }
                 }.padding(12)
                 Divider()
-                IntelligenceWorkspaceHost(client: probe.studioClient, selection: probe.studioSelection, cache: probe.studioCache)
+                IntelligenceWorkspaceHost(client: probe.studioClient, selection: probe.studioSelection, searchResult: probe.searchResult, selectTarget: probe.selectReference, cache: probe.studioCache)
             }.frame(minWidth: 850, minHeight: 600)
         }
     }

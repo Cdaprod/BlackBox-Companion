@@ -505,6 +505,21 @@ class Perception:
             'query_space':source,'coverage':'ordered_sampled_frames','relevance_validated':False,
             'metrics':{'total_ms':(time.perf_counter()-began)*1000,**getattr(self.query_metrics,'value',{})},'latency_target_verified':False}
 
+    def search_available(self,query,media_type=None):
+        """One bounded foreground attempt; never wait behind active inference."""
+        began=time.perf_counter()
+        with self.n.retrieval.governor.interactive(), self.encoder_admission.foreground():
+            with self.encoder_admission.acquire(timeout=.05):
+                result=self._call('/query',{'query':query})
+        space=result.get('space',{})
+        if space.get('modality')!='shared_text_visual' or space.get('prompt_version')!='search-query-v1-media-unprefixed':raise ValueError('Query embedding contract changed')
+        if len(result.get('vectors',[]))!=1:raise ValueError('Invalid query result')
+        vector=self.n.normalized(result['vectors'][0])
+        if len(vector)!=space.get('dimensions'):raise ValueError('Invalid query dimensions')
+        encoded=(time.perf_counter()-began)*1000
+        reply=self.n.retrieval.search(json.dumps(space,sort_keys=True),vector,'',20,{'media_type':media_type} if media_type else {},'operator')
+        return {**reply,'space':space,'metrics':{'query_ms':encoded,'total_ms':(time.perf_counter()-began)*1000}}
+
     def search(self,query,audience='operator',orientation=None,media_type=None):
         began=time.perf_counter()
         with self.n.retrieval.governor.interactive():result=self.interactive_query(query)

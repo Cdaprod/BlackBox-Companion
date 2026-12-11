@@ -7,10 +7,14 @@ import AppleMediaCore
 /// materialized array of views, image resources, or semantic records.
 struct PhotoLibraryGrid: NSViewRepresentable {
     let snapshot: PHFetchResult<PHAsset>
+    var ranked: [PHAsset]? = nil
     let size: CGFloat
     let selected: String
     let onSelect: (Int) -> Void
     let onZoom: (CGFloat) -> Void
+
+    var count: Int { ranked?.count ?? snapshot.count }
+    func asset(at index: Int) -> PHAsset { ranked?[index] ?? snapshot.object(at: index) }
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -43,7 +47,7 @@ struct PhotoLibraryGrid: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         let c = context.coordinator
         guard let collection = c.collection else { return }
-        let changed = c.parent.snapshot !== snapshot
+        let changed = c.parent.snapshot !== snapshot || c.parent.ranked?.map(\.localIdentifier) != ranked?.map(\.localIdentifier)
         let resized = c.parent.size != size
         let anchor = collection.indexPathsForVisibleItems().min { $0.item < $1.item }
         c.parent = self
@@ -53,12 +57,12 @@ struct PhotoLibraryGrid: NSViewRepresentable {
             layout.itemSize = CGSize(width: size, height: size)
             layout.invalidateLayout()
             // Retain the same visible asset while changing the layout.
-            if let anchor, anchor.item < snapshot.count {
+            if let anchor, anchor.item < count {
                 collection.scrollToItems(at: [anchor], scrollPosition: .top)
             }
-            for index in collection.indexPathsForVisibleItems() where index.item < snapshot.count {
+            for index in collection.indexPathsForVisibleItems() where index.item < count {
                 if let item = collection.item(at: index) as? PhotoGridItem {
-                    item.configure(snapshot.object(at: index.item), manager: c.manager, size: c.target)
+                    item.configure(asset(at: index.item), manager: c.manager, size: c.target)
                 }
             }
         }
@@ -92,24 +96,24 @@ struct PhotoLibraryGrid: NSViewRepresentable {
             return config
         }
         func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
-            parent.snapshot.count
+            parent.count
         }
         func collectionView(_ collectionView: NSCollectionView, itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
             let item = collectionView.makeItem(withIdentifier: PhotoGridItem.identifier, for: indexPath)
-            if let tile = item as? PhotoGridItem, indexPath.item < parent.snapshot.count {
-                tile.configure(parent.snapshot.object(at: indexPath.item), manager: manager, size: target)
+            if let tile = item as? PhotoGridItem, indexPath.item < parent.count {
+                tile.configure(parent.asset(at: indexPath.item), manager: manager, size: target)
             }
             return item
         }
         func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
-            if let index = indexPaths.first, index.item < parent.snapshot.count { parent.onSelect(index.item) }
+            if let index = indexPaths.first, index.item < parent.count { parent.onSelect(index.item) }
         }
         func collectionView(_ collectionView: NSCollectionView, prefetchItemsAt indexPaths: [IndexPath]) {
             let visible = collectionView.indexPathsForVisibleItems()
             let center = visible.first?.item ?? indexPaths.first?.item ?? 0
-            let window = indexPaths.filter { $0.item >= 0 && $0.item < parent.snapshot.count }
+            let window = indexPaths.filter { $0.item >= 0 && $0.item < parent.count }
                 .sorted { abs($0.item - center) < abs($1.item - center) }.prefix(96)
-            let assets = window.map { parent.snapshot.object(at: $0.item) }
+            let assets = window.map { parent.asset(at: $0.item) }
             let next = Dictionary(assets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { old, _ in old })
             let removed = preheated.filter { next[$0.key] == nil }.map(\.value)
             let added = next.filter { preheated[$0.key] == nil }.map(\.value)
@@ -120,8 +124,8 @@ struct PhotoLibraryGrid: NSViewRepresentable {
         }
         func collectionView(_ collectionView: NSCollectionView, cancelPrefetchingForItemsAt indexPaths: [IndexPath]) {
             let removed = indexPaths.compactMap { index -> PHAsset? in
-                guard index.item >= 0, index.item < parent.snapshot.count else { return nil }
-                return preheated.removeValue(forKey: parent.snapshot.object(at: index.item).localIdentifier)
+                guard index.item >= 0, index.item < parent.count else { return nil }
+                return preheated.removeValue(forKey: parent.asset(at: index.item).localIdentifier)
             }
             manager.stopCachingImages(for: removed, targetSize: preheatTarget, contentMode: .aspectFill, options: Self.options())
         }

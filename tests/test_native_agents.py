@@ -50,7 +50,43 @@ def test_scoped_token_cannot_pair_or_read_operator_data(native):
         assert c.delete('/api/media/agents/'+pair['agent_id'],headers={'x-owner':'yes'}).status_code==200
         assert c.post('/api/media/agent/claim',headers=auth).status_code==401
 
-def test_studio_search_uses_existing_index_and_enforces_agent_scope(native):
+def test_studio_fuses_visual_ranks_without_bypassing_agent_scope(native,monkeypatch):
+    owner=native.pair('Mac')['agent_id'];other=native.pair('Other')['agent_id']
+    own=native.discover(owner,reference())['assets'][0]['asset_id']
+    ref=reference().model_dump();ref['assets'][0].update(local_identifier='other',cloud_identifier='other')
+    foreign=native.discover(other,Discovery.model_validate(ref))['assets'][0]['asset_id']
+    def hit(asset):return {'node_id':'asset:'+asset,'asset_id':asset,'revision':'r1','signals':{'semantic':.8}}
+    monkeypatch.setattr(native,'search',lambda *a,**k:{'matches':[hit(own)],'space':{'dimensions':384},'metrics':{},'degraded_reason':None})
+    monkeypatch.setattr(native.perception,'search_available',lambda *a,**k:{'matches':[hit(foreign),hit(own)],'space':{'dimensions':256},'metrics':{},'degraded_reason':None})
+    result=native.studio_search(owner,'workshop')
+    assert len(result['matches'])==1
+    item=result['matches'][0]
+    assert item['localIdentifier']=='local1' and set(item['routes'])=={'text','visual'}
+    assert item['score']==pytest.approx(1/61+1/62)
+    assert result['routes']['text']['space']['dimensions']==384
+    assert result['routes']['visual']['space']['dimensions']==256
+    assert not result['degraded']
+    monkeypatch.setattr(native.perception,'search_available',lambda *a,**k:(_ for _ in ()).throw(TimeoutError()))
+    fallback=native.studio_search(owner,'workshop')
+    assert fallback['degraded'] and len(fallback['matches'])==1
+    assert set(fallback['matches'][0]['routes'])=={'text'}
+
+
+def test_studio_visual_route_defers_when_encoder_busy(native,monkeypatch):
+    import time
+    owner=native.pair('Mac')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    hit={'node_id':'asset:'+asset,'asset_id':asset,'revision':'r1','signals':{}}
+    monkeypatch.setattr(native,'search',lambda *a,**k:{'matches':[hit],'space':{'dimensions':384},'metrics':{},'degraded_reason':None})
+    monkeypatch.setattr(native.perception,'_call',lambda *a,**k:pytest.fail('busy encoder must not receive a query'))
+    with native.perception.encoder_admission.acquire():
+        began=time.monotonic();result=native.studio_search(owner,'tool')
+        assert time.monotonic()-began<1
+    assert result['degraded'] and len(result['matches'])==1
+
+
+def test_studio_search_uses_existing_index_and_enforces_agent_scope(native,monkeypatch):
+    monkeypatch.setattr(native.perception,'search_available',lambda *a,**k:(_ for _ in ()).throw(TimeoutError()))
     owner=native.pair('Mac')
     other=native.pair('Other')
     asset=native.discover(owner['agent_id'],reference())['assets'][0]['asset_id']

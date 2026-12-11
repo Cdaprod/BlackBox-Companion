@@ -59,7 +59,24 @@ struct StudioSearchResult: Decodable {
     let elapsedMs: Double
     let ranking: String
     let degraded: Bool
+    let routes: [String: StudioRoute]?
 }
+struct StudioRoute: Decodable {
+    let retrieval_ms: Double?
+    let degraded_reason: String?
+    let metrics: StudioRouteMetrics?
+    let space: StudioRouteSpace?
+}
+struct StudioRouteMetrics: Decodable {
+    let query_ms: Double?
+    let total_ms: Double?
+}
+struct StudioRouteSpace: Decodable {
+    let model: String?
+    let dimensions: Int?
+    let modality: String?
+}
+struct StudioHitRoute: Decodable { let rank: Int }
 struct StudioSearchHit: Decodable, Identifiable {
     let id: String
     let localIdentifier: String
@@ -70,6 +87,7 @@ struct StudioSearchHit: Decodable, Identifiable {
     let coverage: String
     let text: String
     let score: Double
+    let routes: [String: StudioHitRoute]?
     let start: Double?
     let end: Double?
     var valid: Bool {

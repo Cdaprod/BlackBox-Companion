@@ -1192,6 +1192,23 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         """Bounded existing retrieval shortlist, then exact own-agent evidence authorization."""
         started=time.perf_counter()
         result=self.search(query,50,level=level,provider='apple_photos',media_type='video')
+        # Fuse ranks, never cosine magnitudes, across the independently
+        # qualified text and shared visual spaces. Both paths still pass the
+        # same source and evidence authorization below.
+        visual=None
+        try:
+            visual=self.perception.search_available(query,media_type='video')
+        except Exception:
+            pass
+        ranked={}
+        for route,reply in (('text',result),('visual',visual)):
+            if not reply:continue
+            for rank,hit in enumerate(reply.get('matches',[]),1):
+                identity=hit['node_id']
+                entry=ranked.setdefault(identity,{'hit':hit,'score':0.,'routes':{}})
+                entry['score']+=1/(60+rank)
+                entry['routes'][route]={'rank':rank,'signals':hit.get('signals',{})}
+        candidates=sorted(ranked.values(),key=lambda entry:entry['score'],reverse=True)
         matches=[]
         try:
             from .retrieval import prepared_caption_active,prepared_summary_active,prepared_poster_active,prepared_poster_description_active
@@ -1209,7 +1226,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.execute('BEGIN')
             if not db.execute('SELECT 1 FROM media_agents WHERE id=? AND revoked=0',(agent,)).fetchone():
                 raise ValueError('Agent authorization changed')
-            for hit in result['matches']:
+            for candidate in candidates:
+                hit=candidate['hit']
                 key=hit['node_id'];asset=hit['asset_id'];rev=hit['revision']
                 rows=db.execute("""SELECT n.local_id,n.payload,r.payload,r.level FROM native_assets n
                     JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
@@ -1245,10 +1263,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 matches.append({'id':key,'localIdentifier':local,'revision':rev,'filename':ref.get('filename','Video'),
                     'level':layer,'predicate':observation.get('predicate') or 'metadata',
                     'coverage':observation.get('coverage') or 'unknown','text':value[:2000],
-                    'score':hit['score'],'start':observation.get('start_seconds'),'end':observation.get('end_seconds')})
+                    'score':candidate['score'],'routes':candidate['routes'],'start':observation.get('start_seconds'),'end':observation.get('end_seconds')})
+                if len(matches)>=50:break
         return {'matches':matches,'elapsedMs':(time.perf_counter()-started)*1000,
-                'ranking':'Bounded hybrid shortlist; reciprocal rank fusion, not confidence',
-                'degraded':result.get('degraded_reason') is not None}
+                'ranking':'Rank fusion of text, lexical and visual shortlists; not confidence',
+                'degraded':result.get('degraded_reason') is not None or visual is None or visual.get('degraded_reason') is not None,
+                'routes':{'text':{'space':result.get('space'),'metrics':result.get('metrics'),'retrieval_ms':result.get('retrieval_ms'),'degraded_reason':result.get('degraded_reason')},
+                          'visual':{'space':visual.get('space'),'metrics':visual.get('metrics'),'retrieval_ms':visual.get('retrieval_ms'),'degraded_reason':visual.get('degraded_reason')} if visual else {'degraded_reason':'Visual query unavailable'}}}
 
     def index_status(self):
         with self.r.db() as db:
