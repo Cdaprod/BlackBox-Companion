@@ -1432,6 +1432,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
 
 def install(app,native,require_auth):
     install_browser_previews(app,native,require_auth)
+    try:from .transcription import install_native_audio
+    except ImportError:from transcription import install_native_audio
+    install_native_audio(app,native,require_auth)
     install_native_metadata(app,native.r,require_auth)
     install_metadata_observations(app,native,require_auth)
     install_metadata_proposals(app,native.r,require_auth,project_native_metadata,SEMANTIC_VOCABULARY_VERSION)

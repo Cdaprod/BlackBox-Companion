@@ -39,6 +39,12 @@ def speech_segment(db,identity,asset,revision):
         record=json.loads(row[0]);segment=record['segments'][int(slot)]
         if (record['id'],record['asset_id'],record['revision'],record['state'])!=(receipt,asset,revision,'completed'):return None
         if record.get('engine')!='apple_speech_on_device' or record.get('cloud_used') is not False:return None
+        if record.get('native_audio_owner'):
+            owner=record['native_audio_owner']
+            if not db.execute("""SELECT 1 FROM audio_grants g JOIN media_agents a ON a.id=g.owner AND a.revoked=0
+                JOIN native_assets n ON n.agent_id=g.owner AND n.asset_id=?
+                WHERE g.owner=? AND g.enabled=1 AND g.speech=1 AND g.epoch=?
+                AND json_extract(n.payload,'$.revision')=?""",(asset,owner,record.get('grant_epoch'),revision)).fetchone():return None
         start,end,value=segment['start_us'],segment['end_us'],segment['text']
         if type(start) is not int or type(end) is not int or not 0<=start<end or not isinstance(value,str) or not value.strip() or len(value)>500:return None
         return speech_payload(segment,receipt)
@@ -195,3 +201,273 @@ class Transcription:
                 cues.append({'start_us':(clip['timeline_start']+start-interval['start']+999)//1000*1000,'end_us':(clip['timeline_start']+end-interval['start'])//1000*1000,'text':text,'provenance':'machine_transcript','source_asset_id':clip['source']['asset_id'],'source_revision':clip['source']['revision']})
         cues=[cue for cue in cues if cue['end_us']>cue['start_us']]
         return {'revision_id':revision,'cues':cues,'requires_operator_review':True,'saved':False}
+
+
+# Native audio lane: no media upload or cloud authorization; native classifiers only.
+# This is intentionally in the already packaged transcription module.
+import math
+import secrets
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal
+
+class AudioGrant(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    enabled:bool
+    speech:bool=False
+
+class AudioBin(BaseModel):
+    model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+    start_us:int=Field(ge=0,strict=True)
+    end_us:int=Field(gt=0,strict=True)
+    rms:float=Field(ge=0,le=1)
+    zero_crossing:float=Field(ge=0,le=1)
+    bands:list[float]=Field(min_length=8,max_length=8)
+
+class SoundLabel(BaseModel):
+    model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+    start_us:int=Field(ge=0,strict=True)
+    end_us:int=Field(gt=0,strict=True)
+    label:str=Field(min_length=1,max_length=80)
+    confidence:float=Field(ge=.55,le=1)
+
+class AudioWord(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    start_us:int=Field(ge=0,strict=True)
+    end_us:int=Field(gt=0,strict=True)
+    text:str=Field(min_length=1,max_length=200)
+
+class AudioReceipt(BaseModel):
+    model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
+    state:Literal['completed','no_track','network_required','unavailable','cancelled']
+    bins:list[AudioBin]=Field(default_factory=list,max_length=32)
+    sample_rate:int=Field(default=16000,ge=8000,le=48000)
+    classification_state:Literal['not_requested','unavailable','completed']='not_requested'
+    classifications:list[SoundLabel]=Field(default_factory=list,max_length=64)
+    speech_state:Literal['not_requested','not_authorized','unavailable','completed','failed','not_selected']='not_requested'
+    words:list[AudioWord]=Field(default_factory=list,max_length=256)
+
+class NativeAudio:
+    """Persistent, owner-bound local-only DSP admission. One lease, idle vision first."""
+    CHUNK_US=30_000_000
+    LEASE_SECONDS=120
+    def __init__(self,native):
+        self.n=native;self.r=native.r
+        with self.r.db() as db:
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS audio_grants(owner TEXT PRIMARY KEY,enabled INTEGER NOT NULL,speech INTEGER NOT NULL,epoch INTEGER NOT NULL,updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS audio_chunks(owner TEXT,asset TEXT,revision TEXT,start_us INTEGER,end_us INTEGER,state TEXT,attempts INTEGER DEFAULT 0,next_attempt REAL DEFAULT 0,lease TEXT,lease_until REAL DEFAULT 0,epoch INTEGER,payload TEXT,updated REAL,PRIMARY KEY(owner,asset,revision,start_us));
+            CREATE INDEX IF NOT EXISTS audio_chunk_due ON audio_chunks(owner,state,next_attempt);
+            CREATE TABLE IF NOT EXISTS audio_admission(owner TEXT PRIMARY KEY,updated REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS transcripts(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,state TEXT,payload TEXT);
+            """)
+    def grant(self,owner,b):
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            old=db.execute('SELECT enabled,speech,epoch FROM audio_grants WHERE owner=?',(owner,)).fetchone()
+            enabled=int(b.enabled);speech=int(b.speech and b.enabled)
+            epoch=old[2] if old and old[:2]==(enabled,speech) else (old[2]+1 if old else 1)
+            db.execute('INSERT OR REPLACE INTO audio_grants VALUES(?,?,?,?,?)',(owner,enabled,speech,epoch,time.time()))
+            if not enabled or (old and epoch!=old[2]):
+                db.execute("UPDATE audio_chunks SET state='retry_pending',lease=NULL,lease_until=0 WHERE owner=? AND state='claimed'",(owner,))
+            return {'enabled':bool(enabled),'speech':bool(speech),'epoch':epoch,'network_allowed':False}
+    def _policy(self,db):
+        row=db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()
+        return json.loads(row[0]) if row else {}
+    def _source(self,db,owner,asset,rev):
+        return db.execute("""SELECT n.local_id,json_extract(n.payload,'$.duration')
+            FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+            JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+            WHERE n.agent_id=? AND n.asset_id=? AND a.source='apple_photos'
+            AND json_extract(n.payload,'$.revision')=? AND json_extract(n.payload,'$.media_type')='video'""",(rev,owner,asset,rev)).fetchone()
+    def _allowed(self,db,owner,asset,rev):
+        policy=self._policy(db)
+        if not policy.get('enabled'):return False
+        if policy.get('asset_ids') and asset not in policy['asset_ids']:return False
+        row=db.execute('SELECT payload FROM native_assets WHERE agent_id=? AND asset_id=?',(owner,asset)).fetchone()
+        if not row or not self._source(db,owner,asset,rev):return False
+        if not policy.get('include_screen_media') and json.loads(row[0]).get('capture_kind') in ('screenshot','screen_recording'):return False
+        return not any(db.execute("SELECT 1 FROM "+t+" WHERE asset_id=? AND revision=? AND state='stopped'",(asset,rev)).fetchone() for t in ('indexing_progress','semantic_enrichment','temporal_depth_jobs'))
+    def claim(self,owner):
+        # Native calls only after an empty visual claim. Also protect foreground queries
+        # and the shared encoder. No audio admission when visual inference is busy.
+        if self.n.maintenance or self.n.inflight or self.n.keyword_busy or self.n.retrieval.governor.active:return {'job':None,'reason':'visual_or_interactive_busy'}
+        now=time.time()
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            grant=db.execute('SELECT enabled,speech,epoch FROM audio_grants WHERE owner=?',(owner,)).fetchone()
+            if not grant or not grant[0] or not self._policy(db).get('enabled'):return {'job':None,'reason':'authorization_required'}
+            db.execute("UPDATE audio_chunks SET state=CASE WHEN attempts>=3 THEN 'blocked' ELSE 'retry_pending' END,lease=NULL,lease_until=0,next_attempt=? WHERE state='claimed' AND lease_until<=?",(now+60,now))
+            if db.execute("SELECT 1 FROM audio_chunks WHERE state='claimed' LIMIT 1").fetchone():return {'job':None,'reason':'capacity'}
+            last=db.execute('SELECT updated FROM audio_admission WHERE owner=?',(owner,)).fetchone()
+            if last and now-last[0]<60:return {'job':None,'reason':'cooldown'}
+            if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                WHERE j.agent_id=? AND m.state IN ('queued','sampling','running') LIMIT 1""",(owner,)).fetchone():return {'job':None,'reason':'visual_backlog'}
+            # First missing window per current source; prefer explicit demand.
+            rows=db.execute("""SELECT n.asset_id,json_extract(n.payload,'$.revision'),n.local_id,json_extract(n.payload,'$.duration'),
+                coalesce(max(CASE WHEN c.state='completed' THEN c.end_us ELSE 0 END),0) AS cursor,max(coalesce(d.expires,0)>?) AS interested
+                FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=json_extract(n.payload,'$.revision')
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                LEFT JOIN audio_chunks c ON c.owner=n.agent_id AND c.asset=n.asset_id AND c.revision=a.revision AND c.epoch=?
+                LEFT JOIN intelligence_demand d ON d.owner=n.agent_id AND d.asset_id=n.asset_id AND d.revision=a.revision
+                WHERE n.agent_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.media_type')='video'
+                AND json_extract(n.payload,'$.duration')>0
+                GROUP BY n.asset_id,a.revision
+                HAVING cursor<round(json_extract(n.payload,'$.duration')*1000000)
+                AND NOT EXISTS(SELECT 1 FROM audio_chunks f WHERE f.owner=n.agent_id AND f.asset=n.asset_id AND f.revision=a.revision AND f.epoch=? AND
+                (f.state='no_track' OR f.state='blocked' OR f.next_attempt>?))
+                ORDER BY max(coalesce(d.expires,0)>?) DESC,cursor ASC,n.asset_id LIMIT 128""",(now,grant[2],owner,grant[2],now,now)).fetchall()
+            for asset,rev,local,duration,start,interested in rows:
+                if not self._allowed(db,owner,asset,rev):continue
+                end=min(round(duration*1_000_000),start+self.CHUNK_US)
+                if end<=start:continue
+                lease=secrets.token_hex(24)
+                db.execute("""INSERT INTO audio_chunks(owner,asset,revision,start_us,end_us,state,attempts,lease,lease_until,epoch,updated)
+                    VALUES(?,?,?,?,?,'claimed',1,?,?,?,?) ON CONFLICT(owner,asset,revision,start_us) DO UPDATE SET
+                    state='claimed',attempts=CASE WHEN epoch=excluded.epoch THEN attempts+1 ELSE 1 END,payload=NULL,lease=excluded.lease,lease_until=excluded.lease_until,epoch=excluded.epoch,updated=excluded.updated""",
+                    (owner,asset,rev,start,end,lease,now+self.LEASE_SECONDS,grant[2],now))
+                db.execute('INSERT OR REPLACE INTO audio_admission VALUES(?,?)',(owner,now))
+                return {'job':{'lease':lease,'asset_id':asset,'revision':rev,'local_identifier':local,'start_us':start,'end_us':end,'network_allowed':False,'speech':bool(grant[1]),'classify':bool(interested or grant[1])}}
+            db.execute('INSERT OR REPLACE INTO audio_admission VALUES(?,?)',(owner,now))
+        return {'job':None,'reason':'no_eligible_audio'}
+    def active(self,owner,lease):
+        if self.n.maintenance or self.n.inflight or self.n.keyword_busy or self.n.retrieval.governor.active:return False
+        with self.r.db() as db:
+            row=db.execute("""SELECT c.asset,c.revision FROM audio_chunks c JOIN audio_grants g ON g.owner=c.owner AND g.enabled=1 AND g.epoch=c.epoch
+                WHERE c.owner=? AND c.lease=? AND c.state='claimed' AND c.lease_until>?""",(owner,lease,time.time())).fetchone()
+            if not row or not self._allowed(db,owner,*row):return False
+            return not db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                WHERE j.agent_id=? AND m.state IN ('queued','sampling','running') LIMIT 1""",(owner,)).fetchone()
+    def receive(self,owner,lease,b):
+        now=time.time()
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=db.execute("SELECT asset,revision,start_us,end_us,attempts,epoch FROM audio_chunks WHERE owner=? AND lease=? AND state='claimed' AND lease_until>?",(owner,lease,now)).fetchone()
+            if not row:raise HTTPException(409,'Audio lease expired or unavailable')
+            asset,rev,start,end,attempts,epoch=row
+            grant=db.execute('SELECT enabled,epoch,speech FROM audio_grants WHERE owner=?',(owner,)).fetchone()
+            if not grant or not grant[0] or grant[1]!=epoch or not self._allowed(db,owner,asset,rev):raise HTTPException(409,'Audio authorization or source changed')
+            if b.state=='completed':
+                if not b.bins:raise HTTPException(422,'Audio measurements missing')
+                last=start
+                for bin in b.bins:
+                    if not last<=bin.start_us<bin.end_us<=end or any(not math.isfinite(x) or not 0<=x<=1 for x in bin.bands):raise HTTPException(422,'Invalid audio interval or feature')
+                    last=bin.end_us
+            elif b.bins or b.classifications or b.words:raise HTTPException(422,'Non-completed result contains evidence')
+            if b.classifications and b.classification_state!='completed':raise HTTPException(422,'Classification receipt mismatch')
+            for label in b.classifications:
+                if not start<=label.start_us<label.end_us<=end or any(ord(c)<32 for c in label.label):raise HTTPException(422,'Invalid classification')
+            if b.speech_state!='not_requested' and not grant[2]:raise HTTPException(403,'Speech analysis not authorized')
+            if b.words and b.speech_state!='completed':raise HTTPException(422,'Speech receipt mismatch')
+            previous=start
+            for word in b.words:
+                if not previous<=word.start_us<word.end_us<=end or not word.text.strip() or any(ord(c)<32 for c in word.text):
+                    raise HTTPException(422,'Invalid recognized word evidence')
+                previous=word.end_us
+            if b.state=='completed' and b.speech_state=='completed':
+                words=[w.model_dump() for w in b.words];segments=[];group=[]
+                def flush():
+                    if group:segments.append({'start_us':group[0]['start_us'],'end_us':group[-1]['end_us'],'text':' '.join(w['text'] for w in group),'provenance':'machine_transcript'})
+                for word in words:
+                    if group and (word['start_us']-group[-1]['end_us']>650000 or word['end_us']-group[0]['start_us']>5000000 or sum(len(w['text'])+1 for w in group)+len(word['text'])>450):
+                        flush();group=[]
+                    group.append(word)
+                flush()
+                receipt=digest({'owner':owner,'asset':asset,'revision':rev,'start':start,'end':end,'epoch':epoch,'engine':'native-speech-v1'})
+                record={'id':receipt,'asset_id':asset,'revision':rev,'state':'completed','engine':'apple_speech_on_device',
+                        'native_audio_owner':owner,'grant_epoch':epoch,'cloud_used':False,'operator_verified':False,
+                        'words':words,'segments':segments,'text':' '.join(w['text'] for w in words),
+                        'speech_evidence':'recognized_words' if words else 'no_words_recognized_not_proof_of_silence','coverage':'selected_interval_only'}
+                db.execute('INSERT OR REPLACE INTO transcripts VALUES(?,?,?,?,?)',(receipt,asset,rev,'completed',json.dumps(record)))
+                for i,segment in enumerate(segments):
+                    self.n.retrieval._write(db,receipt+':speech:'+str(i),asset,rev,'','L3','apple_photos',speech_payload(segment,receipt),None)
+            state=b.state
+            delay=0
+            if state=='cancelled':
+                db.execute("UPDATE audio_chunks SET attempts=max(0,attempts-1) WHERE owner=? AND lease=?",(owner,lease))
+                state='retry_pending';delay=60
+            elif state not in ('completed','no_track'):
+                state='blocked' if attempts>=3 else 'retry_pending'
+                delay=(300,1800,7200)[min(attempts-1,2)]
+            db.execute("""UPDATE audio_chunks SET state=?,payload=?,next_attempt=?,lease=NULL,lease_until=0,updated=?
+                WHERE owner=? AND lease=?""",(state,b.model_dump_json(),now+delay if delay else 0,now,owner,lease))
+            return {'state':state,'network_allowed':False}
+    def status(self):
+        with self.r.db() as db:
+            rows=db.execute("""SELECT c.state,count(*),count(DISTINCT c.asset) FROM audio_chunks c
+                JOIN media_assets a ON a.id=c.asset AND a.revision=c.revision
+                JOIN media_agents g ON g.id=c.owner AND g.revoked=0
+                JOIN audio_grants p ON p.owner=c.owner AND p.enabled=1 AND p.epoch=c.epoch GROUP BY c.state""").fetchall()
+            return {'states':{state:{'chunks':n,'assets':assets} for state,n,assets in rows},
+                    'authorized_agents':db.execute('SELECT count(*) FROM audio_grants p JOIN media_agents g ON g.id=p.owner AND g.revoked=0 WHERE p.enabled=1').fetchone()[0],
+                    'network_allowed':False,'max_concurrency':1,'chunk_seconds':30,'min_admission_seconds':60,'vectorization_required':False}
+
+def install_native_audio(app,native,require_auth):
+    broker=NativeAudio(native)
+    native.audio=broker
+    @app.post('/api/media/agent/audio/grant')
+    def audio_grant(req:Request,b:AudioGrant):return broker.grant(native.authenticate(req),b)
+    @app.post('/api/media/agent/audio/claim')
+    def audio_claim(req:Request):return broker.claim(native.authenticate(req))
+    @app.post('/api/media/agent/audio/{lease}/active')
+    def audio_active(req:Request,lease:str):return {'active':broker.active(native.authenticate(req),lease)}
+    @app.post('/api/media/agent/audio/{lease}/receipt')
+    def audio_receipt(req:Request,lease:str,b:AudioReceipt):return broker.receive(native.authenticate(req),lease,b)
+    @app.get('/api/media/audio/status')
+    def audio_status(req:Request):
+        require_auth(req);return broker.status()
+
+def event_audio_evidence(db,sources):
+    """Private, bounded event context from authorized existing audio observations.
+    Signal changes and coarse overlap are review candidates, never verified continuity.
+    """
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_chunks'").fetchone():
+        return {'state':'not_commissioned','observed_sources':0,'boundaries':[],'overlaps':[],'continuity_verified':False}
+    records={};labels={};boundaries=[];overlaps=[]
+    for source in sources[:200]:
+        key=(source['asset_id'],source['revision'])
+        rows=db.execute("""SELECT c.payload FROM audio_chunks c JOIN audio_grants p ON p.owner=c.owner AND p.enabled=1 AND p.epoch=c.epoch
+          JOIN media_agents g ON g.id=c.owner AND g.revoked=0 JOIN media_assets a ON a.id=c.asset AND a.revision=c.revision
+          JOIN native_assets n ON n.agent_id=c.owner AND n.asset_id=c.asset AND json_extract(n.payload,'$.revision')=c.revision
+          WHERE c.asset=? AND c.revision=? AND c.state='completed' ORDER BY c.start_us LIMIT 20""",key).fetchall()
+        bins={}
+        for (raw,) in rows:
+            try:receipt=AudioReceipt.model_validate_json(raw)
+            except ValueError:continue
+            for b in receipt.bins:bins.setdefault(b.start_us,b)
+            for label in receipt.classifications:labels[label.label]=labels.get(label.label,0)+1
+        if not bins:continue
+        ordered=[bins[t] for t in sorted(bins)];records[key]=ordered
+        for a,b in zip(ordered,ordered[1:]):
+            if abs(a.end_us-b.start_us)>1000:continue
+            change=sum(abs(x-y) for x,y in zip(a.bands,b.bands))/2
+            energy=abs(a.rms-b.rms)
+            if (change>=.65 and min(a.rms,b.rms)>.015) or energy>=.15:
+                boundaries.append({'asset_id':key[0],'revision':key[1],'time_us':b.start_us,
+                    'basis':'measured_spectral_or_energy_change','spectral_change':round(change,3),
+                    'energy_change':round(energy,3),'verified_performance_boundary':False})
+    ordered_sources=sorted(sources[:200],key=lambda x:x['capture_time_ms'])
+    for first,second in zip(ordered_sources,ordered_sources[1:]):
+        ka=(first['asset_id'],first['revision']);kb=(second['asset_id'],second['revision'])
+        if ka not in records or kb not in records:continue
+        offset=round((second['capture_time_ms']-first['capture_time_ms'])*1000)
+        if offset<0 or offset>=first['duration_seconds']*1_000_000+2_000_000:continue
+        left={round(b.start_us/1_000_000):b for b in records[ka]}
+        best=None
+        for lag in range(-2,3):
+            pairs=[]
+            for b in records[kb]:
+                t=round((b.start_us+offset)/1_000_000)+lag;a=left.get(t)
+                if a and min(a.rms,b.rms)>.015:
+                    score=1-sum(abs(x-y) for x,y in zip(a.bands,b.bands))/2
+                    pairs.append((t,score))
+            if len(pairs)<3:continue
+            if pairs[-1][0]-pairs[0][0]+1!=len(pairs):continue
+            score=sum(x[1] for x in pairs)/len(pairs)
+            if score>=.9 and (best is None or score>best[0]):best=(score,lag,len(pairs))
+        if best:overlaps.append({'first_asset_id':ka[0],'first_revision':ka[1],'second_asset_id':kb[0],'second_revision':kb[1],
+            'approximate_offset_us':offset+best[1]*1_000_000,'matched_bins':best[2],'similarity':round(best[0],3),
+            'basis':'coarse_frequency_signature_at_capture_time','verified':False})
+    return {'state':'observed' if records else 'awaiting_audio','observed_sources':len(records),'sound_label_counts':labels,
+            'boundaries':boundaries[:80],'overlaps':overlaps[:40],'continuity_verified':False,
+            'scope_truncated':len(sources)>200,'max_chunks_per_source':20}

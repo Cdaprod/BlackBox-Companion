@@ -1510,8 +1510,10 @@ def install(app,production,require_auth):
             raise HTTPException(422,'Choose a capture range of at most three days')
         try:
             from .discovery_plans import event_review_manifest
+            from .transcription import event_audio_evidence
         except ImportError:
             from discovery_plans import event_review_manifest
+            from transcription import event_audio_evidence
         with production.r.db() as db:
             db.execute('BEGIN')
             try:
@@ -1545,6 +1547,7 @@ def install(app,production,require_auth):
                         'short':event_review_manifest(group,evidence,mode='short'),
                         'highlights':event_review_manifest(group,evidence,mode='highlights'),
                         'archive':event_review_manifest(group,evidence,mode='archive'),
+                        'audio':event_audio_evidence(db,group['sources']),
                         'event_verified':False,'publishing_allowed':False})
                 return {'events':events,'session_count':report['session_count'],'truncated':report['truncated'],
                         'scope':report['scope'],'execution_authorized':False}
