@@ -558,3 +558,38 @@ No model, native binary, Photos grant, original download or database was added.
 Next: observe actual retry recovery, render the existing retry fields in both
 interfaces, and extend existing RelationshipLedger session candidates with
 query-time contextual expansion. Event intelligence and delivery are unfinished.
+
+## Bounded demand-driven hydration
+
+Source `58caf7c55fb97e8fd5139ac37ec8845313856852` is deployed as bridge image
+`sha256:d6167635d4bccae8a0e70746793dfa5d6aa508f48154b27dac2b7eeaafadebbd`.
+526 tests and 180 subtests passed, one platform skip; Swift built and linked.
+The existing controller accepts an expiring, owner/revision-bound hint for up to
+128 recordings per owner. Repeated interactions use maximum strength, not an
+accumulating score. Search hints last five minutes; explicit interest lasts
+thirty. Submitted searches offer at most three recordings with independent
+text/visual semantic support; metadata and weak single-route hits do not qualify.
+Demand receives at most one turn in four in existing base/semantic selection.
+All original policy, cooldown, source and reservation checks remain. Cached
+caption gaps use the existing bounded priority queue and publication validation.
+
+The scoped interest HTTP endpoint recorded a live recital-reference request in
+24ms. Existing Studio inspection also records interest. Performance API includes
+retained demand count, poster TTFI and direct sampled-understanding timestamp
+latency, with pending/unmeasured counts; pre-existing observations count as zero.
+This is a bounded cohort, not a whole-library metric or proof of improvement.
+The initial live cohort had two requests, one existing poster and no observed
+direct-understanding timing. Sustained demand-to-publication improvement is not
+yet verified. Raw counters must not substitute for this acceptance.
+
+Native select/play signals and 15-second active-result context refresh compiled,
+but the commissioned ad-hoc build did not retain Photos authorization. The
+previous authorized bundle was restored and visibly showed 17,127 videos and
+bridge connectivity. New native artifact remains locally at
+`~/Library/Application Support/BlackBoxCompanion/agent-demand-58caf7c.app`.
+Thus native select/play hooks and progressive refresh are staged, not delivered.
+Search/Studio server-side hints are active with the existing native application.
+No credentials, grants, models, source data or vectors were replaced. The bridge
+cutover retained 31,169 vectors. Event-member expansion, browser interaction
+signals, event reasoning and integrated delivery remain unfinished; extend
+existing RelationshipLedger rather than introducing a parallel graph or worker.
