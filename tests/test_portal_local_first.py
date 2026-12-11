@@ -40,6 +40,10 @@ def test_startup_and_status_are_local_only(tmp_path, monkeypatch):
         await service.start()
         await asyncio.sleep(0)
         assert service.timer is None
+        assert service.status()['state'] == 'authenticated'
+        assert service.status()['session_state'] == 'saved_unverified'
+        assert service.status()['session_saved']
+        assert not service.status()['portal_connected']
         assert service.status()['last_success']
         assert service.status()['sync_policy']['mode'] == 'manual'
         assert service.store.list(query='fixture')['total'] == 1
@@ -162,3 +166,43 @@ def test_cached_portfolio_navigation_never_requests_provider(remote_state):
         assert not [url for method, url in requests if 'portal.blackbox.global' in url]
         assert not [(method, url) for method, url in requests if method == 'POST' and ('/api/portal/sync' in url or '/auth/verify' in url)]
         browser.close()
+
+def test_explicit_connection_prefers_saved_profile(tmp_path, monkeypatch):
+    monkeypatch.setenv('PORTAL_BROWSER_ENABLED', 'true')
+    async def run():
+        service = PortalService(saved(tmp_path))
+        service.profile = tmp_path / 'profile'
+        service.profile.mkdir()
+        (service.profile / '.authenticated').touch()
+        urls = []
+        class Page:
+            async def goto(self, url, **kwargs):
+                urls.append(url)
+        async def ensure():
+            service.page = Page()
+        service.ensure_browser = ensure
+        await service.open_login_page()
+        assert urls == ['https://portal.blackbox.global/dashboard']
+        (service.profile / '.authenticated').unlink()
+        await service.open_login_page()
+        assert urls[-1].endswith('/auth/login?returnUrl=%2Fdashboard')
+    asyncio.run(run())
+
+
+def test_saved_account_expiry_survives_restart(tmp_path, monkeypatch):
+    monkeypatch.setenv('PORTAL_BROWSER_ENABLED', 'true')
+    monkeypatch.setenv('PORTAL_PROFILE_DIR', str(tmp_path / 'profile'))
+    async def run():
+        db = saved(tmp_path)
+        service = PortalService(db)
+        service.profile.mkdir()
+        (service.profile / '.authenticated').touch()
+        service.suspend('authentication_required')
+        restarted = PortalService(db)
+        await restarted.start()
+        assert restarted.status()['state'] == 'expired'
+        assert restarted.status()['session_state'] == 'expired'
+        assert restarted.status()['last_success']
+        assert restarted.task is None
+        await restarted.stop()
+    asyncio.run(run())

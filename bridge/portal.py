@@ -138,13 +138,18 @@ class PortalService:
             if history:
                 self.last_success = history[0]['synced_at']
         policy = self.policy()
+        saved_session = self.enabled and (self.profile / '.authenticated').exists() and policy.get('suspended_reason') != 'disconnected'
+        session_state = ('expired' if policy.get('suspended_reason') == 'authentication_required' else
+                         'restricted' if policy.get('suspended_reason') == 'access_restricted' else
+                         'verified' if self.last_authenticated and self.state not in ('expired', 'disconnected', 'awaiting_login') else
+                         'saved_unverified' if saved_session else 'not_connected')
         progress = dict(self.progress)
         if self.state == 'synchronizing' and hasattr(self, 'started'):
             progress['duration_seconds'] = round(time.monotonic() - self.started, 1)
             if progress.get('waiting_reason'):
                 progress['retry_after_seconds'] = max(0, round(max(self.rate_limit_until, self.next_detail_at)-time.monotonic()))
         return {'state': self.state, 'message': self.message, 'enabled': self.enabled,
-                'portal_connected': self.last_authenticated and self.state not in ('disconnected', 'expired', 'awaiting_login'),
+                'portal_connected': session_state == 'verified', 'session_state': session_state, 'session_saved': saved_session,
                 'last_success': self.last_success, 'browser_url': '/browser/vnc.html?autoconnect=1&resize=scale&path=browser/websockify',
                 'session_private': True, 'production_inventory': True, 'error_kind': self.error_kind,
                 'login_page_ready': self.login_page_ready, 'progress': progress,
@@ -161,7 +166,15 @@ class PortalService:
     async def start(self):
         if not self.enabled:
             return
-        # Startup is local-only. A saved session marker is not a verified session.
+        # Restore the last known connection state locally, not by a remote request.
+        reason = self.policy().get('suspended_reason')
+        if (self.profile / '.authenticated').exists() and reason != 'disconnected':
+            if reason == 'authentication_required':
+                self.set_state('expired', 'BlackBox requested a new sign-in; saved portfolio remains available')
+            elif reason == 'access_restricted':
+                self.set_state('error', 'BlackBox access is paused; saved portfolio remains available', 'synchronization')
+            else:
+                self.set_state('authenticated', 'Saved BlackBox session; verified only when you request remote access')
         if self.auto_sync:
             if not self.policy().get('next_sync_at'):
                 self.save_policy(next_sync_at=time.time()+self.sync_interval)
@@ -290,10 +303,13 @@ class PortalService:
         except Exception:
             pass
         if not await self.is_authenticated():
-            if self._sync_active and not self._blocked_reason:
+            if self._blocked_reason:
+                self.require_remote_allowed()
+            known = self.last_authenticated or (self.profile / '.authenticated').exists()
+            self.last_authenticated = False
+            if known or self._sync_active:
                 self.suspend('authentication_required')
-            self.require_remote_allowed()
-            self.set_state('expired' if self.last_authenticated or (self.profile / '.authenticated').exists() else 'awaiting_login',
+            self.set_state('expired' if known or self._sync_active else 'awaiting_login',
                            'Sign in directly to BlackBox in the embedded browser, then Verify session')
             return False
         self.require_remote_allowed()
@@ -317,8 +333,11 @@ class PortalService:
         try:
             async with self.lock:
                 await self.ensure_browser()
-                self.set_state('awaiting_login', 'Complete BlackBox login in the private browser')
-                await self.page.goto(PORTAL + '/auth/login?returnUrl=%2Fdashboard', wait_until='commit', timeout=15000)
+                self.set_state('awaiting_login', 'Opening your saved BlackBox session')
+                # An explicit connection request tries the saved profile first. The provider
+                # may redirect to its own login page if the session is no longer valid.
+                route = '/dashboard' if (self.profile / '.authenticated').exists() else '/auth/login?returnUrl=%2Fdashboard'
+                await self.page.goto(PORTAL + route, wait_until='commit', timeout=15000)
         except Exception:
             if self.page and remote_url(self.page.url):
                 self.set_state('awaiting_login', 'BlackBox is taking longer to load. Complete login in the private browser when it appears.')
