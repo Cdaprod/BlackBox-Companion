@@ -304,21 +304,37 @@ class NativeAudio:
             if last and now-last[0]<60:return {'job':None,'reason':'cooldown'}
             if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
                 WHERE j.agent_id=? AND m.state IN ('queued','sampling','running') LIMIT 1""",(owner,)).fetchone():return {'job':None,'reason':'visual_backlog'}
-            # First missing window per current source; prefer explicit demand.
+            # A completed visual analysis is a locality hint, not proof that the
+            # original is still local. Respect shared acquisition cooldowns and
+            # rank previously network-required sources behind unblocked candidates.
+            # Apply policy/stop filters before the bounded candidate limit.
+            policy=self._policy(db)
+            scope=policy.get('asset_ids') or []
             rows=db.execute("""SELECT n.asset_id,json_extract(n.payload,'$.revision'),n.local_id,json_extract(n.payload,'$.duration'),
-                coalesce(max(CASE WHEN c.state='completed' THEN c.end_us ELSE 0 END),0) AS cursor,max(coalesce(d.expires,0)>?) AS interested
+                coalesce(max(CASE WHEN c.state='completed' THEN c.end_us ELSE 0 END),0) AS cursor,max(coalesce(d.expires,0)>?) AS interested,
+                CASE WHEN f.reason IS NULL THEN 0 ELSE 1 END AS acquisition_risk,
+                EXISTS(SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                    WHERE m.asset_id=n.asset_id AND m.revision=a.revision AND j.agent_id=n.agent_id AND m.state='completed') AS visual_hint
                 FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=json_extract(n.payload,'$.revision')
                 JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
                 LEFT JOIN audio_chunks c ON c.owner=n.agent_id AND c.asset=n.asset_id AND c.revision=a.revision AND c.epoch=?
                 LEFT JOIN intelligence_demand d ON d.owner=n.agent_id AND d.asset_id=n.asset_id AND d.revision=a.revision
+                LEFT JOIN source_acquisition_failures f ON f.agent_id=n.agent_id AND f.asset_id=n.asset_id AND f.revision=a.revision
                 WHERE n.agent_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.media_type')='video'
                 AND json_extract(n.payload,'$.duration')>0
+                AND coalesce(f.next_attempt,0)<=?
+                AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording'))
+                AND (? OR n.asset_id IN (SELECT value FROM json_each(?)))
+                AND NOT EXISTS(SELECT 1 FROM indexing_progress e WHERE e.asset_id=n.asset_id AND e.revision=a.revision AND e.state='stopped')
+                AND NOT EXISTS(SELECT 1 FROM semantic_enrichment e WHERE e.asset_id=n.asset_id AND e.revision=a.revision AND e.state='stopped')
+                AND NOT EXISTS(SELECT 1 FROM temporal_depth_jobs e WHERE e.asset_id=n.asset_id AND e.revision=a.revision AND e.state='stopped')
                 GROUP BY n.asset_id,a.revision
                 HAVING cursor<round(json_extract(n.payload,'$.duration')*1000000)
                 AND NOT EXISTS(SELECT 1 FROM audio_chunks f WHERE f.owner=n.agent_id AND f.asset=n.asset_id AND f.revision=a.revision AND f.epoch=? AND
                 (f.state='no_track' OR f.state='blocked' OR f.next_attempt>?))
-                ORDER BY max(coalesce(d.expires,0)>?) DESC,cursor ASC,n.asset_id LIMIT 128""",(now,grant[2],owner,grant[2],now,now)).fetchall()
-            for asset,rev,local,duration,start,interested in rows:
+                ORDER BY acquisition_risk ASC,interested DESC,visual_hint DESC,cursor ASC,n.asset_id LIMIT 128""",
+                (now,grant[2],owner,now,bool(policy.get('include_screen_media')),not scope,json.dumps(scope),grant[2],now)).fetchall()
+            for asset,rev,local,duration,start,interested,_,_ in rows:
                 if not self._allowed(db,owner,asset,rev):continue
                 end=min(round(duration*1_000_000),start+self.CHUNK_US)
                 if end<=start:continue

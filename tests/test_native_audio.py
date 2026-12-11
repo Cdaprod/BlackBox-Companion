@@ -189,3 +189,53 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
     with native.r.db() as db:
         fresh=contextual_candidates(db,channels,discovery_type='project')
     assert fresh['modality_coverage']['speech_sources']<2
+
+
+def test_audio_prioritizes_locality_and_obeys_shared_cooldown(native):
+    from bridge.transcription import NativeAudio,AudioGrant,AudioReceipt
+    owner=native.pair('Mac')['agent_id']
+    assets=[]
+    for i in range(3):
+        body=reference()
+        body.assets[0].local_identifier='audio-locality-'+str(i)
+        body.assets[0].cloud_identifier='audio-locality-'+str(i)
+        assets.append(native.discover(owner,body)['assets'][0]['asset_id'])
+    lane=NativeAudio(native)
+    now=time.time()
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,assets[0],'r1','source_network_required',2,now+3600))
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,assets[1],'r1','source_network_required',1,now-1))
+        for asset in assets[:2]:
+            db.execute('INSERT INTO intelligence_demand VALUES(?,?,?,?,?,?,?)',(owner,asset,'r1',3,now,now,now+3600))
+    lane.grant(owner,AudioGrant(enabled=True))
+    first=lane.claim(owner)['job']
+    assert first['asset_id']==assets[2] and first['network_allowed'] is False
+    lane.receive(owner,first['lease'],AudioReceipt(state='no_track'))
+    with native.r.db() as db:db.execute('UPDATE audio_admission SET updated=0')
+    second=lane.claim(owner)['job']
+    assert second['asset_id']==assets[1] and second['network_allowed'] is False
+    lane.receive(owner,second['lease'],AudioReceipt(state='no_track'))
+    with native.r.db() as db:db.execute('UPDATE audio_admission SET updated=0')
+    assert lane.claim(owner)['job'] is None
+    with native.r.db() as db:
+        db.execute('UPDATE source_acquisition_failures SET next_attempt=0')
+        db.execute('UPDATE audio_admission SET updated=0')
+    assert lane.claim(owner)['job']['asset_id']==assets[0]
+
+
+def test_audio_scope_filters_before_candidate_limit(native):
+    from bridge.transcription import NativeAudio,AudioGrant
+    owner=native.pair('Mac')['agent_id']
+    assets=[]
+    for i in range(132):
+        body=reference()
+        body.assets[0].local_identifier='audio-scope-'+str(i)
+        body.assets[0].cloud_identifier='audio-scope-'+str(i)
+        assets.append(native.discover(owner,body)['assets'][0]['asset_id'])
+    selected=max(assets)
+    lane=NativeAudio(native)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,asset_ids=[selected]).model_dump_json(),))
+    lane.grant(owner,AudioGrant(enabled=True))
+    assert lane.claim(owner)['job']['asset_id']==selected
