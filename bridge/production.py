@@ -1539,6 +1539,7 @@ def install(app,production,require_auth):
                     events.append({'event_id':group['session_id'],'kind':'event_candidate','start_ms':group['start_ms'],
                         'end_ms':group['end_ms'],'sources':group['sources'],'located_together_count':located,
                         'described_count':len(evidence),'basis':'Capture-time proximity; location corroboration when available. Event identity and continuity require review.',
+                        'highlight_eligible_count':sum(bool((o:=evidence.get((s['asset_id'],s['revision']))) and min(s['duration_seconds'],o['end'])-max(0,o['start'])>=2) for s in group['sources']),
                         'network_required_count':network_required,'network_retry_deferred_count':deferred,
                         'short':event_review_manifest(group,evidence,mode='short'),
                         'highlights':event_review_manifest(group,evidence,mode='highlights'),
@@ -1567,7 +1568,7 @@ def install(app,production,require_auth):
             for source in group['sources']:
                 asset,rev=source['asset_id'],source['revision']
                 observed=production.editorial._evidence(db,asset,rev,policy,event_review=True)
-                if observed and any(o['end']>o['start'] for o in observed[2]):continue
+                if observed and any(min(source['duration_seconds'],o['end'])-max(0,o['start'])>=2 for o in observed[2]):continue
                 if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
                     UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
                     UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",

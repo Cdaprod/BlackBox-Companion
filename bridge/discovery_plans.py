@@ -149,6 +149,7 @@ def event_review_manifest(group, observations, *, mode='highlights'):
     if mode not in ('short','highlights','archive'):raise ValueError('Invalid event review mode')
     sources=sorted(group['sources'],key=lambda x:(x['capture_time_ms'],x['asset_id']))
     chapters=[];beats=[];windows=0;previous=None;remaining=60_000_000 if mode=='short' else 300_000_000
+    min_interval=2_000_000
     max_scenes,max_interval=(4,15_000_000) if mode=='short' else (12,25_000_000)
     def flush():
         nonlocal beats,windows
@@ -157,7 +158,7 @@ def event_review_manifest(group, observations, *, mode='highlights'):
                              'duration_us':sum(b['end_us']-b['start_us'] for b in beats)})
         beats=[];windows=0
     # Evenly represent capture order, avoiding a highlights reel consisting only of the first few recordings.
-    eligible=[s for s in sources if observations.get((s['asset_id'],s['revision']))]
+    eligible=[s for s in sources if (o:=observations.get((s['asset_id'],s['revision']))) and min(s['duration_seconds'],o['end'])-max(0,o['start'])>=2]
     selected=eligible if len(eligible)<=max_scenes else [eligible[round(i*(len(eligible)-1)/(max_scenes-1))] for i in range(max_scenes)]
     selected_keys={(s['asset_id'],s['revision']) for s in selected}
     for source in sources:
@@ -167,7 +168,7 @@ def event_review_manifest(group, observations, *, mode='highlights'):
         if mode!='archive':
             if key not in selected_keys:continue
             left=max(0,round(evidence['start']*1_000_000));right=min(duration,round(evidence['end']*1_000_000),left+max_interval,left+remaining)
-            if right<=left:continue
+            if right-left<min_interval:continue
             remaining-=right-left
         else:left,right=0,duration
         stamp=source['capture_time_ms']

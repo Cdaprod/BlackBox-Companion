@@ -34,6 +34,9 @@ def test_highlights_sample_only_evidenced_intervals_across_event():
     assert event_review_manifest(group,{})['chapters']==[]
     short=event_review_manifest(group,evidence,mode='short')
     assert short['source_count']==4 and short['duration_us']==60_000_000
+    tiny={('0','r1'):dict(start=1,end=1.133333,description='Valid narrow sampled evidence')}
+    assert event_review_manifest(group,tiny)['chapters']==[]
+    assert event_review_manifest(group,tiny,mode='archive')['source_count']==51
 
 
 def test_long_sources_partition_to_browser_review_budget_without_loss():
@@ -82,7 +85,7 @@ def test_event_workspace_shows_private_review_modes():
         card=page.locator('#event-reviews .event-deliverable')
         expect(card).to_have_count(1)
         expect(card.get_by_text('51 video references',exact=False)).to_be_visible()
-        expect(card.locator('.scene-strip .scene-panel')).to_have_count(4)
+        expect(card.locator('.scene-strip .scene-panel')).to_have_count(5)
         card.get_by_text('Full event review',exact=False).click()
         expect(card.get_by_role('button',name='Play full event')).to_be_visible()
         expect(card.locator('details').filter(has=page.get_by_text('Full event review',exact=False)).get_by_role('button',name='Play chapter')).to_have_count(5)
