@@ -510,3 +510,27 @@ future rebuilds can trigger renewed Photos authorization. Existing trust and
 catalog data were preserved. Product-wide commissioning, authenticated browser
 acceptance, retrieval precision, full event reasoning and lifecycle repairs
 remain outstanding.
+
+## Verified operator-session repair
+
+Source `4f082bb0eb028839c5c322da78f3b4c962634b9b` serializes authentication
+refresh callers onto one promise. Login waits any prior refresh, verifies the
+cookie independently, and completes app initialization before clearing the
+password. Cookie rejection and session expiry produce actionable visible errors.
+Enrollment uses the same session check; logout drains an in-flight refresh.
+No credential, session duration, cookie security attribute or database changed.
+
+Browser regressions reproduced two failures against the old source (silent
+cookie rejection and expiry) and passed against the candidate. Combined focused
+browser/onboarding check: four passed. An actual Chromium instance over the
+configured HTTPS origin validated the CA, persisted a valid owner-minted cookie,
+initialized the authenticated app, and recovered to sign-in after cookie removal.
+This does not test the owner's unknown saved password. Live HTTPS checks returned
+200 for valid-session verification/status/inventory and 401 for an invalid cookie.
+The original reason for production cookie rejection remains unproven.
+
+Caddy had served older bytes from its bind mount despite canonical source updates.
+Restarting the existing Caddy container remounted the page, with unchanged image,
+configuration and volumes. The hosted page SHA now matches the committed source.
+Bridge remains source e67ea7d; native app and model releases were not changed.
+M2–M4 remain active work, not delivered by this authentication increment.
