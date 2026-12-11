@@ -26,6 +26,7 @@ class Route:
 # Conservative cold-start priors; no claim of measured throughput.
 ROUTES=(
     Route('repair','immutable_observations','missing_text_vector',2,6,1.5),
+    Route('speech','completed_transcripts','missing_speech_vector',2,4,1),
     Route('summary','admitted_captions','missing_summary',3,6,1),
     Route('caption','cached_frames','missing_frame_semantics',12,3,1.5),
     Route('poster','cached_posters','missing_visual_evidence',6,6,2),

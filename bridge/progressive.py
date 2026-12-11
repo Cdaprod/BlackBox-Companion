@@ -998,12 +998,17 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 logging.getLogger(__name__).warning('Poster description scheduling pending',exc_info=True)
             await asyncio.sleep(1)
 
-    async def repair_recovery_step(self,policy):
+    async def repair_recovery_step(self,policy,*,speech=False):
         n=self.n
         if n.maintenance or n.inflight:return 0
         n.keyword_busy=True
         try:
-            task=asyncio.create_task(asyncio.to_thread(n.repair_vectors,policy))
+            if speech:
+                try:from .transcription import repair_speech_vectors
+                except ImportError:from transcription import repair_speech_vectors
+                work=lambda:repair_speech_vectors(n,policy)
+            else:work=lambda:n.repair_vectors(policy)
+            task=asyncio.create_task(asyncio.to_thread(work))
             try:return await asyncio.shield(task)
             except asyncio.CancelledError:
                 await task
@@ -1024,6 +1029,10 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 if monotonic>=self.prepared_poster_descriptions.next_attempt and self.prepared_poster_descriptions.enabled():
                     available.add('description')
         with self.r.db() as db:
+            if policy.semantic_enrichment and not self.n.inflight and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts'").fetchone():
+                if db.execute("SELECT 1 FROM transcripts WHERE state='completed' LIMIT 1").fetchone():
+                    available.add('speech')
             history=recovery_graph.stats(db)
         return recovery_graph.choose(available,history,now)
 
@@ -1041,7 +1050,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             return False
         if n.maintenance or n.keyword_busy:return False
         route=chosen['route']
-        if route in ('summary','repair') and n.inflight:return False
+        if route in ('summary','repair','speech') and n.inflight:return False
         metrics={'summary':self.summary_backfill_metrics,'caption':self.prepared_captions.metrics,
             'poster':self.prepared_posters.metrics,'description':self.prepared_poster_descriptions.metrics}.get(route)
         before=metrics.get('published',0) if metrics is not None else 0
@@ -1050,6 +1059,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         self.recovery_metrics.update(state='executing',last=chosen)
         try:
             if route=='repair':published=await self.repair_recovery_step(policy)
+            elif route=='speech':published=await self.repair_recovery_step(policy,speech=True)
             elif route=='summary':await self.prepared_summary_step(policy)
             elif route=='caption':await self.prepared_caption_step(policy)
             elif route=='poster':await self.prepared_poster_step(policy)

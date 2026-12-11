@@ -208,15 +208,16 @@ CREATE INDEX IF NOT EXISTS editorial_candidates_profile_asset ON editorial_candi
         observations=[]
         for key,raw in rows:
             value=safe_json_object(raw)
-            if not value or value.get('coverage') not in ('sampled_frames','continuous_interval','operator_attestation'):continue
+            speech=bool(event_review and value and ':speech:' in key and value.get('modality')=='audio')
+            if not value or (not speech and value.get('coverage') not in ('sampled_frames','continuous_interval','operator_attestation')):continue
             predicate=value.get('predicate')
-            if predicate not in EDITORIAL_PREDICATES and not (event_review and predicate=='sampled_frame_caption_summary' and key.endswith(':prepared-caption-summary-v1')):continue
+            if not speech and predicate not in EDITORIAL_PREDICATES and not (event_review and predicate=='sampled_frame_caption_summary' and key.endswith(':prepared-caption-summary-v1')):continue
             caption=value.get('value');left=value.get('start_seconds');right=value.get('end_seconds')
             if type(caption) is not str or not caption.strip() or value.get('level') not in ('L0','L1','L2','L3'):continue
             if type(left) not in (int,float) or type(right) not in (int,float) or not 0<=left<=right<=ref['duration']+.2:continue
             fp=evidence_fingerprint(db,asset,revision,key)
             if not fp:continue
-            observations.append({'id':key,'fingerprint':fp,'level':value['level'],'start':left,'end':right,'description':caption[:500]})
+            observations.append({'id':key,'fingerprint':fp,'level':value['level'],'start':left,'end':right,'description':caption[:500],**({'modality':'speech'} if speech else {})})
             if len(observations)>=8:break
         if not observations:return None
         observations.sort(key=lambda x:(x['start'],x['end'],x['id']))

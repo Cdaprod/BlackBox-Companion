@@ -182,7 +182,8 @@ def event_review_manifest(group, observations, *, mode='highlights'):
             beats.append({'asset_id':key[0],'revision':key[1],'start_us':left,'end_us':end,
                           'capture_time_ms':stamp,'description':evidence.get('description'),
                           'evidence_id':evidence.get('id'),'evidence_fingerprint':evidence.get('fingerprint'),
-                          'selection_basis':'sampled_evidence_window' if mode!='archive' else 'complete_source'})
+                          'evidence_modality':evidence.get('modality','visual') if evidence else None,
+                          'selection_basis':('recognized_speech_interval' if evidence.get('modality')=='speech' else 'sampled_evidence_window') if mode!='archive' else 'complete_source'})
             windows+=count;left=end
         if mode!='archive' and remaining<=0:break
     flush()
@@ -306,9 +307,9 @@ def contextual_candidates(db, channels, limit=20):
             elif not (predicate in ('visible_frame_description','sampled_video_description','sampled_interval_description','sampled_visual_change') or obs.get('modality')=='audio'):
                 continue
             if obs.get('modality')=='audio':
-                if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts'").fetchone():continue
-                receipt=node.split(':speech:',1)[0]
-                if ':speech:' not in node or not db.execute("SELECT 1 FROM transcripts WHERE id=? AND asset_id=? AND revision=? AND state='completed'",(receipt,asset,rev)).fetchone():continue
+                try:from .transcription import speech_record_active
+                except ImportError:from transcription import speech_record_active
+                if not speech_record_active(db,node,asset,rev,obs):continue
             key=(asset,rev)
             if key not in assets:
                 times=[v for (raw,) in refs if (v:=capture_timestamp(json.loads(raw))) is not None]
@@ -376,8 +377,9 @@ def evidence_fingerprint(db,asset,rev,record_id):
         except ImportError:from prepared_caption_summary import active
         if not active(db,record_id):return None
     if ':speech:' in record_id:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts'").fetchone():return None
-        if not db.execute("SELECT 1 FROM transcripts WHERE id=? AND asset_id=? AND revision=? AND state='completed'",(record_id.split(':speech:',1)[0],asset,rev)).fetchone():return None
+        try:from .transcription import speech_record_active
+        except ImportError:from transcription import speech_record_active
+        if not speech_record_active(db,record_id,asset,rev,json.loads(row[0])):return None
     return identity({'payload':json.loads(row[0]),'vector_sha256':hashlib.sha256(row[1]).hexdigest() if row[1] is not None else None})
 
 class RelationshipLedger:

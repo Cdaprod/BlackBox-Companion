@@ -124,12 +124,13 @@ def test_default_application_has_no_execution_authority(studio):
 
 def test_browser_composition_render_and_continuous_review(studio):
     """Real HTML -> actual API -> generated inputs -> encoder -> browser video."""
+    import os
     from urllib.parse import urlsplit
     from playwright.sync_api import sync_playwright, expect
     native,composition,service,app,allowed,paths=studio
     html=(Path(__file__).resolve().parents[1]/'blackbox-portable-dashboard.html').read_text()
     with TestClient(app) as client, sync_playwright() as playwright:
-        browser=playwright.chromium.launch(headless=True)
+        browser=playwright.chromium.launch(headless=True,executable_path=os.getenv('CHROMIUM_EXECUTABLE'))
         page=browser.new_page(viewport={'width':390,'height':844})
         errors=[];page.on('pageerror',lambda error:errors.append(str(error)))
         def respond(route):
