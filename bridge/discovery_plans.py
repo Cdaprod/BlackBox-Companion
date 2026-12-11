@@ -307,6 +307,8 @@ def contextual_delivery(sources):
                 'evidence_id':entry['record_id'],'evidence_modality':entry['modality'],
                 'interval_basis':basis,'evidence_start_seconds':observed_start,'evidence_end_seconds':observed_end,
                 'excerpt':entry['excerpt'],'provenance':entry['provenance']})
+        # Retrieval rank is not temporal order.
+        intervals.sort(key=lambda v:(v['start_us'],v['end_us'],v['evidence_modality']!='speech',v['evidence_id']))
         source['scene_intervals']=intervals
         scenes.extend(intervals)
     return {'scene_intervals':scenes,'modality_coverage':{'source_count':len(sources),'speech_sources':speech,
@@ -441,6 +443,18 @@ def evidence_fingerprint(db,asset,rev,record_id):
         if not speech_record_active(db,record_id,asset,rev,json.loads(row[0])):return None
     return identity({'payload':json.loads(row[0]),'vector_sha256':hashlib.sha256(row[1]).hexdigest() if row[1] is not None else None})
 
+def contextual_fingerprint(db,asset,rev,record_id,channel):
+    """Pin recognized passages independently of their derived search vectors."""
+    strict=evidence_fingerprint(db,asset,rev,record_id)
+    if strict is None:return None
+    if channel!='text' or ':speech:' not in record_id:return strict
+    try:from .transcription import speech_segment
+    except ImportError:from transcription import speech_segment
+    segment=speech_segment(db,record_id,asset,rev)
+    if segment is None:return None
+    return identity({'contract':'contextual-speech-evidence-v1','asset':asset,
+        'revision':rev,'record_id':record_id,'segment':segment})
+
 class RelationshipLedger:
     """Durable candidate snapshots. Stored evidence never grants media access."""
     def __init__(self,runtime):
@@ -513,10 +527,10 @@ class RelationshipLedger:
         for item in result['sources']:
             evidence=[]
             for entry in item['evidence']:
-                fp=evidence_fingerprint(db,item['asset_id'],item['revision'],entry['record_id'])
+                fp=contextual_fingerprint(db,item['asset_id'],item['revision'],entry['record_id'],entry['channel'])
                 if fp is None:raise ValueError('Relationship evidence changed')
                 observation=json.loads(db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()[0])
-                evidence.append({**contextual_evidence(observation,entry['record_id'],entry['channel']),'fingerprint':fp})
+                evidence.append({**contextual_evidence(observation,entry['record_id'],entry['channel']),'fingerprint':fp,'fingerprint_basis':'contextual-v1'})
             if not evidence:raise ValueError('Missing contextual evidence')
             refs=current_source(db,item['asset_id'],item['revision'],policy)
             if not refs:raise ValueError('Relationship source changed')
@@ -553,7 +567,11 @@ class RelationshipLedger:
             else:
                 if 'duration_seconds' in item and contextual_duration(refs)!=item['duration_seconds']:return False
                 for evidence in item['evidence']:
-                    if evidence_fingerprint(db,asset,rev,evidence['record_id'])!=evidence['fingerprint']:return False
+                    basis=evidence.get('fingerprint_basis')
+                    if basis not in (None,'contextual-v1'):return False
+                    fp=(contextual_fingerprint(db,asset,rev,evidence['record_id'],evidence['channel'])
+                        if basis=='contextual-v1' else evidence_fingerprint(db,asset,rev,evidence['record_id']))
+                    if fp is None or fp!=evidence['fingerprint']:return False
         return True
 
     def list(self,kind=None,limit=20, *, discovery_type=None):

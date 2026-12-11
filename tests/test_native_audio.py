@@ -176,6 +176,13 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert persisted.json()['relationship_id']==identities[CONTEXT_DISCOVERY_TYPES.index('project')]
         assert len(client.get('/api/media/relationships/collections',params={'discovery_type':'project'},headers=headers).json()['relationships'])==1
         assert client.get('/api/media/discoveries/context',params=dict(params,discovery_type='invented'),headers=headers).status_code==422
+    # Vector recovery must not invalidate unchanged recognized words, timestamps or grants.
+    from bridge.transcription import repair_speech_vectors
+    assert repair_speech_vectors(native,IndexingPolicy(enabled=True,semantic_enrichment=True))==2
+    for discovery_type,key in zip(CONTEXT_DISCOVERY_TYPES,identities):
+        group=ledger.list(discovery_type=discovery_type)['relationships'][0]
+        assert group['relationship_id']==key
+        assert group['modality_coverage']['speech_sources']==2
     if invalidation=='speech_disabled':lane.grant(owner,AudioGrant(enabled=True,speech=False))
     else:
         with native.r.db() as db:
