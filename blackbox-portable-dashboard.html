@@ -2334,7 +2334,7 @@ $('inventory-file').onchange=async e=>{try{const f=e.target.files[0];if(!f)retur
 $('inventory-export').onclick=async()=>{try{const r=await requestBridge('/api/inventory/export');const url=URL.createObjectURL(new Blob([JSON.stringify(r,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download='blackbox-inventory.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}catch(e){$('inventory-status').textContent=e.message}};
 
 
-let companionAuthorized=false,portalStatus=null,initialLanding=true,polling=false,settingsMode=false;
+let companionAuthorized=false,portalStatus=null,initialLanding=true,polling=null,settingsMode=false,authSubmitting=false;
 const stageIds=['signin','enroll','connect','waiting','sync','error'];
 let setupToken=new URLSearchParams(location.hash.slice(1)).get('setup')||'';
 if(setupToken)history.replaceState(null,'',location.pathname+location.search);
@@ -2351,13 +2351,40 @@ if(r.state==='error'&&r.error_kind==='connection'){showStage('connect');$('conne
 if(r.state==='error'){if(r.last_success){showApp();$('portfolio-banner').textContent='The last update failed. Your saved portfolio is still available. Retry from Account.';$('portfolio-banner').classList.remove('hidden')}else{showStage('error');$('browse-cached').classList.add('hidden');$('connection-error-detail').textContent=r.message||'We couldn’t import your portfolio. Your saved inventory has been preserved.'}return}
 if(r.state==='expired'){$('connect-stage').querySelector('h1').textContent='Reconnect BlackBox';$('connect-stage').querySelector('p').textContent='Your BlackBox session expired. Sign in again to update your portfolio.';$('portal-login').textContent='Reconnect account'}
 showStage('connect')}
-async function refreshPortal(){if(polling)return;polling=true;try{if(!companionAuthorized){await requestBridge('/auth/operator/check');companionAuthorized=true;clearError()}const previous=portalStatus?.state;const r=await requestBridge('/auth/status');applyPortalState(r);if(r.last_success&&(initialLanding||previous==='synchronizing'||$('portfolio-total').textContent==='—')){await loadInventory();const submitted=await requestBridge('/api/inventory?collection=submitted&limit=1');$('portfolio-total').textContent=submitted.total;const earnings=await requestBridge('/api/earnings');$('portfolio-earnings').textContent=earnings.available&&earnings.values.lifetime_usd?new Intl.NumberFormat(undefined,{style:'currency',currency:'USD'}).format(Number(earnings.values.lifetime_usd)):'—'}clearError();return r}catch(e){if(e.status===401){companionAuthorized=false;showStage(setupToken?'enroll':'signin')}else showError('Companion is temporarily unavailable. Please try again.')}finally{polling=false}}
+function refreshPortal(){
+ if(polling)return polling;
+ const wasAuthorized=companionAuthorized;
+ polling=(async()=>{try{
+  if(!companionAuthorized){await requestBridge('/auth/operator/check');companionAuthorized=true}
+  const previous=portalStatus?.state,r=await requestBridge('/auth/status');applyPortalState(r);
+  if(r.last_success&&(initialLanding||previous==='synchronizing'||$('portfolio-total').textContent==='—')){
+   await loadInventory();const submitted=await requestBridge('/api/inventory?collection=submitted&limit=1');$('portfolio-total').textContent=submitted.total;
+   const earnings=await requestBridge('/api/earnings');$('portfolio-earnings').textContent=earnings.available&&earnings.values.lifetime_usd?new Intl.NumberFormat(undefined,{style:'currency',currency:'USD'}).format(Number(earnings.values.lifetime_usd)):'—'
+  }
+  clearError();return r
+ }catch(e){
+  if(e.status===401){companionAuthorized=false;showStage(setupToken?'enroll':'signin');if(wasAuthorized)showError('Your Companion session expired or could not be verified. Sign in again. Allow cookies for this HTTPS site.')}
+  else showError('Companion is temporarily unavailable. Please try again.');return null
+ }finally{polling=null}})();return polling
+}
+async function establishOperatorSession(path,body){
+ if(polling)await polling;
+ await requestBridge(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ try{await requestBridge('/auth/operator/check')}catch(e){
+  companionAuthorized=false;showStage('signin');
+  throw Error(e.status===401?'Your password was accepted, but the session cookie was not retained. Allow cookies for this HTTPS site, then try again.':'Your password was accepted, but session verification failed. Check the connection and try again.')
+ }
+ companionAuthorized=true;initialLanding=true;
+ const result=await refreshPortal();
+ if(!result)throw Error('Sign-in could not finish. Verify cookies and the server connection, then try again.');
+ return result
+}
 async function portalAction(path){try{const r=await requestBridge(path,{method:'POST'});applyPortalState(r);return r}catch(e){showError(e.message);return null}}
 $('open-media-library').onclick=()=>{settingsMode=true;showApp();switchView('assets')};
 $('sync-browse-cached').onclick=()=>{settingsMode=true;showApp();switchView('portfolio')};
-$('operator-form').onsubmit=async e=>{e.preventDefault();clearError();const b=$('operator-login');b.disabled=true;try{await requestBridge('/auth/operator/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('operator-password').value})});$('operator-password').value='';companionAuthorized=true;initialLanding=true;await refreshPortal()}catch(e){showError(e.message)}finally{b.disabled=false}};
-$('enroll-form').onsubmit=async e=>{e.preventDefault();clearError();if($('enroll-password').value!==$('enroll-confirm').value){showError('The passwords do not match.');return}try{await requestBridge('/auth/operator/enroll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({token:setupToken,password:$('enroll-password').value})});setupToken='';$('enroll-password').value='';$('enroll-confirm').value='';companionAuthorized=true;await refreshPortal()}catch(e){showError(e.message)}};
-$('operator-logout').onclick=async()=>{try{await requestBridge('/auth/operator/logout',{method:'POST'})}finally{companionAuthorized=false;initialLanding=true;settingsMode=false;$('inventory-results').textContent='';clearError();showStage('signin')}};
+$('operator-form').onsubmit=async e=>{e.preventDefault();if(authSubmitting)return;clearError();const b=$('operator-login');b.disabled=true;authSubmitting=true;try{await establishOperatorSession('/auth/operator/login',{password:$('operator-password').value});$('operator-password').value=''}catch(e){showError(e.message)}finally{b.disabled=false;authSubmitting=false}};
+$('enroll-form').onsubmit=async e=>{e.preventDefault();clearError();if($('enroll-password').value!==$('enroll-confirm').value){showError('The passwords do not match.');return}try{await establishOperatorSession('/auth/operator/enroll',{token:setupToken,password:$('enroll-password').value});setupToken='';$('enroll-password').value='';$('enroll-confirm').value=''}catch(e){showError(e.message)}};
+$('operator-logout').onclick=async()=>{authSubmitting=true;try{if(polling)await polling;await requestBridge('/auth/operator/logout',{method:'POST'})}finally{authSubmitting=false;companionAuthorized=false;initialLanding=true;settingsMode=false;$('inventory-results').textContent='';clearError();showStage('signin')}};
 $('portal-login').onclick=openLogin;$('settings-reconnect').onclick=openLogin;
 $('portal-sync').onclick=()=>portalAction('/api/portal/sync');$('retry-sync').onclick=()=>portalAction('/api/portal/sync');
 $('onboarding-settings').onclick=()=>{settingsMode=true;showApp();switchView('account')};
@@ -2366,7 +2393,7 @@ $('portal-disconnect').onclick=async()=>{if(confirm('Disconnect BlackBox? Your s
 $('portal-config-load').onclick=async()=>{try{$('portal-config').value=JSON.stringify(await requestBridge('/api/portal/config'),null,2)}catch(e){toast(e.message,true)}};
 $('portal-config-save').onclick=async()=>{try{await requestBridge('/api/portal/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(JSON.parse($('portal-config').value))});toast('Settings saved')}catch(e){toast(e.message,true)}};
 $('create-invitation').onclick=async()=>{try{const r=await requestBridge('/auth/operator/invitations',{method:'POST'});$('invitation-link').value=location.origin+'/#setup='+encodeURIComponent(r.token);$('invitation-link').classList.remove('hidden');$('invitation-link').select();try{await navigator.clipboard.writeText($('invitation-link').value);toast('Private invitation copied. It expires in thirty minutes.')}catch{toast('Copy this private invitation. It expires in thirty minutes.')}}catch(e){toast(e.message,true)}};
-if(/^https?:$/.test(location.protocol)){showStage(setupToken?'enroll':'signin');if(!setupToken)refreshPortal();let nextPoll;async function pollPortal(){if(!setupToken&&!document.hidden&&companionAuthorized)await refreshPortal();nextPoll=setTimeout(pollPortal,['synchronizing','awaiting_login'].includes(portalStatus?.state)?3000:30000)}nextPoll=setTimeout(pollPortal,3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden&&companionAuthorized)refreshPortal()})}
+if(/^https?:$/.test(location.protocol)){showStage(setupToken?'enroll':'signin');if(!setupToken)refreshPortal();let nextPoll;async function pollPortal(){if(!setupToken&&!document.hidden&&companionAuthorized&&!authSubmitting)await refreshPortal();nextPoll=setTimeout(pollPortal,['synchronizing','awaiting_login'].includes(portalStatus?.state)?3000:30000)}nextPoll=setTimeout(pollPortal,3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden&&companionAuthorized&&!authSubmitting)refreshPortal()})}
 
 window.CompanionLibraryHost=Object.freeze({requestBridge,bridgeConfig,resetMediaCollection,mediaAssetCard,assetContextEditor,enqueueMediaCard});
 })();
