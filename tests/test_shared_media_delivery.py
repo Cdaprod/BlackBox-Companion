@@ -202,7 +202,10 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                 if path=='/api/media/browser-previews' and r.request.method=='POST':
                     assert r.request.post_data_json==dict(asset_id=assets[0]['asset_id'],revision='r1',start=61,end=68)
                     return r.fulfill(status=409,json=dict(detail='Selected source unavailable in fixture'))
-                if path=='/api/media/relationships/collections/saved-project/tracks':return r.fulfill(json=track_plan)
+                if path=='/api/media/relationships/collections/saved-project/chapters':
+                    return r.fulfill(json=dict(chapter_count=2,scene_count=4,unplanned_sources=0,boundary_basis='Complete source passages',output_kind='private_composition_review',chapters=[dict(chapter_id=str(i)*64,index=i,plan=dict(title='CNC chapter '+str(i),scenes=intervals,sequence_basis='Capture order',draft_available=True)) for i in (4,5)]))
+                if path=='/api/media/relationships/collections/saved-project/tracks':
+                    return r.fulfill(json=dict(track_plan,**({'chapter_id':params['chapter_id'][0]} if 'chapter_id' in params else {})))
                 if path=='/api/media/relationships/collections/saved-project/track-drafts':
                     if r.request.method=='POST':
                         body=r.request.post_data_json
@@ -253,6 +256,12 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                 panel.screenshot(path='/tmp/scene-review-'+str(width)+'.png')
             panel.get_by_role('button',name='Save discovered group',exact=True).click()
             expect(panel.get_by_role('status')).to_contain_text('Saved current group')
+            panel.get_by_role('button',name='Review all chapters',exact=True).click()
+            expect(panel.get_by_text('CNC chapter 4',exact=True)).to_be_visible()
+            expect(panel.get_by_text('CNC chapter 5',exact=True)).to_be_visible()
+            panel.get_by_role('button',name='Edit chapter tracks',exact=True).nth(1).click()
+            expect(panel.locator('.editorial-track-editor').get_by_role('status')).to_contain_text('Speech-backed')
+            assert any(path.endswith('/tracks') and params.get('chapter_id')==['5'*64] for _,path,params in calls)
             panel.get_by_role('button',name='Edit picture & dialogue tracks',exact=True).click()
             editor=panel.locator('.editorial-track-editor')
             expect(editor.get_by_text('Dialogue — original recorded passages',exact=True)).to_be_visible()

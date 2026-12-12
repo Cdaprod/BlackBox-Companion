@@ -452,7 +452,7 @@ def test_track_draft_overlay_revision_and_integrity(native,monkeypatch):
     scenes=[scene('a','speech','speech',0,5_000_000),scene('b','visual','visual',0,2_000_000)]
     plan=editorial_track_review(dict(relationship_id='group',plan_id='base',profile='personal_story',scenes=scenes),
         {s['evidence_id']:{'value':'CNC cabinet wiring'} for s in scenes})
-    monkeypatch.setattr(Production,'_track_plan',staticmethod(lambda db,key,profile=None:plan))
+    monkeypatch.setattr(Production,'_track_plan',staticmethod(lambda db,key,profile=None,chapter_id=None:plan))
     body=TrackDraft(track_plan_id=plan['track_plan_id'],profile='personal_story',confirmed=True)
     first=native.production.save_track_draft('group',body)
     assert len(first['content']['tracks']['broll'])==1

@@ -1312,7 +1312,7 @@ function initCutChannel(){
 initCutChannel();
 // Typed cross-date groups reuse the current retrieval evidence and relationship ledger.
 let refreshContextualDiscoveries=async()=>{};
-function editorialTrackEditor(group,profile){
+function editorialTrackEditor(group,profile,chapterId=null){
  const panel=document.createElement('section');panel.className='scene-deliverable editorial-track-editor';
  const heading=document.createElement('h3');heading.textContent='Picture, dialogue & B-roll';
  const notice=document.createElement('p');notice.setAttribute('role','status');
@@ -1323,6 +1323,7 @@ function editorialTrackEditor(group,profile){
  const recall=document.createElement('button');recall.className='btn';recall.type='button';recall.textContent='Recall multitrack drafts';
  const base='/api/media/relationships/collections/'+encodeURIComponent(group.relationship_id);
  let plan=null,draft=null,edits=[],loading=false;
+ const trackQuery=(p,c)=>{const q=new URLSearchParams();if(p)q.set('profile',p);if(c)q.set('chapter_id',c);return q.size?'?'+q.toString():''};
  const live=()=>panel.isConnected;
  const seconds=us=>(us/1000000).toFixed(3);
  function review(clip,title){const button=document.createElement('button');button.className='btn small';button.type='button';button.textContent='Review '+title;button.onclick=()=>{try{openCutReview({manifest:{title:'Source review · '+title,beats:[clip]},source_states:['current_reference']})}catch(e){notice.textContent='Source review unavailable: '+e.message}};return button}
@@ -1362,17 +1363,17 @@ function editorialTrackEditor(group,profile){
   notice.textContent=saved?'Loaded immutable revision '+saved.revision_id.slice(0,12)+'. Save creates a new revision.':plan.speech_available?'Speech-backed track plan ready for review.':'Visual-only plan; recognized speech is unavailable.';sync()
  }
  async function load(){loading=true;sync();notice.textContent='Validating current track evidence…';try{
-  const response=await requestBridge(base+'/tracks'+(profile?'?profile='+encodeURIComponent(profile):''));if(!live())return;plan=response;paint();
+  const response=await requestBridge(base+'/tracks'+trackQuery(profile,chapterId));if(!live())return;plan=response;paint();
  }catch(e){if(live()){plan=null;tracks.replaceChildren();notice.textContent='Track evidence unavailable: '+e.message}}finally{loading=false;if(live())sync()}}
  consent.onchange=sync;
  save.onclick=async()=>{if(save.disabled)return;loading=true;sync();try{
-  const body={track_plan_id:plan.track_plan_id,profile:plan.profile,confirmed:true,overlays:edits.filter(x=>x.selected).map(x=>({evidence_id:x.item.evidence_id,timeline_start_us:Math.round(Number(x.input.value)*1000000)})),...(draft?{draft_id:draft.draft_id,expected_revision:draft.revision_id}:{})};
+  const body={track_plan_id:plan.track_plan_id,profile:plan.profile,...(plan.chapter_id?{chapter_id:plan.chapter_id}:{}),confirmed:true,overlays:edits.filter(x=>x.selected).map(x=>({evidence_id:x.item.evidence_id,timeline_start_us:Math.round(Number(x.input.value)*1000000)})),...(draft?{draft_id:draft.draft_id,expected_revision:draft.revision_id}:{})};
   const result=await requestBridge(base+'/track-drafts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!live())return;paint(result);notice.textContent='Saved immutable multitrack revision '+result.revision_id.slice(0,12)+'. No media acquired or published.';
  }catch(e){if(live()){changed();notice.textContent='Save rejected: '+e.message+' Reload current tracks before retrying.'}}finally{loading=false;if(live())sync()}};
  recall.onclick=async()=>{recall.disabled=true;try{const result=await requestBridge(base+'/track-drafts');if(!live())return;revisions.replaceChildren();
   for(const item of result.drafts||[]){const button=document.createElement('button');button.type='button';button.className='btn';button.textContent='Load revision '+item.revision_id.slice(0,12);button.onclick=async()=>{button.disabled=true;try{
    const current=await requestBridge('/api/media/editorial/track-drafts/'+encodeURIComponent(item.draft_id));if(!live())return;
-   const fresh=await requestBridge(base+'/tracks'+(current.content.profile?'?profile='+encodeURIComponent(current.content.profile):''));if(!live())return;
+   const fresh=await requestBridge(base+'/tracks'+trackQuery(current.content.profile,current.content.chapter_id));if(!live())return;
    if(fresh.track_plan_id!==current.content.track_plan_id)throw Error('Source evidence changed');plan=fresh;paint(current);
   }catch(e){if(live()){changed();notice.textContent='Draft unavailable: '+e.message}}finally{button.disabled=false}};revisions.append(button)}
   if(!result.drafts?.length)revisions.textContent='No current multitrack drafts.';
@@ -1492,7 +1493,23 @@ function initContextualDiscoveries(){
      };profileSelect.onchange=()=>{proposalBox.remove();proposalBox.replaceChildren()};const trackButton=document.createElement('button');trackButton.type='button';trackButton.className='btn';trackButton.textContent='Edit picture & dialogue tracks';
      let trackPanel=null;trackButton.onclick=()=>{trackPanel?.remove();trackPanel=editorialTrackEditor(group,profileSelect.value||null);card.append(trackPanel);void trackPanel.load()};
      const previousProfileChange=profileSelect.onchange;profileSelect.onchange=()=>{previousProfileChange?.();trackPanel?.remove();trackPanel=null};
-     card.append(profileSelect,planButton,recall,trackButton)
+     const chapterButton=document.createElement('button');chapterButton.type='button';chapterButton.className='btn';chapterButton.textContent='Review all chapters';
+     const chapterBox=document.createElement('section');chapterBox.setAttribute('aria-live','polite');
+     chapterButton.onclick=async()=>{chapterButton.disabled=true;if(!chapterBox.isConnected)card.append(chapterBox);chapterBox.textContent='Selecting complete source passages…';
+      try{const selectedProfile=profileSelect.value||null;
+       const report=await requestBridge('/api/media/relationships/collections/'+encodeURIComponent(group.relationship_id)+'/chapters'+(selectedProfile?'?profile='+encodeURIComponent(selectedProfile):''));if(!card.isConnected)return;
+       chapterBox.replaceChildren();const summary=document.createElement('p');summary.textContent=report.chapter_count+' chapters · '+report.scene_count+' source intervals · '+report.unplanned_sources+' sources without a selected interval. '+report.boundary_basis;chapterBox.append(summary);
+       for(const chapter of report.chapters){const row=document.createElement('section'),title=document.createElement('h4');title.textContent=chapter.plan.title;row.append(title);
+        const scenes=document.createElement('div');scenes.className='relationship-sources';const beats=[];const selected=[];
+        for(const scene of chapter.plan.scenes){const asset=contexts.get(scene.asset_id+':'+scene.revision);if(!asset)continue;scenes.append(mediaAssetCard(asset,scene));beats.push(scene);selected.push(asset)}row.append(scenes);
+        if(selected.length)decorateSceneGroup(row,scenes,{basis:chapter.plan.sequence_basis,assets:selected});
+        if(beats.length===chapter.plan.scenes.length&&beats.length){const play=document.createElement('button');play.type='button';play.className='btn';play.textContent=report.output_kind==='independent_stock_candidates'?'Review stock candidates':'Play chapter';play.onclick=()=>{try{openCutReview({manifest:{title:chapter.plan.title,beats},source_states:beats.map(()=> 'current_reference')})}catch(e){summary.textContent=e.message}};row.append(play)}
+        if(chapter.plan.draft_available){const edit=document.createElement('button');edit.type='button';edit.className='btn';edit.textContent='Edit chapter tracks';edit.onclick=()=>{trackPanel?.remove();trackPanel=editorialTrackEditor(group,selectedProfile,chapter.chapter_id);row.append(trackPanel);void trackPanel.load()};row.append(edit)}
+        chapterBox.append(row)
+       }
+      }catch(e){chapterBox.textContent='Chapters unavailable: '+e.message}finally{chapterButton.disabled=false}};
+     const priorProfileChange=profileSelect.onchange;profileSelect.onchange=()=>{priorProfileChange?.();chapterBox.remove();chapterBox.replaceChildren()};
+     card.append(profileSelect,planButton,chapterButton,recall,trackButton)
     }
    const evidence=document.createElement('details');evidence.className='scene-details';
    const label=document.createElement('summary');label.textContent='Speech passages & supporting evidence';evidence.append(label);

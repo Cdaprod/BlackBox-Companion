@@ -262,17 +262,77 @@ def draft_personal_composition(name: str, selection_ids: list[str]) -> dict:
         from production import Composition
     return native.production.compose(Composition(name=name,selection_ids=selection_ids))
 
+_creator_memory = None
+
+def creator_memory_service():
+    global _creator_memory
+    try:from .creator_memory import CreatorMemory
+    except ImportError:from creator_memory import CreatorMemory
+    if _creator_memory is None or _creator_memory.r is not assets:_creator_memory=CreatorMemory(assets)
+    return _creator_memory
+
+def creator_profiles():
+    try:from .production import EDITORIAL_PROFILES
+    except ImportError:from production import EDITORIAL_PROFILES
+    return EDITORIAL_PROFILES
+
+@mcp.tool(annotations=read)
+def recall_creator_decisions(limit: int = 20) -> dict:
+    """Recall private source-bound editorial decisions, proposed series and observed publications."""
+    return creator_memory_service().recall(limit)
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def record_editorial_decision(source: dict, choice: str, confirmed: bool = False,
+    note: str = '', publication_id: str | None = None, expected_decision_id: str | None = None) -> dict:
+    """Record an explicitly confirmed editorial decision. Prior usage requires observed publication evidence."""
+    try:from .creator_memory import Decision
+    except ImportError:from creator_memory import Decision
+    return creator_memory_service().decide(Decision(source=source,choice=choice,note=note,
+        publication_id=publication_id,expected_decision_id=expected_decision_id,confirmed=confirmed))
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def save_creator_series(title: str, profile: str, episodes: list[dict], confirmed: bool = False,
+    expected_revision: str | None = None) -> dict:
+    """Save a source-linked proposed series revision; this is not publication history or authority."""
+    try:from .creator_memory import Series
+    except ImportError:from creator_memory import Series
+    return creator_memory_service().save_series(Series(title=title,profile=profile,episodes=episodes,
+        confirmed=confirmed,expected_revision=expected_revision),creator_profiles())
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=True))
+def import_public_youtube_history(confirmed: bool = False) -> dict:
+    """Import up to15 current official public-feed observations for configured @Cdaprod. No media/login/publishing."""
+    if confirmed is not True:raise ValueError('Explicit public history import confirmation required')
+    try:from .creator_memory import collect_youtube_history
+    except ImportError:from creator_memory import collect_youtube_history
+    return creator_memory_service().observe_publications(collect_youtube_history('https://www.youtube.com/@Cdaprod'),True)
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def import_public_facebook_observations(receipt: dict, confirmed: bool = False) -> dict:
+    """Persist bounded public browser evidence for exact authorized davidacannan profile; no login or media acquisition."""
+    return creator_memory_service().observe_publications(receipt,confirmed)
+
+@mcp.tool(annotations=read)
+def get_publication_source_context(observation_id: str) -> dict:
+    """Compare observed publications with current source evidence. Candidate matches do not establish source usage."""
+    return creator_memory_service().publication_context(observation_id)
+
 @mcp.tool(annotations=read)
 def get_creator_memory(limit: int = 20) -> dict:
     """Read bounded creator strategy, current projects, draft productions and cached portfolio evidence."""
     try:from .production import EDITORIAL_PROFILES
     except ImportError:from production import EDITORIAL_PROFILES
+    memory=creator_memory_service().recall(limit)
+    youtube_count=memory['publication_counts'].get('youtube',0)
     return {'schema_version':1,'creator_profiles':[{'id':key,**value} for key,value in EDITORIAL_PROFILES.items()],
             'projects':native.production.editorial_library(limit),
             'productions':native.production.recall_editorial_library(limit),
             'blackbox_history':store.creator_history(limit),
-            'youtube_history':{'state':'not_connected','publication_history_verified':False},
-            'facebook_history':{'state':'not_connected','publication_history_verified':False},
+            'editorial_memory':memory,
+            'youtube_history':{'state':'observed_recent_publications' if youtube_count else 'not_connected',
+                'observations_verified':bool(youtube_count),'observation_count':youtube_count,
+                'coverage':'recent_feed_only','history_complete':False,'publication_history_verified':False},
+            'facebook_history':{'state':'observed_public_publications' if memory['publication_counts'].get('facebook') else 'not_connected','observation_count':memory['publication_counts'].get('facebook',0),'coverage':'partial_public_browser','history_complete':False,'publication_history_verified':False},
             'publication_authorized':False,'network_accessed':False}
 
 @mcp.tool(annotations=read)
@@ -302,9 +362,14 @@ def prioritize_editorial_project(relationship_id: str, confirmed: bool = False) 
     return native.production.project_interest(relationship_id)
 
 @mcp.tool(annotations=read)
-def plan_editorial_tracks(relationship_id: str, profile: str | None = None) -> dict:
+def plan_editorial_chapters(relationship_id: str, profile: str | None = None) -> dict:
+    """Plan bounded source-backed chapters; no playback, acquisition or rendering."""
+    return native.production.contextual_chapters(relationship_id,profile)
+
+@mcp.tool(annotations=read)
+def plan_editorial_tracks(relationship_id: str, profile: str | None = None, chapter_id: str | None = None) -> dict:
     """Propose independent picture/dialogue and candidate B-roll tracks, private review only. Not executable."""
-    return native.production.contextual_tracks(relationship_id,profile)
+    return native.production.contextual_tracks(relationship_id,profile,chapter_id)
 
 @mcp.tool(annotations=read)
 def recall_editorial_track_drafts(relationship_id: str, limit: int = 20, offset: int = 0) -> dict:
@@ -314,12 +379,12 @@ def recall_editorial_track_drafts(relationship_id: str, limit: int = 20, offset:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 def save_editorial_track_draft(relationship_id: str, track_plan_id: str, confirmed: bool = False,
     profile: str | None = None, overlays: list[dict] | None = None, draft_id: str | None = None,
-    expected_revision: str | None = None) -> dict:
+    expected_revision: str | None = None, chapter_id: str | None = None) -> dict:
     """Save or edit an exact reviewed multitrack plan; overlay edits never authorize execution."""
     try:from .production import TrackDraft
     except ImportError:from production import TrackDraft
     return native.production.save_track_draft(relationship_id,TrackDraft(track_plan_id=track_plan_id,
-        confirmed=confirmed,profile=profile,overlays=overlays,draft_id=draft_id,expected_revision=expected_revision))
+        confirmed=confirmed,profile=profile,overlays=overlays,draft_id=draft_id,expected_revision=expected_revision,chapter_id=chapter_id))
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 def save_editorial_draft(relationship_id: str, plan_id: str, confirmed: bool = False, profile: str | None = None) -> dict:
@@ -391,6 +456,9 @@ class AuthenticatedMCP:
 
 
 def install(app, require_auth):
+    try:from .creator_memory import install as install_creator_memory
+    except ImportError:from creator_memory import install as install_creator_memory
+    install_creator_memory(app,require_auth,creator_memory_service,creator_profiles)
     @asynccontextmanager
     async def lifespan(app):
         async with mcp.session_manager.run(), read_mcp.session_manager.run():

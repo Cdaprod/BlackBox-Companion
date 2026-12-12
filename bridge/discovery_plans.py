@@ -527,10 +527,11 @@ def contextual_fingerprint(db,asset,rev,record_id,channel):
     return identity({'contract':'contextual-speech-evidence-v1','asset':asset,
         'revision':rev,'record_id':record_id,'segment':segment})
 
-def contextual_editorial_proposal(db,key,*,current=True):
+def contextual_editorial_proposal(db,key,*,current=True,scene_limit=12):
     """Deterministic private review draft from an existing validated group.
     No inference, source acquisition, rendering or claims of narrative causality.
     """
+    if type(scene_limit) is not int or not 2<=scene_limit<=600:raise ValueError('Invalid scene budget')
     if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key):raise ValueError('Invalid saved group identity')
     row=db.execute("SELECT payload,state FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate'",(key,)).fetchone()
     if not row or (current and row[1]!='current'):raise ValueError('Saved group unavailable or superseded')
@@ -555,7 +556,7 @@ def contextual_editorial_proposal(db,key,*,current=True):
             -(s['end_us']-s['start_us']),s['start_us'],s['evidence_id']))
         selected.append({k:best[k] for k in ('asset_id','revision','start_us','end_us','evidence_id','evidence_modality','interval_basis')})
     eligible=len(selected)
-    if eligible>12:selected=[selected[round(i*(eligible-1)/11)] for i in range(12)]
+    if eligible>scene_limit:selected=[selected[round(i*(eligible-1)/(scene_limit-1))] for i in range(scene_limit)]
     plan={'schema_version':1,'kind':'contextual_editorial_review','relationship_id':key,
         'title':group.get('title','Saved group')[:100],'discovery_type':group.get('discovery_type','collection'),
         'scenes':selected,'eligible_sources':eligible,'source_count':len(group['sources']),
@@ -566,12 +567,14 @@ def contextual_editorial_proposal(db,key,*,current=True):
     return {**plan,'plan_id':identity(plan),'draft_available':len(selected)>=2}
 
 
-def contextual_destination_proposal(db,key,profile,config,*,current=True):
+def contextual_destination_proposal(db,key,profile,config,*,current=True,scene_limit=12,duration_budget_us=None):
     """Bounded editorial review candidates; never claim rights or continuous action.
 
     Existing v1 proposal identities remain unchanged. This version preserves
     complete speech passages and uses a separate identity per creator policy.
     """
+    if type(scene_limit) is not int or not 2<=scene_limit<=600:raise ValueError('Invalid scene budget')
+    if duration_budget_us is not None and (type(duration_budget_us) is not int or not 0<duration_budget_us<=72_000_000_000):raise ValueError('Invalid duration budget')
     if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key):raise ValueError('Invalid saved group identity')
     row=db.execute("SELECT payload,state FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate'",(key,)).fetchone()
     if not row or (current and row[1]!='current'):raise ValueError('Saved group unavailable or superseded')
@@ -614,9 +617,10 @@ def contextual_destination_proposal(db,key,profile,config,*,current=True):
     budget=config['preferred_output_seconds'][1]*1_000_000
     candidates=list(first.values())+rest
     if profile=='blackbox_stock':budget=12*120_000_000
+    if duration_budget_us is not None:budget=duration_budget_us
     for index,scene in candidates:
         length=scene['end_us']-scene['start_us']
-        if len(chosen)>=12:break
+        if len(chosen)>=scene_limit:break
         if total+length>budget or any(overlaps(scene,old) for _,old in chosen):continue
         chosen.append((index,scene));total+=length
     chosen.sort(key=lambda item:(item[0],item[1]['start_us'],item[1]['end_us'],item[1]['evidence_id']))
@@ -636,6 +640,69 @@ def contextual_destination_proposal(db,key,profile,config,*,current=True):
           'duration_preference_met':None if profile=='blackbox_stock' else config['preferred_output_seconds'][0]*1_000_000<=total<=budget,
           'missing_evidence':['rights_clearance','continuity','technical_quality','destination_review']}
     return {**plan,'plan_id':identity(plan),'draft_available':profile!='blackbox_stock' and distinct>=2}
+
+
+def contextual_chapter_proposal(db,key,profile=None,config=None,*,current=True,max_chapters=50):
+    """Partition current canonical scene proposals without splitting source passages.
+
+    Each chapter carries the existing proposal contract and may enter the same
+    track planner independently. Chapters are review divisions, not verified
+    scene transitions, musical boundaries or a continuous rendered production.
+    """
+    if type(max_chapters) is not int or not 1<=max_chapters<=50:
+        raise ValueError('Invalid chapter budget')
+    if profile is None:
+        if config is not None:raise ValueError('A creator profile is required')
+        full=contextual_editorial_proposal(db,key,current=current,scene_limit=600)
+        chapter_budget=12*120_000_000
+    else:
+        if not isinstance(profile,str) or not isinstance(config,dict):raise ValueError('Invalid creator profile')
+        full=contextual_destination_proposal(db,key,profile,config,current=current,
+            scene_limit=600,duration_budget_us=72_000_000_000)
+        chapter_budget=config['preferred_output_seconds'][1]*1_000_000
+    stock=full.get('output_kind')=='independent_stock_candidates'
+    if stock:chapter_budget=12*120_000_000  # Collections of independent clips, never concatenation.
+    chunks=[];pending=[];duration=0;overlong=capacity=0
+    for scene in full['scenes']:
+        length=scene['end_us']-scene['start_us']
+        if length>chapter_budget:
+            overlong+=1;continue  # Never splice speech to fit a format preference.
+        if pending and (len(pending)>=12 or duration+length>chapter_budget):
+            chunks.append(pending);pending=[];duration=0
+        if len(chunks)>=max_chapters:
+            capacity+=1;continue
+        pending.append(scene);duration+=length
+    if pending:chunks.append(pending)
+    chapters=[];offset=0;chosen=[]
+    for index,scenes in enumerate(chunks,1):
+        length=sum(s['end_us']-s['start_us'] for s in scenes)
+        plan={k:v for k,v in full.items() if k not in ('plan_id','draft_available')}
+        plan.update(title=(full['title'][:80]+' · Chapter '+str(index))[:100],scenes=scenes,
+                    duration_us=length,speech_sources=len({s['asset_id'] for s in scenes if s['evidence_modality']=='speech'}))
+        if profile is not None:
+            plan['duration_preference_met']=None if stock else config['preferred_output_seconds'][0]*1_000_000<=length<=chapter_budget
+        plan_id=identity(plan)
+        plan.update(plan_id=plan_id,draft_available=not stock and len({s['asset_id'] for s in scenes})>=2)
+        chapters.append({'chapter_id':plan_id,'index':index,'timeline_start_us':offset,'plan':plan})
+        offset+=length;chosen.extend(scenes)
+    result={'schema_version':1,'kind':'contextual_editorial_chapters','relationship_id':key,
+        'title':full['title'],'profile':profile,'chapters':chapters,'chapter_count':len(chapters),
+        'scene_count':len(chosen),'source_count':full['source_count'],
+        'planned_sources':len({s['asset_id'] for s in chosen}),'eligible_sources':full['eligible_sources'],
+        'excluded_scope_sources':full.get('excluded_scope_sources',0),
+        'unplanned_sources':full['source_count']-len({s['asset_id'] for s in chosen}),
+        'excluded_overlong_scenes':overlong,'excluded_capacity_scenes':capacity,
+        'duration_us':offset,'rate':1_000_000,'max_scenes_per_chapter':12,
+        'max_chapters':max_chapters,'chapter_duration_budget_us':chapter_budget,
+        'output_kind':full.get('output_kind','private_composition_review'),
+        'sequence_basis':full['sequence_basis'],
+        'boundary_basis':'Complete source intervals; scene count and destination duration budget, not narrative or acoustic boundaries',
+        'requires_review':True,'narrative_verified':False,'continuity_verified':False,
+        'execution_authorized':False,'render_authorized':False,'publishing_allowed':False}
+    if profile is not None:
+        result.update(profile_digest=full['profile_digest'],profile_version=full['profile_version'],
+            preferred_output_seconds=full['preferred_output_seconds'],aspect_preference=full['aspect_preference'])
+    return {**result,'chapter_plan_id':identity(result)}
 
 
 def editorial_track_review(plan, observations):

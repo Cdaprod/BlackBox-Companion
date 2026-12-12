@@ -129,6 +129,7 @@ class OverlayEdit(BaseModel):
 class TrackDraft(BaseModel):
     model_config=ConfigDict(extra='forbid')
     track_plan_id:str=Field(pattern='^[a-f0-9]{64}$')
+    chapter_id:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
     profile:str|None=Field(default=None,max_length=80)
     confirmed:bool=Field(strict=True)
     overlays:list[OverlayEdit]|None=Field(default=None,max_length=12)
@@ -1109,10 +1110,27 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         return {'relationships':result,'coverage':'bounded current indexed assets with saved selections','narrative_evidence':'transcription not implemented','temporal_relationships':'typed capture timestamps unavailable in the current registry'}
 
     @staticmethod
-    def _contextual_plan(db,key,profile=None,*,current=True):
+    def _contextual_plan(db,key,profile=None,*,current=True,chapter_id=None):
+        if chapter_id is not None:
+            report=Production._chapter_report(db,key,profile,current=current)
+            chapter=next((c for c in report['chapters'] if c['chapter_id']==chapter_id),None)
+            if not chapter:raise ValueError('Chapter evidence changed or is unavailable')
+            return chapter['plan']
         if profile is None:return contextual_editorial_proposal(db,key,current=current)
         if profile not in EDITORIAL_PROFILES:raise ValueError('Unknown creator profile')
         return contextual_destination_proposal(db,key,profile,EDITORIAL_PROFILES[profile],current=current)
+
+    @staticmethod
+    def _chapter_report(db,key,profile=None,*,current=True):
+        try:from .discovery_plans import contextual_chapter_proposal
+        except ImportError:from discovery_plans import contextual_chapter_proposal
+        if profile is not None and profile not in EDITORIAL_PROFILES:raise ValueError('Unknown creator profile')
+        return contextual_chapter_proposal(db,key,profile,EDITORIAL_PROFILES.get(profile),current=current)
+
+    def contextual_chapters(self,key,profile=None):
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            return self._chapter_report(db,key,profile)
 
     @staticmethod
     def _editorial_shared_group(db,key):
@@ -1249,26 +1267,27 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 'missing_timed_sources':len(missing),'media_acquired':False,
                 'basis':'Bounded scheduler hints; existing consent, cooldown and resource policies apply'}
 
-    def contextual_proposal(self,key,profile=None):
+    def contextual_proposal(self,key,profile=None,chapter_id=None):
         with self.r.db() as db:
             db.execute('BEGIN')
-            return self._contextual_plan(db,key,profile)
+            return self._contextual_plan(db,key,profile,chapter_id=chapter_id)
 
     @staticmethod
-    def _track_plan(db,key,profile=None):
-        plan=Production._contextual_plan(db,key,profile)
+    def _track_plan(db,key,profile=None,chapter_id=None):
+        plan=Production._contextual_plan(db,key,profile,chapter_id=chapter_id)
         observations={}
         for scene in plan['scenes']:
             row=db.execute('SELECT payload FROM retrieval_records WHERE id=? AND asset_id=? AND revision=?',
                 (scene['evidence_id'],scene['asset_id'],scene['revision'])).fetchone()
             if not row:raise ValueError('Track evidence unavailable')
             observations[scene['evidence_id']]=json.loads(row[0])
-        return editorial_track_review(plan,observations)
+        result=editorial_track_review(plan,observations)
+        return {**result,**({'chapter_id':chapter_id} if chapter_id else {})}
 
-    def contextual_tracks(self,key,profile=None):
+    def contextual_tracks(self,key,profile=None,chapter_id=None):
         with self.r.db() as db:
             db.execute('BEGIN')
-            return self._track_plan(db,key,profile)
+            return self._track_plan(db,key,profile,chapter_id)
 
     @staticmethod
     def _track_content(plan,edits=None):
@@ -1291,6 +1310,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if any(a['timeline_start_us']+a['duration_us']>b['timeline_start_us'] for a,b in zip(overlays,overlays[1:])):
             raise ValueError('Overlapping B-roll overlays')
         return {'schema_version':1,'kind':'editorial_multitrack_draft','relationship_id':plan['relationship_id'],
+            **({'chapter_id':plan['chapter_id']} if plan.get('chapter_id') else {}),
             'profile':plan['profile'],'track_plan_id':plan['track_plan_id'],'rate':plan['rate'],'duration_us':plan['duration_us'],
             'tracks':{'picture':plan['tracks']['picture'],'dialogue':plan['tracks']['dialogue'],'broll':overlays},
             'audio_policy':plan['audio_policy'],'requires_review':True,'alignment_verified':False,
@@ -1301,7 +1321,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if bool(body.draft_id)!=bool(body.expected_revision):raise ValueError('Edits require draft ID and expected revision')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            plan=self._track_plan(db,key,body.profile)
+            plan=self._track_plan(db,key,body.profile,body.chapter_id)
             if plan['track_plan_id']!=body.track_plan_id:raise ValueError('Track proposal changed; review again')
             content=self._track_content(plan,body.overlays)
             key_id=digest({'kind':'editorial_multitrack_draft','relationship_id':key,'track_plan_id':body.track_plan_id})
@@ -1330,7 +1350,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if item['draft_id']!=draft_id or item['revision_id']!=revision or item['parent_revision']!=row[0] or digest({
             'draft_id':draft_id,'parent_revision':row[0],'content':content})!=revision:
             raise ValueError('Draft integrity check failed')
-        plan=Production._track_plan(db,content['relationship_id'],content['profile'])
+        plan=Production._track_plan(db,content['relationship_id'],content['profile'],content.get('chapter_id'))
         if plan['track_plan_id']!=content['track_plan_id']:raise ValueError('Draft source evidence changed')
         edits=[OverlayEdit(evidence_id=x['evidence_id'],timeline_start_us=x['timeline_start_us']) for x in content['tracks']['broll']]
         if Production._track_content(plan,edits)!=content:raise ValueError('Draft track validation failed')
@@ -1862,9 +1882,15 @@ def install(app,production,require_auth):
         return {'profiles':[{'id':key,**{k:config[k] for k in ('name','objective','version','preferred_output_seconds','requires_commercial_scope','aspect_preference','publication_authorized')}} for key,config in EDITORIAL_PROFILES.items()]}
 
     @app.get('/api/media/relationships/collections/{key}/proposal')
-    def contextual_proposal(req:Request,key:str,profile:str|None=None):
+    def contextual_proposal(req:Request,key:str,profile:str|None=None,chapter_id:str|None=None):
         require_auth(req)
-        try:return production.contextual_proposal(key,profile)
+        try:return production.contextual_proposal(key,profile,chapter_id)
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.get('/api/media/relationships/collections/{key}/chapters')
+    def contextual_chapters(req:Request,key:str,profile:str|None=None):
+        require_auth(req)
+        try:return production.contextual_chapters(key,profile)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships/collections/{key}/expand')
@@ -1887,9 +1913,9 @@ def install(app,production,require_auth):
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships/collections/{key}/tracks')
-    def contextual_tracks(req:Request,key:str,profile:str|None=None):
+    def contextual_tracks(req:Request,key:str,profile:str|None=None,chapter_id:str|None=None):
         require_auth(req)
-        try:return production.contextual_tracks(key,profile)
+        try:return production.contextual_tracks(key,profile,chapter_id)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.post('/api/media/relationships/collections/{key}/track-drafts')
