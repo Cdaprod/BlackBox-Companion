@@ -455,6 +455,45 @@ def contextual_fingerprint(db,asset,rev,record_id,channel):
     return identity({'contract':'contextual-speech-evidence-v1','asset':asset,
         'revision':rev,'record_id':record_id,'segment':segment})
 
+def contextual_editorial_proposal(db,key,*,current=True):
+    """Deterministic private review draft from an existing validated group.
+    No inference, source acquisition, rendering or claims of narrative causality.
+    """
+    if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key):raise ValueError('Invalid saved group identity')
+    row=db.execute("SELECT payload,state FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate'",(key,)).fetchone()
+    if not row or (current and row[1]!='current'):raise ValueError('Saved group unavailable or superseded')
+    group=json.loads(row[0])
+    if identity(group)!=key or not RelationshipLedger.valid(db,group,relationship_policy(db)):
+        raise ValueError('Saved group evidence changed')
+    # Legacy snapshots can lack interval metadata. Reconstruct only from current
+    # records, preserving the exact original evidence identity.
+    for source in group['sources']:
+        source['duration_seconds']=contextual_duration(current_source(db,source['asset_id'],source['revision'],relationship_policy(db)))
+        for entry in source['evidence']:
+            obs=json.loads(db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()[0])
+            entry.update(contextual_evidence(obs,entry['record_id'],entry['channel']))
+    contextual_delivery(group['sources'])
+    selected=[]
+    for source in group['sources']:
+        choices=[s for s in source['scene_intervals'] if 0<s['end_us']-s['start_us']<=120_000_000]
+        if not choices:continue
+        # Prefer genuine speech spans, then interval observations, then frame
+        # review context. Never truncate recognized speech to meet a target.
+        best=min(choices,key=lambda s:(s['evidence_modality']!='speech',s['interval_basis']!='observed_interval',
+            -(s['end_us']-s['start_us']),s['start_us'],s['evidence_id']))
+        selected.append({k:best[k] for k in ('asset_id','revision','start_us','end_us','evidence_id','evidence_modality','interval_basis')})
+    eligible=len(selected)
+    if eligible>12:selected=[selected[round(i*(eligible-1)/11)] for i in range(12)]
+    plan={'schema_version':1,'kind':'contextual_editorial_review','relationship_id':key,
+        'title':group.get('title','Saved group')[:100],'discovery_type':group.get('discovery_type','collection'),
+        'scenes':selected,'eligible_sources':eligible,'source_count':len(group['sources']),
+        'duration_us':sum(s['end_us']-s['start_us'] for s in selected),
+        'sequence_basis':'Capture order where known; one preferred observed passage or review window per source',
+        'speech_sources':sum(s['evidence_modality']=='speech' for s in selected),
+        'requires_review':True,'narrative_verified':False,'render_authorized':False,'publishing_allowed':False}
+    return {**plan,'plan_id':identity(plan),'draft_available':len(selected)>=2}
+
+
 class RelationshipLedger:
     """Durable candidate snapshots. Stored evidence never grants media access."""
     def __init__(self,runtime):

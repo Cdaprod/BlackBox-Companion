@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -21,7 +21,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -1088,6 +1088,35 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 continue
         return {'relationships':result,'coverage':'bounded current indexed assets with saved selections','narrative_evidence':'transcription not implemented','temporal_relationships':'typed capture timestamps unavailable in the current registry'}
 
+    def contextual_proposal(self,key):
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            return contextual_editorial_proposal(db,key)
+
+    def contextual_draft(self,key,plan_id):
+        plan=self.contextual_proposal(key)
+        if plan['plan_id']!=plan_id or not plan['draft_available']:
+            raise ValueError('Proposal changed or lacks two supported sources; review again')
+        try:from .native_agents import VirtualClip
+        except ImportError:from native_agents import VirtualClip
+        selections=[]
+        for index,scene in enumerate(plan['scenes']):
+            clip=self.r.native.clip(VirtualClip(asset_id=scene['asset_id'],revision=scene['revision'],
+                start=scene['start_us']/1000000,end=scene['end_us']/1000000,
+                name='Project scene '+plan_id[:20]+' '+str(index+1)))
+            selections.append({'asset_id':scene['asset_id'],'revision':scene['revision'],'selection_id':clip['clip_id']})
+        snapshot={'kind':'contextual_editorial_review','contextual_relationship_id':key,'contextual_plan_id':plan_id,
+            'sources':selections,'sequence_basis':plan['sequence_basis'],'scenes':plan['scenes']}
+        return self.compose(Composition(name=plan['title'],selection_ids=[s['selection_id'] for s in selections],
+            relationship_id=key),discovery_evidence=snapshot)
+
+    @staticmethod
+    def validate_contextual_origin(db,snapshot,*,current=False):
+        if not snapshot or snapshot.get('kind')!='contextual_editorial_review':return
+        plan=contextual_editorial_proposal(db,snapshot['contextual_relationship_id'],current=current)
+        if plan['plan_id']!=snapshot['contextual_plan_id'] or plan['scenes']!=snapshot['scenes']:
+            raise ValueError('Contextual composition evidence changed; review the source group')
+
     def compose_discovery(self,plan):
         return self.compose(Composition(name=plan["name"],selection_ids=[x["selection_id"] for x in plan["sources"]],relationship_id=plan["relationship_id"]),discovery_evidence=plan["relationship_evidence"])
 
@@ -1165,6 +1194,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         identity=body.composition_id or digest({'name':body.name,'initial_selections':body.selection_ids})
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            self.validate_contextual_origin(db,snapshot,current=not bool(body.composition_id))
             current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(identity,)).fetchone()
             if body.composition_id and (not current or current[0]!=body.expected_revision):raise ValueError('Composition changed; reload before saving')
             for asset,source_revision in sources:
@@ -1224,6 +1254,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             raise ValueError('Malformed composition revision payload')
         composition={**payload,'composition_id':row[0],'revision_id':revision}
         content=composition['content']
+        self.validate_contextual_origin(db,content.get('relationship_evidence'))
         Output.model_validate(content['output'])
         validate_captions([Caption.model_validate(cue) for cue in content.get('captions',[])],content['duration'])
         recipes={};selections={};sources={}
@@ -1468,6 +1499,18 @@ def install(app,production,require_auth):
         require_auth(req)
         try:return production.relationship_ledger.list(kind,limit,discovery_type=discovery_type)
         except ValueError as error:raise HTTPException(422,str(error)) from error
+
+    @app.get('/api/media/relationships/collections/{key}/proposal')
+    def contextual_proposal(req:Request,key:str):
+        require_auth(req)
+        try:return production.contextual_proposal(key)
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.post('/api/media/relationships/collections/{key}/draft')
+    def contextual_draft(req:Request,key:str,plan_id:str):
+        require_auth(req)
+        try:return production.contextual_draft(key,plan_id)
+        except ValueError as error:raise HTTPException(409,str(error))
 
     @app.post('/api/media/relationships/capture-year')
     def reconcile_capture_year(req:Request,year:int):

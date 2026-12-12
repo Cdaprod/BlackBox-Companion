@@ -176,6 +176,21 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert persisted.json()['relationship_id']==identities[CONTEXT_DISCOVERY_TYPES.index('project')]
         assert len(client.get('/api/media/relationships/collections',params={'discovery_type':'project'},headers=headers).json()['relationships'])==1
         assert client.get('/api/media/discoveries/context',params=dict(params,discovery_type='invented'),headers=headers).status_code==422
+        group_id=identities[CONTEXT_DISCOVERY_TYPES.index('project')]
+        base='/api/media/relationships/collections/'+group_id
+        assert client.get(base+'/proposal').status_code==401
+        proposal=client.get(base+'/proposal',headers=headers).json()
+        assert proposal['draft_available'] and proposal['speech_sources']==2 and proposal['duration_us']==4_000_000
+        assert [scene['asset_id'] for scene in proposal['scenes']]==assets
+        assert client.post(base+'/draft',params={'plan_id':'wrong'},headers=headers).status_code==409
+        draft=client.post(base+'/draft',params={'plan_id':proposal['plan_id']},headers=headers)
+        assert draft.status_code==200,draft.text
+        saved=draft.json()
+        assert saved['content']['duration']==4_000_000
+        assert saved['content']['relationship_evidence']['contextual_plan_id']==proposal['plan_id']
+        assert not saved['media_written'] and not saved['render_authorized']
+        assert client.post(base+'/draft',params={'plan_id':proposal['plan_id']},headers=headers).json()['revision_id']==saved['revision_id']
+
     # Vector recovery must not invalidate unchanged recognized words, timestamps or grants.
     from bridge.transcription import repair_speech_vectors
     assert repair_speech_vectors(native,IndexingPolicy(enabled=True,semantic_enrichment=True))==2
@@ -183,6 +198,9 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         group=ledger.list(discovery_type=discovery_type)['relationships'][0]
         assert group['relationship_id']==key
         assert group['modality_coverage']['speech_sources']==2
+    assert native.production.contextual_proposal(group_id)['plan_id']==proposal['plan_id']
+    with native.r.db() as db:
+        native.production.validate_contextual_origin(db,saved['content']['relationship_evidence'])
     if invalidation=='speech_disabled':lane.grant(owner,AudioGrant(enabled=True,speech=False))
     else:
         with native.r.db() as db:
@@ -190,6 +208,10 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
             elif invalidation=='agent_revoked':db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner,))
             else:db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.value','forged replacement') WHERE id=?",(speech[0][0],))
     assert ledger.list('contextual_collection_candidate')['relationships']==[]
+    with native.r.db() as db, pytest.raises(ValueError):
+        native.production.validate_contextual_origin(db,saved['content']['relationship_evidence'])
+    with pytest.raises(ValueError):native.production.contextual_draft(group_id,proposal['plan_id'])
+
     with TestClient(app) as client:
         assert client.get('/api/media/relationships/collections',params={'discovery_type':'project'},headers=headers).json()['relationships']==[]
         assert client.get('/api/media/discoveries/context',params=params,headers=headers).json()['modality_coverage']['speech_sources']<2
