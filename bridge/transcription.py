@@ -341,7 +341,7 @@ class NativeAudio:
                 HAVING cursor<round(json_extract(n.payload,'$.duration')*1000000)
                 AND NOT EXISTS(SELECT 1 FROM audio_chunks f WHERE f.owner=n.agent_id AND f.asset=n.asset_id AND f.revision=a.revision AND f.epoch=? AND
                 (f.state='no_track' OR f.state='blocked' OR f.next_attempt>?))
-                ORDER BY acquisition_risk ASC,retry_hint ASC,interested DESC,visual_hint DESC,cursor ASC,n.asset_id LIMIT 128""",
+                ORDER BY interested DESC,acquisition_risk ASC,retry_hint ASC,visual_hint DESC,cursor ASC,n.asset_id LIMIT 128""",
                 (now,grant[2],owner,network,now,bool(policy.get('include_screen_media')),not scope,json.dumps(scope),grant[2],now)).fetchall()
             for asset,rev,local,duration,start,interested,_,_,_ in rows:
                 if not self._allowed(db,owner,asset,rev):continue
