@@ -557,7 +557,9 @@ def test_expanded_project_recovers_distinct_recordings_and_keeps_original(native
         assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
         db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=False).model_dump_json(),))
     assert native.production.project_interest(original)['reason']=='enrichment_disabled'
-    assert len(ledger.list(discovery_type='project')['relationships'])==2
+    groups=ledger.list(discovery_type='project')['relationships']
+    assert len([g for g in groups if not g.get('automatic_refinement')])==2
+    assert len([g for g in groups if g.get('automatic_refinement')])<=1
     assert native.production.contextual_proposal(original)['source_count']==2
     plan=native.production.contextual_proposal(expanded['relationship_id'],'personal_story')
     assert plan['source_count']==16 and len({s['asset_id'] for s in plan['scenes']})==12

@@ -1222,14 +1222,24 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             policy=self.editorial._policy(db)
             if not (policy.get('enabled') and policy.get('semantic_enrichment')):return 0
             cursor=getattr(self,'_project_replenish_cursor',0)
-            rows=db.execute("SELECT rowid,id FROM contextual_relationships WHERE kind='contextual_collection_candidate' AND state='current' AND rowid>? ORDER BY rowid LIMIT 2",(cursor,)).fetchall()
+            rows=db.execute("SELECT rowid,id FROM contextual_relationships WHERE kind='contextual_collection_candidate' AND state='current' AND coalesce(json_extract(payload,'$.automatic_refinement'),0)=0 AND rowid>? ORDER BY rowid LIMIT 2",(cursor,)).fetchall()
             if not rows:
                 self._project_replenish_cursor=0
                 return 0
         recorded=0
         for position,key in rows:
             self._project_replenish_cursor=position
-            try:recorded+=self._project_demand(self.expand_saved_group(key),limit=6)['priority_recorded']
+            try:
+                preview=self.expand_saved_group(key)
+                with self.r.db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    old=db.execute("SELECT payload FROM contextual_relationships WHERE id=? AND state='current'",(key,)).fetchone()
+                    if old:
+                        previous=json.loads(old[0])
+                        def evidence_ids(sources):return {(s['asset_id'],s['revision'],e['record_id'],e['channel']) for s in sources for e in s['evidence']}
+                        if evidence_ids(preview['sources'])-evidence_ids(previous['sources']):
+                            self.relationship_ledger.save_context(db,preview,preview['query'],automatic_parent=key)
+                recorded+=self._project_demand(preview,limit=6)['priority_recorded']
             except (ValueError,KeyError):continue # stale/revoked evidence cannot create demand
         return recorded
 

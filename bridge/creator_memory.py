@@ -183,6 +183,50 @@ class CreatorMemory:
             'source_candidates':matches[:10],'candidate_basis':'at_least_two_current_caption_terms' if query else 'no_original_media_caption',
             'source_lineage_verified':False,'ownership_verified':False,'network_accessed':False}
 
+    def review_brief(self,profile,limit=3):
+        """Bounded orchestration of existing plans and memory, without acquisition or writes."""
+        if type(limit) is not int or not 1<=limit<=3:raise ValueError('Review at most three projects')
+        try:from .production import EDITORIAL_PROFILES
+        except ImportError:from production import EDITORIAL_PROFILES
+        if profile not in EDITORIAL_PROFILES:raise ValueError('Unknown creator profile')
+        p=self.r.native.production
+        memory=self.recall(100)
+        latest={}
+        for decision in memory['decisions']:
+            ref=decision.get('source')
+            if decision['source_state']=='current' and ref:
+                latest.setdefault((ref['kind'],ref['id'],ref['revision']),decision)
+        projects=[]
+        for item in p.editorial_library(limit)['projects']:
+            key=item['relationship_id']
+            try:
+                proposal=p.contextual_proposal(key)
+                decision=latest.get(('project',key,proposal['plan_id']))
+                if decision and decision['choice']=='rejected':continue
+                report=p.contextual_chapters(key,profile)
+                chapters=[]
+                for chapter in report['chapters'][:3]:
+                    scenes=chapter['plan']['scenes']
+                    avoided=[s['evidence_id'] for s in scenes if (d:=latest.get(('asset',s['asset_id'],s['revision']))) and d['choice'] in ('rejected','reuse_avoid')]
+                    if avoided:
+                        chapters.append({'chapter_id':chapter['chapter_id'],'state':'requires_reselection','avoided_evidence_ids':avoided})
+                        continue
+                    stock=report['output_kind']=='independent_stock_candidates'
+                    tracks=None if stock else p.contextual_tracks(key,profile,chapter['chapter_id'])
+                    chapters.append({'chapter_id':chapter['chapter_id'],'plan':chapter['plan'],'tracks':tracks,
+                        'state':'independent_stock_review' if stock else 'speech_backed_review' if tracks['speech_available'] else 'awaiting_speech_for_dialogue_edit',
+                        'blockers':['Rights and technical quality require source review'] if stock else ['Narrative meaning and A/V continuity require review']+([] if tracks['speech_available'] else ['Authorized recognized speech is missing'])})
+                projects.append({'relationship_id':key,'title':item['title'],'chapter_plan_id':report['chapter_plan_id'],
+                    'chapters':chapters,'unreviewed_chapters':max(0,report['chapter_count']-3),'unplanned_sources':report['unplanned_sources']})
+            except (ValueError,KeyError):
+                projects.append({'relationship_id':key,'state':'source_changed','blockers':['Reload current project evidence']})
+        content={'kind':'creator_editorial_review_brief','profile':profile,'projects':projects,
+            'publication_counts':memory['publication_counts'],'decision_count':len(memory['decisions']),
+            'series_count':len(memory['series']),'bounds':{'projects':limit,'chapters_per_project':3},
+            'basis':'Current canonical destination plans, independent tracks and source-bound creator decisions',
+            'narrative_verified':False,'execution_authorized':False,'publishing_allowed':False,'media_acquired':False}
+        return {'brief_id':digest(content),**content}
+
 
 def _official_bytes(url,opener=urlopen):
     request=ProviderRequest(url,headers={'User-Agent':'BlackBoxCompanion-public-history/1.0'})
@@ -286,6 +330,9 @@ def install(app,require_auth,memory,profiles):
     @app.get('/api/media/editorial/memory')
     def recall(req:Request,limit:int=20):
         require_auth(req);return respond(lambda:memory().recall(limit))
+    @app.get('/api/media/editorial/memory/review-brief')
+    def review_brief(req:Request,profile:str,limit:int=3):
+        require_auth(req);return respond(lambda:memory().review_brief(profile,limit))
     @app.post('/api/media/editorial/memory/decisions')
     def decision(req:Request,body:Decision):
         require_auth(req);return respond(lambda:memory().decide(body))

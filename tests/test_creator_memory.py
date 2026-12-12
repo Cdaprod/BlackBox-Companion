@@ -97,6 +97,11 @@ def test_owner_routes_no_store_and_confirmation(native,monkeypatch):
     monkeypatch.setattr(module,'collect_youtube_history',lambda _:receipt())
     c=TestClient(app);owner={'x-owner':'yes'};root='/api/media/editorial/memory'
     assert c.get(root).status_code==401
+    assert c.get(root+'/review-brief?profile=personal_story').status_code==401
+    assert c.get(root+'/review-brief?profile=unknown',headers={'x-owner':'yes'}).status_code==409
+    brief=c.get(root+'/review-brief?profile=personal_story',headers={'x-owner':'yes'})
+    assert brief.status_code==200 and brief.json()['projects']==[]
+    assert brief.headers['cache-control']=='private, no-store'
     assert c.post(root+'/decisions',json=dict(source=ref,choice='accepted',confirmed=True)).status_code==401
     assert c.post(root+'/decisions',headers=owner,json=dict(source=ref,choice='accepted',confirmed=False)).status_code==409
     assert c.post(root+'/decisions',headers=owner,json=dict(source=ref,choice='accepted',confirmed=True)).status_code==200
@@ -112,7 +117,7 @@ def test_editorial_memory_mcp_tools_stay_off_shared_surface():
     import asyncio
     import bridge.companion as companion
     async def names(server):return {tool.name for tool in await server.list_tools()}
-    expected={'recall_creator_decisions','record_editorial_decision','save_creator_series','import_public_youtube_history','import_public_facebook_observations','get_publication_source_context'}
+    expected={'recall_creator_decisions','record_editorial_decision','save_creator_series','import_public_youtube_history','import_public_facebook_observations','get_publication_source_context','plan_creator_review'}
     assert expected<=asyncio.run(names(companion.mcp))
     assert not expected&asyncio.run(names(companion.read_mcp))
 
@@ -156,3 +161,26 @@ def test_facebook_partial_public_observations_keep_missing_dates_and_provider_id
     item=next(p for p in memory.recall()['publication_observations'] if p.get('kind')=='link_share')
     context=memory.publication_context(item['observation_id'])
     assert len(context['related_publication_ids'])==1 and context['source_candidates']==[]
+
+
+def test_bounded_review_orchestration_reuses_current_tracks_and_honors_decisions(native):
+    from test_editorial_chapters import seed
+    key,assets=seed(native,count=16)
+    memory=CreatorMemory(native.r)
+    brief=memory.review_brief('personal_story')
+    assert brief==memory.review_brief('personal_story')
+    assert brief['projects'][0]['relationship_id']==key
+    assert len(brief['projects'][0]['chapters'])==2
+    assert all(c['state']=='awaiting_speech_for_dialogue_edit' for c in brief['projects'][0]['chapters'])
+    assert not brief['media_acquired'] and not brief['execution_authorized']
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM creator_decisions').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM audio_chunks').fetchone()[0]==0
+    memory.decide(Decision(source=dict(kind='asset',id=assets[0],revision='r1'),choice='reuse_avoid',confirmed=True))
+    assert memory.review_brief('personal_story')['projects'][0]['chapters'][0]['state']=='requires_reselection'
+    revision=native.production.contextual_proposal(key)['plan_id']
+    memory.decide(Decision(source=dict(kind='project',id=key,revision=revision),choice='rejected',confirmed=True))
+    assert memory.review_brief('personal_story')['projects']==[]
+    for limit in (0,4,True):
+        with pytest.raises(ValueError):memory.review_brief('personal_story',limit)
+    with pytest.raises(ValueError):memory.review_brief('unknown')

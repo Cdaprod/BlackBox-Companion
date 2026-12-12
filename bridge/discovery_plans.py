@@ -827,7 +827,7 @@ class RelationshipLedger:
             return True
         finally:self.lock.release()
 
-    def save_context(self,db,result,query):
+    def save_context(self,db,result,query,*,automatic_parent=None):
         discovery_type=result.get('discovery_type','collection')
         if discovery_type not in CONTEXT_DISCOVERY_TYPES:raise ValueError('Invalid contextual discovery type')
         if type(query) is not str or not query.strip() or len(query)>1000:raise ValueError('Invalid contextual discovery query')
@@ -847,6 +847,12 @@ class RelationshipLedger:
             sources.append({**{k:item[k] for k in ('asset_id','revision','capture_time_ms','time_basis')},
                 'duration_seconds':contextual_duration(refs),'evidence':evidence})
         query_hash=identity(query.strip().casefold())
+        if automatic_parent is not None:
+            if not isinstance(automatic_parent,str) or not re.fullmatch(r'[a-f0-9]{64}',automatic_parent):raise ValueError('Invalid refinement parent')
+            parent=db.execute("SELECT payload FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate' AND state='current'",(automatic_parent,)).fetchone()
+            if not parent:raise ValueError('Refinement parent changed')
+            prior=json.loads(parent[0])
+            if prior.get('automatic_refinement') or prior.get('query_digest')!=query_hash or prior.get('discovery_type')!=discovery_type or not self.valid(db,prior,policy):raise ValueError('Invalid refinement parent evidence')
         payload={'schema_version':1,'kind':'contextual_collection_candidate','scope':scope,
                  'discovery_type':discovery_type,'title':query.strip()[:120],'title_basis':'query_label',
                  'query_digest':query_hash,'sources':sources,'basis':result['basis'],
@@ -854,7 +860,11 @@ class RelationshipLedger:
         # Expansion is a distinct reviewed variant; do not supersede the
         # original narrow project or its existing composition drafts.
         if result.get('expansion'):payload['basis']='Expanded query-grounded distinct recordings; poster/summary membership is not timeline evidence'
+        if automatic_parent is not None:
+            payload.update(automatic_refinement=True,refines_group_id=automatic_parent,
+                basis='Automatic candidate refinement from current query-grounded speech and visual evidence; original project and reviewed drafts retained')
         now=time.time();partition=scope+':'+discovery_type+':'+query_hash+(':expanded' if result.get('expansion') else '')
+        if automatic_parent is not None:partition=scope+':'+discovery_type+':'+query_hash+':automatic-expanded'
         key=self._save(db,payload['kind'],partition,payload,now)
         db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind=? AND partition_key=? AND id!=? AND state='current'",(payload['kind'],partition,key))
         return key

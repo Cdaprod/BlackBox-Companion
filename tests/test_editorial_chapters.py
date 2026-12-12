@@ -141,3 +141,29 @@ def test_authenticated_chapter_tracks_save_and_recall_pin_exact_selection(native
         with native.r.db() as db:db.execute('UPDATE media_assets SET revision=? WHERE id=?',('r2',assets[0]))
         assert client.get(recall,headers=headers).status_code==409
         assert client.get(base+'/tracks',params=selector,headers=headers).status_code==409
+
+
+def test_automatic_refinement_preserves_original_and_avoids_recursive_groups(native):
+    key,assets=seed(native,count=16)
+    production=native.production
+    with native.r.db() as db:
+        group=json.loads(db.execute('SELECT payload FROM contextual_relationships WHERE id=?',(key,)).fetchone()[0])
+        narrow=production.relationship_ledger.save_context(db,{**group,'sources':group['sources'][:2]},'CNC controller')
+        policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+        policy.update(enabled=True,semantic_enrichment=True)
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(json.dumps(policy),))
+    assert production.replenish_project_demand()==0  # Timed evidence already exists; no acquisition demand.
+    with native.r.db() as db:
+        rows=db.execute("SELECT id,payload FROM contextual_relationships WHERE state='current' AND json_extract(payload,'$.automatic_refinement')=1").fetchall()
+        assert len(rows)==1
+        automatic,raw=rows[0];value=json.loads(raw)
+        assert value['refines_group_id']==narrow and value['requires_review']
+        assert len(value['sources'])==16
+        assert db.execute('SELECT state FROM contextual_relationships WHERE id=?',(narrow,)).fetchone()[0]=='current'
+        assert db.execute('SELECT count(*) FROM audio_chunks').fetchone()[0]==0
+    production._project_replenish_after=0;production._project_replenish_cursor=0
+    production.replenish_project_demand()
+    with native.r.db() as db:
+        assert db.execute("SELECT count(*) FROM contextual_relationships WHERE json_extract(payload,'$.automatic_refinement')=1").fetchone()[0]==1
+        assert production.relationship_ledger.valid(db,value,policy)
+    assert production.contextual_chapters(automatic)['planned_sources']==16

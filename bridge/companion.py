@@ -318,6 +318,11 @@ def get_publication_source_context(observation_id: str) -> dict:
     return creator_memory_service().publication_context(observation_id)
 
 @mcp.tool(annotations=read)
+def plan_creator_review(profile: str = 'cdaprod_youtube_long_form', limit: int = 3) -> dict:
+    """Build a bounded current-evidence editorial brief using canonical plans, dialogue tracks and creator memory. No acquisition or publishing."""
+    return {'editorial':creator_memory_service().review_brief(profile,limit),'cached_blackbox_history':store.creator_history(10)}
+
+@mcp.tool(annotations=read)
 def get_creator_memory(limit: int = 20) -> dict:
     """Read bounded creator strategy, current projects, draft productions and cached portfolio evidence."""
     try:from .production import EDITORIAL_PROFILES

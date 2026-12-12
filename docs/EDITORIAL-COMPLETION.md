@@ -1,11 +1,11 @@
 # Editorial intelligence completion register
 
-Updated 2026-12-11. Continuation through Handoff, without invoking Codex. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
+Updated 2026-12-12. Active Codex engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
 
-| ID | Status at baseline | Completion test |
+| ID | Status | Completion test |
 |---|---|---|
 | INF-01 | Verified | Immutable dashboard serves exact release bytes, TLS and auth preserved; repeat upgrade without truncation. |
-| INF-02 | Partial | Authorized local commits for ProbeApp.swift, dashboard HTML and browser tests; build clean checkout and reproduce deployed artifacts. |
+| INF-02 | Verified | Authorized local commits for ProbeApp.swift, dashboard HTML and browser tests; build clean checkout and reproduce deployed artifacts. |
 | AUD-01 | Verified | Install fallback-enabled signed native agent via interactive macOS session; verify signature, Photos access, audio and separate Speech permissions and live runtime identity. |
 | AUD-02 | Partial | Local-only acquisition produces real bounded acoustic receipts; respect shared cooldown, revocation, no-track/no-words distinctions. |
 | AUD-03 | Partial | Real recognized speech -> canonical receipt -> compatible persistent vector -> nonlexical retrieval; verify with actual authorized footage, not mocked embeddings. |
@@ -22,7 +22,7 @@ Updated 2026-12-11. Continuation through Handoff, without invoking Codex. This r
 | MEM-01 | Partial | Existing profiles, cached BlackBox history and saved project/draft recall work. Add durable source-linked publication observations, editorial decisions, content series, deduplication and candidate recall. |
 | MEM-02 | Partial | Import or connect verified YouTube/Facebook publication history with explicit authorization; never infer publication from a profile or draft. |
 | MCP-01 | Partial | Existing operator and scoped read-only editorial tools registered on server; verify actual connected ChatGPT plugin tool discovery, permissions and end-to-end plan/recall. |
-| MCP-02 | Outstanding | Evidence-backed agentic storyline selection, bounded orchestration and review handoff across Companion/Handoff/BlackBox; no routine Codex sessions. |
+| MCP-02 | Partial | Evidence-backed agentic storyline selection, bounded orchestration and review handoff across Companion/Handoff/BlackBox; no routine Codex sessions. |
 | QA-01 | Partial | Full regression and actual source-backed acceptance: Dec 10 recital, cross-date engineering project, authorized speech example, distinct stock candidate. Record exact deployed revision, retained evidence and unresolved blockers. |
 
 ## Execution order
@@ -96,3 +96,23 @@ Validation: 607 Python tests and 180 subtests passed, all ten JavaScript suites 
 Source `3dc405de3cac3525ec4c736c7f5143402635c24d` was pushed and fetched. The bridge was built from that exact Git revision as immutable image `sha256:6f5cdea4fb73c1738d215f05f9bdb50e030166e9b431fe38d9e5004157679307`; guarded cutover passed and retained 32,702 vectors, existing caption/poster activation and durable data. The matching Caddy page was built and published. Seven verified Facebook observations were imported through the authenticated production endpoint with receipt `27724aadaa844842cace0920d3a4ad3525b53aa144563758d83ed1cd0cb4496d`, then recalled from persistent memory. Two reels have no verified original-media linkage; generic caption search must not be interpreted as source identification.
 
 The first live official YouTube import exposed a Request-class collision after FastAPI route installation. Provider HTTP requests now use a distinct `ProviderRequest` alias. A regression explicitly installs routes before executing the collector, rather than relying on test execution order. Caption correlation now requires at least two meaningful shared terms in current evidence; link shares continue to correlate only exact official video identities. Fourteen focused memory/inventory tests passed after this fix. The fix requires its own immutable release and live retry before YouTube import is claimed.
+
+
+### Verified collector recovery and bounded editorial orchestration
+
+The collector correction is deployed as `8d69aa7e089eac9fdd06872d518676d4aa65703b`, immutable bridge image `sha256:fd9087ec09350b4a8927697431fc80b2860f6fdb4bc3b3e5d9a9a2d4c060e605`. Guarded release retained 32,923 vectors and 1,789 caption-lineage records. The actual authenticated YouTube import now succeeds: fifteen official recent-feed publications persisted under receipt `be89be066f19c1cc1459675e36983c7f08b2cb8b673787f07334d82bf47b5e16`. Recall confirms fifteen YouTube plus seven Facebook observations; source-link verification remains false because no defensible original-media match was found. Facebook archive coverage remains partial behind the observed login gate; no export is currently required for these verified observations.
+
+INF-02 is verified: all prior local edits are reviewed and committed, clean maintained checkout synchronized with fetched main, immutable bridge source hashes verified from Git, clean native checkpoint installed with exact revision metadata, and Caddy serves exact source bytes over TLS verified against the existing deployment CA. Dashboard SHA-256: `14ce793887f3cef9c24677a90b47b46787dd90eae957244ee9a9fe2ded9c7494`. Historical worktrees were preserved.
+
+Live Chrome acceptance confirms real woodworking source thumbnails, exact chapter intervals, chapter planning and the chapter-specific picture/dialogue editor. The editor correctly reports missing recognized dialogue. Playback reached the scoped iCloud consent gate for the first interval; no grant was fabricated. An explicit one-interval approval question is pending. This is not verified playback or synchronized rendering.
+
+A bounded creator-review orchestration method now reuses canonical project recall, destination chapters, track plans and persistent decisions, inspecting at most three projects and three chapters each. Current rejected projects are excluded; rejected/reuse-avoid assets require reselection. It emits a deterministic evidence-bound review brief with source-change, missing-speech, narrative and rights blockers. Private operator MCP `plan_creator_review` adds cached BlackBox history without synchronizing the portal, acquiring media, recording acceptance, creating a second scheduler or publishing. The read-only HTTP review-brief route uses existing operator auth and no-store policy. MCP-02 advances to partial; connected ChatGPT currently exposes only the six portfolio BlackBox tools, so this server implementation is not claimed as connected-plugin acceptance.
+
+
+### Automatic project refinement increment
+
+The existing five-minute project-demand worker now also saves a separate automatic refinement candidate when current indexed evidence adds source/evidence identities beyond the saved group. It uses the same canonical relationship ledger, source checks and bounded two-project pass. Automatic candidates have their own existing-ledger partition, retain the original group and its reviewed drafts, remain explicitly unreviewed, and are excluded from recursive refinement scans. Only automatic candidate revisions supersede earlier automatic candidates for the same query/scope/type. Missing-timeline demand remains bounded to six sources per project and receives no additional media permissions. Existing saved-group web recall automatically presents these richer candidates with their evidence basis.
+
+Synthetic registry acceptance covers a two-recording original expanded automatically to sixteen actual registry-backed references, preserved original identity, chapter compatibility, no acoustic jobs or acquisition demand when timed evidence exists, stable repeated runs and no recursive proposal proliferation. Current live automatic source growth still requires post-release observation; DISC-01/02 stay partial until those outcomes and speech refinement are verified.
+
+Integrated validation after automatic refinement and bounded briefing: 609 Python tests and 180 subtests passed, with four existing dependency deprecation warnings. Current source awaits immutable release acceptance; no new full objective is declared complete by these tests.
