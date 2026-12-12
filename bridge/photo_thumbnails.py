@@ -54,6 +54,10 @@ class PhotoThumbnailBroker:
         self.requests: dict[tuple[str, str, str], _Request] = {}
         self.images: OrderedDict[tuple[str, str, str], tuple[float, bytes]] = OrderedDict()
         self.misses: dict[tuple[str, str, str], float] = {}
+        # Aggregate, in-memory liveness telemetry; never retain/emit source IDs.
+        self.claim_calls=0
+        self.claim_last_at=None
+        self.items_claimed=0
 
     def _prune(self, now: float):
         for key, until in list(self.misses.items()):
@@ -99,6 +103,8 @@ class PhotoThumbnailBroker:
         now = time.monotonic()
         with self.lock:
             self._prune(now)
+            self.claim_calls+=1
+            self.claim_last_at=now
             if any(x.agent == agent and x.state == "claimed" for x in self.requests.values()):
                 return {"items": []}
             items = []
@@ -117,6 +123,7 @@ class PhotoThumbnailBroker:
                 })
                 if len(items) >= limit:
                     break
+            self.items_claimed+=len(items)
             return {"items": items}
 
     def complete(self, agent: str, items: list[dict], validate_source, persist=None, unavailable=None) -> dict:

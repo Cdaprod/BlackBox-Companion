@@ -56,7 +56,8 @@ def test_thumbnail_telemetry_redacts_sources_and_counts_recoveries():
 
     pending = SimpleNamespace(state='claimed', lease_until=0.0, created=0.0)
     broker = SimpleNamespace(lock=RLock(),requests={('owner-secret','asset-secret','revision'):pending},
-        images={},misses={},max_pending=384)
+        images={},misses={},max_pending=384,claim_calls=7,
+        items_claimed=2,claim_last_at=__import__('time').monotonic()-5)
     cache=sqlite3.connect(':memory:',check_same_thread=False)  # TestClient uses a worker thread.
     cache.executescript("""
         CREATE TABLE prepared(kind TEXT,state TEXT);
@@ -76,12 +77,33 @@ def test_thumbnail_telemetry_redacts_sources_and_counts_recoveries():
     assert data['thumbnail_broker']['claimed']==1
     assert data['thumbnail_broker']['expired_claims']==1
     assert data['thumbnail_broker']['max_pending']==384
+    assert data['thumbnail_broker']['claim_calls_since_restart']==7
+    assert data['thumbnail_broker']['items_claimed_since_restart']==2
+    assert 0<=data['thumbnail_broker']['last_claim_age_seconds']<20
     assert data['poster_recovery']['poster_states']=={'ready':1,'blocked':2}
     assert data['poster_recovery']['legacy_recovered']==1
     assert 0<=data['poster_recovery']['last_recovery_age_seconds']<60
     assert 'owner-secret' not in response.text and 'asset-secret' not in response.text
     assert len(broker.requests)==1  # Aggregate telemetry never drains requests.
     cache.close()
+
+
+def test_thumbnail_broker_claim_liveness_counters():
+    from bridge.photo_thumbnails import PhotoThumbnailBroker
+    broker=PhotoThumbnailBroker()
+    assert broker.claim_calls==0 and broker.items_claimed==0
+    assert broker.claim_last_at is None
+    assert broker.claim('owner')['items']==[]
+    assert broker.claim_calls==1 and broker.items_claimed==0
+    assert broker.claim_last_at is not None
+    assert broker.request(agent='owner',asset_id='asset',revision='r1',local_id='local')['state']=='queued'
+    claimed=broker.claim('owner')
+    assert len(claimed['items'])==1
+    assert broker.claim_calls==2 and broker.items_claimed==1
+    # An active lease makes another poll empty without losing its statistics.
+    assert broker.claim('owner')['items']==[]
+    assert broker.claim_calls==3 and broker.items_claimed==1
+    assert len(broker.requests)==1
 
 
 def test_performance_reports_actual_receipts():

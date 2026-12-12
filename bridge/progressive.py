@@ -1485,6 +1485,9 @@ def install(app,indexer,require_auth):
                     'stale_queued':sum(x.state=='queued' and clock-x.created>240 for x in entries),
                     'cached_images':len(broker.images),'negative_cache_entries':len(broker.misses),
                     'max_pending':broker.max_pending,
+                    'claim_calls_since_restart':broker.claim_calls,
+                    'items_claimed_since_restart':broker.items_claimed,
+                    'last_claim_age_seconds':max(0,round(clock-broker.claim_last_at)) if broker.claim_last_at is not None else None,
                     'measurement':'in-memory broker aggregate; no source bytes or physical network traffic'}
         prepared=getattr(indexer.n,'prepared',None)
         poster_recovery={'state':'disabled'}
