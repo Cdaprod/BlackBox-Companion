@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -21,7 +21,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -1088,13 +1088,40 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 continue
         return {'relationships':result,'coverage':'bounded current indexed assets with saved selections','narrative_evidence':'transcription not implemented','temporal_relationships':'typed capture timestamps unavailable in the current registry'}
 
-    def contextual_proposal(self,key):
+    @staticmethod
+    def _contextual_plan(db,key,profile=None,*,current=True):
+        if profile is None:return contextual_editorial_proposal(db,key,current=current)
+        if profile not in EDITORIAL_PROFILES:raise ValueError('Unknown creator profile')
+        return contextual_destination_proposal(db,key,profile,EDITORIAL_PROFILES[profile],current=current)
+
+    def contextual_proposal(self,key,profile=None):
         with self.r.db() as db:
             db.execute('BEGIN')
-            return contextual_editorial_proposal(db,key)
+            return self._contextual_plan(db,key,profile)
 
-    def contextual_draft(self,key,plan_id):
-        plan=self.contextual_proposal(key)
+    def recall_contextual_productions(self,key,limit=20):
+        """Recall existing current composition revisions, not publication history."""
+        if not re.fullmatch(r'[a-f0-9]{64}',key) or not 1<=limit<=50:
+            raise ValueError('Invalid production recall filter')
+        result=[]
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            rows=db.execute("""SELECT c.id,r.id,r.payload FROM compositions c JOIN composition_revisions r ON r.id=c.current_revision
+                WHERE json_extract(r.payload,'$.content.relationship_evidence.contextual_relationship_id')=?
+                ORDER BY r.rowid DESC LIMIT ?""",(key,limit+1)).fetchall()
+            for composition_id,revision,raw in rows[:limit]:
+                content=json.loads(raw);snapshot=content['content']['relationship_evidence']
+                try:self.validate_contextual_origin(db,snapshot)
+                except ValueError:continue
+                result.append({'composition_id':composition_id,'revision_id':revision,'title':content['name'],
+                    'profile':snapshot.get('profile'),'plan_id':snapshot['contextual_plan_id'],
+                    'duration_us':content['content']['duration'],'scene_count':len(content['content']['timeline']),
+                    'state':'saved_draft','publication_state':'not_established','render_authorized':False})
+        return {'productions':result,'truncated':len(rows)>limit,'scope':'current validated project composition revisions',
+                'publication_history_verified':False}
+
+    def contextual_draft(self,key,plan_id,profile=None):
+        plan=self.contextual_proposal(key,profile)
         if plan['plan_id']!=plan_id or not plan['draft_available']:
             raise ValueError('Proposal changed or lacks two supported sources; review again')
         try:from .native_agents import VirtualClip
@@ -1107,13 +1134,14 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             selections.append({'asset_id':scene['asset_id'],'revision':scene['revision'],'selection_id':clip['clip_id']})
         snapshot={'kind':'contextual_editorial_review','contextual_relationship_id':key,'contextual_plan_id':plan_id,
             'sources':selections,'sequence_basis':plan['sequence_basis'],'scenes':plan['scenes']}
+        if profile is not None:snapshot.update(profile=profile,profile_digest=plan['profile_digest'])
         return self.compose(Composition(name=plan['title'],selection_ids=[s['selection_id'] for s in selections],
             relationship_id=key),discovery_evidence=snapshot)
 
     @staticmethod
     def validate_contextual_origin(db,snapshot,*,current=False):
         if not snapshot or snapshot.get('kind')!='contextual_editorial_review':return
-        plan=contextual_editorial_proposal(db,snapshot['contextual_relationship_id'],current=current)
+        plan=Production._contextual_plan(db,snapshot['contextual_relationship_id'],snapshot.get('profile'),current=current)
         if plan['plan_id']!=snapshot['contextual_plan_id'] or plan['scenes']!=snapshot['scenes']:
             raise ValueError('Contextual composition evidence changed; review the source group')
 
@@ -1500,16 +1528,27 @@ def install(app,production,require_auth):
         try:return production.relationship_ledger.list(kind,limit,discovery_type=discovery_type)
         except ValueError as error:raise HTTPException(422,str(error)) from error
 
-    @app.get('/api/media/relationships/collections/{key}/proposal')
-    def contextual_proposal(req:Request,key:str):
+    @app.get('/api/media/editorial/profiles')
+    def editorial_profiles(req:Request):
         require_auth(req)
-        try:return production.contextual_proposal(key)
+        return {'profiles':[{'id':key,**{k:config[k] for k in ('name','objective','version','preferred_output_seconds','requires_commercial_scope','aspect_preference','publication_authorized')}} for key,config in EDITORIAL_PROFILES.items()]}
+
+    @app.get('/api/media/relationships/collections/{key}/proposal')
+    def contextual_proposal(req:Request,key:str,profile:str|None=None):
+        require_auth(req)
+        try:return production.contextual_proposal(key,profile)
         except ValueError as error:raise HTTPException(409,str(error))
 
-    @app.post('/api/media/relationships/collections/{key}/draft')
-    def contextual_draft(req:Request,key:str,plan_id:str):
+    @app.get('/api/media/relationships/collections/{key}/productions')
+    def contextual_productions(req:Request,key:str,limit:int=20):
         require_auth(req)
-        try:return production.contextual_draft(key,plan_id)
+        try:return production.recall_contextual_productions(key,limit)
+        except ValueError as error:raise HTTPException(422,str(error))
+
+    @app.post('/api/media/relationships/collections/{key}/draft')
+    def contextual_draft(req:Request,key:str,plan_id:str,profile:str|None=None):
+        require_auth(req)
+        try:return production.contextual_draft(key,plan_id,profile)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.post('/api/media/relationships/capture-year')

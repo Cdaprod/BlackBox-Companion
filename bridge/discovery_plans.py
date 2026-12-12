@@ -494,6 +494,78 @@ def contextual_editorial_proposal(db,key,*,current=True):
     return {**plan,'plan_id':identity(plan),'draft_available':len(selected)>=2}
 
 
+def contextual_destination_proposal(db,key,profile,config,*,current=True):
+    """Bounded editorial review candidates; never claim rights or continuous action.
+
+    Existing v1 proposal identities remain unchanged. This version preserves
+    complete speech passages and uses a separate identity per creator policy.
+    """
+    if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9]{64}',key):raise ValueError('Invalid saved group identity')
+    row=db.execute("SELECT payload,state FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate'",(key,)).fetchone()
+    if not row or (current and row[1]!='current'):raise ValueError('Saved group unavailable or superseded')
+    group=json.loads(row[0]);policy=relationship_policy(db)
+    if identity(group)!=key or not RelationshipLedger.valid(db,group,policy):raise ValueError('Saved group evidence changed')
+    eligible=[];excluded=0
+    for index,source in enumerate(group['sources']):
+        if config['requires_commercial_scope']:
+            scope=db.execute('SELECT visibility FROM asset_scopes WHERE asset_id=?',(source['asset_id'],)).fetchone()
+            if not scope or scope[0]!='commercial_candidate':
+                excluded+=1;continue
+        source['duration_seconds']=contextual_duration(current_source(db,source['asset_id'],source['revision'],policy))
+        for entry in source['evidence']:
+            obs=json.loads(db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()[0])
+            entry.update(contextual_evidence(obs,entry['record_id'],entry['channel']))
+        contextual_delivery([source])
+        for scene in source['scene_intervals']:
+            length=scene['end_us']-scene['start_us']
+            if not 0<length<=120_000_000:continue
+            if profile=='blackbox_stock':
+                # Stock is independent footage, not speech or speculative frame context.
+                if scene['evidence_modality']!='visual' or scene['interval_basis']!='observed_interval':continue
+                lo,hi=config['preferred_seconds']
+                if not lo*1_000_000<=length<=hi*1_000_000:continue
+            eligible.append((index,scene))
+    def rank(item):
+        index,s=item
+        return (s['evidence_modality']!='speech',s['interval_basis']!='observed_interval',
+                -(s['end_us']-s['start_us']),index,s['start_us'],s['evidence_id'])
+    def overlaps(a,b):
+        return a['asset_id']==b['asset_id'] and a['start_us']<b['end_us'] and b['start_us']<a['end_us']
+    # First spread across distinct sources, then add additional nonoverlapping
+    # passages. For short formats use the configured upper bound, not a
+    # fabricated minimum duration. No automatic truncation or padding.
+    first={};rest=[]
+    for item in sorted(eligible,key=rank):
+        if item[0] not in first:first[item[0]]=item
+        else:rest.append(item)
+    chosen=[];total=0
+    budget=config['preferred_output_seconds'][1]*1_000_000
+    candidates=list(first.values())+rest
+    if profile=='blackbox_stock':budget=12*120_000_000
+    for index,scene in candidates:
+        length=scene['end_us']-scene['start_us']
+        if len(chosen)>=12:break
+        if total+length>budget or any(overlaps(scene,old) for _,old in chosen):continue
+        chosen.append((index,scene));total+=length
+    chosen.sort(key=lambda item:(item[0],item[1]['start_us'],item[1]['end_us'],item[1]['evidence_id']))
+    scenes=[{k:s[k] for k in ('asset_id','revision','start_us','end_us','evidence_id','evidence_modality','interval_basis')} for _,s in chosen]
+    distinct=len({s['asset_id'] for s in scenes})
+    speech_sources=len({s['asset_id'] for s in scenes if s['evidence_modality']=='speech'})
+    plan={'schema_version':2,'kind':'contextual_editorial_review','relationship_id':key,
+          'title':group.get('title','Saved group')[:100],'discovery_type':group.get('discovery_type','collection'),
+          'profile':profile,'profile_digest':identity(config),'profile_version':config['version'],
+          'preferred_output_seconds':config['preferred_output_seconds'],'aspect_preference':config['aspect_preference'],
+          'scenes':scenes,'eligible_sources':len(first),'source_count':len(group['sources']),
+          'excluded_scope_sources':excluded,'duration_us':total,'speech_sources':speech_sources,
+          'sequence_basis':('Independent stock interval candidates; no concatenation' if profile=='blackbox_stock' else
+             'Capture order where known; complete nonoverlapping passages, source diversity first'),
+          'requires_review':True,'narrative_verified':False,'render_authorized':False,'publishing_allowed':False,
+          'output_kind':'independent_stock_candidates' if profile=='blackbox_stock' else 'private_composition_review',
+          'duration_preference_met':None if profile=='blackbox_stock' else config['preferred_output_seconds'][0]*1_000_000<=total<=budget,
+          'missing_evidence':['rights_clearance','continuity','technical_quality','destination_review']}
+    return {**plan,'plan_id':identity(plan),'draft_available':profile!='blackbox_stock' and distinct>=2}
+
+
 class RelationshipLedger:
     """Durable candidate snapshots. Stored evidence never grants media access."""
     def __init__(self,runtime):

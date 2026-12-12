@@ -190,6 +190,38 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert saved['content']['relationship_evidence']['contextual_plan_id']==proposal['plan_id']
         assert not saved['media_written'] and not saved['render_authorized']
         assert client.post(base+'/draft',params={'plan_id':proposal['plan_id']},headers=headers).json()['revision_id']==saved['revision_id']
+        assert client.get('/api/media/editorial/profiles').status_code==401
+        assert len(client.get('/api/media/editorial/profiles',headers=headers).json()['profiles'])>=4
+        extended=client.get(base+'/proposal',params={'profile':'personal_story'},headers=headers).json()
+        assert extended['schema_version']==2 and extended['duration_us']==6_000_000
+        assert len(extended['scenes'])==3 and extended['speech_sources']==2
+        assert extended['plan_id']!=proposal['plan_id']
+        assert client.post(base+'/draft',params={'plan_id':extended['plan_id']},headers=headers).status_code==409
+        advanced=client.post(base+'/draft',params={'plan_id':extended['plan_id'],'profile':'personal_story'},headers=headers)
+        assert advanced.status_code==200,advanced.text
+        advanced=advanced.json()
+        assert advanced['content']['duration']==6_000_000
+        assert advanced['content']['destination']=='personal'
+        assert client.post(base+'/draft',params={'plan_id':extended['plan_id'],'profile':'personal_story'},headers=headers).json()['revision_id']==advanced['revision_id']
+        assert client.get(base+'/productions').status_code==401
+        recalled=client.get(base+'/productions',headers=headers).json()
+        assert {x['revision_id'] for x in recalled['productions']}=={saved['revision_id'],advanced['revision_id']}
+        assert not recalled['publication_history_verified']
+        assert all(x['publication_state']=='not_established' for x in recalled['productions'])
+        for profile in ('cdaprod_youtube_shorts','cdaprod_youtube_long_form','blackbox_stock'):
+            blocked=client.get(base+'/proposal',params={'profile':profile},headers=headers).json()
+            assert blocked['excluded_scope_sources']==2 and blocked['scenes']==[] and not blocked['draft_available']
+        for asset in assets:native.retrieval.set_scope(asset,'commercial_candidate')
+        short=client.get(base+'/proposal',params={'profile':'cdaprod_youtube_shorts'},headers=headers).json()
+        long=client.get(base+'/proposal',params={'profile':'cdaprod_youtube_long_form'},headers=headers).json()
+        stock=client.get(base+'/proposal',params={'profile':'blackbox_stock'},headers=headers).json()
+        assert short['draft_available'] and long['draft_available'] and short['plan_id']!=long['plan_id']
+        assert not long['duration_preference_met'] and not long['publishing_allowed']
+        assert stock['output_kind']=='independent_stock_candidates' and not stock['draft_available']
+        assert stock['scenes']==[]  # No visual interval meets stock duration preferences.
+        assert client.post(base+'/draft',params={'plan_id':stock['plan_id'],'profile':'blackbox_stock'},headers=headers).status_code==409
+        for asset in assets:native.retrieval.set_scope(asset,'private')
+
 
     # Vector recovery must not invalidate unchanged recognized words, timestamps or grants.
     from bridge.transcription import repair_speech_vectors
@@ -208,6 +240,8 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
             elif invalidation=='agent_revoked':db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner,))
             else:db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.value','forged replacement') WHERE id=?",(speech[0][0],))
     assert ledger.list('contextual_collection_candidate')['relationships']==[]
+    assert native.production.recall_contextual_productions(group_id)['productions']==[]
+
     with native.r.db() as db, pytest.raises(ValueError):
         native.production.validate_contextual_origin(db,saved['content']['relationship_evidence'])
     with pytest.raises(ValueError):native.production.contextual_draft(group_id,proposal['plan_id'])
