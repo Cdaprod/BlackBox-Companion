@@ -263,6 +263,19 @@ def draft_personal_composition(name: str, selection_ids: list[str]) -> dict:
     return native.production.compose(Composition(name=name,selection_ids=selection_ids))
 
 @mcp.tool(annotations=read)
+def get_creator_memory(limit: int = 20) -> dict:
+    """Read bounded creator strategy, current projects, draft productions and cached portfolio evidence."""
+    try:from .production import EDITORIAL_PROFILES
+    except ImportError:from production import EDITORIAL_PROFILES
+    return {'schema_version':1,'creator_profiles':[{'id':key,**value} for key,value in EDITORIAL_PROFILES.items()],
+            'projects':native.production.editorial_library(limit),
+            'productions':native.production.recall_editorial_library(limit),
+            'blackbox_history':store.creator_history(limit),
+            'youtube_history':{'state':'not_connected','publication_history_verified':False},
+            'facebook_history':{'state':'not_connected','publication_history_verified':False},
+            'publication_authorized':False,'network_accessed':False}
+
+@mcp.tool(annotations=read)
 def list_editorial_projects(limit: int = 20, offset: int = 0) -> dict:
     """Recall current operator-owned saved discovery groups across projects. No source acquisition."""
     return native.production.editorial_library(limit,offset)
@@ -402,6 +415,12 @@ def install(app, require_auth):
         require_auth(req)
         try:return inspect_segment(asset_id,start,end,analysis_key)
         except ValueError:raise HTTPException(422,'Unknown asset or invalid evidence interval')
+
+    @app.get('/api/media/editorial/creator-memory')
+    def creator_memory(req:Request,limit:int=20):
+        require_auth(req)
+        try:return get_creator_memory(limit)
+        except ValueError as error:raise HTTPException(422,str(error))
 
     @app.get('/api/inventory')
     async def inventory(req: Request, collection: Literal['submitted', 'workspace'] | None = None,

@@ -77,14 +77,20 @@ def test_api_and_mcp_protocol(store, monkeypatch):
         assert r.status_code == 200, r.text
         tools = {t['name']:t for t in r.json()['result']['tools']}
         assert {'get_destination_policy','get_categories','inspect_segment'}.issubset(tools)
-        assert {'list_editorial_projects','recall_editorial_productions','plan_editorial_project','save_editorial_draft'}<=tools.keys()
+        assert {'list_editorial_projects','recall_editorial_productions','plan_editorial_project','save_editorial_draft','get_creator_memory'}<=tools.keys()
         monkeypatch.setenv('MCP_READ_TOKEN','y'*32)
         shared_headers={'Authorization':'Bearer '+'y'*32,'Accept':'application/json, text/event-stream'}
         shared=client.post('/mcp-read/',headers=shared_headers,json={'jsonrpc':'2.0','id':10,'method':'tools/list'})
         assert shared.status_code==200,shared.text
         shared_tools={t['name']:t for t in shared.json()['result']['tools']}
         assert {'list_editorial_projects','plan_editorial_project'}<=shared_tools.keys()
-        assert not {'save_editorial_draft','recall_editorial_productions'} & shared_tools.keys()
+        assert not {'save_editorial_draft','recall_editorial_productions','get_creator_memory'} & shared_tools.keys()
+        assert client.get('/api/media/editorial/creator-memory').status_code==401
+        memory=client.get('/api/media/editorial/creator-memory',headers=auth).json()
+        assert memory['blackbox_history']['collections'][0]['count']==59
+        assert memory['youtube_history']['state']=='not_connected'
+        assert not memory['publication_authorized'] and not memory['network_accessed']
+        assert memory['creator_profiles']
         blocked=client.post('/mcp/',headers=headers,json={'jsonrpc':'2.0','id':11,'method':'tools/call','params':{'name':'save_editorial_draft','arguments':{'relationship_id':'fixture','plan_id':'fixture'}}})
         assert blocked.status_code==200 and blocked.json()['result']['isError']
         assert 'confirmation required' in str(blocked.json()['result']['content'])
@@ -116,3 +122,19 @@ def test_cross_collection_stale_asset_is_rejected(store):
     s.observed_at = datetime(2026, 11, 29, tzinfo=timezone.utc)
     with pytest.raises(ValueError): store.sync(s)
     assert store.get('0')['collection'] == 'submitted'
+
+
+def test_creator_history_preserves_observed_portfolio_and_unknown_publication(store):
+    store.sync(snapshot(3))
+    store.sync(snapshot(1))
+    history=store.creator_history(limit=2)
+    assert history['collections'][0]['count']==1
+    assert history['collections'][0]['snapshot_available']
+    assert not history['collections'][1]['snapshot_available']
+    assert history['next_offset']==2
+    assert len(history['items'])==2
+    assert not history['network_accessed'] and not history['publication_history_verified']
+    assert all(not item['publication_verified'] and not item['local_source_lineage_verified'] for item in history['items'])
+    assert not any('thumbnail_url' in item for item in history['items'])
+    assert len(store.creator_history(limit=2,offset=2)['items'])==1
+    with pytest.raises(ValueError):store.creator_history(limit=51)

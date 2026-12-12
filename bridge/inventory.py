@@ -152,6 +152,31 @@ class Inventory:
         finally:
             db.close()
 
+    def creator_history(self,limit=20,offset=0):
+        """Dated cached portfolio projection, without portal or thumbnail access."""
+        if not 1<=limit<=50 or not 0<=offset<=1000000:raise ValueError('Invalid creator history page')
+        db=self.connect()
+        try:
+            db.execute('BEGIN')
+            collections=[]
+            for collection in ('submitted','workspace'):
+                latest=db.execute('SELECT observed_at,count FROM syncs WHERE collection=? ORDER BY observed_at DESC,id DESC LIMIT 1',(collection,)).fetchone()
+                count=db.execute('SELECT count(*) FROM videos WHERE present=1 AND collection=?',(collection,)).fetchone()[0]
+                collections.append({'collection':collection,'observed_at':latest['observed_at'] if latest else None,
+                    'count':count,'snapshot_available':latest is not None})
+            rows=db.execute("SELECT id,collection,payload,present,observed_at FROM videos ORDER BY observed_at DESC,id LIMIT ? OFFSET ?",(limit+1,offset)).fetchall()
+            items=[]
+            for row in rows[:limit]:
+                record=json.loads(row['payload'])
+                items.append({'external_id':row['id'],'collection':row['collection'],'title':record.get('title','')[:300],
+                    'filename':record.get('filename','')[:300],'provider_status':record.get('status','')[:200],
+                    'observed_at':row['observed_at'],'present_in_latest_snapshot':bool(row['present']),
+                    'source':'cached_blackbox_portal_observation','publication_verified':False,
+                    'local_source_lineage_verified':False})
+            return {'collections':collections,'items':items,'next_offset':offset+limit if len(rows)>limit else None,
+                    'provider':'blackbox','network_accessed':False,'publication_history_verified':False}
+        finally:db.close()
+
     def get(self, video_id):
         db = self.connect()
         try:
