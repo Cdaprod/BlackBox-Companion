@@ -173,6 +173,9 @@ def test_bounded_review_orchestration_reuses_current_tracks_and_honors_decisions
     assert len(brief['projects'][0]['chapters'])==2
     assert all(c['state']=='awaiting_speech_for_dialogue_edit' for c in brief['projects'][0]['chapters'])
     assert not brief['media_acquired'] and not brief['execution_authorized']
+    gated=memory.review_brief('cdaprod_youtube_long_form')['projects'][0]
+    assert gated['state']=='awaiting_destination_scope' and gated['excluded_scope_sources']==16
+    assert gated['blockers'] and not gated['chapters']
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM creator_decisions').fetchone()[0]==0
         assert db.execute('SELECT count(*) FROM audio_chunks').fetchone()[0]==0

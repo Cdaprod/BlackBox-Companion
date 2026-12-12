@@ -217,7 +217,10 @@ class CreatorMemory:
                         'state':'independent_stock_review' if stock else 'speech_backed_review' if tracks['speech_available'] else 'awaiting_speech_for_dialogue_edit',
                         'blockers':['Rights and technical quality require source review'] if stock else ['Narrative meaning and A/V continuity require review']+([] if tracks['speech_available'] else ['Authorized recognized speech is missing'])})
                 projects.append({'relationship_id':key,'title':item['title'],'chapter_plan_id':report['chapter_plan_id'],
-                    'chapters':chapters,'unreviewed_chapters':max(0,report['chapter_count']-3),'unplanned_sources':report['unplanned_sources']})
+                    'chapters':chapters,'unreviewed_chapters':max(0,report['chapter_count']-3),'unplanned_sources':report['unplanned_sources'],
+                    'excluded_scope_sources':report.get('excluded_scope_sources',0),
+                    'state':'review_available' if chapters else 'awaiting_destination_scope' if report.get('excluded_scope_sources') else 'awaiting_timed_evidence',
+                    'blockers':[] if chapters else ['Current destination requires commercial-candidate source scope; private personal-story review remains available without changing permissions'] if report.get('excluded_scope_sources') else ['No complete source intervals fit this destination']})
             except (ValueError,KeyError):
                 projects.append({'relationship_id':key,'state':'source_changed','blockers':['Reload current project evidence']})
         content={'kind':'creator_editorial_review_brief','profile':profile,'projects':projects,
