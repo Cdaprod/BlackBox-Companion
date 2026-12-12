@@ -9,6 +9,12 @@ do { _ = try good.verified(for: .init(localIdentifier: "b", revision: "r1")); fa
 let overview = try decoder.decode(IntelligenceOverview.self, from: Data(#"{"schemaVersion":1,"observedAt":1796744000,"eligibleVideos":10,"coverage":[{"layer":"L3 visual","present":8,"eligible":10}],"stages":[],"projection":null}"#.utf8))
 precondition(overview.valid && overview.snapshot.coverageFor(.l3Visual)?.present == 8)
 precondition(overview.snapshot.committedVectorsPerHour == nil)
+let rateJSON = #"{"schemaVersion":1,"observedAt":1796744000,"eligibleVideos":10,"coverage":[],"stages":[],"projection":null,"vectorThroughput":{"ratePerHour":600,"spanSeconds":2400,"netVectors":400,"basis":"current_video_source_scoped_net_vector_growth_v1"}}"#
+let measured = try decoder.decode(IntelligenceOverview.self, from: Data(rateJSON.utf8))
+precondition(measured.valid && measured.snapshot.committedVectorsPerHour == 600)
+let invalidJSON = rateJSON.replacingOccurrences(of: "\"ratePerHour\":600", with: "\"ratePerHour\":-1")
+let invalidRate = try decoder.decode(IntelligenceOverview.self, from: Data(invalidJSON.utf8))
+precondition(!invalidRate.valid)
 let malformed = try decoder.decode(IntelligenceOverview.self, from: Data(#"{"schemaVersion":1,"observedAt":1796744000,"eligibleVideos":10,"coverage":[{"layer":"L3 visual","present":11,"eligible":10}],"stages":[],"projection":null}"#.utf8))
 precondition(!malformed.valid)
 let history = HistoricalInferenceEvidence(id: "job", model: "fixture", revision: "1", runtime: nil, completedAt: 1796744000, kind: .encoderService, elapsedMilliseconds: 42, batchImages: nil)
@@ -31,4 +37,4 @@ let captionEnvelope = try decoder.decode(SelectedEvidenceEnvelope.self, from: en
 let captionSelection = try captionEnvelope.verified(for: reference)
 precondition(captionSelection.preparedCaptions == [caption] && captionSelection.embedding == nil)
 precondition(captionVector.cosineSimilarity(to: EmbeddingEvidence(recordID: "visual", assetRevision: "r1", space: EmbeddingSpace(model: "visual", revision: "1", signature: "visual-space", dimensions: 2), coordinates: [1, 0])) == nil)
-print("14 scoped wire checks passed")
+print("16 scoped wire checks passed")

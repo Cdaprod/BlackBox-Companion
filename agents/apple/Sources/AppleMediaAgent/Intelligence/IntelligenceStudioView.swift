@@ -22,7 +22,7 @@ struct IntelligenceStudioView: View {
                         .font(.caption).foregroundStyle(.secondary)
                     HStack(alignment: .top, spacing: 12) {
                         metric("Eligible videos", snapshot.eligibleVideos.flatMap { $0 >= 0 ? $0.formatted() : nil } ?? "Unavailable")
-                        metric("Committed vectors / hour", snapshot.committedVectorsPerHour.flatMap {
+                        metric("Observed net vectors / hour", snapshot.committedVectorsPerHour.flatMap {
                             $0.isFinite && $0 >= 0 ? $0.formatted(.number.precision(.fractionLength(0))) : nil
                         } ?? "Unavailable")
                     }

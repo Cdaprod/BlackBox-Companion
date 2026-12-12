@@ -1164,9 +1164,9 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
     def record_coverage(self):
         """Periodic durable measurement, independent of UI and inference."""
         try:
-            from .native_intelligence_inspection import COVERAGE_HISTORY_SCHEMA,coverage_scope,coverage_counts,query_budget
+            from .native_intelligence_inspection import COVERAGE_HISTORY_SCHEMA,coverage_scope,coverage_counts,scoped_vector_count,query_budget
         except ImportError:
-            from native_intelligence_inspection import COVERAGE_HISTORY_SCHEMA,coverage_scope,coverage_counts,query_budget
+            from native_intelligence_inspection import COVERAGE_HISTORY_SCHEMA,coverage_scope,coverage_counts,scoped_vector_count,query_budget
         now=time.time();bucket=int(now//60)
         with self.r.db() as db:
             db.execute(COVERAGE_HISTORY_SCHEMA)
@@ -1179,6 +1179,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 with query_budget(db,seconds=5):
                     if coverage_scope(db)!=scope:continue
                     counts=coverage_counts(db,owner)
+                    counts['vectorCount']=scoped_vector_count(db,owner)
             with self.r.db() as db:
                 if coverage_scope(db)!=scope or not db.execute("SELECT 1 FROM media_agents WHERE id=? AND revoked=0",(owner,)).fetchone():continue
                 written+=db.execute("INSERT OR IGNORE INTO intelligence_coverage_history VALUES(?,?,?,?,?)",(owner,scope,bucket,now,json.dumps(counts))).rowcount

@@ -10,6 +10,21 @@ struct IntelligenceOverview: Decodable {
     let captionProjection: SemanticProjection?
     let posterEvidence: PosterEvidence?
     let unifiedCoverage: UnifiedCoverage?
+    let vectorThroughput: VectorThroughput?
+
+    struct VectorThroughput: Decodable {
+        let ratePerHour: Double
+        let spanSeconds: Double
+        let netVectors: Int
+        let basis: String
+
+        var valid: Bool {
+            basis == "current_video_source_scoped_net_vector_growth_v1" &&
+            ratePerHour.isFinite && ratePerHour >= 0 &&
+            spanSeconds.isFinite && spanSeconds >= 1_800 && spanSeconds <= 3_600 &&
+            netVectors >= 0
+        }
+    }
 
     struct UnifiedCoverage: Decodable {
         struct Count: Decodable, Identifiable {
@@ -77,10 +92,13 @@ struct IntelligenceOverview: Decodable {
         stages.allSatisfy { !$0.id.isEmpty && ($0.active.map { $0 >= 0 } ?? true) && ($0.queued.map { $0 >= 0 } ?? true) } &&
         (projection.map { $0.valid } ?? true) && (captionProjection.map { $0.valid } ?? true) &&
         (posterEvidence.map { $0.valid && $0.eligible == eligibleVideos } ?? true) &&
-        (unifiedCoverage.map { $0.valid && $0.eligible == eligibleVideos } ?? true)
+        (unifiedCoverage.map { $0.valid && $0.eligible == eligibleVideos } ?? true) &&
+        (vectorThroughput.map { $0.valid } ?? true)
     }
 
     var snapshot: IntelligenceSnapshot {
-        .init(observedAt: observedAt, eligibleVideos: eligibleVideos, committedVectorsPerHour: nil, coverage: coverage, stages: stages)
+        .init(observedAt: observedAt, eligibleVideos: eligibleVideos,
+              committedVectorsPerHour: vectorThroughput.flatMap { $0.valid ? $0.ratePerHour : nil },
+              coverage: coverage, stages: stages)
     }
 }

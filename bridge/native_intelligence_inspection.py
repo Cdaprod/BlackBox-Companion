@@ -613,6 +613,16 @@ def coverage_counts(db,agent):
         FROM flags""",params).fetchone()
     return dict(zip(('eligible','withEvidence','poster','description','sampled','summary'),row))
 
+def scoped_vector_count(db,agent):
+    """Persisted active vector rows from current, policy-eligible owner videos."""
+    eligible,args=eligible_cohort(db,agent)
+    return db.execute("WITH eligible AS MATERIALIZED ("+eligible+""")
+        SELECT count(*) FROM retrieval_records r
+        JOIN eligible e ON e.id=r.asset_id AND e.revision=r.revision
+        LEFT JOIN context_nodes c ON c.node_id=r.id
+        WHERE r.provider='apple_photos' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",
+        args).fetchone()[0]
+
 def coverage_history(db,agent,now):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intelligence_coverage_history'").fetchone():return []
     rows=db.execute("""SELECT observed,payload FROM intelligence_coverage_history
@@ -621,6 +631,8 @@ def coverage_history(db,agent,now):
     return [{'observedAt':at,**json.loads(raw)} for at,raw in reversed(rows)]
 
 def overview(db, agent):
+    try:from .vector_throughput import observed_vector_rate
+    except ImportError:from vector_throughput import observed_vector_rate
     now=time.time()
     eligible,args=eligible_cohort(db,agent)
     cte,params=evidence_cohort(db,agent,eligible,args)
@@ -665,6 +677,7 @@ def overview(db, agent):
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_lineage'").fetchone():
         poster={'present':poster_counts[0],'eligible':total,'vectors':poster_counts[1],
             'committedLastHour':poster_counts[2],'projection':project_sample(vectors(poster_ids),now,agent)}
+    history=coverage_history(db,agent,now)
     return {'schemaVersion':1,'observedAt':now,'eligibleVideos':total,
         'coverage':[{'layer':key,'present':counts.get(key,0),'eligible':total} for key in ('L0','L1','L2','L3 visual','L3 text','L3 union')],
         'stages':[{'id':'queue','title':'Shared waiting queue (source or inference admission)','active':None,'queued':jobs.get('queued',0)},
@@ -677,7 +690,8 @@ def overview(db, agent):
             'missing':partition.get('missing',0),'withEvidence':total-partition.get('missing',0),
             'tiers':[{'id':k,'count':partition.get(k,0)} for k in ('missing','posterVisual','posterDescription','summary','sampled')],
             'facets':[{'id':k,'count':facets.get(k,0)} for k in ('poster','description','summary','sampled')],
-            'history':coverage_history(db,agent,now)}}
+            'history':history},
+        'vectorThroughput':observed_vector_rate(history,now)}
 
 def project_sample(rows,now,agent):
     # Bounded deterministic sample, one exact stored space; no cross-space geometry.
