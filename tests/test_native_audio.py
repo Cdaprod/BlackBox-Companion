@@ -516,8 +516,33 @@ def test_expanded_project_recovers_distinct_recordings_and_keeps_original(native
     assert not any(s['asset_id'] in assets[14:] for s in preview['scene_intervals'])
     assert preview['relationship_id'] is None and preview==native.production.expand_saved_group(original)
     with pytest.raises(ValueError):native.production.expand_saved_group(original,preview_id='0'*64)
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==0
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',
+            (IndexingPolicy(enabled=True,semantic_enrichment=True).model_dump_json(),))
+        db.execute("INSERT INTO semantic_enrichment(asset_id,revision,state) VALUES(?,?,'stopped')",(assets[15],'r1'))
     expanded=native.production.expand_saved_group(original,preview_id=preview['expansion_id'])
     assert expanded['relationship_id']!=original
+    assert expanded['enrichment']['priority_recorded']==1
+    assert expanded['enrichment']['missing_timed_sources']==2
+    with native.r.db() as db:
+        assert [r[0] for r in db.execute('SELECT asset_id FROM intelligence_demand')]==[assets[14]]
+        db.execute("DELETE FROM semantic_enrichment WHERE asset_id=?",(assets[15],))
+    app=FastAPI()
+    from bridge.production import install as install_production
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_production(app,native.production,auth)
+    url='/api/media/relationships/collections/'+expanded['relationship_id']+'/interest'
+    with TestClient(app) as client:
+        assert client.post(url).status_code==401
+        assert client.post(url,headers={'x-owner':'yes'}).json()['priority_recorded']==1
+        assert client.post(url,headers={'x-owner':'yes'}).json()['priority_recorded']==0
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==2
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=False).model_dump_json(),))
+    assert native.production.project_interest(original)['reason']=='enrichment_disabled'
     assert len(ledger.list(discovery_type='project')['relationships'])==2
     assert native.production.contextual_proposal(original)['source_count']==2
     plan=native.production.contextual_proposal(expanded['relationship_id'],'personal_story')

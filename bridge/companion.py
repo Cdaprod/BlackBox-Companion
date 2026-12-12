@@ -295,6 +295,12 @@ def expand_editorial_project(relationship_id: str, limit: int = 50) -> dict:
     """Discover more distinct recordings using existing evidence, without media acquisition or saving."""
     return native.production.expand_saved_group(relationship_id,limit)
 
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def prioritize_editorial_project(relationship_id: str, confirmed: bool = False) -> dict:
+    """Refresh bounded existing-scheduler hints for missing timed evidence. No permission changes."""
+    if confirmed is not True:raise ValueError('Explicit project enrichment confirmation required')
+    return native.production.project_interest(relationship_id)
+
 @mcp.tool(annotations=read)
 def plan_editorial_tracks(relationship_id: str, profile: str | None = None) -> dict:
     """Propose independent picture/dialogue and candidate B-roll tracks, private review only. Not executable."""

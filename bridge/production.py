@@ -1181,9 +1181,50 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             identity=digest({'original_group':key,'result':result})
             if preview_id and preview_id!=identity:raise ValueError('Expansion changed; review again')
             saved=self.relationship_ledger.save_context(db,result,query) if preview_id else None
-            return {**result,'title':query,'title_basis':'query_label','query':query,
+            response={**result,'title':query,'title_basis':'query_label','query':query,
                 'original_group_id':key,'original_source_count':len(sources),'expansion_id':identity,
                 'relationship_id':saved,'media_acquired':False}
+        if saved:
+            response['enrichment']=self._project_demand(result)
+        return response
+
+    def project_interest(self,key):
+        """Refresh demand from current evidence; saved membership stays immutable."""
+        return self._project_demand(self.expand_saved_group(key))
+
+    def _project_demand(self,preview):
+        """Offer bounded scheduler hints, never jobs or acquisition permissions."""
+        missing=[s for s in preview['sources'] if not s['scene_intervals']]
+        candidates=[]
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            policy=self.editorial._policy(db)
+            if not policy.get('enabled') or not policy.get('semantic_enrichment'):
+                return {'priority_recorded':0,'remaining_candidates':len(missing),'reason':'enrichment_disabled'}
+            now=time.time()
+            for source in missing:
+                asset,rev=source['asset_id'],source['revision']
+                if policy.get('asset_ids') and asset not in policy['asset_ids']:continue
+                if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
+                    UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+                    UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",
+                    (asset,rev,asset,rev,asset,rev)).fetchone():continue
+                row=db.execute("""SELECT n.agent_id,n.local_id,coalesce(d.updated,0),coalesce(d.expires,0)
+                    FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                    JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+                    LEFT JOIN intelligence_demand d ON d.owner=n.agent_id AND d.asset_id=n.asset_id AND d.revision=?
+                    WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision
+                    AND json_extract(n.payload,'$.media_type')='video'
+                    AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screen_recording','screenshot'))
+                    ORDER BY g.last_seen DESC,n.agent_id LIMIT 1""",
+                    (rev,rev,asset,int(policy.get('include_screen_media',False)))).fetchone()
+                if row and row[3]<=now:candidates.append((row[2],asset,rev,row[0],row[1]))
+        candidates.sort()
+        recorded=sum(int(self.r.native.record_interest(owner,local,rev,'select'))
+                     for _,asset,rev,owner,local in candidates[:12])
+        return {'priority_recorded':recorded,'remaining_candidates':len(candidates)-recorded,
+                'missing_timed_sources':len(missing),'media_acquired':False,
+                'basis':'Bounded scheduler hints; existing consent, cooldown and resource policies apply'}
 
     def contextual_proposal(self,key,profile=None):
         with self.r.db() as db:
@@ -1778,6 +1819,12 @@ def install(app,production,require_auth):
         require_auth(req)
         if not re.fullmatch(r'[a-f0-9]{64}',expansion_id):raise HTTPException(422,'Exact expansion identity required')
         try:return production.expand_saved_group(key,limit,expansion_id)
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.post('/api/media/relationships/collections/{key}/interest')
+    def project_interest(req:Request,key:str):
+        require_auth(req)
+        try:return production.project_interest(key)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships/collections/{key}/tracks')
