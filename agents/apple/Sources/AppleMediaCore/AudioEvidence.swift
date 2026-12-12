@@ -5,6 +5,39 @@ import AudioToolbox
 import SoundAnalysis
 import Speech
 
+/// Normalize small timestamp gaps without inventing spoken content.
+/// Reject substantial discontinuities or insufficient measured coverage.
+struct AudioPCMWindow {
+    private let origin:Int64
+    private let expected:Int
+    private let rate=16_000
+    private(set) var samples:[Float]=[]
+    private(set) var observed=0
+    private(set) var invalid=false
+    init(start:Int64,end:Int64) {
+        origin=Int64((Double(start)*16_000/1_000_000).rounded())
+        expected=Int((end-start)*16_000/1_000_000)
+        samples.reserveCapacity(max(0,min(expected,480_000)))
+    }
+    mutating func append(index:Int64,value:Float) {
+        guard !invalid else {return}
+        let relative=index-origin
+        guard relative>=0,relative<Int64(expected) else {return}
+        let gap=relative-Int64(samples.count)
+        if gap<0 {return} // Overlapping decoder output, not additional time.
+        if gap>Int64(rate/10) {invalid=true;return} // Do not fill long missing passages.
+        if gap>0 {samples.append(contentsOf:repeatElement(Float(0),count:Int(gap)))}
+        samples.append(value)
+        observed+=1
+    }
+    var ready:Bool {
+        !invalid && samples.count>=rate && observed>=expected*4/5
+    }
+    func measuredEnd(start:Int64,end:Int64)->Int64 {
+        min(end,start+Int64(samples.count)*1_000_000/Int64(rate))
+    }
+}
+
 /// Bounded PCM signal observations, not semantic sound labels.
 public enum AudioEvidence {
     private static let rate = 16_000
@@ -55,10 +88,7 @@ public enum AudioEvidence {
         let deadline=ContinuousClock.now.advanced(by:.seconds(20))
         var bins:[Int64:Bin]=[:]
         var lastSample:Int64 = -1
-        var pcmForAnalysis:[Float]=[]
-        let expected=Int((end-start)*Int64(rate)/1_000_000)
-        var contiguous=true
-        if classify || speech {pcmForAnalysis.reserveCapacity(expected)}
+        var pcmForAnalysis:AudioPCMWindow? = (classify || speech) ? AudioPCMWindow(start:start,end:end) : nil
         while let sample=output.copyNextSampleBuffer() {
             try Task.checkCancellation()
             guard ContinuousClock.now<deadline else {throw NSError(domain:"Companion.Audio",code:4)}
@@ -76,11 +106,7 @@ public enum AudioEvidence {
             for i in 0..<count {
                 let index=base+Int64(i),us=index*1_000_000/Int64(rate)
                 guard us>=start,us<end,index>lastSample else {continue}
-                if classify || speech {
-                    let expectedIndex=Int64((Double(start)*Double(rate)/1_000_000).rounded())+Int64(pcmForAnalysis.count)
-                    if abs(index-expectedIndex)>1 {contiguous=false}
-                    if pcmForAnalysis.count<rate*30 {pcmForAnalysis.append(Float(Int16(littleEndian:pcm[i]))/32768)}
-                }
+                pcmForAnalysis?.append(index:index,value:Float(Int16(littleEndian:pcm[i]))/32768)
                 lastSample=index
                 bins[(us-start)/1_000_000,default:Bin()].append(Double(Int16(littleEndian:pcm[i]))/32768)
             }
@@ -93,28 +119,26 @@ public enum AudioEvidence {
         }
         guard !result.isEmpty else {return ["state":"unavailable"]}
         var receipt:[String:Any]=["state":"completed","sample_rate":rate,"bins":result]
-        if classify || speech {
-            if contiguous,pcmForAnalysis.count>=rate,abs(pcmForAnalysis.count-expected)<=2 {
-                let labels=await classifyPCM(pcmForAnalysis,start:start,end:end)
-                try Task.checkCancellation()
-                receipt["classifications"]=labels
-                receipt["classification_state"]=labels.isEmpty ? "unavailable":"completed"
-                if speech {
-                    // Keep all selected speech in its original temporal context;
-                    // choosing only the strongest classifier window loses dialogue.
-                    if let (left,right)=speechWindow(labels,start:start,end:end) {
-                        let lo=max(0,Int((left-start)*Int64(rate)/1_000_000))
-                        let hi=min(pcmForAnalysis.count,Int((right-start)*Int64(rate)/1_000_000))
-                        if hi>lo {
-                            try Task.checkCancellation()
-                            let recognized=await recognize(Array(pcmForAnalysis[lo..<hi]),offset:start+Int64(lo)*1_000_000/Int64(rate),end:end)
-                            try Task.checkCancellation()
-                            receipt["speech_state"]=recognized.0;receipt["words"]=recognized.1
-                        }
-                    }
-                    if receipt["speech_state"]==nil {receipt["speech_state"]="not_selected"}
+        if let window=pcmForAnalysis {
+            if window.ready {
+                if classify {
+                    let labels=await classifyPCM(window.samples,start:start,end:window.measuredEnd(start:start,end:end))
+                    try Task.checkCancellation()
+                    receipt["classifications"]=labels
+                    receipt["classification_state"]=labels.isEmpty ? "unavailable":"completed"
                 }
-            } else {receipt["classification_state"]="unavailable";if speech {receipt["speech_state"]="unavailable"}}
+                if speech {
+                    // A classifier outage or low speech confidence must not prevent
+                    // an independently authorized on-device recognition attempt.
+                    try Task.checkCancellation()
+                    let recognized=await recognize(window.samples,offset:start,end:window.measuredEnd(start:start,end:end))
+                    try Task.checkCancellation()
+                    receipt["speech_state"]=recognized.0;receipt["words"]=recognized.1
+                }
+            } else {
+                if classify {receipt["classification_state"]="unavailable"}
+                if speech {receipt["speech_state"]="unavailable"}
+            }
         }
         return receipt
     }

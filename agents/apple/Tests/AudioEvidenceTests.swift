@@ -5,6 +5,35 @@ import XCTest
 
 // Standalone native DSP test; synthetic signal, no Photos permission required.
 final class AudioEvidenceTests: XCTestCase {
+    func testTimestampedPCMAllowsSmallDecodeGapWithoutInventingSpeech() {
+        var window=AudioPCMWindow(start:0,end:2_000_000)
+        for index in 0..<16_000 {window.append(index:Int64(index),value:0.5)}
+        for index in 16_200..<32_000 {window.append(index:Int64(index),value:0.25)}
+        XCTAssertTrue(window.ready)
+        XCTAssertEqual(window.observed,31_800)
+        XCTAssertEqual(window.samples.count,32_000)
+        XCTAssertEqual(window.samples[16_100],0)
+        XCTAssertEqual(window.samples[16_200],0.25)
+        XCTAssertEqual(window.measuredEnd(start:0,end:2_000_000),2_000_000)
+    }
+    func testTimestampedPCMRejectsLargeGapsAndSparseEvidence() {
+        var discontinuous=AudioPCMWindow(start:0,end:2_000_000)
+        for index in 0..<16_000 {discontinuous.append(index:Int64(index),value:0.5)}
+        discontinuous.append(index:20_000,value:0.5)
+        XCTAssertTrue(discontinuous.invalid)
+        XCTAssertFalse(discontinuous.ready)
+        var sparse=AudioPCMWindow(start:0,end:2_000_000)
+        for index in 0..<16_100 {sparse.append(index:Int64(index),value:0.5)}
+        XCTAssertFalse(sparse.ready)
+    }
+    func testTimestampedPCMDeduplicatesOverlappingDecoderSamples() {
+        var window=AudioPCMWindow(start:1_000_000,end:2_000_000)
+        for index in 16_000..<32_000 {window.append(index:Int64(index),value:0.3)}
+        for index in 20_000..<24_000 {window.append(index:Int64(index),value:0.9)}
+        XCTAssertTrue(window.ready)
+        XCTAssertEqual(window.observed,16_000)
+        XCTAssertEqual(window.samples.count,16_000)
+    }
     func testSpeechWindowRetainsSeparatedPassagesWithinLease() {
         let labels:[[String:Any]]=[
             ["label":"speech","confidence":0.98,"start_us":Int64(1_000_000),"end_us":Int64(3_000_000)],
