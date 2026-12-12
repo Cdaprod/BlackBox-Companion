@@ -1471,6 +1471,34 @@ def install(app,indexer,require_auth):
         except sqlite3.OperationalError as error:
             if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
             demand={'state':'busy'}
+        # Read-only, aggregate PhotoKit broker observability. Never expose owner,
+        # asset, local identifier or source response credentials in telemetry.
+        clock=time.monotonic()
+        broker=getattr(indexer.n,'thumbnails',None)
+        thumbnail={'state':'unavailable'}
+        if broker is not None:
+            with broker.lock:
+                entries=list(broker.requests.values())
+                thumbnail={'state':'available','queued':sum(x.state=='queued' for x in entries),
+                    'claimed':sum(x.state=='claimed' for x in entries),
+                    'expired_claims':sum(x.state=='claimed' and x.lease_until<=clock for x in entries),
+                    'stale_queued':sum(x.state=='queued' and clock-x.created>240 for x in entries),
+                    'cached_images':len(broker.images),'negative_cache_entries':len(broker.misses),
+                    'max_pending':broker.max_pending,
+                    'measurement':'in-memory broker aggregate; no source bytes or physical network traffic'}
+        prepared=getattr(indexer.n,'prepared',None)
+        poster_recovery={'state':'disabled'}
+        if prepared is not None and prepared.budget:
+            try:
+                with prepared.db() as cache:
+                    counts=dict(cache.execute("SELECT state,count(*) FROM prepared WHERE kind='poster' GROUP BY state"))
+                    recovered,latest=cache.execute('SELECT count(*),max(recovered) FROM prepared_poster_legacy_recovery').fetchone()
+                poster_recovery={'state':'available','poster_states':counts,'legacy_recovered':recovered,
+                    'last_recovery_age_seconds':max(0,round(time.time()-latest)) if latest else None,
+                    'measurement':'retry records are historical; blocked does not prove current iCloud unavailability'}
+            except sqlite3.OperationalError as error:
+                if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
+                poster_recovery={'state':'busy'}
         return {'window_seconds':3600,'receipt_telemetry_state':'available' if rows is not None else 'busy',
             'receipts':len(rows) if rows is not None else None,'images':sum(r[0] for r in rows) if rows is not None else None,'jobs':sum(r[1] for r in rows) if rows is not None else None,
             'coalesced_requests':sum(r[1]>1 for r in rows) if rows is not None else None,'forward_passes':sum(r[2] for r in rows) if rows is not None else None,
@@ -1482,7 +1510,8 @@ def install(app,indexer,require_auth):
             'prepared_poster_descriptions':dict(indexer.prepared_poster_descriptions.metrics),
             'prepared_summaries':dict(indexer.summary_backfill_metrics),
             'recovery_graph':dict(indexer.recovery_metrics),
-            'discovery_frontier':dict(indexer.frontier_metrics),'coverage_measurement':dict(indexer.coverage_metrics)}
+            'discovery_frontier':dict(indexer.frontier_metrics),'coverage_measurement':dict(indexer.coverage_metrics),
+            'thumbnail_broker':thumbnail,'poster_recovery':poster_recovery}
 
     @app.post('/api/media/index/prepared-captions/activation')
     def prepared_caption_activation(req:Request,enabled:bool,qualification:str|None=None):

@@ -28,14 +28,17 @@ class ReceiptDatabase:
         return self.rows
 
 
-def performance_client(db):
+def performance_client(db, *, broker=None, prepared=None):
     @contextmanager
     def connection():
         yield db
 
     worker = SimpleNamespace(metrics={})
     perception = SimpleNamespace(host_health={'state': 'ready'}, admission_limit=lambda: 2)
-    native = SimpleNamespace(perception=perception, maintenance=False,demand_metrics=lambda:{'state':'available','retained_requests':0})
+    native = SimpleNamespace(perception=perception, maintenance=False,
+        demand_metrics=lambda:{'state':'available','retained_requests':0})
+    if broker is not None:native.thumbnails=broker
+    if prepared is not None:native.prepared=prepared
     indexer = SimpleNamespace(
         r=SimpleNamespace(db=connection), n=native,
         prepared_captions=worker, prepared_posters=worker,
@@ -45,6 +48,40 @@ def performance_client(db):
     app = FastAPI()
     install(app, indexer, lambda request: None)
     return TestClient(app)
+
+
+def test_thumbnail_telemetry_redacts_sources_and_counts_recoveries():
+    from threading import RLock
+    import time
+
+    pending = SimpleNamespace(state='claimed', lease_until=0.0, created=0.0)
+    broker = SimpleNamespace(lock=RLock(),requests={('owner-secret','asset-secret','revision'):pending},
+        images={},misses={},max_pending=384)
+    cache=sqlite3.connect(':memory:')
+    cache.executescript("""
+        CREATE TABLE prepared(kind TEXT,state TEXT);
+        CREATE TABLE prepared_poster_legacy_recovery(recovered REAL);
+    """)
+    cache.executemany('INSERT INTO prepared VALUES(?,?)',[
+        ('poster','ready'),('poster','blocked'),('poster','blocked'),('frames','pending')])
+    cache.execute('INSERT INTO prepared_poster_legacy_recovery VALUES(?)',(time.time()-20,))
+    @contextmanager
+    def prepared_db():
+        yield cache
+    prepared=SimpleNamespace(budget=1000,db=prepared_db)
+    with performance_client(ReceiptDatabase(),broker=broker,prepared=prepared) as client:
+        response=client.get('/api/media/index/performance')
+    assert response.status_code==200
+    data=response.json()
+    assert data['thumbnail_broker']['claimed']==1
+    assert data['thumbnail_broker']['expired_claims']==1
+    assert data['thumbnail_broker']['max_pending']==384
+    assert data['poster_recovery']['poster_states']=={'ready':1,'blocked':2}
+    assert data['poster_recovery']['legacy_recovered']==1
+    assert 0<=data['poster_recovery']['last_recovery_age_seconds']<60
+    assert 'owner-secret' not in response.text and 'asset-secret' not in response.text
+    assert len(broker.requests)==1  # Aggregate telemetry never drains requests.
+    cache.close()
 
 
 def test_performance_reports_actual_receipts():
