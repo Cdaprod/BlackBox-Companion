@@ -272,8 +272,10 @@ CONTEXT_DISCOVERY_TYPES=('collection','project','topic','story','tutorial')
 def contextual_evidence(observation,record_id,channel):
     """A private source excerpt; recognition is evidence, never verified project identity."""
     modality='speech' if observation.get('modality')=='audio' else 'visual'
+    # A poster has no timestamp; a multi-frame summary is not a continuous interval.
+    membership_only=observation.get('predicate') in ('visible_poster_description','sampled_frame_caption_summary')
     return {'record_id':record_id,'channel':channel,'modality':modality,'predicate':observation.get('predicate'),
-            'start_seconds':observation.get('start_seconds'),'end_seconds':observation.get('end_seconds'),
+            'start_seconds':None if membership_only else observation.get('start_seconds'),'end_seconds':None if membership_only else observation.get('end_seconds'),
             'excerpt':observation.get('value','')[:400] if type(observation.get('value')) is str else None,
             'provenance':observation.get('provenance') or ('apple_speech_on_device' if modality=='speech' else 'query_retrieved_visual_evidence')}
 
@@ -314,7 +316,7 @@ def contextual_delivery(sources):
     return {'scene_intervals':scenes,'modality_coverage':{'source_count':len(sources),'speech_sources':speech,
         'visual_sources':visual,'multimodal_sources':multimodal,'scope':'selected_retrieved_evidence','complete_library_coverage':False}}
 
-def contextual_candidates(db, channels, limit=20, *, discovery_type='collection',query=None):
+def contextual_candidates(db, channels, limit=20, *, discovery_type='collection',query=None,expanded=False):
     """Fuse per-asset evidence from existing retrieval channels, not raw scores.
     No assertion of same event, project, identity or verified relevance.
     """
@@ -336,7 +338,7 @@ def contextual_candidates(db, channels, limit=20, *, discovery_type='collection'
     assets={};ranks=defaultdict(dict)
     for channel,reply in channels.items():
         if channel not in ('text','visual'):continue
-        for rank,hit in enumerate(reply.get('matches',[])[:50],1):
+        for rank,hit in enumerate(reply.get('matches',[])[:650 if expanded and channel=='text' else 50],1):
             asset,rev,node=(hit.get(k) for k in ('asset_id','revision','node_id'))
             if not all(type(x) is str and x for x in (asset,rev,node)) or (allowed and asset not in allowed):continue
             refs=db.execute("""SELECT n.payload FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
@@ -360,8 +362,12 @@ def contextual_candidates(db, channels, limit=20, *, discovery_type='collection'
             if node.endswith(':short-interval-v1'):continue
             if channel=='visual':
                 if not record[1] or not (':visual:' in node or predicate=='sampled_video_sequence_embedding'):continue
-            elif not (predicate in ('visible_frame_description','sampled_video_description','sampled_interval_description','sampled_visual_change') or obs.get('modality')=='audio'):
+            elif not (predicate in ('visible_frame_description','sampled_video_description','sampled_interval_description','sampled_visual_change') or obs.get('modality')=='audio' or
+                      (expanded and predicate in ('visible_poster_description','sampled_frame_caption_summary'))):
                 continue
+            if expanded and not evidence_fingerprint(db,asset,rev,node):continue
+            if predicate=='visible_poster_description' and not node.endswith(':prepared-poster-description-v1'):continue
+            if predicate=='sampled_frame_caption_summary' and not node.endswith(':prepared-caption-summary-v1'):continue
             if obs.get('modality')=='audio':
                 try:from .transcription import speech_record_active
                 except ImportError:from transcription import speech_record_active
@@ -381,14 +387,76 @@ def contextual_candidates(db, channels, limit=20, *, discovery_type='collection'
         assets={key:entry for key,entry in assets.items() if anchors and anchors <= {
             word for evidence in entry['evidence'] if evidence['channel']=='text'
             for word in re.findall(r'[^\W_]+',(evidence.get('excerpt') or '').casefold())}}
-    chosen=sorted(assets,key=lambda k:(-sum(1/(60+r) for r in ranks[k].values()),k))[:limit]
+    if expanded:
+        # The same source may have other validated timed observations that
+        # do not repeat the query. They support review of a qualified member,
+        # not independent proof of topic relevance.
+        def timed(entry):
+            return entry.get('start_seconds') is not None and entry.get('end_seconds') is not None
+        for (asset,rev),entry in assets.items():
+            existing={e['record_id'] for e in entry['evidence']}
+            rows=db.execute("""SELECT id,payload FROM retrieval_records WHERE asset_id=? AND revision=? AND provider='apple_photos'
+                AND json_extract(payload,'$.predicate') IN ('visible_frame_description','sampled_video_description','sampled_interval_description','sampled_visual_change','spoken_text')
+                ORDER BY CASE WHEN json_extract(payload,'$.modality')='audio' THEN 0 ELSE 1 END,rowid DESC LIMIT 24""",(asset,rev)).fetchall()
+            for node,raw in rows:
+                if len(entry['evidence'])>=10:break
+                if node in existing or node.endswith(':short-interval-v1') or not evidence_fingerprint(db,asset,rev,node):continue
+                obs=json.loads(raw)
+                if obs.get('modality')=='audio' and ':speech:' not in node:continue
+                e=contextual_evidence(obs,node,'text')
+                if timed(e):entry['evidence'].append(e);existing.add(node)
+        # Prefer sources with reviewable intervals over poster-only members;
+        # retain distinct membership rather than using extra hits as clips.
+        chosen=sorted(assets,key=lambda k:(not bool(contextual_delivery([assets[k]])['scene_intervals']),
+            -sum(1/(60+r) for r in ranks[k].values()),k))[:limit]
+    else:
+        chosen=sorted(assets,key=lambda k:(-sum(1/(60+r) for r in ranks[k].values()),k))[:limit]
     members=[{**assets[k],'rank_signals':ranks[k]} for k in chosen]
     timeline=sorted(members,key=lambda x:(x['capture_time_ms'] is None,x['capture_time_ms'] or 0,x['asset_id']))
     return {'kind':'cross_asset_query_candidate','discovery_type':discovery_type,'sources':timeline,'ranked_asset_count':len(members),
             **contextual_delivery(timeline),
             'basis':'distinct current video assets with query-retrieved visual or textual evidence; chronology where known',
             'requires_review':True,'event_verified':False,'project_verified':False,'render_authorized':False,'execution_authorized':False,
-            'coverage':'retrieved evidence only; unexplored assets are not ruled out'}
+            'coverage':'retrieved evidence only; unexplored assets are not ruled out',
+            **({'expansion':{'qualified_sources':len(assets),'selected_sources':len(members),
+                'timed_sources':sum(bool(s['scene_intervals']) for s in timeline),
+                'membership_only_sources':sum(not s['scene_intervals'] for s in timeline),
+                'candidate_record_budget':650,'requires_review':True}} if expanded else {})}
+
+def expand_contextual_candidates(db,channels,query,limit=50,*,discovery_type='project'):
+    """Use the existing FTS index for bounded, distinct-source expansion.
+    No model call, acquisition, synonym invention, or permission change.
+    """
+    terms=sorted({w for w in re.findall(r'[^\W_]+',query.casefold()) if len(w)>=3 and w not in
+        {'the','and','with','for','from','this','that','video','videos','project','footage','about'}})
+    if len(terms)>16:raise ValueError('Expanded discovery supports at most 16 query concepts')
+    hits=[]
+    if terms:
+        expression='text:('+' OR '.join('"'+w+'"' for w in terms)+')'
+        rows=db.execute("""SELECT r.id,r.asset_id,r.revision FROM retrieval_fts
+            JOIN retrieval_records r ON r.rowid=retrieval_fts.rowid
+            JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision AND a.source='apple_photos'
+            LEFT JOIN context_nodes c ON c.node_id=r.id
+            WHERE retrieval_fts MATCH ? AND r.provider='apple_photos' AND coalesce(c.active,1)=1
+            AND (json_extract(r.payload,'$.predicate') IN ('visible_frame_description','sampled_video_description',
+                'sampled_interval_description','sampled_visual_change','visible_poster_description','sampled_frame_caption_summary')
+                OR json_extract(r.payload,'$.modality')='audio')
+            ORDER BY rank,r.id LIMIT 600""",(expression,)).fetchall()
+        hits=[{'node_id':node,'asset_id':asset,'revision':rev} for node,asset,rev in rows]
+    # Interleave one hit per asset before additional evidence to avoid a
+    # single densely sampled recording consuming the expanded shortlist.
+    seed=list(channels.get('text',{}).get('matches',[])[:50])
+    by_asset={};seen=set()
+    for hit in seed+hits:
+        key=(hit.get('asset_id'),hit.get('revision'));node=hit.get('node_id')
+        if not node or node in seen:continue
+        seen.add(node);bucket=by_asset.setdefault(key,[])
+        if len(bucket)<6:bucket.append(hit)
+    diverse=[bucket[i] for i in range(6) for bucket in by_asset.values() if i<len(bucket)]
+    result=contextual_candidates(db,{**channels,'text':{'matches':diverse}},limit,
+        discovery_type=discovery_type,query=query,expanded=True)
+    result['expansion'].update(indexed_hits=len(hits),search_hits=len(seed),record_budget_reached=len(hits)==600)
+    return result
 
 RELATIONSHIP_SCHEMA = """
 CREATE TABLE IF NOT EXISTS contextual_relationships(
@@ -432,6 +500,10 @@ def evidence_fingerprint(db,asset,rev,record_id):
     if record_id.endswith(':prepared-caption-v1'):
         try:from .frame_caption_admission import active_lineage
         except ImportError:from frame_caption_admission import active_lineage
+        if not active_lineage(db,record_id):return None
+    if record_id.endswith(':prepared-poster-description-v1'):
+        try:from .prepared_poster_description import active_lineage
+        except ImportError:from prepared_poster_description import active_lineage
         if not active_lineage(db,record_id):return None
     if record_id.endswith(':prepared-caption-summary-v1'):
         try:from .prepared_caption_summary import active
@@ -712,7 +784,10 @@ class RelationshipLedger:
                  'discovery_type':discovery_type,'title':query.strip()[:120],'title_basis':'query_label',
                  'query_digest':query_hash,'sources':sources,'basis':result['basis'],
                  'requires_review':True,'event_verified':False,'project_verified':False}
-        now=time.time();partition=scope+':'+discovery_type+':'+query_hash
+        # Expansion is a distinct reviewed variant; do not supersede the
+        # original narrow project or its existing composition drafts.
+        if result.get('expansion'):payload['basis']='Expanded query-grounded distinct recordings; poster/summary membership is not timeline evidence'
+        now=time.time();partition=scope+':'+discovery_type+':'+query_hash+(':expanded' if result.get('expansion') else '')
         key=self._save(db,payload['kind'],partition,payload,now)
         db.execute("UPDATE contextual_relationships SET state='superseded' WHERE kind=? AND partition_key=? AND id!=? AND state='current'",(payload['kind'],partition,key))
         return key

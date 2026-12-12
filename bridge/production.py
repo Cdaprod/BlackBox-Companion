@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal, editorial_track_review
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal, editorial_track_review, expand_contextual_candidates, relationship_policy, identity as discovery_identity
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -21,7 +21,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal, editorial_track_review
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal, editorial_track_review, expand_contextual_candidates, relationship_policy, identity as discovery_identity
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -1123,7 +1123,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             scope=db.execute('SELECT visibility FROM asset_scopes WHERE asset_id=?',(source['asset_id'],)).fetchone()
             if not scope or scope[0] not in ('personal','commercial_candidate'):return False
             for entry in source.get('evidence',[]):
-                if entry.get('modality')=='speech' or ':speech:' in entry['record_id']:return False
+                if entry.get('modality')=='speech' or ':speech:' in entry['record_id'] or entry.get('predicate') in ('visible_poster_description','sampled_frame_caption_summary'):return False
                 observation=db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()
                 if not observation or json.loads(observation[0]).get('modality')=='audio':return False
         return True
@@ -1160,6 +1160,30 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             plan=self._contextual_plan(db,key,profile)
             # A query-derived title is not a separately shared field.
             return {k:v for k,v in plan.items() if k not in ('title','plan_id')}
+
+    def expand_saved_group(self,key,limit=50,preview_id=None):
+        if not re.fullmatch(r'[a-f0-9]{64}',key) or not 2<=limit<=50:raise ValueError('Invalid group expansion request')
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE' if preview_id else 'BEGIN')
+            row=db.execute("SELECT payload FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate' AND state='current'",(key,)).fetchone()
+            if not row:raise ValueError('Saved group unavailable')
+            group=json.loads(row[0])
+            if discovery_identity(group)!=key or not RelationshipLedger.valid(db,group,relationship_policy(db)):
+                raise ValueError('Saved group evidence changed')
+            query=group['title']
+            if discovery_identity(query.strip().casefold())!=group['query_digest']:
+                raise ValueError('Original query was truncated; search again with the full query')
+            sources=group['sources']
+            hits=[{'node_id':source['evidence'][i]['record_id'],'asset_id':source['asset_id'],'revision':source['revision']}
+                for i in range(max(len(s['evidence']) for s in sources)) for source in sources
+                if i<len(source['evidence']) and source['evidence'][i]['channel']=='text']
+            result=expand_contextual_candidates(db,{'text':{'matches':hits}},query,limit,discovery_type=group['discovery_type'])
+            identity=digest({'original_group':key,'result':result})
+            if preview_id and preview_id!=identity:raise ValueError('Expansion changed; review again')
+            saved=self.relationship_ledger.save_context(db,result,query) if preview_id else None
+            return {**result,'title':query,'title_basis':'query_label','query':query,
+                'original_group_id':key,'original_source_count':len(sources),'expansion_id':identity,
+                'relationship_id':saved,'media_acquired':False}
 
     def contextual_proposal(self,key,profile=None):
         with self.r.db() as db:
@@ -1743,6 +1767,19 @@ def install(app,production,require_auth):
         try:return production.contextual_proposal(key,profile)
         except ValueError as error:raise HTTPException(409,str(error))
 
+    @app.get('/api/media/relationships/collections/{key}/expand')
+    def expand_saved_group(req:Request,key:str,limit:int=50):
+        require_auth(req)
+        try:return production.expand_saved_group(key,limit)
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.post('/api/media/relationships/collections/{key}/expand')
+    def save_expanded_group(req:Request,key:str,expansion_id:str,limit:int=50):
+        require_auth(req)
+        if not re.fullmatch(r'[a-f0-9]{64}',expansion_id):raise HTTPException(422,'Exact expansion identity required')
+        try:return production.expand_saved_group(key,limit,expansion_id)
+        except ValueError as error:raise HTTPException(409,str(error))
+
     @app.get('/api/media/relationships/collections/{key}/tracks')
     def contextual_tracks(req:Request,key:str,profile:str|None=None):
         require_auth(req)
@@ -1786,14 +1823,14 @@ def install(app,production,require_auth):
         except ValueError as error:raise HTTPException(422,str(error)) from error
 
     @app.get('/api/media/discoveries/context')
-    def discovery_context(req:Request,query:str,limit:int=20,visual:bool=False,discovery_type:str='collection'):
-        return build_context(req,query,limit,visual,False,discovery_type)
+    def discovery_context(req:Request,query:str,limit:int=20,visual:bool=False,discovery_type:str='collection',expand:bool=False):
+        return build_context(req,query,limit,visual,False,discovery_type,expand)
 
     @app.post('/api/media/relationships/context')
-    def persist_context(req:Request,query:str,limit:int=20,visual:bool=False,discovery_type:str='collection'):
-        return build_context(req,query,limit,visual,True,discovery_type)
+    def persist_context(req:Request,query:str,limit:int=20,visual:bool=False,discovery_type:str='collection',expand:bool=False):
+        return build_context(req,query,limit,visual,True,discovery_type,expand)
 
-    def build_context(req,query,limit,visual,persist,discovery_type):
+    def build_context(req,query,limit,visual,persist,discovery_type,expand):
         require_auth(req)
         if discovery_type not in ('collection','project','topic','story','tutorial'):raise HTTPException(422,'Invalid discovery type')
         if not query.strip() or len(query)>1000 or not 2<=limit<=50:raise HTTPException(422,'Invalid contextual discovery query')
@@ -1804,7 +1841,10 @@ def install(app,production,require_auth):
             except (ValueError,OSError):pass
         with production.r.db() as db:
             db.execute('BEGIN IMMEDIATE' if persist else 'BEGIN')
-            result=contextual_candidates(db,channels,limit,discovery_type=discovery_type,query=query)
+            try:
+                result=(expand_contextual_candidates(db,channels,query,limit,discovery_type=discovery_type) if expand else
+                    contextual_candidates(db,channels,limit,discovery_type=discovery_type,query=query))
+            except ValueError as error:raise HTTPException(422,str(error))
             relationship_id=production.relationship_ledger.save_context(db,result,query) if persist else None
         return {**result,'title':query.strip()[:120],'title_basis':'query_label',
                 'channels':list(channels),'query':query,'visual_requested':visual,'relationship_id':relationship_id}

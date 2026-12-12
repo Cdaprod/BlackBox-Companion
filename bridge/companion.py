@@ -291,6 +291,11 @@ def plan_editorial_project(relationship_id: str, profile: str | None = None) -> 
     return native.production.contextual_proposal(relationship_id,profile)
 
 @mcp.tool(annotations=read)
+def expand_editorial_project(relationship_id: str, limit: int = 50) -> dict:
+    """Discover more distinct recordings using existing evidence, without media acquisition or saving."""
+    return native.production.expand_saved_group(relationship_id,limit)
+
+@mcp.tool(annotations=read)
 def plan_editorial_tracks(relationship_id: str, profile: str | None = None) -> dict:
     """Propose independent picture/dialogue and candidate B-roll tracks, private review only. Not executable."""
     return native.production.contextual_tracks(relationship_id,profile)

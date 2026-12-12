@@ -471,3 +471,58 @@ def test_track_draft_overlay_revision_and_integrity(native,monkeypatch):
     with native.r.db() as db:
         db.execute("UPDATE editorial_track_revisions SET payload=json_set(payload,'$.content.duration_us',123) WHERE id=?",(third['revision_id'],))
     with pytest.raises(ValueError):native.production.get_track_draft(first['draft_id'])
+
+
+def test_expanded_project_recovers_distinct_recordings_and_keeps_original(native,monkeypatch):
+    from bridge.discovery_plans import contextual_candidates,expand_contextual_candidates
+    from bridge import prepared_poster_description,prepared_caption_summary
+    owner=native.pair('Mac')['agent_id']
+    assets=[]
+    for i in range(18):
+        body=reference()
+        body.assets[0].local_identifier='expanded-'+str(i)
+        body.assets[0].cloud_identifier='expanded-'+str(i)
+        body.assets[0].creation_date_ms=1_700_000_000_000+i*86400000
+        assets.append(native.discover(owner,body)['assets'][0]['asset_id'])
+    monkeypatch.setattr(prepared_poster_description,'active_lineage',lambda db,node: node=='poster:prepared-poster-description-v1')
+    monkeypatch.setattr(prepared_caption_summary,'active',lambda db,node: node=='summary:prepared-caption-summary-v1')
+    hits=[]
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        for i,asset in enumerate(assets[:14]):
+            key='expanded-evidence-'+str(i)
+            native.retrieval._write(db,key,asset,'r1','','L3','apple_photos',
+                {'predicate':'sampled_interval_description','value':'CNC cabinet wiring','start_seconds':1,'end_seconds':3},None)
+            hits.append(dict(node_id=key,asset_id=asset,revision='r1'))
+        for i in range(60):
+            native.retrieval._write(db,'duplicate-'+str(i),assets[0],'r1','','L3','apple_photos',
+                {'predicate':'visible_frame_description','value':'CNC cabinet wiring','start_seconds':1,'end_seconds':1},None)
+        native.retrieval._write(db,'poster:prepared-poster-description-v1',assets[14],'r1','','L0','apple_photos',
+            {'predicate':'visible_poster_description','coverage':'poster_only','value':'CNC cabinet wiring on a workbench'},None)
+        native.retrieval._write(db,'summary:prepared-caption-summary-v1',assets[15],'r1','','L0','apple_photos',
+            {'predicate':'sampled_frame_caption_summary','coverage':'sampled_frames','value':'CNC cabinet wiring across frames','start_seconds':1,'end_seconds':8},None)
+        native.retrieval._write(db,'partial',assets[16],'r1','','L3','apple_photos',
+            {'predicate':'sampled_interval_description','value':'Kitchen cabinet','start_seconds':1,'end_seconds':3},None)
+        native.retrieval._write(db,'stale',assets[17],'old','','L3','apple_photos',
+            {'predicate':'sampled_interval_description','value':'CNC cabinet wiring','start_seconds':1,'end_seconds':3},None)
+        seed={'text':{'matches':hits[:2]}}
+        narrow=contextual_candidates(db,seed,discovery_type='project',query='CNC cabinet')
+        ledger=native.production.relationship_ledger
+        original=ledger.save_context(db,narrow,'CNC cabinet')
+    preview=native.production.expand_saved_group(original)
+    assert len(preview['sources'])==16 and preview['expansion']['timed_sources']==14
+    assert preview['expansion']['membership_only_sources']==2
+    assert {s['asset_id'] for s in preview['sources']}==set(assets[:16])
+    assert not any(s['asset_id'] in assets[14:] for s in preview['scene_intervals'])
+    assert preview['relationship_id'] is None and preview==native.production.expand_saved_group(original)
+    with pytest.raises(ValueError):native.production.expand_saved_group(original,preview_id='0'*64)
+    expanded=native.production.expand_saved_group(original,preview_id=preview['expansion_id'])
+    assert expanded['relationship_id']!=original
+    assert len(ledger.list(discovery_type='project')['relationships'])==2
+    assert native.production.contextual_proposal(original)['source_count']==2
+    plan=native.production.contextual_proposal(expanded['relationship_id'],'personal_story')
+    assert plan['source_count']==16 and len({s['asset_id'] for s in plan['scenes']})==12
+    assert not plan['narrative_verified']
+    with native.r.db() as db:
+        db.execute("UPDATE media_assets SET revision='r2' WHERE id=?",(assets[2],))
+    with pytest.raises(ValueError):native.production.contextual_proposal(expanded['relationship_id'],'personal_story')
