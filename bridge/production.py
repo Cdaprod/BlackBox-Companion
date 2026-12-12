@@ -1226,6 +1226,8 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             if not rows:
                 self._project_replenish_cursor=0
                 return 0
+        try:from .project_refinement import refinement_action
+        except ImportError:from project_refinement import refinement_action
         recorded=0
         for position,key in rows:
             self._project_replenish_cursor=position
@@ -1234,11 +1236,30 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 with self.r.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     old=db.execute("SELECT payload FROM contextual_relationships WHERE id=? AND state='current'",(key,)).fetchone()
-                    if old:
-                        previous=json.loads(old[0])
-                        def evidence_ids(sources):return {(s['asset_id'],s['revision'],e['record_id'],e['channel']) for s in sources for e in s['evidence']}
-                        if evidence_ids(preview['sources'])-evidence_ids(previous['sources']):
-                            self.relationship_ledger.save_context(db,preview,preview['query'],automatic_parent=key)
+                    if not old:raise ValueError('Refinement parent unavailable')
+                    previous=json.loads(old[0])
+                    policy=relationship_policy(db)
+                    if discovery_identity(previous)!=key or not RelationshipLedger.valid(db,previous,policy):
+                        raise ValueError('Refinement parent evidence changed')
+                    current=db.execute("""SELECT id,payload FROM contextual_relationships
+                        WHERE kind='contextual_collection_candidate' AND state='current'
+                        AND json_extract(payload,'$.automatic_refinement')=1
+                        AND json_extract(payload,'$.refines_group_id')=?
+                        ORDER BY updated DESC,id LIMIT 1""",(key,)).fetchone()
+                    prior=json.loads(current[1]) if current else None
+                    if prior is not None and (discovery_identity(prior)!=current[0]
+                            or not RelationshipLedger.valid(db,prior,policy)):
+                        db.execute("UPDATE contextual_relationships SET state='superseded' WHERE id=?",(current[0],))
+                        prior=None;current=None
+                    action=refinement_action(previous['sources'],
+                        prior['sources'] if prior is not None else None,preview['sources'])
+                    if action=='publish':
+                        self.relationship_ledger.save_context(db,preview,preview['query'],automatic_parent=key)
+                    elif action=='revert_to_original':
+                        db.execute("""UPDATE contextual_relationships SET state='superseded'
+                            WHERE kind='contextual_collection_candidate' AND state='current'
+                            AND json_extract(payload,'$.automatic_refinement')=1
+                            AND json_extract(payload,'$.refines_group_id')=?""",(key,))
                 recorded+=self._project_demand(preview,limit=6)['priority_recorded']
             except (ValueError,KeyError):continue # stale/revoked evidence cannot create demand
         return recorded

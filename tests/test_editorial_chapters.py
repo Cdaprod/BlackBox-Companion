@@ -161,9 +161,12 @@ def test_automatic_refinement_preserves_original_and_avoids_recursive_groups(nat
         assert len(value['sources'])==16
         assert db.execute('SELECT state FROM contextual_relationships WHERE id=?',(narrow,)).fetchone()[0]=='current'
         assert db.execute('SELECT count(*) FROM audio_chunks').fetchone()[0]==0
+    with native.r.db() as db:
+        before_updated=db.execute('SELECT updated FROM contextual_relationships WHERE id=?',(automatic,)).fetchone()[0]
     production._project_replenish_after=0;production._project_replenish_cursor=0
     production.replenish_project_demand()
     with native.r.db() as db:
         assert db.execute("SELECT count(*) FROM contextual_relationships WHERE json_extract(payload,'$.automatic_refinement')=1").fetchone()[0]==1
+        assert db.execute('SELECT updated FROM contextual_relationships WHERE id=?',(automatic,)).fetchone()[0]==before_updated
         assert production.relationship_ledger.valid(db,value,policy)
     assert production.contextual_chapters(automatic)['planned_sources']==16
