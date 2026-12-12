@@ -1080,12 +1080,22 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         strength={'search':1,'select':2,'play':3,'inspect':4}.get(action)
         if strength is None:return False
         now=time.time()
-        with self.r.db() as db:
-            db.execute('PRAGMA busy_timeout=50')
-            try:db.execute('BEGIN IMMEDIATE')
-            except __import__('sqlite3').OperationalError as error:
-                if 'locked' in str(error).lower() or 'busy' in str(error).lower():return False
-                raise
+        # Yield briefly to an active SQLite writer, without unbounded retries
+        # or a global 30-second lock wait in an interactive request.
+        import sqlite3
+        for attempt in range(3):
+            with self.r.db() as db:
+                db.execute('PRAGMA busy_timeout=100')
+                try:db.execute('BEGIN IMMEDIATE')
+                except sqlite3.OperationalError as error:
+                    if 'locked' not in str(error).lower() and 'busy' not in str(error).lower():raise
+                    if attempt==2:return False
+                    time.sleep(.02*(attempt+1))
+                    continue
+                return self._record_interest_locked(db,agent,local,revision,action,strength,now)
+        return False
+
+    def _record_interest_locked(self,db,agent,local,revision,action,strength,now):
             row=db.execute("""SELECT a.id FROM native_assets n JOIN media_assets a ON a.id=n.asset_id
                 JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
                 WHERE n.agent_id=? AND n.local_id=? AND a.revision=? AND json_extract(n.payload,'$.revision')=a.revision
@@ -1102,8 +1112,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 (agent,asset,revision,strength,now,now,now+(300 if action=='search' else 1800),now,now))
             db.execute("""DELETE FROM intelligence_demand WHERE owner=? AND rowid NOT IN
                 (SELECT rowid FROM intelligence_demand WHERE owner=? ORDER BY strength DESC,updated DESC LIMIT 128)""",(agent,agent))
-        self.indexer.prepared_captions.offer_priority(asset,agent,revision)
-        return True
+            self.indexer.prepared_captions.offer_priority(asset,agent,revision)
+            return True
 
     def reconcile_recent_acquisition(self,db,now):
         """Reprice recent local-only failures from recorded attempt time, never now.

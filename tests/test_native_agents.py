@@ -1882,6 +1882,49 @@ def test_interest_is_scoped_bounded_and_never_reserves_or_clears_backoff(native)
     assert not native.record_interest(owner,'local1','r1','select')
 
 
+
+def test_interest_sqlite_contention_has_bounded_retry_and_preserves_owner(native,monkeypatch):
+    import sqlite3
+    owner=native.pair('Mac')['agent_id']
+    native.discover(owner,reference())
+    original=native.r.db
+    from contextlib import contextmanager
+    attempts=[]
+    @contextmanager
+    def contended():
+        with original() as connection:
+            class Db:
+                def execute(self,sql,*args):
+                    if sql=='BEGIN IMMEDIATE':
+                        attempts.append(sql)
+                        if len(attempts)<=2:raise sqlite3.OperationalError('database is locked')
+                    return connection.execute(sql,*args)
+            yield Db()
+    monkeypatch.setattr(native.r,'db',contended)
+    monkeypatch.setattr('bridge.native_agents.time.sleep',lambda seconds:None)
+    assert native.record_interest(owner,'local1','r1','select')
+    assert len(attempts)==3
+    with original() as db:
+        assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==1
+    # A persistently locked writer cannot authorize or enqueue anything.
+    attempts.clear()
+    @contextmanager
+    def fully_locked():
+        with original() as connection:
+            class Db:
+                def execute(self,sql,*args):
+                    if sql=='BEGIN IMMEDIATE':
+                        attempts.append(sql)
+                        raise sqlite3.OperationalError('database is busy')
+                    return connection.execute(sql,*args)
+            yield Db()
+    monkeypatch.setattr(native.r,'db',fully_locked)
+    assert not native.record_interest(owner,'local1','r1','select')
+    assert len(attempts)==3
+    with original() as db:
+        assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==1
+
+
 def test_demand_priority_retains_eligibility_and_fairness(native):
     import time
     owner=native.pair('Mac')['agent_id'];asset=native.discover(owner,reference())['assets'][0]['asset_id']
