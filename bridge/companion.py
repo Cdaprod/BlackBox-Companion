@@ -295,6 +295,21 @@ def plan_editorial_tracks(relationship_id: str, profile: str | None = None) -> d
     """Propose independent picture/dialogue and candidate B-roll tracks, private review only. Not executable."""
     return native.production.contextual_tracks(relationship_id,profile)
 
+@mcp.tool(annotations=read)
+def recall_editorial_track_drafts(relationship_id: str, limit: int = 20, offset: int = 0) -> dict:
+    """Recall current validated private multitrack review drafts."""
+    return native.production.list_track_drafts(relationship_id,limit,offset)
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def save_editorial_track_draft(relationship_id: str, track_plan_id: str, confirmed: bool = False,
+    profile: str | None = None, overlays: list[dict] | None = None, draft_id: str | None = None,
+    expected_revision: str | None = None) -> dict:
+    """Save or edit an exact reviewed multitrack plan; overlay edits never authorize execution."""
+    try:from .production import TrackDraft
+    except ImportError:from production import TrackDraft
+    return native.production.save_track_draft(relationship_id,TrackDraft(track_plan_id=track_plan_id,
+        confirmed=confirmed,profile=profile,overlays=overlays,draft_id=draft_id,expected_revision=expected_revision))
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 def save_editorial_draft(relationship_id: str, plan_id: str, confirmed: bool = False, profile: str | None = None) -> dict:
     """Persist an explicitly reviewed exact proposal as a private reference-only draft. Never publish."""

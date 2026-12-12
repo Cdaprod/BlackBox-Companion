@@ -121,6 +121,20 @@ class Composition(BaseModel):
     remove_audio:bool=False
     output:Output=Field(default_factory=lambda:Output(container='mp4',width=1920,height=1080,fit='contain'))
 
+class OverlayEdit(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    evidence_id:str=Field(min_length=1,max_length=256)
+    timeline_start_us:int=Field(ge=0,strict=True)
+
+class TrackDraft(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    track_plan_id:str=Field(pattern='^[a-f0-9]{64}$')
+    profile:str|None=Field(default=None,max_length=80)
+    confirmed:bool=Field(strict=True)
+    overlays:list[OverlayEdit]|None=Field(default=None,max_length=12)
+    draft_id:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
+    expected_revision:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
+
 class ExecuteRender(BaseModel):
     model_config=ConfigDict(extra='forbid')
     plan_id:str=Field(pattern='^[a-f0-9]{64}$')
@@ -430,6 +444,9 @@ CREATE TABLE IF NOT EXISTS media_relationships(id TEXT PRIMARY KEY,payload TEXT)
 CREATE INDEX IF NOT EXISTS relationship_kind ON media_relationships(json_extract(payload,'$.kind')) WHERE json_valid(payload);
 CREATE TABLE IF NOT EXISTS compositions(id TEXT PRIMARY KEY,current_revision TEXT);
 CREATE TABLE IF NOT EXISTS composition_revisions(id TEXT PRIMARY KEY,composition_id TEXT,parent_id TEXT,payload TEXT);
+CREATE TABLE IF NOT EXISTS editorial_track_drafts(id TEXT PRIMARY KEY,relationship_id TEXT NOT NULL,current_revision TEXT NOT NULL,updated REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS editorial_track_drafts_group ON editorial_track_drafts(relationship_id,updated,id);
+CREATE TABLE IF NOT EXISTS editorial_track_revisions(id TEXT PRIMARY KEY,draft_id TEXT NOT NULL,parent_id TEXT,payload TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,parent_id TEXT,payload TEXT,created REAL);
 CREATE TABLE IF NOT EXISTS cut_keeps(id TEXT PRIMARY KEY,payload TEXT NOT NULL,kept_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS cut_preferences(cut_id TEXT PRIMARY KEY,preference TEXT NOT NULL,updated_at REAL NOT NULL);
@@ -1149,17 +1166,108 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             db.execute('BEGIN')
             return self._contextual_plan(db,key,profile)
 
+    @staticmethod
+    def _track_plan(db,key,profile=None):
+        plan=Production._contextual_plan(db,key,profile)
+        observations={}
+        for scene in plan['scenes']:
+            row=db.execute('SELECT payload FROM retrieval_records WHERE id=? AND asset_id=? AND revision=?',
+                (scene['evidence_id'],scene['asset_id'],scene['revision'])).fetchone()
+            if not row:raise ValueError('Track evidence unavailable')
+            observations[scene['evidence_id']]=json.loads(row[0])
+        return editorial_track_review(plan,observations)
+
     def contextual_tracks(self,key,profile=None):
         with self.r.db() as db:
             db.execute('BEGIN')
-            plan=self._contextual_plan(db,key,profile)
-            observations={}
-            for scene in plan['scenes']:
-                row=db.execute('SELECT payload FROM retrieval_records WHERE id=? AND asset_id=? AND revision=?',
-                    (scene['evidence_id'],scene['asset_id'],scene['revision'])).fetchone()
-                if not row:raise ValueError('Track evidence unavailable')
-                observations[scene['evidence_id']]=json.loads(row[0])
-            return editorial_track_review(plan,observations)
+            return self._track_plan(db,key,profile)
+
+    @staticmethod
+    def _track_content(plan,edits=None):
+        if not plan['tracks']['picture']:raise ValueError('No supported picture intervals')
+        candidates={x['evidence_id']:x for x in plan['tracks']['broll_candidates']}
+        passages={x['evidence_id']:x for x in plan['tracks']['dialogue']}
+        if edits is None:
+            edits=[OverlayEdit(evidence_id=x['evidence_id'],timeline_start_us=x['timeline_start_us']) for x in candidates.values()]
+        overlays=[];seen=set()
+        for edit in edits:
+            item=candidates.get(edit.evidence_id)
+            if not item or edit.evidence_id in seen:raise ValueError('Unknown or duplicate B-roll evidence')
+            seen.add(edit.evidence_id)
+            parent=passages[item['supports_evidence_id']]
+            start=edit.timeline_start_us;end=start+item['duration_us']
+            if not parent['timeline_start_us']<=start<end<=parent['timeline_start_us']+parent['duration_us']:
+                raise ValueError('Overlay must remain inside its supported dialogue passage')
+            overlays.append({**item,'timeline_start_us':start,'role':'review_selected_broll'})
+        overlays.sort(key=lambda x:(x['timeline_start_us'],x['evidence_id']))
+        if any(a['timeline_start_us']+a['duration_us']>b['timeline_start_us'] for a,b in zip(overlays,overlays[1:])):
+            raise ValueError('Overlapping B-roll overlays')
+        return {'schema_version':1,'kind':'editorial_multitrack_draft','relationship_id':plan['relationship_id'],
+            'profile':plan['profile'],'track_plan_id':plan['track_plan_id'],'rate':plan['rate'],'duration_us':plan['duration_us'],
+            'tracks':{'picture':plan['tracks']['picture'],'dialogue':plan['tracks']['dialogue'],'broll':overlays},
+            'audio_policy':plan['audio_policy'],'requires_review':True,'alignment_verified':False,
+            'execution_authorized':False,'render_authorized':False,'publishing_allowed':False}
+
+    def save_track_draft(self,key,body):
+        if body.confirmed is not True:raise ValueError('Explicit review and save confirmation required')
+        if bool(body.draft_id)!=bool(body.expected_revision):raise ValueError('Edits require draft ID and expected revision')
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            plan=self._track_plan(db,key,body.profile)
+            if plan['track_plan_id']!=body.track_plan_id:raise ValueError('Track proposal changed; review again')
+            content=self._track_content(plan,body.overlays)
+            key_id=digest({'kind':'editorial_multitrack_draft','relationship_id':key,'track_plan_id':body.track_plan_id})
+            if body.draft_id and body.draft_id!=key_id:raise ValueError('Draft origin mismatch')
+            row=db.execute('SELECT current_revision FROM editorial_track_drafts WHERE id=?',(key_id,)).fetchone()
+            parent=row[0] if row else None
+            if parent:
+                current=self._read_track_revision(db,key_id,parent)
+                # Same content can be retried without creating a new revision.
+                if current['content']==content and (not body.expected_revision or body.expected_revision in (parent,current['parent_revision'])):return current
+                if body.expected_revision!=parent:raise ValueError('Draft changed; reload current revision')
+            elif body.expected_revision:raise ValueError('Draft unavailable')
+            revision=digest({'draft_id':key_id,'parent_revision':parent,'content':content})
+            result={'draft_id':key_id,'revision_id':revision,'parent_revision':parent,'content':content,
+                'state':'review_only','media_written':False,'execution_authorized':False}
+            db.execute('INSERT INTO editorial_track_revisions VALUES(?,?,?,?)',(revision,key_id,parent,json.dumps(result,sort_keys=True)))
+            db.execute("""INSERT INTO editorial_track_drafts VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                current_revision=excluded.current_revision,updated=excluded.updated""",(key_id,key,revision,time.time()))
+            return result
+
+    @staticmethod
+    def _read_track_revision(db,draft_id,revision):
+        row=db.execute('SELECT parent_id,payload FROM editorial_track_revisions WHERE id=? AND draft_id=?',(revision,draft_id)).fetchone()
+        if not row:raise ValueError('Draft revision unavailable')
+        item=json.loads(row[1]);content=item['content']
+        if item['draft_id']!=draft_id or item['revision_id']!=revision or item['parent_revision']!=row[0] or digest({
+            'draft_id':draft_id,'parent_revision':row[0],'content':content})!=revision:
+            raise ValueError('Draft integrity check failed')
+        plan=Production._track_plan(db,content['relationship_id'],content['profile'])
+        if plan['track_plan_id']!=content['track_plan_id']:raise ValueError('Draft source evidence changed')
+        edits=[OverlayEdit(evidence_id=x['evidence_id'],timeline_start_us=x['timeline_start_us']) for x in content['tracks']['broll']]
+        if Production._track_content(plan,edits)!=content:raise ValueError('Draft track validation failed')
+        return {'draft_id':draft_id,'revision_id':revision,'parent_revision':row[0],'content':content,
+            'state':'review_only','media_written':False,'execution_authorized':False}
+
+    def get_track_draft(self,draft_id,revision=None):
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            row=db.execute('SELECT current_revision FROM editorial_track_drafts WHERE id=?',(draft_id,)).fetchone()
+            if not row:raise ValueError('Draft unavailable')
+            return self._read_track_revision(db,draft_id,revision or row[0])
+
+    def list_track_drafts(self,key,limit=20,offset=0):
+        if not 1<=limit<=50 or not 0<=offset<=1000000:raise ValueError('Invalid draft page')
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            rows=db.execute('SELECT id,current_revision FROM editorial_track_drafts WHERE relationship_id=? ORDER BY updated DESC,id LIMIT ? OFFSET ?',
+                (key,limit+1,offset)).fetchall()
+            drafts=[]
+            for draft,rev in rows[:limit]:
+                try:drafts.append(self._read_track_revision(db,draft,rev))
+                except ValueError:continue
+            return {'drafts':drafts,'next_offset':offset+limit if len(rows)>limit else None,'execution_authorized':False}
+
 
     def recall_editorial_library(self,limit=20,offset=0):
         """Current, validated drafts across projects. Never infer publication."""
@@ -1639,6 +1747,24 @@ def install(app,production,require_auth):
     def contextual_tracks(req:Request,key:str,profile:str|None=None):
         require_auth(req)
         try:return production.contextual_tracks(key,profile)
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.post('/api/media/relationships/collections/{key}/track-drafts')
+    def save_track_draft(req:Request,key:str,body:TrackDraft):
+        require_auth(req)
+        try:return production.save_track_draft(key,body)
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.get('/api/media/relationships/collections/{key}/track-drafts')
+    def list_track_drafts(req:Request,key:str,limit:int=20,offset:int=0):
+        require_auth(req)
+        try:return production.list_track_drafts(key,limit,offset)
+        except ValueError as error:raise HTTPException(422,str(error))
+
+    @app.get('/api/media/editorial/track-drafts/{draft_id}')
+    def get_track_draft(req:Request,draft_id:str,revision:str|None=None):
+        require_auth(req)
+        try:return production.get_track_draft(draft_id,revision)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships/collections/{key}/productions')

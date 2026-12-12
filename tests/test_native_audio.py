@@ -202,6 +202,22 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert tracks['tracks']['broll_candidates']==[]  # Only one shared meaningful term.
         assert not tracks['execution_authorized'] and not tracks['alignment_verified']
         assert client.get(base+'/tracks',params={'profile':'blackbox_stock'},headers=headers).status_code==409
+        track_body={'track_plan_id':tracks['track_plan_id'],'profile':'personal_story','confirmed':True}
+        assert client.post(base+'/track-drafts',json=track_body).status_code==401
+        assert client.post(base+'/track-drafts',json=dict(track_body,confirmed=False),headers=headers).status_code==409
+        assert client.post(base+'/track-drafts',json=dict(track_body,track_plan_id='0'*64),headers=headers).status_code==409
+        track_saved=client.post(base+'/track-drafts',json=track_body,headers=headers)
+        assert track_saved.status_code==200,track_saved.text
+        track_saved=track_saved.json()
+        assert track_saved['content']['duration_us']==4_000_000 and not track_saved['execution_authorized']
+        assert track_saved['content']['tracks']['dialogue']==tracks['tracks']['dialogue']
+        assert client.post(base+'/track-drafts',json=track_body,headers=headers).json()==track_saved
+        assert client.post(base+'/track-drafts',json=dict(track_body,overlays=[{'evidence_id':'invented','timeline_start_us':0}]),headers=headers).status_code==409
+        assert client.get(base+'/track-drafts',headers=headers).json()['drafts']==[track_saved]
+        track_url='/api/media/editorial/track-drafts/'+track_saved['draft_id']
+        assert client.get(track_url).status_code==401
+        assert client.get(track_url,headers=headers).json()==track_saved
+
         assert extended['schema_version']==2 and extended['duration_us']==6_000_000
         assert len(extended['scenes'])==3 and extended['speech_sources']==2
         assert extended['plan_id']!=proposal['plan_id']
@@ -264,6 +280,9 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
     assert native.production.recall_editorial_library()['productions']==[]
     assert native.production.editorial_library()['projects']==[]
     with pytest.raises(ValueError):native.production.contextual_tracks(group_id,'personal_story')
+    assert native.production.list_track_drafts(group_id)['drafts']==[]
+    with pytest.raises(ValueError):native.production.get_track_draft(track_saved['draft_id'])
+
 
     with native.r.db() as db, pytest.raises(ValueError):
         native.production.validate_contextual_origin(db,saved['content']['relationship_evidence'])
@@ -418,3 +437,37 @@ def test_editorial_tracks_preserve_passages_and_bound_candidate_overlays():
     assert not visual['speech_available'] and visual['tracks']['dialogue']==[] and visual['duration_us']==3000000
     assert 'recognized_speech_unavailable' in visual['blockers']
     with pytest.raises(ValueError):editorial_track_review(dict(plan,output_kind='independent_stock_candidates'),observations)
+
+
+def test_track_draft_overlay_revision_and_integrity(native,monkeypatch):
+    from bridge.production import Production,TrackDraft,OverlayEdit
+    from bridge.discovery_plans import editorial_track_review
+    def scene(asset,key,kind,start,end):
+        return dict(asset_id=asset,revision='r1',evidence_id=key,evidence_modality=kind,start_us=start,end_us=end,interval_basis='observed_interval')
+    scenes=[scene('a','speech','speech',0,5_000_000),scene('b','visual','visual',0,2_000_000)]
+    plan=editorial_track_review(dict(relationship_id='group',plan_id='base',profile='personal_story',scenes=scenes),
+        {s['evidence_id']:{'value':'CNC cabinet wiring'} for s in scenes})
+    monkeypatch.setattr(Production,'_track_plan',staticmethod(lambda db,key,profile=None:plan))
+    body=TrackDraft(track_plan_id=plan['track_plan_id'],profile='personal_story',confirmed=True)
+    first=native.production.save_track_draft('group',body)
+    assert len(first['content']['tracks']['broll'])==1
+    updated=body.model_copy(update=dict(draft_id=first['draft_id'],expected_revision=first['revision_id'],
+        overlays=[OverlayEdit(evidence_id='visual',timeline_start_us=1_000_000)]))
+    second=native.production.save_track_draft('group',updated)
+    assert second['revision_id']!=first['revision_id'] and second['parent_revision']==first['revision_id']
+    assert second['content']['tracks']['broll'][0]['timeline_start_us']==1_000_000
+    assert second['content']['tracks']['dialogue']==first['content']['tracks']['dialogue']
+    assert native.production.save_track_draft('group',updated)==second
+    assert native.production.get_track_draft(first['draft_id'],first['revision_id'])==first
+    assert native.production.get_track_draft(first['draft_id'])==second
+    with pytest.raises(ValueError):native.production.save_track_draft('group',updated.model_copy(update={'overlays':[]}))
+    current=updated.model_copy(update={'expected_revision':second['revision_id']})
+    with pytest.raises(ValueError):native.production.save_track_draft('group',current.model_copy(update={
+        'overlays':[OverlayEdit(evidence_id='visual',timeline_start_us=4_000_000)]}))
+    with pytest.raises(ValueError):native.production.save_track_draft('group',current.model_copy(update={
+        'overlays':[OverlayEdit(evidence_id='visual',timeline_start_us=0)]*2}))
+    third=native.production.save_track_draft('group',current.model_copy(update={'overlays':[]}))
+    assert third['content']['tracks']['broll']==[] and third['parent_revision']==second['revision_id']
+    with native.r.db() as db:
+        db.execute("UPDATE editorial_track_revisions SET payload=json_set(payload,'$.content.duration_us',123) WHERE id=?",(third['revision_id'],))
+    with pytest.raises(ValueError):native.production.get_track_draft(first['draft_id'])
