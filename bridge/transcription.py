@@ -261,6 +261,11 @@ class NativeAudio:
             CREATE INDEX IF NOT EXISTS audio_chunk_due ON audio_chunks(owner,state,next_attempt);
             CREATE TABLE IF NOT EXISTS audio_admission(owner TEXT PRIMARY KEY,updated REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS transcripts(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,state TEXT,payload TEXT);
+            -- Existing catalogs can predate the general asset/state indexes.
+            -- The bounded audio candidate page still examines the full eligible
+            -- catalog for ranking; correlated lookups must remain asset-bound.
+            CREATE INDEX IF NOT EXISTS audio_visual_hint ON media_analysis(asset_id,revision,updated DESC,key) WHERE state='completed';
+            CREATE INDEX IF NOT EXISTS audio_temporal_stopped ON temporal_depth_jobs(asset_id,revision) WHERE state='stopped';
             """)
     def grant(self,owner,b):
         with self.r.db() as db:

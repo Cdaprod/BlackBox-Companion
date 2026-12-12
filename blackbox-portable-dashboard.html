@@ -1312,6 +1312,74 @@ function initCutChannel(){
 initCutChannel();
 // Typed cross-date groups reuse the current retrieval evidence and relationship ledger.
 let refreshContextualDiscoveries=async()=>{};
+function editorialTrackEditor(group,profile){
+ const panel=document.createElement('section');panel.className='scene-deliverable editorial-track-editor';
+ const heading=document.createElement('h3');heading.textContent='Picture, dialogue & B-roll';
+ const notice=document.createElement('p');notice.setAttribute('role','status');
+ const tracks=document.createElement('div');const revisions=document.createElement('div');
+ const consent=document.createElement('input');consent.type='checkbox';consent.setAttribute('aria-label','I reviewed this multitrack edit');
+ const label=document.createElement('label');label.append(consent,document.createTextNode(' I reviewed this multitrack edit'));
+ const save=document.createElement('button');save.className='btn primary';save.type='button';save.textContent='Save multitrack revision';save.disabled=true;
+ const recall=document.createElement('button');recall.className='btn';recall.type='button';recall.textContent='Recall multitrack drafts';
+ const base='/api/media/relationships/collections/'+encodeURIComponent(group.relationship_id);
+ let plan=null,draft=null,edits=[],loading=false;
+ const live=()=>panel.isConnected;
+ const seconds=us=>(us/1000000).toFixed(3);
+ function review(clip,title){const button=document.createElement('button');button.className='btn small';button.type='button';button.textContent='Review '+title;button.onclick=()=>{try{openCutReview({manifest:{title:'Source review · '+title,beats:[clip]},source_states:['current_reference']})}catch(e){notice.textContent='Source review unavailable: '+e.message}};return button}
+ function changed(){consent.checked=false;save.disabled=true}
+ function valid(){
+  if(!plan)return false;
+  const intervals=[];
+  for(const row of edits){if(!row.selected)continue;
+   const parent=plan.tracks.dialogue.find(x=>x.evidence_id===row.item.supports_evidence_id);
+   const start=Math.round(Number(row.input.value)*1000000);
+   if(row.input.value===''||!row.input.validity.valid||!Number.isSafeInteger(start)||!parent||start<parent.timeline_start_us||start+row.item.duration_us>parent.timeline_start_us+parent.duration_us)return false;
+   intervals.push([start,start+row.item.duration_us]);
+  }
+  intervals.sort((a,b)=>a[0]-b[0]);return !intervals.some((x,i)=>i&&intervals[i-1][1]>x[0]);
+ }
+ function sync(){save.disabled=loading||!consent.checked||!valid()}
+ function paint(saved=null){
+  draft=saved;tracks.replaceChildren();edits=[];changed();
+  for(const [key,title]of [['picture','Base picture'],['dialogue','Dialogue — original recorded passages']]){
+   const section=document.createElement('section'),h=document.createElement('h4');h.textContent=title;section.append(h);
+   for(const clip of plan.tracks[key]){const text=document.createElement('p');text.textContent='Timeline '+seconds(clip.timeline_start_us)+'s · source '+seconds(clip.start_us)+'–'+seconds(clip.end_us)+'s'+(key==='dialogue'&&clip.receipt_text?' · '+clip.receipt_text:'');section.append(text,review(clip,key==='dialogue'?'dialogue source':'picture source'))}
+   if(!plan.tracks[key].length)section.append(document.createTextNode('No current supported passages.'));tracks.append(section)
+  }
+  const overlay=document.createElement('section'),h=document.createElement('h4');h.textContent='B-roll — muted overlay candidates';overlay.append(h);
+  for(const item of plan.tracks.broll_candidates){
+   const selected=saved?saved.content.tracks.broll.find(x=>x.evidence_id===item.evidence_id):item;
+   const row=document.createElement('label');row.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0';
+   const check=document.createElement('input');check.type='checkbox';check.checked=!!selected;check.setAttribute('aria-label','Include B-roll '+item.evidence_id);
+   const parent=plan.tracks.dialogue.find(x=>x.evidence_id===item.supports_evidence_id);
+   const input=document.createElement('input');input.className='input';input.type='number';input.step='0.000001';input.min=String(parent.timeline_start_us/1000000);input.max=String((parent.timeline_start_us+parent.duration_us-item.duration_us)/1000000);input.value=String((selected||item).timeline_start_us/1000000);input.setAttribute('aria-label','B-roll start seconds '+item.evidence_id);input.style.maxWidth='150px';
+   const edit={item,input,selected:!!selected};edits.push(edit);
+   check.onchange=()=>{edit.selected=check.checked;changed();sync()};input.oninput=()=>{changed();sync()};
+   row.append(check,document.createTextNode('Source '+seconds(item.start_us)+'–'+seconds(item.end_us)+'s · starts at timeline'),input,document.createTextNode('s · supports dialogue '+(plan.tracks.dialogue.indexOf(parent)+1)),review(item,'B-roll source'));overlay.append(row)
+  }
+  if(!edits.length)overlay.append(document.createTextNode('No supported independent B-roll candidates.'));tracks.append(overlay);
+  const warning=document.createElement('p');warning.textContent='Passages and source trims stay unchanged. Reposition or remove overlays within their supported dialogue passage. Timing and narrative alignment require review. This is an edit plan; synchronized rendering is not asserted.';tracks.append(warning);
+  notice.textContent=saved?'Loaded immutable revision '+saved.revision_id.slice(0,12)+'. Save creates a new revision.':plan.speech_available?'Speech-backed track plan ready for review.':'Visual-only plan; recognized speech is unavailable.';sync()
+ }
+ async function load(){loading=true;sync();notice.textContent='Validating current track evidence…';try{
+  const response=await requestBridge(base+'/tracks'+(profile?'?profile='+encodeURIComponent(profile):''));if(!live())return;plan=response;paint();
+ }catch(e){if(live()){plan=null;tracks.replaceChildren();notice.textContent='Track evidence unavailable: '+e.message}}finally{loading=false;if(live())sync()}}
+ consent.onchange=sync;
+ save.onclick=async()=>{if(save.disabled)return;loading=true;sync();try{
+  const body={track_plan_id:plan.track_plan_id,profile:plan.profile,confirmed:true,overlays:edits.filter(x=>x.selected).map(x=>({evidence_id:x.item.evidence_id,timeline_start_us:Math.round(Number(x.input.value)*1000000)})),...(draft?{draft_id:draft.draft_id,expected_revision:draft.revision_id}:{})};
+  const result=await requestBridge(base+'/track-drafts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!live())return;paint(result);notice.textContent='Saved immutable multitrack revision '+result.revision_id.slice(0,12)+'. No media acquired or published.';
+ }catch(e){if(live()){changed();notice.textContent='Save rejected: '+e.message+' Reload current tracks before retrying.'}}finally{loading=false;if(live())sync()}};
+ recall.onclick=async()=>{recall.disabled=true;try{const result=await requestBridge(base+'/track-drafts');if(!live())return;revisions.replaceChildren();
+  for(const item of result.drafts||[]){const button=document.createElement('button');button.type='button';button.className='btn';button.textContent='Load revision '+item.revision_id.slice(0,12);button.onclick=async()=>{button.disabled=true;try{
+   const current=await requestBridge('/api/media/editorial/track-drafts/'+encodeURIComponent(item.draft_id));if(!live())return;
+   const fresh=await requestBridge(base+'/tracks'+(current.content.profile?'?profile='+encodeURIComponent(current.content.profile):''));if(!live())return;
+   if(fresh.track_plan_id!==current.content.track_plan_id)throw Error('Source evidence changed');plan=fresh;paint(current);
+  }catch(e){if(live()){changed();notice.textContent='Draft unavailable: '+e.message}}finally{button.disabled=false}};revisions.append(button)}
+  if(!result.drafts?.length)revisions.textContent='No current multitrack drafts.';
+ }catch(e){if(live())notice.textContent='Recall unavailable: '+e.message}finally{recall.disabled=false}};
+ const reload=document.createElement('button');reload.type='button';reload.className='btn';reload.textContent='Reload current tracks';reload.onclick=()=>void load();
+ panel.append(heading,notice,tracks,label,save,recall,reload,revisions);panel.load=load;return panel
+}
 function initContextualDiscoveries(){
  const workbench=$('asset-workbench');if(!workbench)return;
  const section=document.createElement('section');section.id='contextual-discoveries';section.className='notice';
@@ -1355,7 +1423,10 @@ function initContextualDiscoveries(){
     seenIntervals.add(key);return true
    });
    const assets=[];
-   for(const interval of intervals.slice(0,12)){
+   const bySource=new Map();for(const interval of intervals){if(!bySource.has(interval.asset_id))bySource.set(interval.asset_id,[]);bySource.get(interval.asset_id).push(interval)}
+   const distinctFirst=[];for(let round=0;distinctFirst.length<12&&round<12;round++){for(const bucket of bySource.values()){if(bucket[round])distinctFirst.push(bucket[round]);if(distinctFirst.length>=12)break}}
+   distinctFirst.sort((a,b)=>intervals.indexOf(a)-intervals.indexOf(b));
+   for(const interval of distinctFirst){
     const asset=contexts.get(interval.asset_id+':'+interval.revision);
     try{strip.append(mediaAssetCard(asset,interval));assets.push(asset)}catch{}
    }
@@ -1363,11 +1434,66 @@ function initContextualDiscoveries(){
    if(intervals.some(interval=>interval.interval_basis==='sampled_frame_review_context')){const disclosure=document.createElement('p');disclosure.textContent='Sampled visual frames support nearby review windows. Surrounding action and continuity are unverified; speech intervals retain their recorded timing.';card.append(disclosure)}
    if(assets.length){card.append(strip);decorateSceneGroup(card,strip,{basis:basis.textContent,assets});}
    else{const empty=document.createElement('p');empty.textContent='No current source interval available for preview. No replacement footage was chosen.';card.append(empty)}
-   if(intervals.length>12){const bounded=document.createElement('p');bounded.textContent='Showing 12 of '+intervals.length+' retrieved intervals. All supporting passages are listed below.';card.append(bounded)}
+   if(intervals.length>12){const bounded=document.createElement('p');bounded.textContent='Showing up to 12 source-diverse previews from '+intervals.length+' retrieved intervals. All supporting passages are listed below.';card.append(bounded)}
    if(intervals.length&&intervals.length<=120){
     const play=document.createElement('button');play.type='button';play.className='btn';play.textContent='Review retrieved sequence';
     play.onclick=()=>{try{openCutReview({manifest:{title:title.textContent,beats:intervals},source_states:intervals.map(()=> 'current_reference')})}catch(error){status.textContent=error.message}};card.append(play)
    }
+   const expansion=group.expansion;
+   if(expansion){const details=document.createElement('p');details.textContent=expansion.selected_sources+' distinct recordings · '+expansion.timed_sources+' with timed evidence · '+expansion.membership_only_sources+' need timeline enrichment. No unsupported scene added.';card.append(details)}
+   if(group.expansion_id&&!group.relationship_id){
+    const keepExpanded=document.createElement('button');keepExpanded.type='button';keepExpanded.className='btn primary';keepExpanded.textContent='Save expanded project';
+    keepExpanded.onclick=async()=>{keepExpanded.disabled=true;try{const saved=await requestBridge('/api/media/relationships/collections/'+encodeURIComponent(group.original_group_id)+'/expand?expansion_id='+encodeURIComponent(group.expansion_id),{method:'POST'});if(token!==generation)return;await render([saved],token);if(token===generation)status.textContent='Saved expanded project; original group retained.'}catch(error){status.textContent=error.message}finally{keepExpanded.disabled=false}};card.append(keepExpanded)
+   }
+    if(group.relationship_id){
+     const expandButton=document.createElement('button');expandButton.type='button';expandButton.className='btn';expandButton.textContent='Find more recordings';
+     expandButton.onclick=async()=>{expandButton.disabled=true;try{const expanded=await requestBridge('/api/media/relationships/collections/'+encodeURIComponent(group.relationship_id)+'/expand');if(token!==generation)return;await render([expanded],token);if(token===generation)status.textContent='Expanded from '+expanded.original_source_count+' to '+expanded.sources.length+' candidate recordings. Review before saving; no media acquired.'}catch(error){status.textContent=error.message}finally{expandButton.disabled=false}};card.append(expandButton);
+     const planButton=document.createElement('button');planButton.type='button';planButton.className='btn primary';planButton.textContent='Plan review composition';
+     const profileSelect=document.createElement('select');profileSelect.setAttribute('aria-label','Editorial destination');
+     for(const [value,label] of [['','Quick review'],['personal_story','Personal story'],['cdaprod_youtube_long_form','YouTube long-form'],['cdaprod_youtube_shorts','YouTube Shorts'],['blackbox_stock','BlackBox stock']]){
+      const option=document.createElement('option');option.value=value;option.textContent=label;profileSelect.append(option)
+     }
+     const recall=document.createElement('button');recall.type='button';recall.className='btn';recall.textContent='Recall saved productions';
+     const recallBox=document.createElement('section');recallBox.setAttribute('aria-live','polite');
+     recall.onclick=async()=>{recall.disabled=true;if(!recallBox.isConnected)card.append(recallBox);recallBox.textContent='Recalling saved drafts…';
+      try{const reply=await requestBridge('/api/media/relationships/collections/'+encodeURIComponent(group.relationship_id)+'/productions');recallBox.replaceChildren();
+       for(const draft of reply.productions||[]){const item=document.createElement('p');item.textContent=draft.title+' · '+(draft.profile||'Quick review')+' · '+time(draft.duration_us/1000000)+' · '+draft.scene_count+' scenes · Saved draft (publication not established)';recallBox.append(item)}
+       if(!reply.productions?.length)recallBox.textContent='No current saved composition drafts for this group.';
+      }catch(error){recallBox.textContent=error.message}finally{recall.disabled=false}};
+     const proposalBox=document.createElement('section');proposalBox.className='scene-deliverable';proposalBox.hidden=true;
+     planButton.onclick=async()=>{
+      planButton.disabled=true;if(!proposalBox.isConnected)card.append(proposalBox);proposalBox.hidden=false;proposalBox.replaceChildren(document.createTextNode('Selecting supported scene intervals…'));
+      try{
+       const base='/api/media/relationships/collections/'+encodeURIComponent(group.relationship_id);
+       const selectedProfile=profileSelect.value;const suffix=selectedProfile?'&profile='+encodeURIComponent(selectedProfile):'';profileSelect.disabled=true;
+       const plan=await requestBridge(base+'/proposal'+(selectedProfile?'?profile='+encodeURIComponent(selectedProfile):''));
+       if(!card.isConnected)return;
+       proposalBox.replaceChildren();
+       const heading=document.createElement('strong');heading.textContent=plan.output_kind==='independent_stock_candidates'?'Independent stock candidates · '+(plan.scenes||[]).length:'Proposed composition · '+time(plan.duration_us/1000000);
+       const explanation=document.createElement('p');explanation.textContent=plan.sequence_basis+'. '+plan.speech_sources+' speech-supported sources. Proposed order only; narrative continuity unverified.';
+       proposalBox.append(heading,explanation);
+       if(plan.excluded_scope_sources){const warning=document.createElement('p');warning.textContent=plan.excluded_scope_sources+' sources excluded: commercial-candidate scope required. No permissions changed.';proposalBox.append(warning)}
+       if(plan.duration_preference_met===false){const warning=document.createElement('p');warning.textContent='Available evidence does not yet meet the preferred output duration; no footage was padded.';proposalBox.append(warning)}
+       const scenes=document.createElement('div');scenes.className='relationship-sources';const selected=[];
+       for(const scene of plan.scenes||[]){
+        const asset=contexts.get(scene.asset_id+':'+scene.revision);if(!asset)continue;
+        const original=intervals.find(i=>i.evidence_id===scene.evidence_id&&i.asset_id===scene.asset_id&&i.revision===scene.revision&&i.start_us===scene.start_us&&i.end_us===scene.end_us);
+        scenes.append(mediaAssetCard(asset,{...original,...scene}));selected.push(asset)
+       }
+       if(selected.length){proposalBox.append(scenes);decorateSceneGroup(proposalBox,scenes,{basis:explanation.textContent,assets:selected})}
+       const notice=document.createElement('p');notice.setAttribute('aria-live','polite');proposalBox.append(notice);
+       if(plan.draft_available&&selected.length===plan.scenes.length){
+        const saveDraft=document.createElement('button');saveDraft.type='button';saveDraft.className='btn primary';saveDraft.textContent='Save composition draft';
+        saveDraft.onclick=async()=>{saveDraft.disabled=true;try{await requestBridge(base+'/draft?plan_id='+encodeURIComponent(plan.plan_id)+suffix,{method:'POST'});await loadCompositionDrafts();notice.textContent='Composition draft saved in Production. No media acquired or render requested.'}catch(error){notice.textContent=error.message}finally{saveDraft.disabled=false}};
+        proposalBox.append(saveDraft)
+       }else notice.textContent=plan.output_kind==='independent_stock_candidates'?'Stock intervals are independent review candidates; no concatenated draft or publication authorized.':'At least two current supported source intervals are required for a draft.'
+      }catch(error){proposalBox.textContent='Composition proposal unavailable: '+error.message}
+      finally{planButton.disabled=false;profileSelect.disabled=false}
+     };profileSelect.onchange=()=>{proposalBox.remove();proposalBox.replaceChildren()};const trackButton=document.createElement('button');trackButton.type='button';trackButton.className='btn';trackButton.textContent='Edit picture & dialogue tracks';
+     let trackPanel=null;trackButton.onclick=()=>{trackPanel?.remove();trackPanel=editorialTrackEditor(group,profileSelect.value||null);card.append(trackPanel);void trackPanel.load()};
+     const previousProfileChange=profileSelect.onchange;profileSelect.onchange=()=>{previousProfileChange?.();trackPanel?.remove();trackPanel=null};
+     card.append(profileSelect,planButton,recall,trackButton)
+    }
    const evidence=document.createElement('details');evidence.className='scene-details';
    const label=document.createElement('summary');label.textContent='Speech passages & supporting evidence';evidence.append(label);
    for(const source of group.sources||[]){
@@ -1377,7 +1503,7 @@ function initContextualDiscoveries(){
     const speech=(source.evidence||[]).filter(value=>value.modality==='speech');
     if(!speech.length){const absent=document.createElement('p');absent.textContent='No speech passage in the selected evidence for this source.';item.append(absent)}
     for(const observation of source.evidence||[]){
-     const range=document.createElement('p');range.textContent=observation.modality!=='speech'&&observation.start_seconds===observation.end_seconds?'Visual sampled frame · '+time(observation.start_seconds):(observation.modality==='speech'?'Recorded speech':'Visual evidence')+' · '+time(observation.start_seconds)+'–'+time(observation.end_seconds);item.append(range);
+     const range=document.createElement('p');range.textContent=observation.start_seconds==null||observation.end_seconds==null?'Membership evidence · no supported timeline interval':observation.modality!=='speech'&&observation.start_seconds===observation.end_seconds?'Visual sampled frame · '+time(observation.start_seconds):(observation.modality==='speech'?'Recorded speech':'Visual evidence')+' · '+time(observation.start_seconds)+'–'+time(observation.end_seconds);item.append(range);
      if(observation.excerpt){const excerpt=document.createElement(observation.modality==='speech'?'blockquote':'p');excerpt.textContent=observation.excerpt;item.append(excerpt)}
     }
     evidence.append(item)

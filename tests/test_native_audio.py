@@ -169,6 +169,10 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert preview.status_code==200,preview.text
         assert preview.json()['modality_coverage']['speech_sources']==2
         assert preview.json()['discovery_type']=='project'
+        narratives=client.get('/api/media/narratives',headers=headers)
+        assert len(narratives.json()['narratives'])==2
+        assert all(n['excerpt']=='CNC cabinet wiring' for n in narratives.json()['narratives'])
+        assert client.get('/api/media/assets/'+assets[0]+'/transcript',headers=headers).json()['segments']
         unsupported=client.get('/api/media/discoveries/context',params=dict(params,query='recital'),headers=headers)
         assert unsupported.json()['sources']==[] and unsupported.json()['scene_intervals']==[]
         persisted=client.post('/api/media/relationships/context',params=params,headers=headers)
@@ -290,6 +294,7 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
 
     with TestClient(app) as client:
         assert client.get('/api/media/relationships/collections',params={'discovery_type':'project'},headers=headers).json()['relationships']==[]
+        assert len(client.get('/api/media/narratives',headers=headers).json()['narratives'])<2
         assert client.get('/api/media/discoveries/context',params=params,headers=headers).json()['modality_coverage']['speech_sources']<2
     with native.r.db() as db:
         fresh=contextual_candidates(db,channels,discovery_type='project')
@@ -538,6 +543,15 @@ def test_expanded_project_recovers_distinct_recordings_and_keeps_original(native
         assert client.post(url).status_code==401
         assert client.post(url,headers={'x-owner':'yes'}).json()['priority_recorded']==1
         assert client.post(url,headers={'x-owner':'yes'}).json()['priority_recorded']==0
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==2
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+        db.execute('UPDATE intelligence_demand SET expires=0')
+    native.maintenance=True
+    assert native.production.replenish_project_demand()==0
+    native.maintenance=False
+    assert native.production.replenish_project_demand()==2
+    assert native.production.replenish_project_demand()==0
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==2
         assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0

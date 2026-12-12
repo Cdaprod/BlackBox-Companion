@@ -140,6 +140,9 @@ class ExecuteRender(BaseModel):
     plan_id:str=Field(pattern='^[a-f0-9]{64}$')
     confirmed:bool=Field(strict=True)
 
+class ExecuteTrackRender(ExecuteRender):
+    revision:str=Field(pattern='^[a-f0-9]{64}$')
+
 class RenderRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
     plan_id:str=Field(pattern='^[a-f0-9]{64}$')
@@ -1192,7 +1195,27 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         """Refresh demand from current evidence; saved membership stays immutable."""
         return self._project_demand(self.expand_saved_group(key))
 
-    def _project_demand(self,preview):
+    def replenish_project_demand(self):
+        """Fair bounded upkeep in the existing relationship worker; no new grants."""
+        now=time.monotonic()
+        if now<getattr(self,'_project_replenish_after',0) or self.r.native.maintenance:return 0
+        self._project_replenish_after=now+300
+        with self.r.db() as db:
+            policy=self.editorial._policy(db)
+            if not (policy.get('enabled') and policy.get('semantic_enrichment')):return 0
+            cursor=getattr(self,'_project_replenish_cursor',0)
+            rows=db.execute("SELECT rowid,id FROM contextual_relationships WHERE kind='contextual_collection_candidate' AND state='current' AND rowid>? ORDER BY rowid LIMIT 2",(cursor,)).fetchall()
+            if not rows:
+                self._project_replenish_cursor=0
+                return 0
+        recorded=0
+        for position,key in rows:
+            self._project_replenish_cursor=position
+            try:recorded+=self._project_demand(self.expand_saved_group(key),limit=6)['priority_recorded']
+            except (ValueError,KeyError):continue # stale/revoked evidence cannot create demand
+        return recorded
+
+    def _project_demand(self,preview,limit=12):
         """Offer bounded scheduler hints, never jobs or acquisition permissions."""
         missing=[s for s in preview['sources'] if not s['scene_intervals']]
         candidates=[]
@@ -1221,7 +1244,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 if row and row[3]<=now:candidates.append((row[2],asset,rev,row[0],row[1]))
         candidates.sort()
         recorded=sum(int(self.r.native.record_interest(owner,local,rev,'select'))
-                     for _,asset,rev,owner,local in candidates[:12])
+                     for _,asset,rev,owner,local in candidates[:limit])
         return {'priority_recorded':recorded,'remaining_candidates':len(candidates)-recorded,
                 'missing_timed_sources':len(missing),'media_acquired':False,
                 'basis':'Bounded scheduler hints; existing consent, cooldown and resource policies apply'}
@@ -1713,18 +1736,38 @@ def install(app,production,require_auth):
         if service is None:raise HTTPException(403,'Local speech requires the on-device adapter and a separate audio-analysis grant')
         return service
 
+    def recognized_records(asset_id=None):
+        try:from .transcription import speech_record_active
+        except ImportError:from transcription import speech_record_active
+        result=[]
+        with production.r.db() as db:
+            db.execute('BEGIN')
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='transcripts'").fetchone():return result
+            sql="SELECT t.payload FROM transcripts t JOIN media_assets a ON a.id=t.asset_id AND a.revision=t.revision WHERE t.state='completed'"
+            rows=db.execute(sql+(" AND t.asset_id=?" if asset_id else '')+' ORDER BY t.rowid DESC LIMIT 30',(asset_id,) if asset_id else ()).fetchall()
+            for raw, in rows:
+                item=json.loads(raw);segments=[]
+                for index,segment in enumerate(item.get('segments',[])[:256]):
+                    key=item['id']+':speech:'+str(index)
+                    active=db.execute('SELECT r.payload,coalesce(c.active,1) FROM retrieval_records r LEFT JOIN context_nodes c ON c.node_id=r.id WHERE r.id=?',(key,)).fetchone()
+                    if active and active[1] and speech_record_active(db,key,item['asset_id'],item['revision'],json.loads(active[0])):segments.append(segment)
+                if segments:
+                    text=' '.join(s['text'] for s in segments)
+                    result.append({**item,'segments':segments,'text':text,'summary':text[:240]})
+        return result
+
     @app.get('/api/media/narratives')
     def narratives(req:Request):
         require_auth(req)
-        service=getattr(production,'transcription',None)
-        if service is None:return {'narratives':[],'state':'audio_analysis_not_commissioned'}
-        with production.r.db() as db:
-            rows=db.execute("SELECT t.payload FROM transcripts t JOIN media_assets a ON a.id=t.asset_id AND a.revision=t.revision WHERE t.state='completed' AND json_extract(t.payload,'$.text')!='' ORDER BY t.rowid DESC LIMIT 30").fetchall()
-        return {'narratives':[{'asset':production.r.get(item['asset_id']),'excerpt':item['summary'],'segments':item['segments'],'basis':'timestamped on-device speech recognition; operator review required','potential_uses':['standalone_narrative','captioned_composition'],'operator_verified':False} for row in rows for item in [json.loads(row[0])]],'state':'available'}
+        items=recognized_records()
+        return {'narratives':[{'asset':production.r.get(item['asset_id']),'excerpt':item['summary'],'segments':item['segments'],'basis':'timestamped on-device speech recognition; operator review required','potential_uses':['standalone_narrative','captioned_composition'],'operator_verified':False} for item in items],'state':'available' if items else 'awaiting_authorized_speech'}
 
     @app.get('/api/media/assets/{asset_id}/transcript')
     def transcript(req:Request,asset_id:str):
         require_auth(req)
+        items=recognized_records(asset_id)
+        if items:return items[0]
+        if getattr(production,'transcription',None) is None:return {'state':'not_available','asset_id':asset_id,'segments':[]}
         try:return speech().get(asset_id)
         except ValueError as error:raise HTTPException(404,str(error))
 
@@ -1750,6 +1793,22 @@ def install(app,production,require_auth):
     def start_render(req:Request,revision:str,body:ExecuteRender):
         require_auth(req)
         try:return executor().submit(revision,body.plan_id,body.confirmed)
+        except PermissionError as error:raise HTTPException(403,str(error))
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.get('/api/media/editorial/track-drafts/{draft_id}/render-plan')
+    def track_render_plan(req:Request,draft_id:str,revision:str):
+        require_auth(req)
+        try:
+            try:from .multitrack_render import build_track_render_plan
+            except ImportError:from multitrack_render import build_track_render_plan
+            return build_track_render_plan(production.get_track_draft(draft_id,revision))
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.post('/api/media/editorial/track-drafts/{draft_id}/renders')
+    def start_track_render(req:Request,draft_id:str,body:ExecuteTrackRender):
+        require_auth(req)
+        try:return executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed)
         except PermissionError as error:raise HTTPException(403,str(error))
         except ValueError as error:raise HTTPException(409,str(error))
 

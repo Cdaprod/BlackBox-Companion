@@ -160,14 +160,24 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                                  end_seconds=intervals[i]['end_us']/1000000 if i==0 else 22.5,excerpt=speech if i==0 else 'Terminal blocks and wiring')],scene_intervals=[intervals[i]]) for i,a in enumerate(assets)]
     group=dict(kind='contextual_collection_candidate',discovery_type='project',title='CNC controller',title_basis='query_label',sources=sources,scene_intervals=intervals+[intervals[0]],
                modality_coverage=dict(speech_sources=1,visual_sources=1,multimodal_sources=0,source_count=2),basis='Current retrieved evidence',requires_review=True)
+    extra=dict(asset_id='c'*64,revision='r1',source='apple_photos',media_type='video',filename='poster-only.mov',duration=90)
+    extra_source=dict(asset_id=extra['asset_id'],revision='r1',capture_time_ms=1700000000000,
+        evidence=[dict(record_id='poster',modality='visual',channel='text',start_seconds=None,end_seconds=None,excerpt='CNC cabinet poster')],scene_intervals=[])
+    expanded=dict(group,sources=sources+[extra_source],original_group_id='saved-project',original_source_count=2,
+        expansion_id='fixture-expansion',relationship_id=None,expansion=dict(selected_sources=3,timed_sources=2,membership_only_sources=1))
+    dialogue=dict(intervals[0],timeline_start_us=0,duration_us=7000000,receipt_text=speech)
+    overlay=dict(intervals[1],evidence_id='overlay',start_us=21000000,end_us=24000000,timeline_start_us=0,duration_us=3000000,supports_evidence_id='e0')
+    track_plan=dict(track_plan_id='1'*64,profile=None,speech_available=True,tracks=dict(picture=[dialogue],dialogue=[dialogue],broll_candidates=[overlay]))
+    saved_track={}
     calls=[];errors=[]
-    defaults={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),'/api/media/card-context':dict(assets=list(reversed(assets))),
+    defaults={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),'/api/media/card-context':dict(assets=list(reversed(assets+[extra]))),
               '/api/media/interval-suggestions':dict(suggestions=[]),'/api/media/relationships':dict(relationships=[]),'/api/media/narratives':dict(narratives=[]),
               '/api/media/production-opportunities':dict(opportunities=[]),'/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[]),
               '/api/media/index/status':dict(analyzed_assets=2,discovered_assets=2,progressive=dict(policy=dict(enabled=True)))}
     with sync_playwright() as p:
         browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
         for width in [390,1440]:
+            saved_track.clear()
             page=browser.new_page(viewport=dict(width=width,height=900))
             page.on('pageerror',lambda error:errors.append(str(error)))
             def route(r):
@@ -182,6 +192,34 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                     return r.fulfill(json=dict(group,discovery_type=params['discovery_type'][0],relationship_id='saved-project' if r.request.method=='POST' else None))
                 if path=='/api/media/relationships/collections':
                     return r.fulfill(json=dict(relationships=[dict(group,discovery_type=params['discovery_type'][0],relationship_id='saved-project')]))
+                if path=='/api/media/relationships/collections/saved-project/expand':
+                    if r.request.method=='POST':
+                        assert params['expansion_id']==['fixture-expansion']
+                        return r.fulfill(json=dict(expanded,relationship_id='expanded-project'))
+                    return r.fulfill(json=expanded)
+                if path=='/api/media/relationships/collections/saved-project/productions':
+                    return r.fulfill(json=dict(productions=[dict(title='CNC controller',profile='personal_story',duration_us=10_000_000,scene_count=2,state='saved_draft')]))
+                if path=='/api/media/browser-previews' and r.request.method=='POST':
+                    assert r.request.post_data_json==dict(asset_id=assets[0]['asset_id'],revision='r1',start=61,end=68)
+                    return r.fulfill(status=409,json=dict(detail='Selected source unavailable in fixture'))
+                if path=='/api/media/relationships/collections/saved-project/tracks':return r.fulfill(json=track_plan)
+                if path=='/api/media/relationships/collections/saved-project/track-drafts':
+                    if r.request.method=='POST':
+                        body=r.request.post_data_json
+                        assert body['confirmed'] is True and body['track_plan_id']=='1'*64
+                        assert body['overlays']==[dict(evidence_id='overlay',timeline_start_us=2000000)]
+                        if saved_track:assert body['expected_revision']==saved_track['revision_id']
+                        saved_track.update(draft_id='2'*64,revision_id='3'*64,content=dict(profile=None,track_plan_id='1'*64,tracks=dict(broll=[dict(overlay,timeline_start_us=2000000)])))
+                        return r.fulfill(json=saved_track)
+                    return r.fulfill(json=dict(drafts=[saved_track] if saved_track else []))
+                if path=='/api/media/editorial/track-drafts/'+'2'*64:return r.fulfill(json=saved_track)
+                if path=='/api/media/relationships/collections/saved-project/proposal':
+                    if params.get('profile')==['blackbox_stock']:
+                        return r.fulfill(json=dict(plan_id='stock-fixture',draft_available=False,scenes=[],duration_us=0,speech_sources=0,sequence_basis='Independent stock intervals',output_kind='independent_stock_candidates',excluded_scope_sources=2))
+                    return r.fulfill(json=dict(plan_id='fixture-plan',draft_available=True,scenes=intervals,duration_us=10_000_000,speech_sources=1,sequence_basis='Capture order'))
+                if path=='/api/media/relationships/collections/saved-project/draft':
+                    return r.fulfill(json=dict(revision_id='fixture-revision',media_written=False,render_authorized=False))
+
                 return r.fulfill(json=defaults.get(path,dict(state='pending',frames=[])))
             page.route('**/*',route)
             page.goto('https://companion.test/')
@@ -215,6 +253,56 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                 panel.screenshot(path='/tmp/scene-review-'+str(width)+'.png')
             panel.get_by_role('button',name='Save discovered group',exact=True).click()
             expect(panel.get_by_role('status')).to_contain_text('Saved current group')
+            panel.get_by_role('button',name='Edit picture & dialogue tracks',exact=True).click()
+            editor=panel.locator('.editorial-track-editor')
+            expect(editor.get_by_text('Dialogue — original recorded passages',exact=True)).to_be_visible()
+            expect(editor.get_by_text(speech,exact=False)).to_be_visible()
+            save_tracks=editor.get_by_role('button',name='Save multitrack revision',exact=True)
+            expect(save_tracks).to_be_disabled()
+            editor.get_by_role('button',name='Review dialogue source',exact=True).click()
+            expect(page.locator('dialog').get_by_role('status')).to_contain_text('Selected source unavailable in fixture')
+            page.locator('dialog').get_by_role('button',name='Close',exact=True).click()
+            start=editor.get_by_label('B-roll start seconds overlay')
+            start.fill('6')
+            editor.get_by_label('I reviewed this multitrack edit').check()
+            expect(save_tracks).to_be_disabled()
+            start.fill('2')
+            expect(editor.get_by_label('I reviewed this multitrack edit')).not_to_be_checked()
+            editor.get_by_label('I reviewed this multitrack edit').check()
+            save_tracks.click()
+            expect(editor.get_by_role('status')).to_contain_text('Saved immutable multitrack revision')
+            editor.get_by_role('button',name='Recall multitrack drafts',exact=True).click()
+            editor.get_by_role('button',name='Load revision '+'3'*12,exact=True).click()
+            expect(editor.get_by_role('status')).to_contain_text('Loaded immutable revision')
+            expect(start).to_have_value('2')
+            editor.get_by_label('I reviewed this multitrack edit').check()
+            save_tracks.click()
+            expect(editor.get_by_role('status')).to_contain_text('Saved immutable multitrack revision')
+            if os.getenv('TRACK_REVIEW_CAPTURE'):editor.screenshot(path='/tmp/editorial-tracks-'+str(width)+'.png')
+            editor.evaluate('(el)=>el.remove()')
+            panel.get_by_role('button',name='Plan review composition',exact=True).click()
+            expect(panel.get_by_text('Proposed composition ·',exact=False)).to_be_visible()
+            expect(panel.locator('.scene-strip').last.locator('.scene-preview')).to_have_count(2)
+            assert not any(method=='POST' and path.endswith('/draft') for method,path,params in calls if params.get('plan_id')==['fixture-plan']) or width==1440
+            panel.get_by_role('button',name='Save composition draft',exact=True).click()
+            expect(panel.get_by_text('Composition draft saved in Production.',exact=False)).to_be_visible()
+            panel.get_by_role('button',name='Recall saved productions',exact=True).click()
+            expect(panel.get_by_text('Saved draft (publication not established)',exact=False)).to_be_visible()
+            panel.get_by_label('Editorial destination').select_option('blackbox_stock')
+            panel.get_by_role('button',name='Plan review composition',exact=True).click()
+            expect(panel.get_by_text('Independent stock candidates · 0',exact=True)).to_be_visible()
+            expect(panel.get_by_text('2 sources excluded: commercial-candidate scope required.',exact=False)).to_be_visible()
+            expect(panel.get_by_role('button',name='Save composition draft',exact=True)).to_have_count(0)
+
+
+            panel.get_by_role('button',name='Find more recordings',exact=True).click()
+            expect(panel.get_by_role('status')).to_contain_text('Expanded from 2 to 3 candidate recordings')
+            expect(panel.get_by_text('3 distinct recordings · 2 with timed evidence · 1 need timeline enrichment.',exact=False)).to_be_visible()
+            expect(panel.locator('.scene-preview')).to_have_count(2)
+            panel.locator('.scene-details').last.locator('summary').click()
+            expect(panel.get_by_text('Membership evidence · no supported timeline interval',exact=True)).to_be_visible()
+            panel.get_by_role('button',name='Save expanded project',exact=True).click()
+            expect(panel.get_by_role('status')).to_contain_text('Saved expanded project; original group retained.')
             panel.get_by_label('Discovery type').select_option('tutorial')
             expect(panel.get_by_role('status')).to_contain_text('1 saved tutorial groups')
             expect(panel.get_by_text('tutorial candidate · 2 sources · 1 with speech · 1 with visual evidence · 0 with both')).to_be_visible()
@@ -229,5 +317,6 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
             page.close()
         browser.close()
     assert any(method=='POST' and path=='/api/media/relationships/context' and params.get('discovery_type')==['project'] for method,path,params in calls)
-    assert not any(method=='POST' and ('browser-previews' in path or 'preview-frames' in path or 'portal' in path) for method,path,params in calls)
+    assert not any(method=='POST' and ('preview-frames' in path or 'portal' in path) for method,path,params in calls)
+    assert sum(method=='POST' and path=='/api/media/browser-previews' for method,path,params in calls)==2
     assert not errors,errors

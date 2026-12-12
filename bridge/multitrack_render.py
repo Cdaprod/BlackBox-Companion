@@ -1,0 +1,72 @@
+"""Revision-bound multitrack lowering for the existing admitted render executor.
+
+Picture edits are lowered to exact contiguous intervals. Dialogue is separately
+concatenated, so B-roll never replaces or contributes to the spoken soundtrack.
+This module grants no acquisition, execution, or publication authority.
+"""
+import hashlib
+import json
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value,sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+
+
+def build_track_render_plan(draft,output=None):
+    output=output or {'container':'mp4','width':1280,'height':720,'fit':'contain'}
+    if set(output)!={'container','width','height','fit'} or output['container']!='mp4' or output['fit']!='contain':
+        raise ValueError('Supported output is MP4 contain')
+    if any(type(output[k]) is not int or not 16<=output[k]<=1920 or output[k]%2 for k in ('width','height')):
+        raise ValueError('Invalid output geometry')
+    if min(output['width'],output['height'])>1080:raise ValueError('Initial profile supports at most 1920 by 1080')
+    content=draft['content'];tracks=content['tracks'];duration=content['duration_us']
+    if content.get('kind')!='editorial_multitrack_draft' or content.get('rate')!=1000000 or type(duration) is not int or not 0<duration<=600000000:
+        raise ValueError('Bounded validated multitrack draft required')
+    if any(type(draft.get(k)) is not str or not draft[k] for k in ('draft_id','revision_id')):raise ValueError('Missing draft identity')
+    def checked(items,contiguous=False):
+        cursor=0
+        for s in items:
+            values=[s.get(k) for k in ('start_us','end_us','timeline_start_us','duration_us')]
+            if any(type(v) is not int for v in values):raise ValueError('Integer track timing required')
+            a,b,t,n=values
+            if not 0<=a<b or n!=b-a or not 0<=t<t+n<=duration or t<cursor or (contiguous and t!=cursor):raise ValueError('Invalid track timing')
+            if any(type(s.get(k)) is not str or not s[k] for k in ('asset_id','revision','evidence_id')):raise ValueError('Missing source evidence')
+            cursor=t+n
+        if contiguous and cursor!=duration:raise ValueError('Incomplete track coverage')
+    checked(tracks['picture'],True);checked(tracks['dialogue'],bool(tracks['dialogue']));checked(tracks['broll'])
+    if tracks['broll'] and not tracks['dialogue']:raise ValueError('B-roll requires dialogue support')
+    for overlay in tracks['broll']:
+        parent=next((s for s in tracks['dialogue'] if s['evidence_id']==overlay.get('supports_evidence_id')),None)
+        if not parent or not parent['timeline_start_us']<=overlay['timeline_start_us']<overlay['timeline_start_us']+overlay['duration_us']<=parent['timeline_start_us']+parent['duration_us']:
+            raise ValueError('B-roll outside its supported dialogue passage')
+    def segment(source,left,right):
+        start=source['start_us']+left-source['timeline_start_us']
+        return {'source':{k:source[k] for k in ('asset_id','revision')},'source_interval':{'start':start,'end':start+right-left},'timeline_start':left,'duration':right-left,'evidence_id':source['evidence_id']}
+    picture=[]
+    for base in tracks['picture']:
+        left=base['timeline_start_us'];right=left+base['duration_us']
+        cuts=sorted({left,right}|{max(left,min(right,x)) for o in tracks['broll'] for x in (o['timeline_start_us'],o['timeline_start_us']+o['duration_us'])})
+        for a,b in zip(cuts,cuts[1:]):
+            selected=next((o for o in tracks['broll'] if o['timeline_start_us']<=a and b<=o['timeline_start_us']+o['duration_us']),base)
+            picture.append(segment(selected,a,b))
+    dialogue=[segment(s,s['timeline_start_us'],s['timeline_start_us']+s['duration_us']) for s in tracks['dialogue']]
+    if len(picture)+len(dialogue)>64:raise ValueError('Render exceeds 64 bounded source intervals; split into chapters')
+    captions=[{'start_us':s['timeline_start_us'],'end_us':s['timeline_start_us']+s['duration_us'],'text':s.get('receipt_text',''),'provenance':'machine_transcript'} for s in tracks['dialogue'] if s.get('receipt_text')]
+    plan={'schema_version':1,'kind':'editorial_multitrack_render','composition_revision':draft['revision_id'],'draft_id':draft['draft_id'],'duration':duration,'rate':1000000,'output':dict(output),'audio':'preserve' if dialogue else 'remove','captions':captions,'segments':picture,'dialogue_segments':dialogue,'tracks':tracks,'audio_policy':'independent_dialogue_only' if dialogue else 'silent_visual_review'}
+    plan_id=digest(plan)
+    return {'plan_id':plan_id,'request_id':digest({'kind':'multitrack_render_request','plan_id':plan_id}),'plan':plan,'execution_authorized':False,'publishing_allowed':False}
+
+
+def filter_graph(plan,infos):
+    """Return FFmpeg graph for independent picture/dialogue tracks."""
+    width=plan['output']['width'];height=plan['output']['height'];filters=[];videos=[];audios=[]
+    for i,s in enumerate(plan['segments']):
+        start=s['source_interval']['start']/1000000;duration=s['duration']/1000000
+        filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]');videos.append(f'[v{i}]')
+    filters.append(''.join(videos)+f'concat=n={len(videos)}:v=1:a=0[v]')
+    for j,s in enumerate(plan['dialogue_segments']):
+        i=len(videos)+j;start=s['source_interval']['start']/1000000;duration=s['duration']/1000000
+        if len([v for v in infos[i]['streams'] if v['codec_type']=='audio'])!=1:raise ValueError('Dialogue requires exactly one measured audio stream')
+        filters.append(f'[{i}:a:0]atrim=start={start:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration:.6f}[d{j}]');audios.append(f'[d{j}]')
+    if audios:filters.append(''.join(audios)+f'concat=n={len(audios)}:v=0:a=1[a]')
+    return ';'.join(filters)

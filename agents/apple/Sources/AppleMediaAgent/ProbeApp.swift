@@ -341,7 +341,9 @@ import Darwin
             let speech=consent.speech && (job["speech"] as? Bool == true)
             var result:[String:Any]=["state":"unavailable"]
             if let asset=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(asset)==rev,audioWorkPermitted(speech:speech) {
-                let (source,cloud)=await MediaAccess.localCurrentVideo(asset,timeout:8)
+                let (source,cloud)=await MediaAccess.localAudioSource(asset) {
+                    self.audioWorkPermitted(speech:speech) && AssetDiscovery.revision(asset)==rev
+                }
                 if let source,audioWorkPermitted(speech:speech) {
                     let active=try? await client.post("api/media/agent/audio/"+lease+"/active",timeout:3)
                     if active?["active"] as? Bool == true,audioWorkPermitted(speech:speech),AssetDiscovery.revision(asset)==rev {

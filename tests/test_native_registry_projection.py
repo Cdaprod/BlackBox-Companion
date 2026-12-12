@@ -16,6 +16,7 @@ from types import MethodType, SimpleNamespace
 from bridge.native_reference import current_native_reference, safe_json_object
 from bridge.render_plan import build_render_plan
 from bridge.render_request import build_render_request, PROFILE
+from bridge.production import Production
 from test_native_reference_guard import plan_inputs
 
 ROOT=Path(__file__).resolve().parents[1]/'bridge'
@@ -88,6 +89,7 @@ class NativeRegistryProjectionTests(unittest.TestCase):
             db.execute('INSERT INTO compositions VALUES(?,?)',
                        (self.composition['composition_id'],self.revision))
         self.service=SimpleNamespace(r=self.registry,capabilities=SimpleNamespace(latest_for_plan=lambda *_:{}))
+        self.service.validate_contextual_origin=Production.validate_contextual_origin
         self.registry.get=lambda asset_id:{'revision':'r1','filename':asset_id+'.mov'}
         self.service._render_plan=MethodType(extracted('_render_plan'),self.service)
         self.service.composition=MethodType(extracted('composition'),self.service)

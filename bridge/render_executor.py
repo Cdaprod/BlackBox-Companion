@@ -14,10 +14,18 @@ import threading
 import time
 import uuid
 
-from .render_plan import digest
-from .render_request import build_render_request, PROFILE
-from .derivative_lineage import prepare_draft
-from .deliverable_contract import build_deliverable_draft
+try:
+    from .render_plan import digest
+    from .render_request import build_render_request, PROFILE
+    from .derivative_lineage import prepare_draft
+    from .deliverable_contract import build_deliverable_draft
+    from .multitrack_render import build_track_render_plan, filter_graph
+except ImportError:
+    from render_plan import digest
+    from render_request import build_render_request, PROFILE
+    from derivative_lineage import prepare_draft
+    from deliverable_contract import build_deliverable_draft
+    from multitrack_render import build_track_render_plan, filter_graph
 
 
 class RenderCancelled(Exception):
@@ -95,7 +103,11 @@ class RenderExecutor:
             raise RenderCancelled()
         if not self.authorize(plan['plan_id'], request['request_id']):
             raise PermissionError('Separate render execution authorization required')
-        current = self.production.render_plan(plan['plan']['composition_revision'])
+        if plan['plan'].get('kind')=='editorial_multitrack_render':
+            draft=self.production.get_track_draft(plan['plan']['draft_id'],plan['plan']['composition_revision'])
+            current=build_track_render_plan(draft,plan['plan']['output'])
+        else:
+            current = self.production.render_plan(plan['plan']['composition_revision'])
         if current['plan_id'] != plan['plan_id']:
             raise ValueError('Saved sources or composition changed')
 
@@ -133,6 +145,30 @@ class RenderExecutor:
             raise
         return self.status(key)
 
+    def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None):
+        """Use the existing executor admission, queue, recovery and artifact registry."""
+        if confirmed is not True:raise ValueError('Explicit render confirmation required')
+        draft=self.production.get_track_draft(draft_id,revision)
+        plan=build_track_render_plan(draft,output)
+        if plan['plan_id']!=plan_id:raise ValueError('Saved track render plan changed')
+        request={'request_id':digest({'kind':'multitrack_render_request','plan_id':plan_id})}
+        event=threading.Event();self._check(plan,request,event)
+        with self.r.db() as db:
+            completed=db.execute("SELECT payload FROM render_jobs WHERE revision=? AND state='completed' ORDER BY rowid DESC",(revision,)).fetchall()
+        for raw in completed:
+            old=json.loads(raw[0]);path=self.root/old['job_id']/'video.mp4'
+            if old['plan_id']==plan_id and path.is_file() and file_digest(path)==old['artifact']['sha256']:return old
+        if not self.lock.acquire(blocking=False):raise ValueError('Another render is active; retry when it finishes')
+        key=uuid.uuid4().hex
+        job={'job_id':key,'revision':revision,'plan_id':plan_id,'request_id':request['request_id'],'state':'queued','progress':0.,'error':None,'media_written':False,'publishing_allowed':False,'kind':'editorial_multitrack_render'}
+        try:
+            self._save(job);self.cancellations[key]=event
+            task=threading.Thread(target=self._run,args=(job,plan,request,event),daemon=True)
+            self.tasks[key]=task;task.start()
+        except BaseException:
+            self.cancellations.pop(key,None);self.tasks.pop(key,None);self.lock.release();raise
+        return self.status(key)
+
     def cancel(self, key):
         job = self.status(key)
         if job['state'] in ('queued','rendering','validating'):
@@ -159,18 +195,22 @@ class RenderExecutor:
                 raise ValueError('Insufficient free output storage for bounded rendering')
             work.mkdir(mode=0o700)
             self._check(preflight, request, cancelled)
-            plan = preflight['plan'];segments = plan['segments'];inputs=[];hashes={};infos=[]
-            for segment in segments:
+            plan = preflight['plan'];segments = plan['segments'];multitrack=plan.get('kind')=='editorial_multitrack_render';all_segments=segments+plan.get('dialogue_segments',[]);inputs=[];hashes={};infos=[];resolved={}
+            for segment in all_segments:
                 source = segment['source'];identity=(source['asset_id'],source['revision'])
                 # Resolver owns provider/network policy. Never accept request-supplied paths.
-                path = Path(self.resolve(dict(source))).resolve(strict=True)
-                if not path.is_file():raise ValueError('Source representation unavailable')
-                info = probe(path);videos=[s for s in info['streams'] if s['codec_type']=='video']
+                if identity not in resolved:
+                    self._check(preflight,request,cancelled)
+                    path=Path(self.resolve(dict(source))).resolve(strict=True)
+                    if not path.is_file():raise ValueError('Source representation unavailable')
+                    resolved[identity]=(path,probe(path),file_digest(path))
+                path,info,source_hash=resolved[identity]
+                videos=[s for s in info['streams'] if s['codec_type']=='video']
                 if len(videos)!=1:raise ValueError('Exactly one source video stream required')
                 duration=float(info['format']['duration'])
                 if duration*1000000+1 < segment['source_interval']['end']:
                     raise ValueError('Source interval exceeds measured duration')
-                inputs.append(path);infos.append(info);hashes[identity]=(path,file_digest(path))
+                inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
             self._check(preflight, request, cancelled)
             width=plan['output']['width'];height=plan['output']['height'];audio=plan['audio']=='preserve'
             command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-y','-threads','2']
@@ -180,7 +220,7 @@ class RenderExecutor:
                 start=segment['source_interval']['start']/1000000;duration=segment['duration']/1000000
                 filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]')
                 concat.append(f'[v{i}]')
-                if audio:
+                if audio and not multitrack:
                     tracks=[s for s in info['streams'] if s['codec_type']=='audio']
                     if len(tracks)>1:raise ValueError('Multiple source audio tracks require explicit selection')
                     if tracks:
@@ -189,7 +229,10 @@ class RenderExecutor:
                         filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6f}[a{i}]')
                     concat.append(f'[a{i}]')
             filters.append(''.join(concat)+f'concat=n={len(segments)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
-            command += ['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
+            if multitrack:
+                graph=filter_graph(plan,infos)
+            else:graph=';'.join(filters)
+            command += ['-filter_complex_threads','1','-filter_complex',graph,'-map','[v]']
             if audio:command += ['-map','[a]','-c:a','aac','-ar','48000']
             else:command += ['-an']
             command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]
@@ -219,13 +262,17 @@ class RenderExecutor:
             measured_duration=round(float(measured['format']['duration'])*1000000)
             if len(video)!=1 or video[0]['codec_name']!='h264' or (video[0]['width'],video[0]['height'])!=(width,height) or abs(measured_duration-plan['duration'])>34000:
                 raise ValueError('Encoded output failed geometry, codec or duration validation')
+            if multitrack and audio:
+                streams=[s for s in measured['streams'] if s['codec_type']=='audio']
+                if len(streams)!=1 or int(streams[0].get('sample_rate',0))!=48000 or abs(float(streams[0].get('start_time',0)))>.034 or abs(float(streams[0].get('duration',0))*1000000-plan['duration'])>60000:
+                    raise ValueError('Encoded dialogue failed audio synchronization validation')
             # Fully decode the output; a readable container alone is insufficient.
             subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(output),'-f','null','-'],capture_output=True,timeout=120,check=True)
             artifact={'sha256':file_digest(output),'bytes':output.stat().st_size,'container':'mp4','width':width,'height':height,'duration_us':measured_duration}
-            revisions={s['source']['asset_id']:s['source']['revision'] for s in segments}
+            revisions={s['source']['asset_id']:s['source']['revision'] for s in all_segments}
             # Preserve draft contracts as drafts; measured execution evidence is separate.
             draft=None;intent=None
-            if measured_duration==plan['duration']:
+            if measured_duration==plan['duration'] and not multitrack:
                 draft=prepare_draft(preflight,request,artifact,revisions)
                 caption=None
                 if plan['captions']:
@@ -234,9 +281,9 @@ class RenderExecutor:
                 intent=build_deliverable_draft(draft,preflight,request,revisions,'personal_studio_review',{'title':'Personal composition','description':'Rendered saved composition','keywords':[]},caption)
             elif plan['captions']:
                 (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
-            lineage={'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
+            lineage={'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,**({'tracks':plan['tracks'],'draft_id':plan['draft_id'],'audio_policy':plan['audio_policy']} if multitrack else {}),'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
             asset_id=digest(lineage)
-            manifest={'asset_id':asset_id,'lineage':lineage,'artifact_verified':True,'download_ready':True,'publishing_allowed':False,'rights_cleared':False,'caption_provenance':'operator_authored','preparation_draft':draft,'delivery_intent':intent}
+            manifest={'asset_id':asset_id,'lineage':lineage,'artifact_verified':True,'download_ready':True,'publishing_allowed':False,'rights_cleared':False,'caption_provenance':'machine_transcript' if multitrack else 'operator_authored','preparation_draft':draft,'delivery_intent':intent}
             (work/'deliverable.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
             (work/'encoder.log').unlink(missing_ok=True)
             self._check(preflight,request,cancelled)

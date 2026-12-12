@@ -8,7 +8,10 @@ import json
 import re
 import unicodedata
 
-from .derivative_lineage import validate_draft
+try:
+    from .derivative_lineage import validate_draft
+except ImportError:
+    from derivative_lineage import validate_draft
 
 
 def _require(ok, message):
