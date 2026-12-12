@@ -566,6 +566,66 @@ def contextual_destination_proposal(db,key,profile,config,*,current=True):
     return {**plan,'plan_id':identity(plan),'draft_available':profile!='blackbox_stock' and distinct>=2}
 
 
+def editorial_track_review(plan, observations):
+    """Deterministic, non-executable track proposal from a validated scene plan.
+
+    Speech stays in original source order and at its full recognized duration.
+    B-roll is a candidate visual overlay, not asserted semantic/AV alignment.
+    A sequential composition cannot execute this contract.
+    """
+    if plan.get('output_kind')=='independent_stock_candidates':
+        raise ValueError('Independent stock intervals do not form a narrative track plan')
+    scenes=plan['scenes']
+    speech=[s for s in scenes if s['evidence_modality']=='speech']
+    visual=[s for s in scenes if s['evidence_modality']=='visual']
+    stops={'the','and','with','from','this','that','these','those','there','here','have','has','are','was','were',
+           'will','just','some','video','footage','scene','show','shows','showing','looks','like','very','really',
+           'you','your','our','they','them','then','than','into','for','not','can','could','would','about','what','when','where'}
+    def terms(s):
+        text=observations.get(s['evidence_id'],{}).get('value')
+        if not isinstance(text,str):return set()
+        return {w for w in re.findall(r'[^\W_]+',text[:4000].casefold()) if len(w)>=3 and w not in stops}
+    def segment(s,offset):
+        return {**s,'timeline_start_us':offset,'duration_us':s['end_us']-s['start_us']}
+    picture=[];dialogue=[];overlays=[];used=set();offset=0
+    for scene in speech or visual:
+        base=segment(scene,offset)
+        picture.append({**base,'role':'source_picture','picture_content_verified':False})
+        if speech:
+            dialogue.append({**base,'role':'recognized_speech','gain_policy':'preserve_source',
+                'receipt_text':observations.get(scene['evidence_id'],{}).get('value',''),
+                'transcription_verified_by_operator':False})
+            # Only independent observed intervals with concrete shared terms.
+            # Do not manufacture a visual span from point/frame-only evidence.
+            choices=[]
+            for candidate in visual:
+                if candidate['asset_id']==scene['asset_id'] or candidate['evidence_id'] in used:continue
+                if candidate['interval_basis']!='observed_interval':continue
+                length=candidate['end_us']-candidate['start_us']
+                if not 0<length<=base['duration_us']:continue
+                shared=terms(scene)&terms(candidate)
+                if len(shared)<2:continue
+                choices.append((-len(shared),-length,candidate['asset_id'],candidate['start_us'],candidate['evidence_id'],candidate,sorted(shared)))
+            if choices:
+                *_,chosen,shared=min(choices,key=lambda x:x[:5])
+                used.add(chosen['evidence_id'])
+                overlays.append({**segment(chosen,offset),'role':'candidate_broll','gain_policy':'mute_overlay_audio',
+                    'supports_evidence_id':scene['evidence_id'],'shared_terms':shared,
+                    'alignment_basis':'lexical overlap; proposed passage start, timing not verified',
+                    'requires_review':True})
+        offset+=base['duration_us']
+    tracks={'picture':picture,'dialogue':dialogue,'broll_candidates':overlays}
+    contract={'schema_version':1,'kind':'editorial_track_review','relationship_id':plan['relationship_id'],
+        'base_plan_id':plan['plan_id'],'profile':plan.get('profile'),'rate':1000000,'duration_us':offset,
+        'tracks':tracks,'unused_visual_evidence_ids':[s['evidence_id'] for s in visual if speech and s['evidence_id'] not in used],
+        'sequence_basis':'complete recognized passages in existing capture order' if speech else 'visual-only sequential review',
+        'speech_available':bool(speech),'audio_policy':'preserve_dialogue_mute_candidate_overlay' if speech else 'original_audio_unverified',
+        'narrative_verified':False,'alignment_verified':False,'requires_review':True,
+        'execution_authorized':False,'render_authorized':False,'publishing_allowed':False}
+    return {**contract,'track_plan_id':identity(contract),'state':'review_only',
+            'blockers':['multitrack_executor_not_commissioned','source_playback_unverified','operator_review_required']+
+                       ([] if speech else ['recognized_speech_unavailable'])}
+
 class RelationshipLedger:
     """Durable candidate snapshots. Stored evidence never grants media access."""
     def __init__(self,runtime):

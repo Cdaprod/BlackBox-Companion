@@ -290,6 +290,11 @@ def plan_editorial_project(relationship_id: str, profile: str | None = None) -> 
     """Read a deterministic evidence-backed project proposal; no media acquisition or rendering."""
     return native.production.contextual_proposal(relationship_id,profile)
 
+@mcp.tool(annotations=read)
+def plan_editorial_tracks(relationship_id: str, profile: str | None = None) -> dict:
+    """Propose independent picture/dialogue and candidate B-roll tracks, private review only. Not executable."""
+    return native.production.contextual_tracks(relationship_id,profile)
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 def save_editorial_draft(relationship_id: str, plan_id: str, confirmed: bool = False, profile: str | None = None) -> dict:
     """Persist an explicitly reviewed exact proposal as a private reference-only draft. Never publish."""

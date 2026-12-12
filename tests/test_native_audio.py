@@ -193,6 +193,15 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert client.get('/api/media/editorial/profiles').status_code==401
         assert len(client.get('/api/media/editorial/profiles',headers=headers).json()['profiles'])>=4
         extended=client.get(base+'/proposal',params={'profile':'personal_story'},headers=headers).json()
+        assert client.get(base+'/tracks').status_code==401
+        tracks=client.get(base+'/tracks',params={'profile':'personal_story'},headers=headers).json()
+        assert tracks['base_plan_id']==extended['plan_id']
+        assert tracks['duration_us']==4_000_000 and tracks['speech_available']
+        assert [x['timeline_start_us'] for x in tracks['tracks']['dialogue']]==[0,2_000_000]
+        assert len(tracks['tracks']['picture'])==2
+        assert tracks['tracks']['broll_candidates']==[]  # Only one shared meaningful term.
+        assert not tracks['execution_authorized'] and not tracks['alignment_verified']
+        assert client.get(base+'/tracks',params={'profile':'blackbox_stock'},headers=headers).status_code==409
         assert extended['schema_version']==2 and extended['duration_us']==6_000_000
         assert len(extended['scenes'])==3 and extended['speech_sources']==2
         assert extended['plan_id']!=proposal['plan_id']
@@ -254,6 +263,7 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
     assert native.production.recall_contextual_productions(group_id)['productions']==[]
     assert native.production.recall_editorial_library()['productions']==[]
     assert native.production.editorial_library()['projects']==[]
+    with pytest.raises(ValueError):native.production.contextual_tracks(group_id,'personal_story')
 
     with native.r.db() as db, pytest.raises(ValueError):
         native.production.validate_contextual_origin(db,saved['content']['relationship_evidence'])
@@ -379,3 +389,32 @@ def test_shared_visual_editorial_library_revalidates_all_source_scopes(native):
     native.retrieval.set_scope(assets[0],'private')
     assert native.production.editorial_library(shared=True)['projects']==[]
     with pytest.raises(ValueError):native.production.shared_editorial_proposal(key)
+
+
+def test_editorial_tracks_preserve_passages_and_bound_candidate_overlays():
+    from bridge.discovery_plans import editorial_track_review
+    def scene(asset,key,kind,start,end,basis='observed_interval'):
+        return dict(asset_id=asset,revision='r1',evidence_id=key,evidence_modality=kind,start_us=start,end_us=end,interval_basis=basis)
+    scenes=[scene('a','speech1','speech',1000000,5000000),
+        scene('b','matching','visual',2000000,4000000),
+        scene('a','same','visual',6000000,7000000),
+        scene('c','speech2','speech',1000000,4000000),
+        scene('d','too_long','visual',0,9000000),
+        scene('e','point','visual',1000000,2000000,'sampled_frame_review_context')]
+    observations={s['evidence_id']:{'value':'CNC cabinet wiring terminal blocks'} for s in scenes}
+    plan=dict(relationship_id='group',plan_id='base',profile='personal_story',scenes=scenes)
+    result=editorial_track_review(plan,observations)
+    assert result==editorial_track_review(plan,observations)
+    assert result['duration_us']==7000000
+    assert [x['evidence_id'] for x in result['tracks']['dialogue']]==['speech1','speech2']
+    assert [(x['start_us'],x['end_us']) for x in result['tracks']['dialogue']]==[(1000000,5000000),(1000000,4000000)]
+    overlays=result['tracks']['broll_candidates']
+    assert len(overlays)==2 and overlays[0]['evidence_id']=='matching' and overlays[1]['evidence_id']=='same'
+    assert overlays[0]['timeline_start_us']==0 and overlays[1]['timeline_start_us']==4000000
+    assert all(x['gain_policy']=='mute_overlay_audio' and x['requires_review'] for x in overlays)
+    assert not result['execution_authorized'] and not result['narrative_verified']
+    assert set(result['unused_visual_evidence_ids'])=={'too_long','point'}
+    visual=editorial_track_review(dict(plan,scenes=[scenes[1],scenes[2]]),observations)
+    assert not visual['speech_available'] and visual['tracks']['dialogue']==[] and visual['duration_us']==3000000
+    assert 'recognized_speech_unavailable' in visual['blockers']
+    with pytest.raises(ValueError):editorial_track_review(dict(plan,output_kind='independent_stock_candidates'),observations)

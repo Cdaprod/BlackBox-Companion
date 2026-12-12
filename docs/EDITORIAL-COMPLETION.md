@@ -1,0 +1,42 @@
+# Editorial intelligence completion register
+
+Updated 2026-12-11. Continuation through Handoff, without invoking Codex. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
+
+| ID | Status at baseline | Completion test |
+|---|---|---|
+| INF-01 | Verified | Immutable dashboard serves exact release bytes, TLS and auth preserved; repeat upgrade without truncation. |
+| INF-02 | Partial | Authorized local commits for ProbeApp.swift, dashboard HTML and browser tests; build clean checkout and reproduce deployed artifacts. |
+| AUD-01 | Blocked on signing | Install fallback-enabled signed native agent via interactive macOS session; verify signature, Photos access, audio and separate Speech permissions and live runtime identity. |
+| AUD-02 | Partial | Local-only acquisition produces real bounded acoustic receipts; respect shared cooldown, revocation, no-track/no-words distinctions. |
+| AUD-03 | Partial | Real recognized speech -> canonical receipt -> compatible persistent vector -> nonlexical retrieval; verify with actual authorized footage, not mocked embeddings. |
+| AUD-04 | Partial | Calibrated acoustic fingerprints/chroma/onset/tempo and overlap alignment; validate against known overlapping performances, preserve uncertainty. |
+| AUD-05 | Outstanding | Actual event review preserves complete musical passages and avoids duplicated overlapping audio only on verified alignment. |
+| PERF-01 | Partial | Measure eligible backlog, visual throughput, memory pressure, audio admission and cancellation; benchmark before/after, no unbounded concurrency or starvation. Target 7000 vectors/hour is an aspiration, not measured throughput. |
+| DISC-01 | Partial | Automatic multimodal grouping across dates, incremental membership refinement, stable identities, evidence-backed titles and chapter boundaries. Existing typed saved query groups are available. |
+| DISC-02 | Partial | Demand-driven enrichment replenishment bounded by policy/cooldowns; verify event coverage improves without repeated acquisition. |
+| EDIT-01 | Partial | Build speech-led review plans with exact passage timestamps, independent dialogue, base picture and candidate B-roll tracks; no unsupported continuity. |
+| EDIT-02 | Outstanding | Persist editable multitrack revisions with deterministic identity, source/receipt revalidation, explicit edit approvals. |
+| EDIT-03 | Outstanding | Implement bounded synchronized multitrack preview and render execution, ephemeral acquisition, safe cleanup, restart recovery, A/V sync and source interval fidelity. |
+| EDIT-04 | Partial | Distinct destination policies, aspect, quality and rights review, personal/YouTube long/short and independent stock clips; verify real deliverables, no automatic publishing. |
+| UI-01 | Partial | Web and Swift show ordered real interval posters, track plans, evidence details, playback and production recall; verify on iPhone and Mac, not just fixtures. |
+| MEM-01 | Partial | Existing profiles, cached BlackBox history and saved project/draft recall work. Add durable source-linked publication observations, editorial decisions, content series, deduplication and candidate recall. |
+| MEM-02 | Blocked on external evidence | Import or connect verified YouTube/Facebook publication history with explicit authorization; never infer publication from a profile or draft. |
+| MCP-01 | Partial | Existing operator and scoped read-only editorial tools registered on server; verify actual connected ChatGPT plugin tool discovery, permissions and end-to-end plan/recall. |
+| MCP-02 | Outstanding | Evidence-backed agentic storyline selection, bounded orchestration and review handoff across Companion/Handoff/BlackBox; no routine Codex sessions. |
+| QA-01 | Partial | Full regression and actual source-backed acceptance: Dec 10 recital, cross-date engineering project, authorized speech example, distinct stock candidate. Record exact deployed revision, retained evidence and unresolved blockers. |
+
+## Execution order
+
+1. Keep existing hydration running; resolve native signing and local availability with owner participation. Independently measure actual memory and throughput constraints.
+2. Deliver EDIT-01 with existing evidence; proceed to EDIT-02 and EDIT-03 only with exact source/track contracts and authorization. Never pass unimplemented overlay tracks to sequential renderer.
+3. Advance grouping, event enrichment and acoustic alignment, using actual evidence and explicit missing states.
+4. Complete creator memory, UI delivery and MCP integration using existing canonical SQLite/Qdrant/PhotoKit contracts. No parallel pipeline.
+5. Commission actual deliverables and close QA-01 only after live tests. Keep private media private and public publication separately approved.
+
+## Baseline
+
+Latest verified deployed bridge d8f533947aced04017f4815f0cba830ff4ce45b1: 31,697 persistent vectors, zero pending synchronization, zero genuine speech records, one authorized audio agent, 17 blocked and 22 retry-pending audio chunks, one claimed. Seven creator profiles, one saved group, zero saved composition drafts, 59 cached submitted BlackBox videos, manual sync. Native agent still previous build. Three existing dirty files must be preserved. These counts are a dated observation and must be refreshed before release.
+
+## EDIT-01 increment
+
+Implemented a deterministic, private track review projection over current validated project plans. Exact recognized speech intervals form a dialogue spine with source-picture records. Distinct observed visual intervals with at least two shared concrete terms may become muted candidate B-roll overlays, bounded by the passage duration. Point-frame windows are excluded from overlays. No speech yields a visual-only sequential review and explicit missing-speech blocker. The proposal never claims verified semantic alignment, continuity or render readiness. `GET /api/media/relationships/collections/{key}/tracks?profile=...` and operator MCP `plan_editorial_tracks` expose this contract. Existing sequential composition and renderer contracts remain unchanged. EDIT-01 remains partial pending real speech evidence and review UI; EDIT-02/03 remain outstanding.

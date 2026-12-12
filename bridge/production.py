@@ -11,7 +11,7 @@ from typing import Literal
 from fastapi import HTTPException,Request
 from html import escape
 try:
-    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal
+    from .discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal, editorial_track_review
     from .render_plan import build_render_plan
     from .native_reference import current_native_reference, safe_json_object
     from .render_request import build_render_request
@@ -21,7 +21,7 @@ try:
     from .playback_plan import build_playback_manifest
     from .playback_sessions import PlaybackSessions
 except ImportError:
-    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal
+    from discovery_plans import DiscoveryPlans, capture_sessions, contextual_candidates, RelationshipLedger, evidence_fingerprint, capture_timestamp, contextual_editorial_proposal, contextual_destination_proposal, editorial_track_review
     from render_plan import build_render_plan
     from native_reference import current_native_reference, safe_json_object
     from render_request import build_render_request
@@ -1149,6 +1149,18 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             db.execute('BEGIN')
             return self._contextual_plan(db,key,profile)
 
+    def contextual_tracks(self,key,profile=None):
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            plan=self._contextual_plan(db,key,profile)
+            observations={}
+            for scene in plan['scenes']:
+                row=db.execute('SELECT payload FROM retrieval_records WHERE id=? AND asset_id=? AND revision=?',
+                    (scene['evidence_id'],scene['asset_id'],scene['revision'])).fetchone()
+                if not row:raise ValueError('Track evidence unavailable')
+                observations[scene['evidence_id']]=json.loads(row[0])
+            return editorial_track_review(plan,observations)
+
     def recall_editorial_library(self,limit=20,offset=0):
         """Current, validated drafts across projects. Never infer publication."""
         if not 1<=limit<=50 or not 0<=offset<=1000000:raise ValueError('Invalid production recall page')
@@ -1621,6 +1633,12 @@ def install(app,production,require_auth):
     def contextual_proposal(req:Request,key:str,profile:str|None=None):
         require_auth(req)
         try:return production.contextual_proposal(key,profile)
+        except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.get('/api/media/relationships/collections/{key}/tracks')
+    def contextual_tracks(req:Request,key:str,profile:str|None=None):
+        require_auth(req)
+        try:return production.contextual_tracks(key,profile)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships/collections/{key}/productions')
