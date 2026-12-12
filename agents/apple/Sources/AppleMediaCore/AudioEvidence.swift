@@ -42,17 +42,39 @@ struct AudioPCMWindow {
 public enum AudioEvidence {
     private static let rate = 16_000
     private static let coefficients = [125.0,250,500,750,1000,1500,2500,3500].map {2*cos(2*Double.pi*$0/16000)}
+    // Three bounded octaves, C3 to B5. Pitch-class candidates only; not a
+    // calibrated key, harmony, melody or music-continuity observation.
+    private static let pitchCoefficients = (0..<36).map {
+        2*cos(2*Double.pi*130.81278265*pow(2,Double($0)/12)/4000)
+    }
     private struct Bin {
         var count=0, crossings=0
         var sum=0.0, previous=0.0
         var q1=Array(repeating:0.0,count:8), q2=Array(repeating:0.0,count:8)
+        var pitchQ1=Array(repeating:0.0,count:36),pitchQ2=Array(repeating:0.0,count:36)
+        var onsetEnergy=0.0,onsetSamples=0
+        var energyWindows:[Double]=[]
         mutating func append(_ x:Double) {
             sum+=x*x
             if count>0 && (x>=0) != (previous>=0) {crossings+=1}
             previous=x;count+=1
+            onsetEnergy+=x*x;onsetSamples+=1
+            if onsetSamples==1_600 {
+                energyWindows.append(sqrt(onsetEnergy/Double(onsetSamples)))
+                onsetEnergy=0;onsetSamples=0
+            }
             for i in 0..<8 {
                 let q=x+AudioEvidence.coefficients[i]*q1[i]-q2[i]
                 q2[i]=q1[i];q1[i]=q
+            }
+            // 4 kHz downsampling is sufficient below 1 kHz (Nyquist 2 kHz).
+            // Avoid 36 oscillators at every 16 kHz PCM sample; keep the
+            // 30-second native worker within its existing execution budget.
+            if count%4==0 {
+                for i in 0..<36 {
+                    let q=x+AudioEvidence.pitchCoefficients[i]*pitchQ1[i]-pitchQ2[i]
+                    pitchQ2[i]=pitchQ1[i];pitchQ1[i]=q
+                }
             }
         }
         func result(_ left:Int64,_ right:Int64)->[String:Any] {
@@ -63,9 +85,30 @@ public enum AudioEvidence {
                 power.append(max(0.0,energy))
             }
             let total=power.reduce(0,+)
-            return ["start_us":left,"end_us":right,"rms":min(1,sqrt(sum/Double(max(1,count)))),
-                    "zero_crossing":Double(crossings)/Double(max(1,count)),
-                    "bands":power.map {total>1e-12 ? min(1,$0/total):0}]
+            var chroma=Array(repeating:0.0,count:12)
+            for i in 0..<36 {
+                let a=pitchQ1[i],b=pitchQ2[i],c=AudioEvidence.pitchCoefficients[i]
+                chroma[i%12]+=max(0,a*a+b*b-c*a*b)
+            }
+            let chromaTotal=chroma.reduce(0,+)
+            let chromaNormalized=chromaTotal>1e-9 ? chroma.map{$0/chromaTotal}:[]
+            var levels=energyWindows
+            if onsetSamples>0 {levels.append(sqrt(onsetEnergy/Double(onsetSamples)))}
+            let peaks=levels.enumerated().map { index,level -> Double in
+                guard index>0 else{return 0}
+                let baseline=levels[index-1]
+                return min(1,max(0,(level-baseline)/max(0.0001,level+baseline)))
+            }
+            var result:[String:Any]=["start_us":left,"end_us":right,
+                "rms":min(1,sqrt(sum/Double(max(1,count)))),
+                "zero_crossing":Double(crossings)/Double(max(1,count)),
+                "bands":power.map {total>1e-12 ? min(1,$0/total):0},
+                "energy_onset":peaks]
+            if chromaNormalized.count==12 && (chromaNormalized.max() ?? 0)>=0.16 &&
+               sqrt(sum/Double(max(1,count)))>=0.015 {
+                result["chroma"]=chromaNormalized
+            }
+            return result
         }
     }
     public static func analyze(_ asset:AVAsset,start:Int64,end:Int64,classify:Bool=false,speech:Bool=false) async throws -> [String:Any] {

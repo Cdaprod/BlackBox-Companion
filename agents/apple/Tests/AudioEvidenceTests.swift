@@ -5,6 +5,61 @@ import XCTest
 
 // Standalone native DSP test; synthetic signal, no Photos permission required.
 final class AudioEvidenceTests: XCTestCase {
+    func testThirtySecondAcousticAnalysisStaysWithinWorkerDeadline() async throws {
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".wav")
+        defer {try? FileManager.default.removeItem(at:url)}
+        let format=AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:16_000,
+                                 channels:1,interleaved:true)!
+        let samples=480_000
+        let audio=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:AVAudioFrameCount(samples))!
+        audio.frameLength=AVAudioFrameCount(samples)
+        for i in 0..<samples {
+            audio.int16ChannelData![0][i]=Int16((8000*sin(2*Double.pi*261.625565*Double(i)/16_000)).rounded())
+        }
+        do {
+            let file=try AVAudioFile(forWriting:url,settings:format.settings,
+                                     commonFormat:.pcmFormatInt16,interleaved:true)
+            try file.write(from:audio)
+        }
+        let started=ContinuousClock.now
+        let result=try await AudioEvidence.analyze(AVURLAsset(url:url),start:0,end:30_000_000)
+        let bins=try XCTUnwrap(result["bins"] as? [[String:Any]])
+        XCTAssertEqual(bins.count,30)
+        XCTAssertTrue(bins.allSatisfy{ ($0["energy_onset"] as? [Double])?.count==10 })
+        XCTAssertLessThan(started.duration(to:.now).components.seconds,20)
+    }
+    func testBoundedRealPCMChromaAndEnergyOnset() async throws {
+        let url=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString+".wav")
+        defer {try? FileManager.default.removeItem(at:url)}
+        let sampleRate=16_000.0
+        let format=AVAudioFormat(commonFormat:.pcmFormatInt16,sampleRate:sampleRate,channels:1,interleaved:true)!
+        let audio=AVAudioPCMBuffer(pcmFormat:format,frameCapacity:32_000)!
+        audio.frameLength=32_000
+        for i in 0..<32_000 {
+            let frequency=i<16_000 ? 261.625565 : 293.664768
+            let gain=i<8_000 ? 0.01 : 0.4
+            audio.int16ChannelData![0][i]=Int16((gain*32767*sin(2*Double.pi*frequency*Double(i)/sampleRate)).rounded())
+        }
+        do {
+            let file=try AVAudioFile(forWriting:url,settings:format.settings,
+                                     commonFormat:.pcmFormatInt16,interleaved:true)
+            try file.write(from:audio)
+        }
+        let measured=try await AudioEvidence.analyze(AVURLAsset(url:url),start:0,end:2_000_000)
+        let bins=try XCTUnwrap(measured["bins"] as? [[String:Any]])
+        XCTAssertEqual(bins.count,2)
+        let first=try XCTUnwrap(bins[0]["chroma"] as? [Double])
+        let second=try XCTUnwrap(bins[1]["chroma"] as? [Double])
+        XCTAssertEqual(first.count,12)
+        XCTAssertEqual(second.count,12)
+        XCTAssertEqual(first.firstIndex(of:first.max()!),0) // C
+        XCTAssertEqual(second.firstIndex(of:second.max()!),2) // D
+        XCTAssertLessThan(abs(first.reduce(0,+)-1),0.01)
+        let onsets=try XCTUnwrap(bins[0]["energy_onset"] as? [Double])
+        XCTAssertEqual(onsets.count,10)
+        XCTAssertGreaterThan(onsets[5],0.75)
+        XCTAssertTrue(onsets.allSatisfy{ $0.isFinite && (0...1).contains($0) })
+    }
     func testSpeechPCMChunkRangesAreBoundedOrderedAndComplete() {
         XCTAssertTrue(AudioEvidence.speechChunkRanges(0).isEmpty)
         XCTAssertEqual(AudioEvidence.speechChunkRanges(16_001),[0..<16_000,16_000..<16_001])

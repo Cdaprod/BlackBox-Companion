@@ -224,6 +224,11 @@ class AudioBin(BaseModel):
     rms:float=Field(ge=0,le=1)
     zero_crossing:float=Field(ge=0,le=1)
     bands:list[float]=Field(min_length=8,max_length=8)
+    # Optional backward-compatible source-local acoustic observations.
+    # Chroma is spectral pitch-class evidence, not proof of a composition;
+    # energy_onset is a 100-ms energy-rise envelope, not verified musical beats.
+    chroma:list[float]|None=Field(default=None,min_length=12,max_length=12)
+    energy_onset:list[float]|None=Field(default=None,min_length=1,max_length=10)
 
 class SoundLabel(BaseModel):
     model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
@@ -395,6 +400,13 @@ class NativeAudio:
                 last=start
                 for bin in b.bins:
                     if not last<=bin.start_us<bin.end_us<=end or any(not math.isfinite(x) or not 0<=x<=1 for x in bin.bands):raise HTTPException(422,'Invalid audio interval or feature')
+                    if bin.chroma is not None and (
+                        len(bin.chroma)!=12 or any(not math.isfinite(x) or not 0<=x<=1 for x in bin.chroma)
+                        or abs(sum(bin.chroma)-1)>0.01):
+                        raise HTTPException(422,'Invalid bounded chroma evidence')
+                    if bin.energy_onset is not None and (
+                        len(bin.energy_onset)>10 or any(not math.isfinite(x) or not 0<=x<=1 for x in bin.energy_onset)):
+                        raise HTTPException(422,'Invalid bounded energy-onset evidence')
                     last=bin.end_us
             elif b.bins or b.classifications or b.words:raise HTTPException(422,'Non-completed result contains evidence')
             if b.classifications and b.classification_state!='completed':raise HTTPException(422,'Classification receipt mismatch')
