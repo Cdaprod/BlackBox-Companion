@@ -134,10 +134,18 @@ public enum AudioEvidence {
                     let recognized=await recognize(window.samples,offset:start,end:window.measuredEnd(start:start,end:end))
                     try Task.checkCancellation()
                     receipt["speech_state"]=recognized.0;receipt["words"]=recognized.1
+                    if recognized.0=="unavailable" {receipt["failure_reason"]="recognizer_unavailable"}
+                    if recognized.0=="completed",recognized.1.isEmpty,
+                       let labels=receipt["classifications"] as? [[String:Any]],
+                       labels.contains(where:{ ($0["label"] as? String)=="speech" &&
+                           ($0["confidence"] as? Double ?? 0)>=0.6 }) {
+                        receipt["failure_reason"]="speech_detected_no_words"
+                    }
                 }
             } else {
                 if classify {receipt["classification_state"]="unavailable"}
                 if speech {receipt["speech_state"]="unavailable"}
+                receipt["failure_reason"]=window.invalid ? "pcm_discontinuous":"pcm_coverage_insufficient"
             }
         }
         return receipt
@@ -213,11 +221,16 @@ public enum AudioEvidence {
         func finish(_ v:(String,[[String:Any]])){lock.lock();defer{lock.unlock()};if value==nil{value=v}}
         func snapshot()->(String,[[String:Any]])?{lock.lock();defer{lock.unlock()};return value}
     }
+    static func speechChunkRanges(_ count:Int)->[Range<Int>] {
+        guard count>0,count<=rate*30 else {return []}
+        return stride(from:0,to:count,by:rate).map { $0..<min(count,$0+rate) }
+    }
     private static func recognize(_ pcm:[Float],offset:Int64,end:Int64) async -> (String,[[String:Any]]) {
         guard !Task.isCancelled else {return ("failed",[])}
         guard SFSpeechRecognizer.authorizationStatus() == .authorized else {return ("not_authorized",[])}
         guard let recognizer=SFSpeechRecognizer(locale:Locale(identifier:"en-US")),
-              recognizer.supportsOnDeviceRecognition,recognizer.isAvailable,let b=buffer(pcm) else {return ("unavailable",[])}
+              recognizer.supportsOnDeviceRecognition,recognizer.isAvailable,
+              !speechChunkRanges(pcm.count).isEmpty else {return ("unavailable",[])}
         let request=SFSpeechAudioBufferRecognitionRequest()
         request.requiresOnDeviceRecognition=true;request.shouldReportPartialResults=false
         let collector=SpeechCollector()
@@ -234,8 +247,15 @@ public enum AudioEvidence {
                 collector.finish(("completed",words))
             } else if error != nil {collector.finish(("failed",[]))}
         }
-        request.append(b);request.endAudio()
         defer{task.cancel()}
+        // The legacy macOS recognizer is optimized for streaming PCM buffers.
+        // Feed bounded one-second buffers in order rather than a single 30s block.
+        // No microphone, remote service or new file is involved.
+        for span in speechChunkRanges(pcm.count) {
+            guard !Task.isCancelled,let chunk=buffer(Array(pcm[span])) else {return ("failed",[])}
+            request.append(chunk)
+        }
+        request.endAudio()
         let deadline=ContinuousClock.now.advanced(by:.seconds(20))
         while !Task.isCancelled && ContinuousClock.now<deadline {
             if let value=collector.snapshot(){return value}

@@ -5,6 +5,16 @@ import XCTest
 
 // Standalone native DSP test; synthetic signal, no Photos permission required.
 final class AudioEvidenceTests: XCTestCase {
+    func testSpeechPCMChunkRangesAreBoundedOrderedAndComplete() {
+        XCTAssertTrue(AudioEvidence.speechChunkRanges(0).isEmpty)
+        XCTAssertEqual(AudioEvidence.speechChunkRanges(16_001),[0..<16_000,16_000..<16_001])
+        XCTAssertEqual(AudioEvidence.speechChunkRanges(32_000),[0..<16_000,16_000..<32_000])
+        let ranges=AudioEvidence.speechChunkRanges(479_999)
+        XCTAssertEqual(ranges.count,30)
+        XCTAssertEqual(ranges.first,0..<16_000)
+        XCTAssertEqual(ranges.last,464_000..<479_999)
+        XCTAssertTrue(AudioEvidence.speechChunkRanges(480_001).isEmpty)
+    }
     func testTimestampedPCMAllowsSmallDecodeGapWithoutInventingSpeech() {
         var window=AudioPCMWindow(start:0,end:2_000_000)
         for index in 0..<16_000 {window.append(index:Int64(index),value:0.5)}
