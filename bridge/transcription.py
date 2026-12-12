@@ -485,22 +485,29 @@ def event_audio_evidence(db,sources):
     """
     try:from .audio_alignment import align_bins
     except ImportError:from audio_alignment import align_bins
+    try:from .music_passage_review import music_review_intervals
+    except ImportError:from music_passage_review import music_review_intervals
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_chunks'").fetchone():
-        return {'state':'not_commissioned','observed_sources':0,'boundaries':[],'overlaps':[],'continuity_verified':False}
-    records={};labels={};boundaries=[];overlaps=[]
+        return {'state':'not_commissioned','observed_sources':0,'boundaries':[],'overlaps':[],'music_passages':[],'continuity_verified':False}
+    records={};labels={};boundaries=[];overlaps=[];music_passages=[]
     for source in sources[:200]:
         key=(source['asset_id'],source['revision'])
         rows=db.execute("""SELECT c.payload FROM audio_chunks c JOIN audio_grants p ON p.owner=c.owner AND p.enabled=1 AND p.epoch=c.epoch
           JOIN media_agents g ON g.id=c.owner AND g.revoked=0 JOIN media_assets a ON a.id=c.asset AND a.revision=c.revision
           JOIN native_assets n ON n.agent_id=c.owner AND n.asset_id=c.asset AND json_extract(n.payload,'$.revision')=c.revision
           WHERE c.asset=? AND c.revision=? AND c.state='completed' ORDER BY c.start_us LIMIT 20""",key).fetchall()
-        bins={}
+        bins={};music_labels=[]
         for (raw,) in rows:
             try:receipt=AudioReceipt.model_validate_json(raw)
             except ValueError:continue
             for b in receipt.bins:bins.setdefault(b.start_us,b)
-            for label in receipt.classifications:labels[label.label]=labels.get(label.label,0)+1
+            for label in receipt.classifications:
+                labels[label.label]=labels.get(label.label,0)+1
+                if label.label in ('music','orchestra'):music_labels.append(label)
         if not bins:continue
+        duration=source.get('duration_seconds')
+        if type(duration) in (int,float) and math.isfinite(duration) and duration>0:
+            music_passages.extend(music_review_intervals(music_labels,key[0],key[1],round(duration*1_000_000),limit=8))
         ordered=[bins[t] for t in sorted(bins)];records[key]=ordered
         for a,b in zip(ordered,ordered[1:]):
             if abs(a.end_us-b.start_us)>1000:continue
@@ -521,5 +528,7 @@ def event_audio_evidence(db,sources):
             overlaps.append({'first_asset_id':ka[0],'first_revision':ka[1],
                 'second_asset_id':kb[0],'second_revision':kb[1],**match})
     return {'state':'observed' if records else 'awaiting_audio','observed_sources':len(records),'sound_label_counts':labels,
-            'boundaries':boundaries[:80],'overlaps':overlaps[:40],'continuity_verified':False,
+            'boundaries':boundaries[:80],'overlaps':overlaps[:40],'music_passages':music_passages[:80],
+            'music_passage_scope':'native_music_labels_only_not_complete_performance',
+            'continuity_verified':False,
             'scope_truncated':len(sources)>200,'max_chunks_per_source':20}

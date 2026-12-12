@@ -87,13 +87,19 @@ def test_native_speech_receipt_and_event_audio_evidence(native):
     receipt=AudioReceipt(state='completed',bins=[
         dict(start_us=0,end_us=1_000_000,rms=.3,zero_crossing=.2,bands=[1]+[0]*7),
         dict(start_us=1_000_000,end_us=2_000_000,rms=.3,zero_crossing=.2,bands=[0,1]+[0]*6)],
-        classification_state='completed',classifications=[dict(start_us=0,end_us=4_000_000,label='speech',confidence=.9)],
+        classification_state='completed',classifications=[
+            dict(start_us=0,end_us=4_000_000,label='speech',confidence=.9),
+            dict(start_us=2_000_000,end_us=4_000_000,label='music',confidence=.88)],
         speech_state='completed',words=[dict(start_us=0,end_us=1_000_000,text='Precision'),dict(start_us=1_000_000,end_us=2_500_000,text='machining')])
     lane.receive(owner,job['lease'],receipt)
     sources=[dict(asset_id=asset,revision='r1',capture_time_ms=0,duration_seconds=10)]
     with native.r.db() as db:
         evidence=event_audio_evidence(db,sources)
         assert evidence['observed_sources']==1 and len(evidence['boundaries'])==1
+        assert len(evidence['music_passages'])==1
+        assert evidence['music_passages'][0]['start_us']==2_000_000
+        assert evidence['music_passages'][0]['end_us']==4_000_000
+        assert not evidence['music_passages'][0]['complete_passage_verified']
         assert not evidence['continuity_verified']
         identity,payload=db.execute("SELECT id,payload FROM retrieval_records WHERE id LIKE '%:speech:%'").fetchone()
         assert speech_record_active(db,identity,asset,'r1',__import__('json').loads(payload))
