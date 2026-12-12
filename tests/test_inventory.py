@@ -77,6 +77,19 @@ def test_api_and_mcp_protocol(store, monkeypatch):
         assert r.status_code == 200, r.text
         tools = {t['name']:t for t in r.json()['result']['tools']}
         assert {'get_destination_policy','get_categories','inspect_segment'}.issubset(tools)
+        assert {'list_editorial_projects','recall_editorial_productions','plan_editorial_project','save_editorial_draft'}<=tools.keys()
+        monkeypatch.setenv('MCP_READ_TOKEN','y'*32)
+        shared_headers={'Authorization':'Bearer '+'y'*32,'Accept':'application/json, text/event-stream'}
+        shared=client.post('/mcp-read/',headers=shared_headers,json={'jsonrpc':'2.0','id':10,'method':'tools/list'})
+        assert shared.status_code==200,shared.text
+        shared_tools={t['name']:t for t in shared.json()['result']['tools']}
+        assert {'list_editorial_projects','plan_editorial_project'}<=shared_tools.keys()
+        assert not {'save_editorial_draft','recall_editorial_productions'} & shared_tools.keys()
+        blocked=client.post('/mcp/',headers=headers,json={'jsonrpc':'2.0','id':11,'method':'tools/call','params':{'name':'save_editorial_draft','arguments':{'relationship_id':'fixture','plan_id':'fixture'}}})
+        assert blocked.status_code==200 and blocked.json()['result']['isError']
+        assert 'confirmation required' in str(blocked.json()['result']['content'])
+        hidden=client.post('/mcp-read/',headers=shared_headers,json={'jsonrpc':'2.0','id':12,'method':'tools/call','params':{'name':'plan_editorial_project','arguments':{'relationship_id':'private'}}})
+        assert hidden.status_code==200 and hidden.json()['result']['isError']
         assert tools['sync_inventory']['annotations']['readOnlyHint'] is False
         r = client.post('/mcp/', headers=headers, json={'jsonrpc':'2.0','id':3,'method':'tools/call',
              'params':{'name':'list_submitted_videos','arguments':{'offset':50,'limit':10}}})

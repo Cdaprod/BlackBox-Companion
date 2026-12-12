@@ -208,10 +208,21 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
         assert {x['revision_id'] for x in recalled['productions']}=={saved['revision_id'],advanced['revision_id']}
         assert not recalled['publication_history_verified']
         assert all(x['publication_state']=='not_established' for x in recalled['productions'])
+        assert client.get('/api/media/editorial/library').status_code==401
+        library=client.get('/api/media/editorial/library',headers=headers).json()
+        assert len(library['projects'])==len(CONTEXT_DISCOVERY_TYPES)
+        assert not library['publication_history_verified']
+        assert client.get('/api/media/editorial/productions').status_code==401
+        all_drafts=client.get('/api/media/editorial/productions',headers=headers).json()
+        assert {x['revision_id'] for x in all_drafts['productions']}=={saved['revision_id'],advanced['revision_id']}
+        assert native.production.editorial_library(shared=True)['projects']==[]
+        with pytest.raises(ValueError):native.production.shared_editorial_proposal(group_id)
         for profile in ('cdaprod_youtube_shorts','cdaprod_youtube_long_form','blackbox_stock'):
             blocked=client.get(base+'/proposal',params={'profile':profile},headers=headers).json()
             assert blocked['excluded_scope_sources']==2 and blocked['scenes']==[] and not blocked['draft_available']
         for asset in assets:native.retrieval.set_scope(asset,'commercial_candidate')
+        assert native.production.editorial_library(shared=True)['projects']==[]  # Shared asset scope is not speech export consent.
+        with pytest.raises(ValueError):native.production.shared_editorial_proposal(group_id)
         short=client.get(base+'/proposal',params={'profile':'cdaprod_youtube_shorts'},headers=headers).json()
         long=client.get(base+'/proposal',params={'profile':'cdaprod_youtube_long_form'},headers=headers).json()
         stock=client.get(base+'/proposal',params={'profile':'blackbox_stock'},headers=headers).json()
@@ -241,6 +252,8 @@ def test_typed_cross_date_collections_preserve_speech_and_revalidate(native,inva
             else:db.execute("UPDATE retrieval_records SET payload=json_set(payload,'$.value','forged replacement') WHERE id=?",(speech[0][0],))
     assert ledger.list('contextual_collection_candidate')['relationships']==[]
     assert native.production.recall_contextual_productions(group_id)['productions']==[]
+    assert native.production.recall_editorial_library()['productions']==[]
+    assert native.production.editorial_library()['projects']==[]
 
     with native.r.db() as db, pytest.raises(ValueError):
         native.production.validate_contextual_origin(db,saved['content']['relationship_evidence'])
@@ -334,3 +347,35 @@ def test_audio_prefers_fresh_visual_success_and_unattempted_sources(native):
     lane.receive(owner,second['lease'],AudioReceipt(state='no_track'))
     with native.r.db() as db:db.execute('UPDATE audio_admission SET updated=0')
     assert lane.claim(owner)['job']['asset_id']==assets[0]
+
+
+def test_shared_visual_editorial_library_revalidates_all_source_scopes(native):
+    from bridge.discovery_plans import contextual_candidates
+    owner=native.pair('Mac')['agent_id']
+    assets=[]
+    for i in range(2):
+        body=reference()
+        body.assets[0].local_identifier='shared-visual-'+str(i)
+        body.assets[0].cloud_identifier='shared-visual-'+str(i)
+        assets.append(native.discover(owner,body)['assets'][0]['asset_id'])
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        for i,asset in enumerate(assets):
+            native.retrieval._write(db,'shared-visual-evidence-'+str(i),asset,'r1','','L3','apple_photos',
+                {'predicate':'sampled_video_description','value':'CNC cabinet wiring','start_seconds':1,'end_seconds':3},None)
+        hits=[dict(node_id='shared-visual-evidence-'+str(i),asset_id=asset,revision='r1') for i,asset in enumerate(assets)]
+        result=contextual_candidates(db,{'text':{'matches':hits}},discovery_type='project',query='CNC cabinet')
+        key=native.production.relationship_ledger.save_context(db,result,'CNC cabinet')
+    assert key
+    assert native.production.editorial_library()['projects'][0]['relationship_id']==key
+    assert native.production.editorial_library(shared=True)['projects']==[]
+    native.retrieval.set_scope(assets[0],'personal')
+    assert native.production.editorial_library(shared=True)['projects']==[]
+    native.retrieval.set_scope(assets[1],'commercial_candidate')
+    view=native.production.editorial_library(shared=True)['projects'][0]
+    assert view['relationship_id']==key and 'title' not in view
+    proposal=native.production.shared_editorial_proposal(key)
+    assert len(proposal['scenes'])==2 and 'title' not in proposal and 'plan_id' not in proposal
+    native.retrieval.set_scope(assets[0],'private')
+    assert native.production.editorial_library(shared=True)['projects']==[]
+    with pytest.raises(ValueError):native.production.shared_editorial_proposal(key)

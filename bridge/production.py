@@ -1094,10 +1094,82 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if profile not in EDITORIAL_PROFILES:raise ValueError('Unknown creator profile')
         return contextual_destination_proposal(db,key,profile,EDITORIAL_PROFILES[profile],current=current)
 
+    @staticmethod
+    def _editorial_shared_group(db,key):
+        """Read-only plugin cannot infer sharing of private groups or transcripts."""
+        row=db.execute("SELECT payload FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate'",(key,)).fetchone()
+        if not row:return False
+        group=json.loads(row[0])
+        sources=group.get('sources',[])
+        if not sources:return False
+        for source in sources:
+            scope=db.execute('SELECT visibility FROM asset_scopes WHERE asset_id=?',(source['asset_id'],)).fetchone()
+            if not scope or scope[0] not in ('personal','commercial_candidate'):return False
+            for entry in source.get('evidence',[]):
+                if entry.get('modality')=='speech' or ':speech:' in entry['record_id']:return False
+                observation=db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()
+                if not observation or json.loads(observation[0]).get('modality')=='audio':return False
+        return True
+
+    def editorial_library(self,limit=20,offset=0,*,shared=False):
+        """Bounded cross-project recall from canonical saved groups, not a second store."""
+        if not 1<=limit<=50 or not 0<=offset<=1000000:raise ValueError('Invalid editorial library page')
+        result=[]
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            rows=db.execute("""SELECT id,payload FROM contextual_relationships
+                WHERE kind='contextual_collection_candidate' AND state='current'
+                ORDER BY updated DESC,id LIMIT ? OFFSET ?""",(limit+1,offset)).fetchall()
+            for key,raw in rows[:limit]:
+                try:
+                    if shared and not self._editorial_shared_group(db,key):continue
+                    plan=self._contextual_plan(db,key)
+                    group=json.loads(raw)
+                    entry={'relationship_id':key,'discovery_type':plan['discovery_type'],
+                           'source_count':plan['source_count'],'supported_scene_count':len(plan['scenes']),
+                           'review_duration_us':plan['duration_us'],'requires_review':True}
+                    if not shared:entry.update(title=group.get('title','Saved group'),speech_sources=plan['speech_sources'])
+                    result.append(entry)
+                except (ValueError,TypeError,KeyError):continue
+        # Do not disclose private row counts or cursor positions to the restricted transport.
+        return {'projects':result,**({} if shared else {'next_offset':offset+limit if len(rows)>limit else None}),
+                'scope':'shared visual-only group summaries' if shared else 'operator current saved groups',
+                'publication_history_verified':False,'execution_authorized':False}
+
+    def shared_editorial_proposal(self,key,profile=None):
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            if not self._editorial_shared_group(db,key):raise ValueError('Shared project unavailable')
+            plan=self._contextual_plan(db,key,profile)
+            # A query-derived title is not a separately shared field.
+            return {k:v for k,v in plan.items() if k not in ('title','plan_id')}
+
     def contextual_proposal(self,key,profile=None):
         with self.r.db() as db:
             db.execute('BEGIN')
             return self._contextual_plan(db,key,profile)
+
+    def recall_editorial_library(self,limit=20,offset=0):
+        """Current, validated drafts across projects. Never infer publication."""
+        if not 1<=limit<=50 or not 0<=offset<=1000000:raise ValueError('Invalid production recall page')
+        result=[]
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            rows=db.execute("""SELECT c.id,r.id,r.payload FROM compositions c JOIN composition_revisions r ON r.id=c.current_revision
+                WHERE json_extract(r.payload,'$.content.relationship_evidence.kind')='contextual_editorial_review'
+                ORDER BY r.rowid DESC LIMIT ? OFFSET ?""",(limit+1,offset)).fetchall()
+            for composition_id,revision,raw in rows[:limit]:
+                try:
+                    content=json.loads(raw);snapshot=content['content']['relationship_evidence']
+                    self.validate_contextual_origin(db,snapshot)
+                    result.append({'composition_id':composition_id,'revision_id':revision,'title':content['name'],
+                        'relationship_id':snapshot['contextual_relationship_id'],'profile':snapshot.get('profile'),
+                        'plan_id':snapshot['contextual_plan_id'],'duration_us':content['content']['duration'],
+                        'scene_count':len(content['content']['timeline']),'state':'saved_draft',
+                        'publication_state':'not_established','render_authorized':False})
+                except (ValueError,TypeError,KeyError):continue
+        return {'productions':result,'next_offset':offset+limit if len(rows)>limit else None,
+                'publication_history_verified':False,'scope':'current validated contextual drafts'}
 
     def recall_contextual_productions(self,key,limit=20):
         """Recall existing current composition revisions, not publication history."""
@@ -1527,6 +1599,18 @@ def install(app,production,require_auth):
         require_auth(req)
         try:return production.relationship_ledger.list(kind,limit,discovery_type=discovery_type)
         except ValueError as error:raise HTTPException(422,str(error)) from error
+
+    @app.get('/api/media/editorial/library')
+    def editorial_library(req:Request,limit:int=20,offset:int=0):
+        require_auth(req)
+        try:return production.editorial_library(limit,offset)
+        except ValueError as error:raise HTTPException(422,str(error))
+
+    @app.get('/api/media/editorial/productions')
+    def editorial_productions(req:Request,limit:int=20,offset:int=0):
+        require_auth(req)
+        try:return production.recall_editorial_library(limit,offset)
+        except ValueError as error:raise HTTPException(422,str(error))
 
     @app.get('/api/media/editorial/profiles')
     def editorial_profiles(req:Request):

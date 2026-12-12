@@ -262,6 +262,27 @@ def draft_personal_composition(name: str, selection_ids: list[str]) -> dict:
         from production import Composition
     return native.production.compose(Composition(name=name,selection_ids=selection_ids))
 
+@mcp.tool(annotations=read)
+def list_editorial_projects(limit: int = 20, offset: int = 0) -> dict:
+    """Recall current operator-owned saved discovery groups across projects. No source acquisition."""
+    return native.production.editorial_library(limit,offset)
+
+@mcp.tool(annotations=read)
+def recall_editorial_productions(limit: int = 20, offset: int = 0) -> dict:
+    """Recall validated composition drafts across projects, not verified publication history."""
+    return native.production.recall_editorial_library(limit,offset)
+
+@mcp.tool(annotations=read)
+def plan_editorial_project(relationship_id: str, profile: str | None = None) -> dict:
+    """Read a deterministic evidence-backed project proposal; no media acquisition or rendering."""
+    return native.production.contextual_proposal(relationship_id,profile)
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+def save_editorial_draft(relationship_id: str, plan_id: str, confirmed: bool = False, profile: str | None = None) -> dict:
+    """Persist an explicitly reviewed exact proposal as a private reference-only draft. Never publish."""
+    if confirmed is not True:raise ValueError('Explicit review and save confirmation required')
+    return native.production.contextual_draft(relationship_id,plan_id,profile)
+
 read_mcp = FastMCP('BlackBox', stateless_http=True, json_response=True, streamable_http_path='/', transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=['blackbox-bridge:8795','localhost:*','127.0.0.1:*'], allowed_origins=['https://chatgpt.com']))
 for tool in (list_submitted_videos, list_workspace, get_video, search_videos, get_earnings, export_inventory):
     read_mcp.tool(annotations=read)(tool)
@@ -291,6 +312,17 @@ def read_analysis(key: str) -> dict:
 def read_segment(asset_id: str, start: float = 0, end: float | None = None, analysis_key: str | None = None) -> dict:
     if not native.retrieval.can_access(asset_id,'personal_mcp'):raise ValueError('Asset is private')
     return inspect_segment(asset_id,start,end,analysis_key)
+
+
+@read_mcp.tool(name='list_editorial_projects',annotations=read)
+def shared_editorial_projects(limit: int = 20) -> dict:
+    """Read bounded visual-only summaries of groups whose entire membership is shared. No private speech, titles or mutations."""
+    return native.production.editorial_library(limit,shared=True)
+
+@read_mcp.tool(name='plan_editorial_project',annotations=read)
+def shared_editorial_plan(relationship_id: str, profile: str | None = None) -> dict:
+    """Inspect a shared visual-only project proposal; unavailable for private or speech-backed groups."""
+    return native.production.shared_editorial_proposal(relationship_id,profile)
 
 
 def require_read_token(req):
