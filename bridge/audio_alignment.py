@@ -1,0 +1,114 @@
+"""Conservative, bounded audio overlap candidate ranking.
+
+This compares already authorized, timestamped acoustic receipts. Matches are
+NOT proof of common music or permission to trim/mix source audio. A monotonous
+or ambiguous signal never establishes a matching performance.
+"""
+import math
+
+
+def _fields(bin_value):
+    get = bin_value.get if isinstance(bin_value, dict) else lambda name, default=None: getattr(bin_value, name, default)
+    try:
+        start = get("start_us")
+        end = get("end_us")
+        rms = float(get("rms"))
+        bands = tuple(float(x) for x in get("bands"))
+        chroma = tuple(float(x) for x in (get("chroma") or ()))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (type(start) is not int or type(end) is not int
+            or not 900_000 <= end-start <= 1_010_000
+            or not math.isfinite(rms) or not .015 <= rms <= 1
+            or len(bands) != 8 or any(not math.isfinite(x) or x < 0 for x in bands)
+            or (chroma and (len(chroma) != 12 or any(not math.isfinite(x) or x < 0 for x in chroma)))):
+        return None
+    energy=sum(bands)
+    if energy <= 1e-9:
+        return None
+    bands=tuple(x/energy for x in bands)
+    if chroma:
+        chroma_energy=sum(chroma)
+        chroma=tuple(x/chroma_energy for x in chroma) if chroma_energy > 1e-9 else ()
+    return start, bands, chroma
+
+
+def _signature_difference(left, right):
+    return sum(abs(a-b) for a,b in zip(left,right))/2
+
+
+def _score(left, right):
+    band_score=1-_signature_difference(left[1],right[1])
+    if left[2] and right[2]:
+        chroma_score=1-_signature_difference(left[2],right[2])
+        return .65*band_score+.35*chroma_score
+    return band_score
+
+
+def align_bins(left, right, approximate_offset_us, max_lag_seconds=2):
+    """Return an unverified overlap candidate only if unique and nonstationary.
+
+    Source-relative 1 s observations are constrained to the capture-time
+    vicinity; alignment cannot prove two files share a performance. Require a
+    ≥4-second exact consecutive match, informative temporal changes on both
+    sides, high similarity, and a decisive winning offset.
+    """
+    if not isinstance(approximate_offset_us,int) or approximate_offset_us < 0:
+        return None
+    if len(left)>200 or len(right)>200 or max_lag_seconds not in (0,1,2):
+        return None
+    l={round(item[0]/1_000_000):item for b in left if (item:=_fields(b)) is not None}
+    r=[item for b in right if (item:=_fields(b)) is not None]
+    if len(l)<4 or len(r)<4:
+        return None
+    candidates=[]
+    for lag in range(-max_lag_seconds,max_lag_seconds+1):
+        pairs=[]
+        for b in r:
+            stamp=round((b[0]+approximate_offset_us)/1_000_000)+lag
+            a=l.get(stamp)
+            if a is not None:
+                pairs.append((stamp,a,b,_score(a,b)))
+        if len(pairs)<4:
+            continue
+        pairs.sort(key=lambda item:item[0])
+        # Only contiguous aligned windows count: gaps cannot be bridged by
+        # comparing unrelated portions of an event.
+        runs=[]
+        current=[]
+        for pair in pairs:
+            if current and pair[0]!=current[-1][0]+1:
+                runs.append(current)
+                current=[]
+            current.append(pair)
+        if current:runs.append(current)
+        for run in runs:
+            if len(run)<4:
+                continue
+            scores=[pair[3] for pair in run]
+            average=sum(scores)/len(scores)
+            if average<.92 or min(scores)<.8:
+                continue
+            changes_a=[_signature_difference(a[1],b[1]) for (_,a,_,_),(_,b,_,_) in zip(run,run[1:])]
+            changes_b=[_signature_difference(a[1],b[1]) for (_,_,a,_),(_,_,b,_) in zip(run,run[1:])]
+            # Stationary spectra (e.g. fan noise, uniform tones) are not
+            # distinctive enough to establish an overlap.
+            if max(changes_a,default=0)<.15 or max(changes_b,default=0)<.15:
+                continue
+            candidates.append((average,lag,len(run),run[0][0]))
+    candidates.sort(key=lambda x:(x[0],x[2]),reverse=True)
+    if not candidates:
+        return None
+    best=candidates[0]
+    others=[x for x in candidates[1:] if x[1]!=best[1]]
+    if others and best[0]-others[0][0]<.04:
+        return None
+    return {
+        "approximate_offset_us":approximate_offset_us+best[1]*1_000_000,
+        "matched_bins":best[2],
+        "similarity":round(best[0],3),
+        "basis":"time_constrained_nonstationary_spectral_candidate",
+        "verified":False,
+        "alignment_verified":False,
+        "uncertainty":"Signal match requires independent listening and source-time verification",
+    }

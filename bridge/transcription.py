@@ -471,6 +471,8 @@ def event_audio_evidence(db,sources):
     """Private, bounded event context from authorized existing audio observations.
     Signal changes and coarse overlap are review candidates, never verified continuity.
     """
+    try:from .audio_alignment import align_bins
+    except ImportError:from audio_alignment import align_bins
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_chunks'").fetchone():
         return {'state':'not_commissioned','observed_sources':0,'boundaries':[],'overlaps':[],'continuity_verified':False}
     records={};labels={};boundaries=[];overlaps=[]
@@ -502,22 +504,10 @@ def event_audio_evidence(db,sources):
         if ka not in records or kb not in records:continue
         offset=round((second['capture_time_ms']-first['capture_time_ms'])*1000)
         if offset<0 or offset>=first['duration_seconds']*1_000_000+2_000_000:continue
-        left={round(b.start_us/1_000_000):b for b in records[ka]}
-        best=None
-        for lag in range(-2,3):
-            pairs=[]
-            for b in records[kb]:
-                t=round((b.start_us+offset)/1_000_000)+lag;a=left.get(t)
-                if a and min(a.rms,b.rms)>.015:
-                    score=1-sum(abs(x-y) for x,y in zip(a.bands,b.bands))/2
-                    pairs.append((t,score))
-            if len(pairs)<3:continue
-            if pairs[-1][0]-pairs[0][0]+1!=len(pairs):continue
-            score=sum(x[1] for x in pairs)/len(pairs)
-            if score>=.9 and (best is None or score>best[0]):best=(score,lag,len(pairs))
-        if best:overlaps.append({'first_asset_id':ka[0],'first_revision':ka[1],'second_asset_id':kb[0],'second_revision':kb[1],
-            'approximate_offset_us':offset+best[1]*1_000_000,'matched_bins':best[2],'similarity':round(best[0],3),
-            'basis':'coarse_frequency_signature_at_capture_time','verified':False})
+        match=align_bins(records[ka],records[kb],offset)
+        if match:
+            overlaps.append({'first_asset_id':ka[0],'first_revision':ka[1],
+                'second_asset_id':kb[0],'second_revision':kb[1],**match})
     return {'state':'observed' if records else 'awaiting_audio','observed_sources':len(records),'sound_label_counts':labels,
             'boundaries':boundaries[:80],'overlaps':overlaps[:40],'continuity_verified':False,
             'scope_truncated':len(sources)>200,'max_chunks_per_source':20}
