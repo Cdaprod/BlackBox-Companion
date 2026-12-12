@@ -47,8 +47,17 @@ class PosterReleaseTests(unittest.TestCase):
             self.assertEqual(api.call_count,2)
             self.assertTrue(all(c.kwargs.get('quiet') for c in api.call_args_list))
             self.assertIn('readiness pending',report.call_args.args[0])
-        with patch.object(release,'api',side_effect=OSError('not ready')),patch.object(release.time,'sleep'),patch('builtins.print'):
+        # A slow startup can recover beyond the old eight-attempt limit.
+        with patch.object(release,'api',side_effect=[OSError('starting')]*9+[{'state':'ready'}]) as api,patch.object(release.time,'sleep'),patch('builtins.print'):
+            release.wait_ready()
+            self.assertEqual(api.call_count,10)
+        with patch.object(release,'api',side_effect=OSError('not ready')) as api,patch.object(release.time,'sleep'),patch('builtins.print'):
             with self.assertRaisesRegex(RuntimeError,'readiness unverified'):release.wait_ready()
+            self.assertEqual(api.call_count,40)
+        with patch.object(release,'api',side_effect=OSError('not ready')) as api,patch.object(release.time,'monotonic',side_effect=[0,121]),patch.object(release.time,'sleep') as sleep,patch('builtins.print'):
+            with self.assertRaisesRegex(RuntimeError,'readiness unverified'):release.wait_ready()
+            self.assertEqual(api.call_count,1)
+            sleep.assert_not_called()
 
 
     def test_chained_upgrade_requires_exact_verified_predecessor_receipt(self):

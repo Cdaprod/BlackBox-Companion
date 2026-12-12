@@ -55,13 +55,20 @@ print(json.dumps({'vectors':[x[0] for x in d.execute('SELECT id FROM retrieval_r
  d.execute("SELECT count(*) FROM render_requests WHERE cancelled=0").fetchone()[0]]}))""")
 
 def wait_ready():
-    for attempt in range(1,9):
+    # A populated registry can take longer than the former 24-second retry
+    # window to initialize. Keep both wall-clock and attempt bounds; still
+    # require the authenticated health response before accepting any cutover.
+    attempts=40
+    deadline=time.monotonic()+120
+    for attempt in range(1,attempts+1):
         try:
             if api("/api/health",quiet=True) is not None:
                 return
         except (subprocess.CalledProcessError,subprocess.TimeoutExpired,OSError,json.JSONDecodeError) as error:
-            print(f"Bridge readiness pending ({attempt}/8): {type(error).__name__}",flush=True)
-        if attempt<8:time.sleep(3)
+            print(f"Bridge readiness pending ({attempt}/{attempts}): {type(error).__name__}",flush=True)
+        remaining=deadline-time.monotonic()
+        if attempt==attempts or remaining<=0:break
+        time.sleep(min(3,remaining))
     raise RuntimeError("Bridge readiness unverified")
 
 def resume():
