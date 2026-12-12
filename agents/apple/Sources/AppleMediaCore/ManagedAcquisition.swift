@@ -1,0 +1,127 @@
+import Foundation
+import Photos
+import AVFoundation
+import Network
+
+/// A bounded local processing copy. Never modifies the Photos resource.
+public enum ManagedAcquisition {
+    public struct Source: Sendable {
+        public let url: URL
+        public let bytes: Int
+        public func cleanup() { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+    }
+    public enum Failure: Error { case networkPolicy, unavailable, budget, cancelled, write }
+    public static func failureCode(_ error:Error)->String {
+        if let own=error as? Failure {return String(describing:own).lowercased()}
+        let value=error as NSError
+        if ["PHPhotosErrorDomain","AVFoundationErrorDomain","NSOSStatusErrorDomain","NSCocoaErrorDomain"].contains(value.domain) {return "photos_error_"+String(value.code)}
+        return error is CancellationError ? "cancelled":"unavailable"
+    }
+    private final class Gate: @unchecked Sendable {
+        let lock=NSLock()
+        var done=false
+        var count=0
+        var request:PHAssetResourceDataRequestID?
+        let file:FileHandle
+        let maximum:Int
+        let completion:CheckedContinuation<Int,Error>
+        init(_ file:FileHandle,_ maximum:Int,_ completion:CheckedContinuation<Int,Error>) {
+            self.file=file;self.maximum=maximum;self.completion=completion
+        }
+        func set(_ request:PHAssetResourceDataRequestID) {
+            lock.lock();self.request=request;let cancel=done;lock.unlock()
+            if cancel {PHAssetResourceManager.default().cancelDataRequest(request)}
+        }
+        func append(_ data:Data) {
+            lock.lock();guard !done else {lock.unlock();return}
+            if data.count>maximum-count {lock.unlock();finish(Failure.budget);return}
+            do {try file.write(contentsOf:data);count+=data.count;lock.unlock()}
+            catch {lock.unlock();finish(Failure.write)}
+        }
+        func finish(_ error:Error?=nil) {
+            lock.lock();guard !done else {lock.unlock();return};done=true
+            let request=self.request;let count=self.count
+            try? file.close();lock.unlock()
+            if let error {if let request {PHAssetResourceManager.default().cancelDataRequest(request)};completion.resume(throwing:error)}
+            else {completion.resume(returning:count)}
+        }
+    }
+    private final class GateBox: @unchecked Sendable {
+        let lock=NSLock();var gate:Gate?;var cancelled=false
+        func set(_ gate:Gate) {lock.lock();self.gate=gate;let stop=cancelled;lock.unlock();if stop {gate.finish(Failure.cancelled)}}
+        func cancel() {lock.lock();cancelled=true;let gate=self.gate;lock.unlock();gate?.finish(Failure.cancelled)}
+    }
+    private final class NetworkGate: @unchecked Sendable {
+        let lock=NSLock();var done=false
+        let monitor:NWPathMonitor
+        let continuation:CheckedContinuation<Bool,Never>
+        init(_ monitor:NWPathMonitor,_ continuation:CheckedContinuation<Bool,Never>) {self.monitor=monitor;self.continuation=continuation}
+        func finish(_ allowed:Bool) {
+            lock.lock();guard !done else {lock.unlock();return};done=true;lock.unlock()
+            monitor.cancel();continuation.resume(returning:allowed)
+        }
+    }
+    public static func unmeteredNetwork() async -> Bool {
+        await withCheckedContinuation { completion in
+            let monitor=NWPathMonitor();let queue=DispatchQueue(label:"Companion.Acquisition.Network")
+            let gate=NetworkGate(monitor,completion)
+            monitor.pathUpdateHandler={path in gate.finish(path.status == .satisfied && !path.isExpensive && !path.isConstrained)}
+            monitor.start(queue:queue)
+            queue.asyncAfter(deadline:.now()+3) {gate.finish(false)}
+        }
+    }
+    public static func cleanupAbandoned() {
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionAcquisition",isDirectory:true)
+        for old in (try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:[.contentModificationDateKey,.isSymbolicLinkKey])) ?? [] {
+            if UUID(uuidString:old.lastPathComponent) != nil,let value=try? old.resourceValues(forKeys:[.contentModificationDateKey,.isSymbolicLinkKey]),value.isSymbolicLink != true,
+               let date=value.contentModificationDate,Date().timeIntervalSince(date)>300 {try? FileManager.default.removeItem(at:old)}
+        }
+    }
+    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool) async throws -> Source {
+        guard maximumBytes>=8*1024*1024,maximumBytes<=1024*1024*1024 else {throw Failure.budget}
+        if unmeteredOnly,!(await unmeteredNetwork()) {throw Failure.networkPolicy}
+        try Task.checkCancellation()
+        let resources=PHAssetResource.assetResources(for:asset)
+        // Apple: fullSizeVideo is the modified version; never silently analyze
+        // an original against timestamps belonging to a current adjusted asset.
+        let modified=resources.first(where:{$0.type == .fullSizeVideo})
+        if modified == nil,resources.contains(where:{$0.type == .adjustmentData}) {throw Failure.unavailable}
+        guard let resource=modified ?? resources.first(where:{$0.type == .video}) else {throw Failure.unavailable}
+        let root=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionAcquisition",isDirectory:true)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        // Recover only our owned, stale processing directories after a process restart.
+        for old in (try? FileManager.default.contentsOfDirectory(at:root,includingPropertiesForKeys:[.contentModificationDateKey,.isSymbolicLinkKey])) ?? [] {
+            if UUID(uuidString:old.lastPathComponent) != nil,let value=try? old.resourceValues(forKeys:[.contentModificationDateKey,.isSymbolicLinkKey]),value.isSymbolicLink != true,
+               let date=value.contentModificationDate,Date().timeIntervalSince(date)>3600 {try? FileManager.default.removeItem(at:old)}
+        }
+        let capacity=try root.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
+        guard capacity>Int64(maximumBytes)+512*1024*1024 else {throw Failure.budget}
+        let directory=root.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        let output=directory.appendingPathComponent("source.mov")
+        guard FileManager.default.createFile(atPath:output.path,contents:nil,attributes:[.posixPermissions:0o600]) else {throw Failure.write}
+        do {
+            let file=try FileHandle(forWritingTo:output);let box=GateBox()
+            let monitor=NWPathMonitor()
+            monitor.pathUpdateHandler={path in if unmeteredOnly && (path.status != .satisfied || path.isExpensive || path.isConstrained) {box.cancel()}}
+            monitor.start(queue:DispatchQueue(label:"Companion.Acquisition.ActiveNetwork"))
+            let pressure=DispatchSource.makeMemoryPressureSource(eventMask:[.warning,.critical],queue:DispatchQueue.global())
+            pressure.setEventHandler {box.cancel()};pressure.resume()
+            defer {monitor.cancel();pressure.cancel()}
+            let bytes=try await withTaskCancellationHandler(operation:{
+                try await withCheckedThrowingContinuation { (completion:CheckedContinuation<Int,Error>) in
+                    let gate=Gate(file,maximumBytes,completion);box.set(gate)
+                    let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=true
+                    let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0)})
+                    gate.set(request)
+                    DispatchQueue.global().asyncAfter(deadline:.now()+90) {gate.finish(Failure.cancelled)}
+                }
+            },onCancel:{box.cancel()})
+            try Task.checkCancellation()
+            guard bytes>0 else {throw Failure.unavailable}
+            let duration=try await AVURLAsset(url:output).load(.duration).seconds
+            guard duration.isFinite,abs(duration-asset.duration)<=0.1 else {throw Failure.unavailable}
+            return Source(url:output,bytes:bytes)
+        } catch {try? FileManager.default.removeItem(at:directory);throw error}
+    }
+}

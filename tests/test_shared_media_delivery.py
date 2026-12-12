@@ -169,6 +169,8 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
     overlay=dict(intervals[1],evidence_id='overlay',start_us=21000000,end_us=24000000,timeline_start_us=0,duration_us=3000000,supports_evidence_id='e0')
     track_plan=dict(track_plan_id='1'*64,profile=None,speech_available=True,tracks=dict(picture=[dialogue],dialogue=[dialogue],broll_candidates=[overlay]))
     saved_track={}
+    from bridge.acquisition_policy import Policy
+    acquisition=dict(epoch=0,policy=Policy().model_dump(),active=[],states={},daily_accounted_source_bytes=0)
     calls=[];errors=[]
     defaults={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),'/api/media/card-context':dict(assets=list(reversed(assets+[extra]))),
               '/api/media/interval-suggestions':dict(suggestions=[]),'/api/media/relationships':dict(relationships=[]),'/api/media/narratives':dict(narratives=[]),
@@ -202,6 +204,13 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                 if path=='/api/media/browser-previews' and r.request.method=='POST':
                     assert r.request.post_data_json==dict(asset_id=assets[0]['asset_id'],revision='r1',start=61,end=68)
                     return r.fulfill(status=409,json=dict(detail='Selected source unavailable in fixture'))
+                if path=='/api/media/acquisition/policy':
+                    if r.request.method=='POST':
+                        body=r.request.post_data_json
+                        assert body['confirmed'] is True and body['expected_epoch']==acquisition['epoch']
+                        acquisition['policy']={k:body[k] for k in Policy.model_fields}
+                        acquisition['epoch']+=1
+                    return r.fulfill(json=acquisition)
                 if path=='/api/media/relationships/collections/saved-project/chapters':
                     return r.fulfill(json=dict(chapter_count=2,scene_count=4,unplanned_sources=0,boundary_basis='Complete source passages',output_kind='private_composition_review',chapters=[dict(chapter_id=str(i)*64,index=i,plan=dict(title='CNC chapter '+str(i),scenes=intervals,sequence_basis='Capture order',draft_available=True)) for i in (4,5)]))
                 if path=='/api/media/relationships/collections/saved-project/tracks':
@@ -228,6 +237,18 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
             page.goto('https://companion.test/')
             page.locator('#open-media-library').click()
             page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
+            controls=page.locator('#acquisition-policy')
+            controls.locator('summary').click()
+            expect(controls.get_by_role('status')).to_contain_text('Epoch')
+            controls.get_by_label('Authorized',exact=True).check()
+            controls.get_by_label('Paused',exact=True).uncheck()
+            controls.get_by_role('button',name='Save authorized acquisition policy',exact=True).click()
+            expect(controls.get_by_role('status')).to_contain_text('Authorized')
+            controls.get_by_role('button',name='Pause acquisition',exact=True).click()
+            expect(controls.get_by_role('status')).to_contain_text('Paused')
+            controls.get_by_role('button',name='Revoke acquisition',exact=True).click()
+            expect(controls.get_by_role('status')).to_contain_text('Revoked')
+            controls.locator('summary').click()
             panel=page.locator('#contextual-discoveries')
             expect(panel.get_by_label('Discovery type').locator('option')).to_have_count(5)
             expect(panel.get_by_text('CNC controller',exact=True)).to_be_visible()

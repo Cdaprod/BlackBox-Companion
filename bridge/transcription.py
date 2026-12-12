@@ -241,6 +241,7 @@ class AudioWord(BaseModel):
 class AudioReceipt(BaseModel):
     model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
     state:Literal['completed','no_track','network_required','unavailable','cancelled']
+    failure_reason:str=Field(default='',max_length=100,pattern=r'^[a-z0-9_:-]*$')
     bins:list[AudioBin]=Field(default_factory=list,max_length=32)
     sample_rate:int=Field(default=16000,ge=8000,le=48000)
     classification_state:Literal['not_requested','unavailable','completed']='not_requested'
@@ -251,7 +252,7 @@ class AudioReceipt(BaseModel):
 class NativeAudio:
     """Persistent, owner-bound local-only DSP admission. One lease, idle vision first."""
     CHUNK_US=30_000_000
-    LEASE_SECONDS=120
+    LEASE_SECONDS=180
     def __init__(self,native):
         self.n=native;self.r=native.r
         with self.r.db() as db:
@@ -308,13 +309,15 @@ class NativeAudio:
             last=db.execute('SELECT updated FROM audio_admission WHERE owner=?',(owner,)).fetchone()
             if last and now-last[0]<60:return {'job':None,'reason':'cooldown'}
             if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
-                WHERE j.agent_id=? AND m.state IN ('queued','sampling','running') LIMIT 1""",(owner,)).fetchone():return {'job':None,'reason':'visual_backlog'}
+                WHERE j.agent_id=? AND m.state IN ('sampling','running') LIMIT 1""",(owner,)).fetchone():return {'job':None,'reason':'visual_backlog'}
             # A completed visual analysis is a locality hint, not proof that the
             # original is still local. Respect shared acquisition cooldowns and
             # rank previously network-required sources behind unblocked candidates.
             # Apply policy/stop filters before the bounded candidate limit.
             policy=self._policy(db)
             scope=policy.get('asset_ids') or []
+            acquisition=getattr(self.n,'acquisition',None)
+            network=bool(acquisition and acquisition.enabled(db))
             rows=db.execute("""SELECT n.asset_id,json_extract(n.payload,'$.revision'),n.local_id,json_extract(n.payload,'$.duration'),
                 coalesce(max(CASE WHEN c.state='completed' THEN c.end_us ELSE 0 END),0) AS cursor,max(coalesce(d.expires,0)>?) AS interested,
                 CASE WHEN f.reason IS NULL THEN 0 ELSE 1 END AS acquisition_risk,
@@ -328,7 +331,7 @@ class NativeAudio:
                 LEFT JOIN source_acquisition_failures f ON f.agent_id=n.agent_id AND f.asset_id=n.asset_id AND f.revision=a.revision
                 WHERE n.agent_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.media_type')='video'
                 AND json_extract(n.payload,'$.duration')>0
-                AND coalesce(f.next_attempt,0)<=?
+                AND (? OR coalesce(f.next_attempt,0)<=?)
                 AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording'))
                 AND (? OR n.asset_id IN (SELECT value FROM json_each(?)))
                 AND NOT EXISTS(SELECT 1 FROM indexing_progress e WHERE e.asset_id=n.asset_id AND e.revision=a.revision AND e.state='stopped')
@@ -339,35 +342,52 @@ class NativeAudio:
                 AND NOT EXISTS(SELECT 1 FROM audio_chunks f WHERE f.owner=n.agent_id AND f.asset=n.asset_id AND f.revision=a.revision AND f.epoch=? AND
                 (f.state='no_track' OR f.state='blocked' OR f.next_attempt>?))
                 ORDER BY acquisition_risk ASC,retry_hint ASC,interested DESC,visual_hint DESC,cursor ASC,n.asset_id LIMIT 128""",
-                (now,grant[2],owner,now,bool(policy.get('include_screen_media')),not scope,json.dumps(scope),grant[2],now)).fetchall()
+                (now,grant[2],owner,network,now,bool(policy.get('include_screen_media')),not scope,json.dumps(scope),grant[2],now)).fetchall()
             for asset,rev,local,duration,start,interested,_,_,_ in rows:
                 if not self._allowed(db,owner,asset,rev):continue
                 end=min(round(duration*1_000_000),start+self.CHUNK_US)
                 if end<=start:continue
                 lease=secrets.token_hex(24)
+                network_lease=acquisition.reserve(db,owner,asset,rev,'audio') if network else None
                 db.execute("""INSERT INTO audio_chunks(owner,asset,revision,start_us,end_us,state,attempts,lease,lease_until,epoch,updated)
                     VALUES(?,?,?,?,?,'claimed',1,?,?,?,?) ON CONFLICT(owner,asset,revision,start_us) DO UPDATE SET
                     state='claimed',attempts=CASE WHEN epoch=excluded.epoch THEN attempts+1 ELSE 1 END,payload=NULL,lease=excluded.lease,lease_until=excluded.lease_until,epoch=excluded.epoch,updated=excluded.updated""",
                     (owner,asset,rev,start,end,lease,now+self.LEASE_SECONDS,grant[2],now))
+                if network_lease:db.execute('INSERT INTO audio_acquisitions VALUES(?,?)',(lease,network_lease['id']))
                 db.execute('INSERT OR REPLACE INTO audio_admission VALUES(?,?)',(owner,now))
-                return {'job':{'lease':lease,'asset_id':asset,'revision':rev,'local_identifier':local,'start_us':start,'end_us':end,'network_allowed':False,'speech':bool(grant[1]),'classify':bool(interested or grant[1])}}
+                return {'job':{'lease':lease,'asset_id':asset,'revision':rev,'local_identifier':local,'start_us':start,'end_us':end,'network_allowed':bool(network_lease),'acquisition':network_lease,'speech':bool(grant[1]),'classify':bool(interested or grant[1])}}
             db.execute('INSERT OR REPLACE INTO audio_admission VALUES(?,?)',(owner,now))
         return {'job':None,'reason':'no_eligible_audio'}
+    def acquisition_active(self,owner,lease):
+        service=getattr(self.n,'acquisition',None)
+        if service is None:return True
+        with self.r.db() as db:row=db.execute('SELECT acquisition FROM audio_acquisitions WHERE audio_lease=?',(lease,)).fetchone()
+        return not row or service.active(owner,row[0])
+
     def active(self,owner,lease):
+        if not self.acquisition_active(owner,lease):return False
         if self.n.maintenance or self.n.inflight or self.n.keyword_busy or self.n.retrieval.governor.active:return False
         with self.r.db() as db:
             row=db.execute("""SELECT c.asset,c.revision FROM audio_chunks c JOIN audio_grants g ON g.owner=c.owner AND g.enabled=1 AND g.epoch=c.epoch
                 WHERE c.owner=? AND c.lease=? AND c.state='claimed' AND c.lease_until>?""",(owner,lease,time.time())).fetchone()
             if not row or not self._allowed(db,owner,*row):return False
             return not db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
-                WHERE j.agent_id=? AND m.state IN ('queued','sampling','running') LIMIT 1""",(owner,)).fetchone()
+                WHERE j.agent_id=? AND m.state IN ('sampling','running') LIMIT 1""",(owner,)).fetchone()
     def receive(self,owner,lease,b):
+        if not self.acquisition_active(owner,lease):raise HTTPException(409,'Acquisition policy expired or revoked')
         now=time.time()
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute("SELECT asset,revision,start_us,end_us,attempts,epoch FROM audio_chunks WHERE owner=? AND lease=? AND state='claimed' AND lease_until>?",(owner,lease,now)).fetchone()
             if not row:raise HTTPException(409,'Audio lease expired or unavailable')
             asset,rev,start,end,attempts,epoch=row
+            acquisition_receipt=None
+            acquisition=getattr(self.n,'acquisition',None)
+            if acquisition:
+                link=db.execute('SELECT acquisition FROM audio_acquisitions WHERE audio_lease=?',(lease,)).fetchone()
+                if link:
+                    acquisition_receipt=link[0]
+                    if not acquisition.active_in(db,owner,link[0]):raise HTTPException(409,'Acquisition policy changed before receipt publication')
             grant=db.execute('SELECT enabled,epoch,speech FROM audio_grants WHERE owner=?',(owner,)).fetchone()
             if not grant or not grant[0] or grant[1]!=epoch or not self._allowed(db,owner,asset,rev):raise HTTPException(409,'Audio authorization or source changed')
             if b.state=='completed':
@@ -398,7 +418,7 @@ class NativeAudio:
                 flush()
                 receipt=digest({'owner':owner,'asset':asset,'revision':rev,'start':start,'end':end,'epoch':epoch,'engine':'native-speech-v1'})
                 record={'id':receipt,'asset_id':asset,'revision':rev,'state':'completed','engine':'apple_speech_on_device',
-                        'native_audio_owner':owner,'grant_epoch':epoch,'cloud_used':False,'operator_verified':False,
+                        'native_audio_owner':owner,'grant_epoch':epoch,'cloud_used':False,'acquisition_receipt_id':acquisition_receipt,'operator_verified':False,
                         'words':words,'segments':segments,'text':' '.join(w['text'] for w in words),
                         'speech_evidence':'recognized_words' if words else 'no_words_recognized_not_proof_of_silence','coverage':'selected_interval_only'}
                 db.execute('INSERT OR REPLACE INTO transcripts VALUES(?,?,?,?,?)',(receipt,asset,rev,'completed',json.dumps(record)))
@@ -409,12 +429,16 @@ class NativeAudio:
             if state=='cancelled':
                 db.execute("UPDATE audio_chunks SET attempts=max(0,attempts-1) WHERE owner=? AND lease=?",(owner,lease))
                 state='retry_pending';delay=60
+            elif state=='network_required' and getattr(self.n,'acquisition',None) and self.n.acquisition.enabled(db):
+                # Budget deferral is not a failed download. Reconcile again after backoff.
+                db.execute("UPDATE audio_chunks SET attempts=max(0,attempts-1) WHERE owner=? AND lease=?",(owner,lease))
+                state='retry_pending';delay=300
             elif state not in ('completed','no_track'):
                 state='blocked' if attempts>=3 else 'retry_pending'
                 delay=(300,1800,7200)[min(attempts-1,2)]
             db.execute("""UPDATE audio_chunks SET state=?,payload=?,next_attempt=?,lease=NULL,lease_until=0,updated=?
                 WHERE owner=? AND lease=?""",(state,b.model_dump_json(),now+delay if delay else 0,now,owner,lease))
-            return {'state':state,'network_allowed':False}
+            return {'state':state,'network_allowed':bool(acquisition_receipt),'acquisition_receipt_id':acquisition_receipt}
     def status(self):
         with self.r.db() as db:
             rows=db.execute("""SELECT c.state,count(*),count(DISTINCT c.asset) FROM audio_chunks c
@@ -423,11 +447,14 @@ class NativeAudio:
                 JOIN audio_grants p ON p.owner=c.owner AND p.enabled=1 AND p.epoch=c.epoch GROUP BY c.state""").fetchall()
             return {'states':{state:{'chunks':n,'assets':assets} for state,n,assets in rows},
                     'authorized_agents':db.execute('SELECT count(*) FROM audio_grants p JOIN media_agents g ON g.id=p.owner AND g.revoked=0 WHERE p.enabled=1').fetchone()[0],
-                    'network_allowed':False,'max_concurrency':1,'chunk_seconds':30,'min_admission_seconds':60,'vectorization_required':False}
+                    'network_allowed':bool(getattr(self.n,'acquisition',None) and self.n.acquisition.enabled(db)),'max_concurrency':1,'chunk_seconds':30,'min_admission_seconds':60,'vectorization_required':False}
 
 def install_native_audio(app,native,require_auth):
     broker=NativeAudio(native)
     native.audio=broker
+    try:from .acquisition_policy import install as install_acquisition
+    except ImportError:from acquisition_policy import install as install_acquisition
+    install_acquisition(app,native,require_auth)
     @app.post('/api/media/agent/audio/grant')
     def audio_grant(req:Request,b:AudioGrant):return broker.grant(native.authenticate(req),b)
     @app.post('/api/media/agent/audio/claim')

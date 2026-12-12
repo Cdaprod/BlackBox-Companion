@@ -1554,6 +1554,38 @@ function initContextualDiscoveries(){
  query.oninput=()=>{reviewedQuery=null;save.disabled=true};visual.onchange=()=>{reviewedQuery=null;save.disabled=true};type.onchange=()=>{reviewedQuery=null;save.disabled=true;void load()};
  refreshContextualDiscoveries=load;
 }
+function initAcquisitionPolicy(){
+ const target=$('asset-workbench');if(!target)return;
+ const section=document.createElement('details');section.className='notice';section.id='acquisition-policy';
+ const heading=document.createElement('summary');heading.textContent='Autonomous media acquisition';
+ const explanation=document.createElement('p');explanation.textContent='One revocable capability for temporary local intelligence processing. Originals, external uploads and public publication remain outside this grant. Source copies are bounded and cleaned automatically. PhotoKit private caches and physical network traffic are not observable.';
+ const status=document.createElement('p');status.setAttribute('role','status');
+ const form=document.createElement('form');form.className='scene-actions';let current=null,dirty=false;
+ const fields={};
+ for(const [key,label,kind,min,max] of [['enabled','Authorized','checkbox'],['paused','Paused','checkbox'],['unmetered_only','Unmetered networks only','checkbox'],['max_concurrent','Concurrent acquisition ceiling','number',1,4],['temporary_budget_bytes','Temporary storage GiB','number',.25,20],['daily_source_bytes','Daily source byte budget GiB','number',.25,100],['max_source_bytes','Maximum source MiB','number',8,1024],['max_source_seconds','Maximum recording seconds','number',1,86400],['max_per_hour','Maximum acquisitions per hour','number',1,240]]){
+  const row=document.createElement('label'),input=document.createElement('input');input.type=kind;input.setAttribute('aria-label',label);if(kind==='number'){input.className='input';input.min=min;input.max=max;input.step=key.includes('budget')||key==='daily_source_bytes'?'.25':'1';input.style.maxWidth='120px'}
+  input.oninput=()=>{dirty=true};fields[key]=input;row.append(input,document.createTextNode(' '+label));form.append(row)
+ }
+ const save=document.createElement('button');save.type='submit';save.className='btn primary';save.textContent='Save authorized acquisition policy';
+ const refresh=document.createElement('button');refresh.type='button';refresh.className='btn';refresh.textContent='Refresh acquisition consumption';
+ const active=document.createElement('div');
+ function divisor(key){return key==='max_source_bytes'?1048576:key.endsWith('_bytes')?1073741824:1}
+ async function load(reset=false){try{
+  current=await requestBridge('/api/media/acquisition/policy');if(!section.isConnected)return;
+  if(reset||!dirty)for(const [key,input]of Object.entries(fields)){if(input.type==='checkbox')input.checked=current.policy[key];else input.value=current.policy[key]/divisor(key)}
+  status.textContent=(current.policy.enabled?(current.policy.paused?'Paused':'Authorized'):'Revoked / not authorized')+' · '+current.active.length+' active · '+(current.daily_accounted_source_bytes/1048576).toFixed(1)+' MiB accounted today · '+JSON.stringify(current.states)+' · Epoch '+current.epoch;
+  active.replaceChildren();for(const job of current.active){const row=document.createElement('p');row.textContent=job.purpose+' · '+(job.reserved_bytes/1048576)+' MiB reserved · expires '+new Date(job.expires_at*1000).toLocaleTimeString();active.append(row)}
+ }catch(e){status.textContent='Acquisition policy unavailable: '+e.message}}
+ async function write(policy,provenance){if(!current)return;save.disabled=true;try{
+  await requestBridge('/api/media/acquisition/policy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...policy,expected_epoch:current.epoch,confirmed:true,provenance})});dirty=false;await load(true)
+ }catch(e){status.textContent='Policy change rejected: '+e.message}finally{save.disabled=false}}
+ form.onsubmit=e=>{e.preventDefault();const policy={};for(const [key,input]of Object.entries(fields))policy[key]=input.type==='checkbox'?input.checked:Math.round(Number(input.value)*divisor(key));void write(policy,'Authenticated dashboard owner capability authorization')};
+ refresh.onclick=()=>{dirty=false;void load(true)};
+ for(const [label,patch] of [['Pause acquisition',{paused:true}],['Resume acquisition',{paused:false}],['Revoke acquisition',{enabled:false}]]){const button=document.createElement('button');button.type='button';button.className='btn';button.textContent=label;button.onclick=()=>{if(current)void write({...current.policy,...patch},'Authenticated dashboard owner control: '+label)};form.append(button)}
+ form.append(save,refresh);section.append(heading,explanation,status,form,active);target.prepend(section);section.addEventListener('toggle',()=>{if(section.open)void load()});
+ setInterval(()=>{if(section.open&&!document.hidden&&section.offsetParent!==null)void load()},10000)
+}
+initAcquisitionPolicy();
 initContextualDiscoveries();
 
 // Event review uses current source references, not exported movies.
@@ -1685,10 +1717,11 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
    if(!/^[0-9a-f]{48}$/.test(state.session_id))return null;
    key=state.session_id;
    if(closed){release();return null}
-   if(state.asset_id!==asset||state.revision!==revision||state.network_allowed!==false||state.original_export!==false||state.start!==start||!Number.isFinite(state.end)||state.end<=start||state.end-start>30.001||(end!==null&&state.end>end+0.001)){release();return null}
-   const boundEnd=state.end;let approved=false;
+   if((state.network_allowed===true&&state.policy_managed!==true)||state.asset_id!==asset||state.revision!==revision||typeof state.network_allowed!=='boolean'||state.original_export!==false||state.start!==start||!Number.isFinite(state.end)||state.end<=start||state.end-start>30.001||(end!==null&&state.end>end+0.001)){release();return null}
+   const boundEnd=state.end;let approved=state.network_allowed===true;
    for(let i=0;i<35&&!closed;i++){
     if(state.asset_id!==asset||state.revision!==revision||state.session_id!==key||state.start!==start||state.end!==boundEnd){release();return null}
+    if(state.policy_managed===true)approved=state.network_allowed===true;
     if(state.original_export!==false||state.network_allowed!==approved){release();return null}
     if(state.state==='network_required'&&!approved){
      if(!askNetwork||!await askNetwork()||closed){failure='iCloud retrieval not approved';release();return null}
@@ -1700,7 +1733,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
      if(state.url!==expected||!Number.isFinite(state.source_duration)||state.source_duration<boundEnd){release();return null}
      return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true};
     }
-    if(!['queued','claimed'].includes(state.state)){failure='Local video representation unavailable';break;}
+    if(!['queued','claimed','policy_deferred'].includes(state.state)){failure='Local video representation unavailable'+(state.failure_reason?' · '+state.failure_reason:'');break;}
     await new Promise(r=>setTimeout(r,1800));
     if(closed)return null;
     state=await requestBridge('/api/media/browser-previews/'+key);

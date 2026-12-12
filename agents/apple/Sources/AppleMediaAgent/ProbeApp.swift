@@ -194,6 +194,7 @@ import Darwin
     private let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BlackBoxCompanion")
 
     init() {
+        ManagedAcquisition.cleanupAbandoned()
         do {
             client = try CompanionClient(configuration:support.appendingPathComponent("apple-agent.json"))
             connectionStatus = "Pairing loaded · awaiting bridge connection"
@@ -303,10 +304,14 @@ import Darwin
             (authorization == .authorized || authorization == .limited)
         return (enabled,enabled && UserDefaults.standard.bool(forKey:"localSpeechIntelligence") && SFSpeechRecognizer.authorizationStatus() == .authorized)
     }
+    private func memoryPressureSafe()->Bool {
+        var level:Int32=0;var size=MemoryLayout<Int32>.size
+        return sysctlbyname("kern.memorystatus_vm_pressure_level",&level,&size,nil,0)==0 && level==1
+    }
     private func audioWorkPermitted(speech:Bool)->Bool {
         let consent=audioConsent()
         return consent.enabled && (!speech || consent.speech) && !Task.isCancelled && !updateRequested && !previewLoading &&
-            !ProcessInfo.processInfo.isLowPowerModeEnabled && [.nominal,.fair].contains(ProcessInfo.processInfo.thermalState)
+            !ProcessInfo.processInfo.isLowPowerModeEnabled && [.nominal,.fair].contains(ProcessInfo.processInfo.thermalState) && memoryPressureSafe()
     }
     private func syncAudioGrant(_ client:CompanionClient) async throws -> (enabled:Bool,speech:Bool) {
         let previous=audioGrantUpdate,generation=UUID()
@@ -337,12 +342,43 @@ import Darwin
             guard let job=reply["job"] as? [String:Any],let lease=job["lease"] as? String,
                   let local=job["local_identifier"] as? String,let rev=job["revision"] as? String,
                   let start=job["start_us"] as? Int64,let end=job["end_us"] as? Int64,
-                  job["network_allowed"] as? Bool == false else {return}
+                  let networkAllowed=job["network_allowed"] as? Bool else {return}
             let speech=consent.speech && (job["speech"] as? Bool == true)
+            let acquisition=job["acquisition"] as? [String:Any]
+            let acquisitionID=acquisition?["id"] as? String
+            var acquired:ManagedAcquisition.Source?
+            var acquisitionState="unused"
+            defer {
+                acquired?.cleanup()
+                if let acquisitionID {
+                    let count=acquired?.bytes ?? 0,state=acquisitionState
+                    Task {_=try? await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",["actual_bytes":count,"state":state],timeout:5)}
+                }
+            }
             var result:[String:Any]=["state":"unavailable"]
             if let asset=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(asset)==rev,audioWorkPermitted(speech:speech) {
-                let (source,cloud)=await MediaAccess.localAudioSource(asset) {
+                var (source,cloud)=await MediaAccess.localAudioSource(asset) {
                     self.audioWorkPermitted(speech:speech) && AssetDiscovery.revision(asset)==rev
+                }
+                if source == nil,networkAllowed,let acquisitionID,
+                   let maximum=acquisition?["max_source_bytes"] as? Int,let unmetered=acquisition?["unmetered_only"] as? Bool,
+                   audioWorkPermitted(speech:speech) {
+                    acquisitionState="failed"
+                    let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered)}
+                    let watchdog=Task {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds:1_000_000_000)
+                            if Task.isCancelled {return}
+                            let active=try? await client.post("api/media/agent/acquisition/"+acquisitionID+"/active",timeout:3)
+                            if !audioWorkPermitted(speech:speech) || active?["active"] as? Bool != true {worker.cancel();return}
+                        }
+                    }
+                    do {
+                        acquired=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+                        if let acquired {source=AVURLAsset(url:acquired.url);acquisitionState="completed"}
+                    } catch ManagedAcquisition.Failure.networkPolicy {acquisitionState="unused";result=["state":"cancelled"]}
+                    catch {result=["state":"unavailable","failure_reason":ManagedAcquisition.failureCode(error)]}
+                    watchdog.cancel()
                 }
                 if let source,audioWorkPermitted(speech:speech) {
                     let active=try? await client.post("api/media/agent/audio/"+lease+"/active",timeout:3)
@@ -363,7 +399,7 @@ import Darwin
                         catch {result=["state":worker.isCancelled ? "cancelled":"unavailable"]}
                     } else {result=["state":"cancelled"]}
                 } else if source != nil {result=["state":"cancelled"]}
-                else if cloud {result=["state":"network_required"]}
+                else if cloud && !networkAllowed {result=["state":"network_required"]}
                 if AssetDiscovery.revision(asset) != rev {result=["state":"cancelled"]}
             }
             let current=audioConsent()
@@ -375,6 +411,31 @@ import Darwin
             _=try await client.post("api/media/agent/audio/"+lease+"/receipt",result,timeout:8)
         } catch {audioGrantSynced=nil}
     }
+    @Published var acquisitionSummary="Loading acquisition policy…"
+    private var acquisitionEpoch=0
+    func refreshAcquisitionPolicy() {
+        guard let client else {return}
+        Task {
+            do {
+                let value=try await client.post("api/media/agent/acquisition/policy",timeout:5)
+                acquisitionEpoch=value["epoch"] as? Int ?? 0
+                let policy=value["policy"] as? [String:Any] ?? [:]
+                let enabled=policy["enabled"] as? Bool == true,paused=policy["paused"] as? Bool == true
+                acquisitionSummary="Policy: \(enabled ? (paused ? "Paused":"Authorized") : "Revoked") · \((value["active"] as? [Any])?.count ?? 0) active · \(value["daily_accounted_source_bytes"] as? Int ?? 0) accounted bytes today · \(policy["max_per_hour"] as? Int ?? 0) requests/hour"
+                let states=value["states"] as? [String:Any] ?? [:]
+                acquisitionSummary += "\nTemporary budget \((policy["temporary_budget_bytes"] as? Int ?? 0)/1073741824) GiB · daily source budget \((policy["daily_source_bytes"] as? Int ?? 0)/1073741824) GiB · source ceiling \((policy["max_source_bytes"] as? Int ?? 0)/1048576) MiB · unmetered only: \(policy["unmetered_only"] as? Bool ?? true) · failed \(states["failed"] as? Int ?? 0) · expired \(states["expired"] as? Int ?? 0)"
+
+            } catch {acquisitionSummary="Acquisition policy unavailable"}
+        }
+    }
+    func controlAcquisition(_ action:String) {
+        guard let client else {return}
+        Task {
+            _=try? await client.post("api/media/agent/acquisition/control",["expected_epoch":acquisitionEpoch,"action":action],timeout:5)
+            refreshAcquisitionPolicy()
+        }
+    }
+
     func updateAudioSettings() {
         guard let client else {return}
         audioGrantSynced=nil
@@ -392,7 +453,7 @@ import Darwin
             do {try await BrowserPreviewWorker.process(job,client:client)}
             catch {
                 if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({ "0123456789abcdef".contains($0) }) {
-                    _=try? await client.post("api/media/agent/browser-previews/"+key+"/fail",timeout:5)
+                    _=try? await client.post("api/media/agent/browser-previews/"+key+"/fail",["reason":ManagedAcquisition.failureCode(error)],timeout:5)
                 }
             }
             return true
@@ -893,6 +954,16 @@ import Darwin
             guard let rawSampling=job["sampling"] as? [String:Any] else {throw AnalysisSamplingPolicy.Invalid.sampling}
             let sampling=try AnalysisSamplingPolicy.parse(rawSampling)
             failure="source_unavailable"
+            var managedVisual:ManagedAcquisition.Source?
+            let visualAcquisition=job["acquisition"] as? [String:Any]
+            let visualAcquisitionID=visualAcquisition?["id"] as? String
+            defer {
+                managedVisual?.cleanup()
+                if let visualAcquisitionID {
+                    let bytes=managedVisual?.bytes ?? 0,state=managedVisual == nil ? "failed":"completed"
+                    Task {_=try? await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/receipt",["actual_bytes":bytes,"state":state],timeout:5)}
+                }
+            }
             var item:AVPlayerItem?
             if sampling.networkAllowed {
                 // A bridge flag alone is not permission to fetch iCloud video.
@@ -903,7 +974,23 @@ import Darwin
                 }
                 networkRetryGrant=nil
                 automaticNetworkGrant=false
-                (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,timeout:try budget(45))
+                if let visualAcquisitionID,let maximum=visualAcquisition?["max_source_bytes"] as? Int,
+                   let unmetered=visualAcquisition?["unmetered_only"] as? Bool {
+                    let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered)}
+                    let watchdog=Task {
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds:1_000_000_000)
+                            if Task.isCancelled {return}
+                            let permitted=try? await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/active",timeout:3)
+                            if permitted?["active"] as? Bool != true {worker.cancel();return}
+                        }
+                    }
+                    defer {watchdog.cancel()}
+                    managedVisual=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+                    if let managedVisual {item=AVPlayerItem(url:managedVisual.url)}
+                } else {
+                    (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,timeout:try budget(45))
+                }
             } else {
                 // A missing high-quality representation does not establish
                 // that PhotoKit has no locally usable fast representation.
@@ -1621,8 +1708,15 @@ struct LibraryBrowser: View {
             Form {
                 Toggle("Automatically retrieve deferred iCloud videos",isOn:$automaticCloudHydration)
                 Text("Off by default. Apple may download video data. Fast representations, one request at a time, up to 12 per hour and two minutes per video. Turning this off prevents new automatic retrievals.").font(.caption)
-                Toggle("Analyze locally available audio",isOn:$localAudioIntelligence)
-                Text("Off by default. Uses idle visual-worker capacity for bounded audio measurements and selected sound classification. No iCloud retrieval or audio export.").font(.caption)
+                Text(probe.acquisitionSummary).font(.caption)
+                HStack {
+                    Button("Refresh acquisition policy") {probe.refreshAcquisitionPolicy()}
+                    Button("Pause") {probe.controlAcquisition("pause")}
+                    Button("Resume") {probe.controlAcquisition("resume")}
+                    Button("Revoke") {probe.controlAcquisition("revoke")}
+                }
+                Toggle("Analyze authorized audio",isOn:$localAudioIntelligence)
+                Text("Off by default. Uses idle visual-worker capacity for bounded audio measurements and selected sound classification. Uses temporary iCloud copies only within the persistent acquisition policy. No audio export or cloud recognition.").font(.caption)
                 Toggle("Recognize speech on this Mac",isOn:$localSpeechIntelligence).disabled(!localAudioIntelligence)
                 Button("Request Speech permission") {
                     SFSpeechRecognizer.requestAuthorization { status in
@@ -1632,7 +1726,8 @@ struct LibraryBrowser: View {
                 Text("Speech: "+speechPermission+" · on-device only, no cloud fallback.").font(.caption)
                 Toggle("Use video capture locations for discovery",isOn:$collectVideoLocations)
                 Text("Optional rounded coordinates from existing Photos metadata. No reverse geocoding or original media reads. Changing this setting refreshes the catalog metadata; previous observations are replaced as pages arrive.").font(.caption)
-            }.padding(20).frame(width:440)
+            }.padding(20).frame(width:600)
+            .task {while !Task.isCancelled {probe.refreshAcquisitionPolicy();try? await Task.sleep(nanoseconds:10_000_000_000)}}
             .onChange(of:localAudioIntelligence){_,_ in probe.updateAudioSettings()}
             .onChange(of:localSpeechIntelligence){_,_ in probe.updateAudioSettings()}
         }

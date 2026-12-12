@@ -27,6 +27,10 @@ class Chunk(BaseModel):
     data:str=Field(min_length=1,max_length=699052)
     final:bool=Field(strict=True)
 
+class FailureReceipt(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    reason:str=Field(default='unavailable',max_length=100,pattern=r'^[a-z0-9_:-]+$')
+
 @dataclass
 class Session:
     key:str
@@ -42,10 +46,15 @@ class Session:
     network_allowed:bool=False
     data:bytearray=field(default_factory=bytearray)
     timer:object=None
+    acquisition:dict|None=None
+    failure_reason:str=''
+    policy_managed:bool=False
+    next_policy_attempt:float=0
 
 class BrowserPreviews:
-    def __init__(self,runtime):
+    def __init__(self,runtime,native=None):
         self.r=runtime
+        self.native=native or getattr(runtime,'native',None)
         self.lock=threading.RLock()
         self.sessions={}
         self.workers={}
@@ -53,6 +62,9 @@ class BrowserPreviews:
         with self.lock:
             s=self.sessions.pop(key,None)
             if s:
+                if s.acquisition:
+                    try:self.native.acquisition.finish(s.agent,s.acquisition['id'],len(s.data),'completed' if s.state=='ready' else 'failed')
+                    except ValueError:pass
                 s.data.clear()
                 if s.timer:s.timer.cancel()
     def source(self,asset,revision,agent=None,local=None):
@@ -68,7 +80,7 @@ class BrowserPreviews:
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
-        if time.monotonic()>=s.expiry or not self.source(s.asset_id,s.revision,s.agent,s.local_id):
+        if (s.acquisition and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not self.source(s.asset_id,s.revision,s.agent,s.local_id):
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
         return s
     def view(self,s):
@@ -76,7 +88,7 @@ class BrowserPreviews:
                 'start':s.start,'end':s.end,'source_duration':s.duration,
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
-                'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed}
+                'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason}
     def open(self,b):
         with self.lock:
             source=self.source(b.asset_id,b.revision)
@@ -91,6 +103,9 @@ class BrowserPreviews:
             if len(self.sessions)>=4 or sum(s.agent==agent for s in self.sessions.values())>=2:raise HTTPException(429,'Preview capacity reached; close another preview')
             key=secrets.token_hex(24)
             s=Session(key,b.asset_id,b.revision,agent,local,b.start,end,duration,time.monotonic()+TTL)
+            service=getattr(self.native,'acquisition',None)
+            if service:
+                with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
             return self.view(s)
@@ -101,10 +116,11 @@ class BrowserPreviews:
             for key in list(self.sessions):
                 try:s=self.get(key,agent)
                 except HTTPException:continue
+                if s.state=='policy_deferred' and time.monotonic()>=s.next_policy_attempt:self.admit_policy(s)
                 if s.state!='queued':continue
                 s.state='claimed'
                 return {'job':{'session_id':key,'asset_id':s.asset_id,'revision':s.revision,'local_identifier':s.local_id,
-                        'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'network_allowed':s.network_allowed}}
+                        'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'network_allowed':s.network_allowed,'acquisition':s.acquisition}}
             return {'job':None}
     def receive(self,agent,key,b):
         with self.lock:
@@ -125,16 +141,27 @@ class BrowserPreviews:
             self.workers.pop(agent,None)
             for key,s in list(self.sessions.items()):
                 if s.agent==agent:self.remove(key)
+    def admit_policy(self,s):
+        service=self.native.acquisition
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            s.acquisition=service.reserve(db,s.agent,s.asset_id,s.revision,'preview')
+        s.network_allowed=bool(s.acquisition)
+        s.state='queued' if s.acquisition else 'policy_deferred'
+        s.next_policy_attempt=time.monotonic()+15
+
     def network_required(self,agent,key):
         with self.lock:
             s=self.get(key,agent)
             if s.state!='claimed' or s.network_allowed or s.data:
                 raise HTTPException(409,'Network approval not applicable')
             s.state='network_required'
+            if s.policy_managed:self.admit_policy(s)
             return self.view(s)
     def approve_network(self,key):
         with self.lock:
             s=self.get(key)
+            if s.policy_managed:raise HTTPException(409,'Policy-managed acquisition awaits budget or resume')
             if s.state!='network_required' or s.network_allowed:
                 raise HTTPException(409,'No pending network approval')
             s.network_allowed=True
@@ -144,11 +171,11 @@ class BrowserPreviews:
             s.expiry=time.monotonic()+TTL
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
             return self.view(s)
-    def fail(self,agent,key):
+    def fail(self,agent,key,reason='unavailable'):
         with self.lock:
             s=self.get(key,agent)
             if s.state!='claimed':raise HTTPException(409,'Preview no longer claimed')
-            s.data.clear();s.state='unavailable'
+            s.data.clear();s.state='unavailable';s.failure_reason=reason
             return self.view(s)
     def video(self,key,req):
         with self.lock:
@@ -171,7 +198,7 @@ class BrowserPreviews:
             return Response(b'' if req.method=='HEAD' else bytes(memoryview(s.data)[lo:hi+1]),status_code=status,media_type='video/mp4',headers=headers)
 
 def install(app,native,require_auth):
-    broker=BrowserPreviews(native.r)
+    broker=BrowserPreviews(native.r,native)
     native.browser_previews=broker
     @app.post('/api/media/browser-previews')
     def open_preview(req:Request,b:OpenPreview):
@@ -203,5 +230,5 @@ def install(app,native,require_auth):
     def network_required(req:Request,key:str):
         return broker.network_required(native.authenticate(req),key)
     @app.post('/api/media/agent/browser-previews/{key}/fail')
-    def fail(req:Request,key:str):
-        return broker.fail(native.authenticate(req),key)
+    def fail(req:Request,key:str,b:FailureReceipt|None=None):
+        return broker.fail(native.authenticate(req),key,b.reason if b else 'unavailable')

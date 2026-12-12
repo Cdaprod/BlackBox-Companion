@@ -608,7 +608,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if preview_refresh or browser_only:sampling={**sampling,'browser_preview_epoch':int(time.time()/120)}
         if automatic_network_retry and not network_retry:raise ValueError('Explicit network acquisition contract required')
         if network_retry:
-            if expected_owner is None or expected_revision is None or purpose!='perception' or browser_only or not 0<duration<=120 or 'window_start' in sampling:
+            acquisition=getattr(self,'acquisition',None)
+            with self.r.db() as policy_db:source_limit=acquisition.read(policy_db)['policy']['max_source_seconds'] if acquisition else 120
+            if expected_owner is None or expected_revision is None or purpose!='perception' or browser_only or not 0<duration<=source_limit or 'window_start' in sampling:
                 raise ValueError('Explicit current short-video retry required')
             sampling={**sampling,'network_access':True,'user_network_retry':'v1'}
             if automatic_network_retry:sampling={**sampling,'automatic_network_retry':'v1'}
@@ -652,6 +654,12 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 for expired_key in expired:
                     db.execute('DELETE FROM native_jobs WHERE key=?',(expired_key,));db.execute('DELETE FROM media_analysis WHERE key=?',(expired_key,))
             if db.execute('SELECT count(*) FROM media_analysis WHERE state IN ("queued","sampling","running") AND updated>?',(time.time()-900,)).fetchone()[0]>=100:raise ValueError('Analysis queue full')
+            if network_retry and getattr(self,'acquisition',None):
+                capability=self.acquisition.read(db)
+                if capability['epoch']>0:
+                    reservation=self.acquisition.reserve(db,expected_owner,asset_id,a['revision'],'visual')
+                    if not reservation:raise PreviewAdmissionDeferred('Persistent acquisition policy deferred admission')
+                    payload['acquisition']=reservation
             db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state="queued",updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],'queued',time.time(),None,None))
             db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,node[0],json.dumps(payload)))
         return self.r.job(key)
@@ -661,6 +669,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if self.maintenance or self.keyword_busy:return None
         policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
         if not policy.get('enabled') or policy.get('mode')!='perception':return None
+        acquisition=getattr(self,'acquisition',None)
+        if acquisition and acquisition.read(db)['epoch']>0 and not acquisition.enabled(db):return None
         if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
             WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
             AND (m.state IN ('queued','sampling','running') OR m.updated>?) LIMIT 1""",(agent,now-90)).fetchone():return None
@@ -766,6 +776,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             now=time.time()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_chunks'").fetchone() and db.execute("SELECT 1 FROM audio_chunks WHERE state='claimed' AND lease_until>? LIMIT 1",(now,)).fetchone():return {'job':None}
             active=db.execute('SELECT j.key,j.payload,a.state FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE (a.state="sampling" AND j.lease_until>?) OR (a.state="running" AND a.updated>?)',(now,now-900)).fetchall()
             # One source extraction at a time; allow overlapping different inference lanes.
             if any(state=='sampling' for _,_,state in active):return {'job':None}
@@ -824,6 +835,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         db.execute("UPDATE media_analysis SET state='cancelled',error='Automatic network gap no longer eligible',updated=? WHERE key=?",(now,key))
                         continue
                 if payload["sampling"].get("network_access"):
+                    capability=getattr(self,'acquisition',None)
+                    if capability and capability.read(db)['epoch']>0 and payload['sampling'].get('automatic_network_retry') and not payload.get('acquisition'):
+                        db.execute("UPDATE media_analysis SET state='cancelled',error='Persistent acquisition reservation required',updated=? WHERE key=?",(now,key))
+                        continue
+                    if payload.get('acquisition') and not self.acquisition.active(agent,payload['acquisition']['id']):
+                        db.execute("UPDATE media_analysis SET state='cancelled',error='Acquisition policy revoked or expired',updated=? WHERE key=?",(now,key))
+                        continue
                     if payload.get("network_retry_expires",0)<=now:
                         db.execute("UPDATE media_analysis SET state='cancelled',error='Network acquisition grant expired',updated=? WHERE key=?",(now,key))
                         continue
@@ -922,6 +940,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 image.verify()
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
+            if p.get('acquisition') and not self.acquisition.active_in(db,agent,p['acquisition']['id']):raise ValueError('Acquisition authorization changed before frame publication')
             # The lease and source may have changed during JPEG verification.
             # Recheck the exact job, owner and revision in the publication transaction.
             now=time.time()

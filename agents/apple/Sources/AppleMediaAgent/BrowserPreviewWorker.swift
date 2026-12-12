@@ -29,6 +29,26 @@ import AppleMediaCore
         }
         try await active()
         guard let asset=current() else {throw Failure.unavailable}
+        var acquired:ManagedAcquisition.Source?
+        defer {acquired?.cleanup()}
+        let source:AVAsset
+        if networkAllowed,let grant=job["acquisition"] as? [String:Any],let acquisitionID=grant["id"] as? String,
+           let maximum=grant["max_source_bytes"] as? Int,let unmetered=grant["unmetered_only"] as? Bool {
+            let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered)}
+            let watchdog=Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds:1_000_000_000)
+                    if Task.isCancelled {return}
+                    let allowed=try? await client.post("api/media/agent/acquisition/"+acquisitionID+"/active",timeout:3)
+                    if allowed?["active"] as? Bool != true {worker.cancel();return}
+                }
+            }
+            defer {watchdog.cancel()}
+            acquired=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+            guard let acquired else {throw Failure.unavailable}
+            source=AVURLAsset(url:acquired.url)
+            _=try await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",["actual_bytes":acquired.bytes,"state":"active"],timeout:5)
+        } else {
         let (item,info)=await MediaAccess.requestVideo(asset,network:networkAllowed,original:false,highQuality:true)
         if item == nil && !networkAllowed {
             let error=info?[PHImageErrorKey] as? NSError
@@ -36,13 +56,13 @@ import AppleMediaCore
                 (error?.domain == PHPhotosErrorDomain && error?.code == PHPhotosError.Code.networkAccessRequired.rawValue) {
                 try await active()
                 let result=try await client.post(route+"/network-required",timeout:5)
-                guard result["state"] as? String == "network_required" else {throw Failure.inactive}
+                guard let state=result["state"] as? String,["network_required","queued","policy_deferred"].contains(state) else {throw Failure.inactive}
                 return
             }
         }
-        guard let item,let source=item.asset as? AVURLAsset,source.url.isFileURL,
-              source.url.host == nil || source.url.host == "" || source.url.host == "localhost"
-        else {throw Failure.unavailable}
+        guard let item,await MediaAccess.verifiedLocalRepresentation(item.asset) else {throw Failure.unavailable}
+        source=item.asset
+        }
         try await active()
         let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionBrowserPreview-"+UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
