@@ -57,7 +57,7 @@ def test_thumbnail_telemetry_redacts_sources_and_counts_recoveries():
     pending = SimpleNamespace(state='claimed', lease_until=0.0, created=0.0)
     broker = SimpleNamespace(lock=RLock(),requests={('owner-secret','asset-secret','revision'):pending},
         images={},misses={},max_pending=384)
-    cache=sqlite3.connect(':memory:')
+    cache=sqlite3.connect(':memory:',check_same_thread=False)  # TestClient uses a worker thread.
     cache.executescript("""
         CREATE TABLE prepared(kind TEXT,state TEXT);
         CREATE TABLE prepared_poster_legacy_recovery(recovered REAL);
