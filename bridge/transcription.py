@@ -210,7 +210,7 @@ import math
 import secrets
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal
+from typing import Literal, Annotated
 
 class AudioGrant(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -227,8 +227,8 @@ class AudioBin(BaseModel):
     # Optional backward-compatible source-local acoustic observations.
     # Chroma is spectral pitch-class evidence, not proof of a composition;
     # energy_onset is a 100-ms energy-rise envelope, not verified musical beats.
-    chroma:list[float]|None=Field(default=None,min_length=12,max_length=12)
-    energy_onset:list[float]|None=Field(default=None,min_length=1,max_length=10)
+    chroma:list[Annotated[float,Field(ge=0,le=1)]]|None=Field(default=None,min_length=12,max_length=12)
+    energy_onset:list[Annotated[float,Field(ge=0,le=1)]]|None=Field(default=None,min_length=1,max_length=10)
 
 class SoundLabel(BaseModel):
     model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
