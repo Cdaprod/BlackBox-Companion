@@ -1,6 +1,9 @@
 """Pure admission decisions for immutable contextual project refinements."""
 import unittest
-from bridge.project_refinement import refinement_action
+try:
+    from bridge.project_refinement import refinement_action
+except ImportError:
+    from project_refinement import refinement_action
 
 def source(asset,records,revision="r1"):
     return dict(asset_id=asset,revision=revision,
