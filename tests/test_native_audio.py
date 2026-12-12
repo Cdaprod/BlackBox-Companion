@@ -302,3 +302,35 @@ def test_audio_scope_filters_before_candidate_limit(native):
         db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,asset_ids=[selected]).model_dump_json(),))
     lane.grant(owner,AudioGrant(enabled=True))
     assert lane.claim(owner)['job']['asset_id']==selected
+
+
+def test_audio_prefers_fresh_visual_success_and_unattempted_sources(native):
+    from bridge.transcription import NativeAudio,AudioGrant,AudioReceipt
+    owner=native.pair('Mac')['agent_id']
+    assets=[]
+    for i in range(3):
+        body=reference()
+        body.assets[0].local_identifier='audio-fresh-'+str(i)
+        body.assets[0].cloud_identifier='audio-fresh-'+str(i)
+        assets.append(native.discover(owner,body)['assets'][0]['asset_id'])
+    lane=NativeAudio(native)
+    now=time.time()
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True).model_dump_json(),))
+        for i,asset in enumerate(assets):
+            key='visual-fresh-'+str(i)
+            db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',(key,owner,'{}',0))
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',(key,asset,'r1','completed',now+i-10,'{}',None))
+    lane.grant(owner,AudioGrant(enabled=True))
+    first=lane.claim(owner)['job']
+    assert first['asset_id']==assets[2]
+    lane.receive(owner,first['lease'],AudioReceipt(state='network_required'))
+    with native.r.db() as db:
+        db.execute('UPDATE audio_admission SET updated=0')
+        db.execute('UPDATE audio_chunks SET next_attempt=0')
+    second=lane.claim(owner)['job']
+    assert second['asset_id']==assets[1]
+    assert second['network_allowed'] is False
+    lane.receive(owner,second['lease'],AudioReceipt(state='no_track'))
+    with native.r.db() as db:db.execute('UPDATE audio_admission SET updated=0')
+    assert lane.claim(owner)['job']['asset_id']==assets[0]

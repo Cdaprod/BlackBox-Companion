@@ -1,0 +1,5 @@
+**
+!bridge/
+!bridge/Caddyfile
+!bridge/Dockerfile.caddy
+!blackbox-portable-dashboard.html

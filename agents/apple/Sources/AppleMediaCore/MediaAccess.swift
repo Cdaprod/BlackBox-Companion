@@ -73,6 +73,23 @@ public enum MediaAccess {
         return (nil,reply.1)
     }
 
+    /// Match the visual worker's local-only acquisition fallbacks. Neither a
+    /// PhotoKit callback nor a player item alone establishes local residency.
+    @MainActor public static func localAudioSource(_ asset:PHAsset, permitted:() -> Bool) async -> (AVAsset?,Bool) {
+        guard permitted() else {return (nil,false)}
+        let (fast,cloud)=await localCurrentVideo(asset,timeout:8)
+        guard permitted() else {return (nil,false)}
+        if let fast {return (fast,false)}
+        let (item,info)=await requestVideo(asset,network:false,original:false,timeout:8)
+        guard permitted() else {return (nil,false)}
+        if let item,await verifiedLocalRepresentation(item.asset),permitted() {return (item.asset,false)}
+        guard permitted() else {return (nil,false)}
+        let (full,fullCloud)=await localCurrentVideo(asset,timeout:10,highQuality:true)
+        guard permitted() else {return (nil,false)}
+        if let full {return (full,false)}
+        return (nil,cloud || fullCloud || networkRequired(info))
+    }
+
     /// Request only the original AVAsset with PhotoKit network access disabled.
     /// Do not play, export, decode, or read the resource into application storage.
     static func localOriginal(_ asset: PHAsset, seconds: Double) async throws -> (AVAsset?, OriginalAccess) {

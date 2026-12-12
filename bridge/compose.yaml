@@ -49,14 +49,16 @@ services:
     security_opt:
       - no-new-privileges:true
   caddy:
-    image: caddy:2-alpine
+    image: blackbox-companion-dashboard:local
+    build:
+      context: ..
+      dockerfile: bridge/Dockerfile.caddy
+      pull: false
     restart: unless-stopped
     ports:
       - "${COMPANION_BIND_IP:-0.0.0.0}:8443:8443"
     env_file: .env
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
-      - ../blackbox-portable-dashboard.html:/srv/dashboard/blackbox-portable-dashboard.html:ro
       - caddy-data:/data
       - caddy-config:/config
     depends_on:

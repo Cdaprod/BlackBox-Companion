@@ -1,0 +1,7 @@
+FROM caddy:2-alpine
+# Publish one immutable release, never a mutable single-file host bind.
+COPY bridge/Caddyfile /etc/caddy/Caddyfile
+COPY blackbox-portable-dashboard.html /srv/dashboard/blackbox-portable-dashboard.html
+RUN test -s /srv/dashboard/blackbox-portable-dashboard.html \
+    && grep -q '</html>' /srv/dashboard/blackbox-portable-dashboard.html \
+    && test "$(grep -o '</script>' /srv/dashboard/blackbox-portable-dashboard.html | wc -l)" -ge 3

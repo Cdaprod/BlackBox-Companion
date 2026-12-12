@@ -313,8 +313,9 @@ class NativeAudio:
             rows=db.execute("""SELECT n.asset_id,json_extract(n.payload,'$.revision'),n.local_id,json_extract(n.payload,'$.duration'),
                 coalesce(max(CASE WHEN c.state='completed' THEN c.end_us ELSE 0 END),0) AS cursor,max(coalesce(d.expires,0)>?) AS interested,
                 CASE WHEN f.reason IS NULL THEN 0 ELSE 1 END AS acquisition_risk,
-                EXISTS(SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
-                    WHERE m.asset_id=n.asset_id AND m.revision=a.revision AND j.agent_id=n.agent_id AND m.state='completed') AS visual_hint
+                coalesce((SELECT max(m.updated) FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                    WHERE m.asset_id=n.asset_id AND m.revision=a.revision AND j.agent_id=n.agent_id AND m.state='completed'),0) AS visual_hint,
+                max(CASE WHEN c.state='retry_pending' THEN 1 ELSE 0 END) AS retry_hint
                 FROM native_assets n JOIN media_assets a ON a.id=n.asset_id AND a.revision=json_extract(n.payload,'$.revision')
                 JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
                 LEFT JOIN audio_chunks c ON c.owner=n.agent_id AND c.asset=n.asset_id AND c.revision=a.revision AND c.epoch=?
@@ -332,9 +333,9 @@ class NativeAudio:
                 HAVING cursor<round(json_extract(n.payload,'$.duration')*1000000)
                 AND NOT EXISTS(SELECT 1 FROM audio_chunks f WHERE f.owner=n.agent_id AND f.asset=n.asset_id AND f.revision=a.revision AND f.epoch=? AND
                 (f.state='no_track' OR f.state='blocked' OR f.next_attempt>?))
-                ORDER BY acquisition_risk ASC,interested DESC,visual_hint DESC,cursor ASC,n.asset_id LIMIT 128""",
+                ORDER BY acquisition_risk ASC,retry_hint ASC,interested DESC,visual_hint DESC,cursor ASC,n.asset_id LIMIT 128""",
                 (now,grant[2],owner,now,bool(policy.get('include_screen_media')),not scope,json.dumps(scope),grant[2],now)).fetchall()
-            for asset,rev,local,duration,start,interested,_,_ in rows:
+            for asset,rev,local,duration,start,interested,_,_,_ in rows:
                 if not self._allowed(db,owner,asset,rev):continue
                 end=min(round(duration*1_000_000),start+self.CHUNK_US)
                 if end<=start:continue
