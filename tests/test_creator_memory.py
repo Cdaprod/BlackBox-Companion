@@ -71,6 +71,8 @@ def test_verified_observation_deduplication_and_explicit_source_usage(native):
 
 
 def test_official_feed_collector_checks_channel_and_does_not_fetch_media():
+    # Route installation must not overwrite the provider HTTP Request class.
+    install(FastAPI(),lambda req:None,lambda:None,lambda:{})
     record=receipt();channel=record['channel_id'];calls=[]
     metadata={'metadata':{'channelMetadataRenderer':{'externalId':channel,'vanityChannelUrl':'http://www.youtube.com/@Cdaprod'}}}
     xml='<feed xmlns="http://www.w3.org/2005/Atom" xmlns:yt="http://www.youtube.com/xml/schemas/2015"><entry><yt:videoId>abcdefghijk</yt:videoId><yt:channelId>'+channel+'</yt:channelId><title>Workshop progress</title><published>2025-12-10T12:00:00Z</published></entry></feed>'
@@ -110,7 +112,7 @@ def test_editorial_memory_mcp_tools_stay_off_shared_surface():
     import asyncio
     import bridge.companion as companion
     async def names(server):return {tool.name for tool in await server.list_tools()}
-    expected={'recall_creator_decisions','record_editorial_decision','save_creator_series','import_public_youtube_history'}
+    expected={'recall_creator_decisions','record_editorial_decision','save_creator_series','import_public_youtube_history','import_public_facebook_observations','get_publication_source_context'}
     assert expected<=asyncio.run(names(companion.mcp))
     assert not expected&asyncio.run(names(companion.read_mcp))
 

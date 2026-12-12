@@ -8,7 +8,7 @@ import json
 import re
 from datetime import datetime,timezone
 from urllib.parse import urlparse
-from urllib.request import Request,urlopen
+from urllib.request import Request as ProviderRequest,urlopen
 from urllib.error import URLError
 import xml.etree.ElementTree as ET
 from typing import Literal
@@ -170,14 +170,22 @@ class CreatorMemory:
                 if match:related.append(match[0])
         # Sharing someone else's link does not establish authorship or source use.
         query=item.get('caption') if item.get('kind')=='native_reel' else None
-        candidates=self.r.native.retrieval.search('',None,query,limit=10,audience='operator') if query else {'matches':[]}
+        stops={'the','and','with','from','this','that','these','those','there','here','have','were','will','just','some','video','footage','scene','show','shows','showing','looks','like','very','really','your','they','them','then','than','into','could','would','about','what','when','where','until','best'}
+        def terms(text):return {w for w in re.findall(r'[^\W_]+',text.casefold()) if len(w)>=4 and w not in stops}
+        query_terms=terms(query or '')
+        candidates=self.r.native.retrieval.search('',None,' '.join(sorted(query_terms))[:1000],limit=30,audience='operator') if len(query_terms)>=2 else {'matches':[]}
+        matches=[]
+        for match in candidates.get('matches',[]):
+            value=match.get('observation',{}).get('value')
+            shared=query_terms&terms(value) if isinstance(value,str) else set()
+            if len(shared)>=2:matches.append({**match,'shared_caption_terms':sorted(shared)})
         return {'observation_id':observation_id,'related_publication_ids':related,
-            'source_candidates':candidates.get('matches',[]),'candidate_basis':'current_lexical_caption_evidence' if query else 'no_original_media_caption',
+            'source_candidates':matches[:10],'candidate_basis':'at_least_two_current_caption_terms' if query else 'no_original_media_caption',
             'source_lineage_verified':False,'ownership_verified':False,'network_accessed':False}
 
 
 def _official_bytes(url,opener=urlopen):
-    request=Request(url,headers={'User-Agent':'BlackBoxCompanion-public-history/1.0'})
+    request=ProviderRequest(url,headers={'User-Agent':'BlackBoxCompanion-public-history/1.0'})
     with opener(request,timeout=20) as response:
         final=urlparse(response.url)
         if final.scheme!='https' or final.hostname not in ('www.youtube.com','youtube.com'):raise ValueError('Unexpected official provider redirect')
