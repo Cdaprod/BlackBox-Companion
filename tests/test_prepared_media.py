@@ -475,6 +475,46 @@ def test_poster_attempts_count_claims_not_cached_negative_results(native,monkeyp
     assert status()==('queued',2)
 
 
+def test_legacy_recovery_allows_missing_poster_when_sampled_evidence_exists(native,monkeypatch):
+    from bridge.native_agents import Discovery
+    from bridge import native_intelligence_inspection as inspection
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,Discovery(assets=[
+        dict(local_identifier='loc',cloud_identifier='cloud',revision='r1',
+             filename='sampled.mov',duration=12,width=1920,height=1080)
+    ]))['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(
+            IndexingPolicy(enabled=True,prepared_media=True,include_screen_media=True).model_dump_json(),))
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+    with native.prepared.db() as db:
+        db.execute("""INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry)
+            VALUES(?,?,'r1','poster','blocked',3,0)""",(agent,asset))
+    # Existing sampled/semantic evidence is not a current L0 poster.
+    flags={'poster':False,'description':True,'sampled':True,'summary':True}
+    monkeypatch.setattr(inspection,'current_video_coverages',
+        lambda db,owner,refs:{asset:dict(flags)})
+    assert native.prepared.recover_legacy_poster(agent,limit=1)==1
+    assert len(native.thumbnails.claim(agent)['items'])==1
+    with native.prepared.db() as db:
+        row=db.execute("""SELECT state,attempts FROM prepared
+            WHERE owner=? AND asset=? AND kind='poster'""",(agent,asset)).fetchone()
+        assert row==('retry_pending',2)
+        assert db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery').fetchone()[0]==1
+    native.thumbnails.requests.clear()
+    assert native.prepared.recover_legacy_poster(agent,limit=1)==0
+    # A source with a verified active poster is never another recovery candidate.
+    flags['poster']=True
+    with native.prepared.db() as db:
+        db.execute('DELETE FROM prepared_poster_legacy_recovery')
+        db.execute("""UPDATE prepared SET state='blocked',attempts=3,next_retry=0
+            WHERE owner=? AND asset=? AND kind='poster'""",(agent,asset))
+    native.prepared.cursor.clear()
+    assert native.prepared.recover_legacy_poster(agent,limit=1)==0
+
+
 def test_legacy_poster_recovery_is_once_per_revision_and_rate_bounded(native,monkeypatch):
     from bridge.native_agents import Discovery
     monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')

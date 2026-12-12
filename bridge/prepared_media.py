@@ -327,6 +327,10 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
             from .native_intelligence_inspection import current_video_coverages
         except ImportError:
             from native_intelligence_inspection import current_video_coverages
+        try:
+            from .poster_admission import needs_poster
+        except ImportError:
+            from poster_admission import needs_poster
         with self.r.db() as db:
             facts=current_video_coverages(db,agent,[(asset,revision) for asset,revision,_ in rows])
         admitted=0
@@ -347,7 +351,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                     UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
                     UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",(asset,revision,asset,revision,asset,revision)).fetchone():continue
                 coverage=facts.get(asset)
-                if coverage is None or any(coverage.values()):continue
+                if not needs_poster(coverage):continue
             with self.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 if db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',(agent,now-60)).fetchone()[0]>=minute_budget:return admitted

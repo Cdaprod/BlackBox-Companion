@@ -7,6 +7,10 @@ import logging
 import math
 import time
 from PIL import Image
+try:
+    from .poster_admission import needs_poster
+except ImportError:
+    from poster_admission import needs_poster
 
 VERSION='prepared-poster-v1'
 SPACE={'dimensions':256,'modality':'shared_text_visual','model':'google/embeddinggemma-2',
@@ -76,7 +80,7 @@ def source(db,owner,asset,revision,*,coverage=None):
     except ImportError:
         from native_intelligence_inspection import current_video_coverage
     if coverage is None:coverage=current_video_coverage(db,owner,asset,revision)
-    if coverage is None or any(coverage.values()):return None
+    if not needs_poster(coverage):return None
     return local
 
 def valid_jpeg(raw):
@@ -136,7 +140,7 @@ class PreparedPosterWorker:
                     self.cursor=(asset,owner,revision);scanned+=1
                     if asset in seen:continue
                     coverage=facts[owner].get(asset)
-                    if coverage is None or any(coverage.values()):continue
+                    if not needs_poster(coverage):continue
                     local=source(db,owner,asset,revision,coverage=coverage)
                     if not local or not valid_jpeg(raw):continue
                     sha=hashlib.sha256(raw).hexdigest();key=identity(owner,asset,revision,local,sha)
