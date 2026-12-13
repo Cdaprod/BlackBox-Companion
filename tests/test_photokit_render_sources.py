@@ -162,3 +162,20 @@ def test_source_restart_rejects_symlinked_orphan(provider,tmp_path):
     assert link.is_symlink()
     link.unlink()
 
+
+def test_stream_source_grant_requires_explicit_owner_confirmation(provider):
+    """Streaming cannot use the native spool without an exact source grant."""
+    native,composition,service,app,paths,sources,owner=provider
+    import io
+    plan=native.production.render_plan(composition['revision_id'])
+    buffer=io.BytesIO()
+    with pytest.raises(PermissionError,match='Separate exact'):
+        service.stream_saved(composition['revision_id'],plan['plan_id'],True,buffer.write)
+    assert sources.grant is None
+    issued=sources.issue(plan,True)
+    with pytest.raises(ValueError,match='confirmation'):
+        service.stream_saved(composition['revision_id'],plan['plan_id'],False,buffer.write)
+    assert sources.grant['state']=='issued'
+    assert sources.revoke(issued['grant_id'])=={'revoked':True}
+    with pytest.raises(PermissionError,match='Separate exact'):
+        service.stream_saved(composition['revision_id'],plan['plan_id'],True,buffer.write)

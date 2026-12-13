@@ -445,6 +445,10 @@ class PhotoKitRenderExecutor(RenderExecutor):
         plan=self.production.render_plan(revision)
         if plan['plan_id']!=plan_id:
             raise ValueError('Saved render plan changed')
+        if confirmed is not True or not callable(sink):
+            raise ValueError('Explicit streaming confirmation and sink required')
+        if type(maximum_bytes) is not int or not 1 <= maximum_bytes <= 268435456:
+            raise ValueError('Invalid streaming byte limit')
         with self.sources.lock:
             if not self.sources._valid(plan_id,request_for(plan),'issued'):
                 raise PermissionError('Separate exact render execution grant required')

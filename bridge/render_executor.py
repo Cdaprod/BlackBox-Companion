@@ -402,6 +402,8 @@ class RenderExecutor:
             raise ValueError('Explicit render confirmation required')
         if type(maximum_bytes) is not int or not 1 <= maximum_bytes <= 268435456:
             raise ValueError('Invalid streaming byte limit')
+        if not callable(sink):
+            raise ValueError('Streaming sink required')
         plan = self.production.render_plan(revision)
         if plan['plan_id'] != plan_id:
             raise ValueError('Saved render plan changed')
