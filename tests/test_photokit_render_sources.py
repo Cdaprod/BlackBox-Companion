@@ -125,3 +125,17 @@ def test_source_fail_closed_and_cleanup(provider,action):
     assert not (service.root/job['job_id']).exists()
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+
+
+def test_expired_unused_grant_does_not_block_new_authorization(provider):
+    native,composition,service,app,paths,sources,owner=provider
+    plan=native.production.render_plan(composition['revision_id'])
+    first=sources.issue(plan,True)
+    with pytest.raises(ValueError,match='Another render execution grant'):
+        sources.issue(plan,True)
+    with sources.lock:
+        sources.grant['expires']=time.monotonic()-1
+    second=sources.issue(plan,True)
+    assert first['grant_id']!=second['grant_id']
+    assert second['plan_id']==plan['plan_id']
+    assert sources.revoke(second['grant_id'])=={'revoked':True}

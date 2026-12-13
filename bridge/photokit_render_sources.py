@@ -147,7 +147,10 @@ class PhotoKitRenderSources:
             raise PermissionError('Explicit render source transfer authorization required')
         intervals = intervals_for(plan)
         with self.lock, self.r.db() as db:
-            if self.grant and (self.grant['state']=='executing' or self.grant['job_id'] is not None):
+            if (self.grant and self.grant['state']=='issued'
+                    and self.grant['expires']<=time.monotonic()):
+                self.grant=None
+            if self.grant and self.grant['state'] in ('issued','executing'):
                 raise ValueError('Another render execution grant is active')
             cap = self.acquisition.read(db)
             if not self.acquisition.enabled(db) or self.native.maintenance:
@@ -229,8 +232,11 @@ class PhotoKitRenderSources:
         if path.is_symlink():
             raise ValueError('Render source directory changed')
         if path.exists():
-            # Only the exact file created by this broker is removed.
-            (path/'source.mov').unlink(missing_ok=True)
+            # Never follow symlinks or recursively remove unknown files.
+            original=path/'source.mov'
+            if original.is_symlink():
+                raise ValueError('Render buffer was replaced by a symlink')
+            original.unlink(missing_ok=True)
             path.rmdir()
         # An unacknowledged native failure retains its reservation until expiry.
         if acquisition and state in ('completed','unused'):
@@ -264,12 +270,14 @@ class PhotoKitRenderSources:
                 reserved = db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
                 if shutil.disk_usage(self.root).free<reserved+maximum+512*1024**2:
                     raise ValueError('Insufficient private source spool capacity')
-                db.execute('INSERT INTO render_source_buffers VALUES(?,?,?,?,NULL)',
-                           (key,str(self.root),maximum,owner))
+                # AcquisitionPolicy.has_capacity already reserves source bytes.
+                # The buffer row tracks bytes retained after acquisition completion;
+                # double counting the same live reservation blocks valid transfers.
                 acquisition = self.acquisition.reserve(db,owner,*identity,'render_source')
                 if not acquisition:
                     raise ValueError('Shared acquisition resource admission unavailable')
-                db.execute('UPDATE render_source_buffers SET acquisition=? WHERE id=?',(acquisition['id'],key))
+                db.execute('INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
+                           (key,str(self.root),0,owner,acquisition['id']))
             try:
                 directory = self.root/key
                 directory.mkdir(mode=0o700)
@@ -304,9 +312,10 @@ class PhotoKitRenderSources:
             yield lease.path
         finally:
             with self.lock:
-                self.sessions.pop(key,None)
+                # Retain accounting until cleanup has actually succeeded.
                 self._release(key,lease.owner,lease.acquisition['id'],0,
                               'completed' if lease.state=='ready' else 'failed')
+                self.sessions.pop(key,None)
 
     def _active(self, owner, key):
         lease = self.sessions.get(key)
@@ -316,7 +325,7 @@ class PhotoKitRenderSources:
             raise HTTPException(410,'Render source lease inactive')
         try:
             lease.check()
-            if not self.acquisition.active(owner,lease.acquisition['id']):
+            if lease.state!='ready' and not self.acquisition.active(owner,lease.acquisition['id']):
                 raise ValueError('Acquisition lease inactive')
         except Exception:
             raise HTTPException(410,'Render source lease inactive') from None
@@ -383,6 +392,11 @@ class PhotoKitRenderSources:
                     lease.state='failed'
                     raise HTTPException(409,'Missing matching acquisition byte receipt')
             self.acquisition.finish(owner,lease.acquisition['id'],body.bytes,'completed')
+            # The live lease is now completed, so account for its retained buffer
+            # until the scoped resolver releases that private processing copy.
+            with self.r.db() as db:
+                db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=?',
+                           (body.bytes,key))
             lease.state='ready'
             return {'state':'ready','bytes':body.bytes}
 
