@@ -294,6 +294,7 @@ class Perception:
         result=await self.encode_frames(key,p['space'],[f.jpeg for f in body.frames])
         if result['space']!=p['space'] or len(result['vectors'])!=len(body.frames):raise ValueError('Encoder space or coverage changed')
         provenance=self.execution_provenance(result)
+        if p.get('shared_source_evidence'):provenance['shared_source_evidence']=p['shared_source_evidence']
         evidence=await asyncio.to_thread(measure_frames,body.frames)
         space=json.dumps(result['space'],sort_keys=True);records=[]
         for i,(frame,vector) in enumerate(zip(body.frames,result['vectors'])):
@@ -306,6 +307,8 @@ class Perception:
             db.execute('BEGIN IMMEDIATE')
             valid=db.execute('SELECT 1 FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision JOIN native_jobs j ON j.key=m.key JOIN media_agents agent ON agent.id=j.agent_id AND agent.revoked=0 WHERE m.key=? AND m.state="running"',(key,)).fetchone()
             if not valid:raise ValueError('Job no longer authorized')
+            if p.get('shared_source_evidence') and not self.n.acquisition.shared_visual_allowed(db,key,p):
+                raise ValueError('Shared window authorization changed before publication')
             for record in records:self.n.retrieval._write(db,record['id'],record['asset_id'],record['revision'],space,'L3','apple_photos',record['payload'],record['vector'])
             quality_report={'evidence':evidence,'assessment':'sampled_window_only'} if p['sampling'].get('temporal_depth') else self.quality.persist(db,key,p,evidence)
             report={'quality':quality_report,'asset_id':p['asset_id'],'revision':p['revision'],'purpose':'direct_perception','space':result['space'],'frame_timestamps':[f.actual_seconds for f in body.frames],'metrics':{'encoding_and_transport_ms':(time.perf_counter()-began)*1000,'persistent_media_bytes':0},'qwen_invoked':False,'batch_receipt':result.get('batch_receipt'),**provenance,'retrieval':'durable_vector_outbox','coverage':'sampled representations; no continuous temporal claims'}

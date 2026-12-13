@@ -665,7 +665,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 reused.sampling_seconds=0
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
             if browser_only and old and old[0]=='completed' and not self.perception.previews.get(asset_id,a['revision'],0,86400):old=None
+            if old and reused is not None and payload['reused_source_evidence'].get('shared_visual_window') and old[0] not in ('error','interrupted'):
+                raise PreviewAdmissionDeferred('Canonical temporal semantics already exists or was cancelled')
             if old and (old[0]=='completed' or old[0] in ('queued','sampling','running') and time.time()-old[1]<900):
+                if reused is not None and payload['reused_source_evidence'].get('shared_visual_window'):
+                    raise PreviewAdmissionDeferred('Canonical temporal semantics already exists')
                 self.r.metrics['cache_hits' if old[0]=='completed' else 'duplicates_prevented']+=1
                 return self.r.job(key)
             if browser_only:
@@ -697,6 +701,13 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                         db.execute('INSERT INTO acquisition_event_origin VALUES(?,?,?,?,?)',(reservation['id'],demand_origin['event_id'],
                             demand_origin['requested'],demand_origin['expires'],int(demand_origin['priority_turn'])))
             state='running' if reused is not None else 'queued'
+            if reused is not None and payload['reused_source_evidence'].get('shared_visual_window'):
+                slot=payload['reused_source_evidence']['shared_visual_window']['slot']
+                if not db.execute("""INSERT INTO temporal_depth_jobs VALUES(?,?,?,'understanding','queued',1,?,0)
+                    ON CONFLICT(asset_id,revision,slot,kind) DO UPDATE SET state='queued',attempts=attempts+1,job_key=excluded.job_key,next_attempt=0
+                    WHERE attempts<3 AND (state='pending' OR (state='retry_pending' AND next_attempt<=?))""",
+                    (asset_id,a['revision'],slot,key,time.time())).rowcount:
+                    raise PreviewAdmissionDeferred('Temporal semantic work no longer eligible')
             db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state,updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],state,time.time(),None,None))
             db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,node[0],json.dumps(payload)))
         if reused is not None:
@@ -958,7 +969,21 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             return asset,revision,agent
         return None
 
-    def managed_reuse_allowed(self,db,agent,p,origin):
+    def managed_temporal_candidate(self,db):
+        """Reuse exact child frames in the canonical temporal understanding lane."""
+        if not self.pipeline_enabled or self.maintenance or self.keyword_busy:return None
+        for identity,entry in tuple(self.shared_frames.items()):
+            agent,asset,revision,local,duration,fractions,edge,representation,window,network=identity
+            origin=entry[3]
+            if not network or not origin or not origin.get('shared_visual_window') or entry[2]<=time.monotonic():continue
+            p={'asset_id':asset,'revision':revision,'local_identifier':local,'duration':duration,
+               'purpose':'understanding','sampling':{**SAMPLING,'fractions':list(fractions),'max_edge':edge,
+               'representation':representation,'temporal_depth':'window-v1','window_start':window[0],'window_end':window[1],'network_access':False}}
+            if self.managed_reuse_allowed(db,agent,p,origin):
+                return asset,revision,agent,window
+        return None
+
+    def managed_reuse_allowed(self,db,agent,p,origin,*,target_key=None):
         """Verify a completed managed acquisition for compatible sampled evidence."""
         if not origin or p.get('purpose')!='understanding' or p['sampling'].get('network_access') or p['sampling'].get('browser_only'):return False
         broker=getattr(self,'acquisition',None)
@@ -974,7 +999,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if p['sampling'].get('temporal_depth') or p['sampling'].get('shared_short_semantics'):
             if not indexing.get('temporal_depth'):return False
             if db.execute("SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND kind='understanding' AND state='stopped'",(asset,revision)).fetchone():return False
-        row=db.execute("""SELECT j.payload,n.payload FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+        row=db.execute("""SELECT j.payload,n.payload,m.state FROM native_jobs j JOIN media_analysis m ON m.key=j.key
             JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
             JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
             JOIN native_assets n ON n.agent_id=j.agent_id AND n.asset_id=a.id
@@ -983,10 +1008,22 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             AND json_extract(n.payload,'$.revision')=a.revision""",
             (origin['analysis_key'],agent,p['asset_id'],p['revision'])).fetchone()
         if not row:return False
-        source,ref=map(json.loads,row)
+        source,ref=map(json.loads,row[:2])
         if not indexing.get('include_screen_media') and ref.get('capture_kind') in ('screenshot','screen_recording'):return False
-        if source['sampling'].get('automatic_network_retry')!='v1' or source['sampling'].get('network_access') is not True:return False
         if self.evidence_identity(agent,source)[:-1]!=self.evidence_identity(agent,p)[:-1]:return False
+        window=origin.get('shared_visual_window')
+        if window:
+            if row[2]!='completed' or source.get('shared_source_evidence')!=window or not p['sampling'].get('temporal_depth'):return False
+            if origin.get('acquisition_id')!=window.get('acquisition_id') or window.get('acquisition_epoch')!=policy['epoch']:return False
+            current=broker.shared_visual_source(db,agent,window['parent_key'],window['slot'],time.time())
+            if not current or current[1]!=window:return False
+            if not db.execute("""SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND slot=?
+                AND kind='perception' AND state IN ('queued','completed') AND job_key=?""",(asset,revision,window['slot'],origin['analysis_key'])).fetchone():return False
+            target=db.execute("""SELECT state,attempts,job_key,next_attempt FROM temporal_depth_jobs
+                WHERE asset_id=? AND revision=? AND slot=? AND kind='understanding'""",(asset,revision,window['slot'])).fetchone()
+            if target_key is not None:return bool(target and target[0]=='queued' and target[2]==target_key)
+            return not target or (target[1]<3 and (target[0]=='pending' or (target[0]=='retry_pending' and target[3]<=time.time())))
+        if source['sampling'].get('automatic_network_retry')!='v1' or source['sampling'].get('network_access') is not True:return False
         acquisition=source.get('acquisition') or {}
         if acquisition.get('epoch')!=policy['epoch']:return False
         return bool(db.execute("""SELECT 1 FROM acquisition_leases WHERE id=? AND owner=? AND asset=? AND revision=?
@@ -996,11 +1033,17 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
     def remember_frames(self,agent,p,body,key=None):
         if not self.pipeline_enabled:return
         origin=None
-        if p['sampling'].get('network_access'):
+        if p.get('shared_source_evidence'):
+            window=p['shared_source_evidence']
+            if not key:return
+            origin={'analysis_key':key,'acquisition_id':window['acquisition_id'],'acquisition_epoch':window['acquisition_epoch'],
+                    'coverage':'sampled_frames','network_acquired':True,'shared_visual_window':window}
+        elif p['sampling'].get('network_access'):
             acquisition=p.get('acquisition') or {}
             if not key or p['sampling'].get('automatic_network_retry')!='v1' or not acquisition.get('id') or type(acquisition.get('epoch')) is not int:return
             origin={'analysis_key':key,'acquisition_epoch':acquisition['epoch'],'coverage':'sampled_frames','network_acquired':True}
         identity=self.evidence_identity(agent,p)
+        if origin and origin.get('shared_visual_window'):identity=identity[:-1]+(True,)
         # Only bounded, validated fast representations; no durable source media.
         if len(self.shared_frames)>=4 and identity not in self.shared_frames:
             self.shared_frames.pop(next(iter(self.shared_frames)))
@@ -1037,7 +1080,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 if not entry and not p['sampling'].get('network_access'):
                     network_identity=self.evidence_identity(agent,p)[:-1]+(True,)
                     candidate=self.shared_frames.get(network_identity)
-                    if candidate and candidate[2]>time.monotonic() and self.managed_reuse_allowed(db,agent,p,candidate[3]):
+                    if candidate and candidate[2]>time.monotonic() and not (candidate[3] or {}).get('shared_visual_window') and self.managed_reuse_allowed(db,agent,p,candidate[3]):
                         entry=candidate
                         p={**p,'reused_source_evidence':entry[3]}
                 if not entry or entry[2]<=time.monotonic():continue
@@ -1052,13 +1095,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         self.r.tasks.add(task);task.add_done_callback(self.r.tasks.discard)
         return True
 
-    def accept(self,agent,key,body):
-        # Validate bounded JPEGs before claiming inference; no frame bytes reach SQLite/logs.
-        with self.r.db() as db:
-            row=db.execute('SELECT j.payload,a.state,j.lease_until FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.key=? AND j.agent_id=?',(key,agent)).fetchone()
-        if not row or row[1]!='sampling' or row[2]<time.time():raise ValueError('Job is not actively leased')
-        p=json.loads(row[0]);a=self.r.get(p['asset_id'])
-        if body.revision!=p['revision'] or a['revision']!=p['revision']:raise ValueError('Photos asset revision changed')
+    @staticmethod
+    def validate_frame_batch(p,body):
+        if body.revision!=p['revision']:raise ValueError('Photos asset revision changed')
         if len(body.frames)!=len(p['sampling']['fractions']):raise ValueError('Complete chronological frame batch required')
         previous=-1
         for f,fraction in zip(body.frames,p['sampling']['fractions']):
@@ -1077,6 +1116,55 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             with Image.open(io.BytesIO(raw)) as image:
                 if image.format!='JPEG' or max(image.size)>p['sampling']['max_edge']:raise ValueError('Frame exceeds resolution policy')
                 image.verify()
+
+    def submit_shared_window(self,agent,parent_key,slot,body):
+        """Admit one exact visual child atomically; no native queue or second source reservation."""
+        broker=getattr(self,'acquisition',None)
+        if not broker or type(slot) is not int:raise ValueError('Shared window unavailable')
+        with self.r.db() as db:source=broker.shared_visual_source(db,agent,parent_key,slot,time.time())
+        if not source:raise ValueError('Shared source receipt unavailable')
+        parent,origin=source
+        duration=parent['duration'];start,end=origin['start'],origin['end']
+        sampling={**SAMPLING,'fractions':[(start+(end-start)*f)/duration for f in SAMPLING['fractions']],
+                  'temporal_depth':'window-v1','window_start':start,'window_end':end,'network_access':False}
+        p={k:parent[k] for k in ('asset_id','revision','local_identifier','duration','model','digest','profile','purpose','space')}
+        p.update(sampling=sampling,shared_source_evidence=origin)
+        self.validate_frame_batch(p,body)
+        asset,rev=p['asset_id'],p['revision']
+        key=analysis_identity(asset,rev,'fast',rev,p['digest'],'direct-frames-v1',sampling)
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            now=time.time()
+            if (self.maintenance or self.keyword_busy or self.inflight or self.retrieval.governor.active
+                or db.execute("SELECT 1 FROM media_analysis WHERE state IN ('sampling','running') LIMIT 1").fetchone()
+                or db.execute("SELECT 1 FROM audio_chunks WHERE state='claimed' AND lease_until>? LIMIT 1",(now,)).fetchone()):
+                raise ValueError('Shared window inference busy')
+            if broker.shared_visual_source(db,agent,parent_key,slot,now)!=source:raise ValueError('Shared source changed')
+            old=db.execute("SELECT m.state,j.agent_id,j.payload FROM media_analysis m LEFT JOIN native_jobs j ON j.key=m.key WHERE m.key=?",(key,)).fetchone()
+            if old and (old[0] not in ('error','interrupted') or old[1]!=agent or
+                        (json.loads(old[2]).get('shared_source_evidence') or {}).get('acquisition_id')==origin['acquisition_id']):
+                raise ValueError('Canonical temporal work already exists')
+            if not db.execute("""INSERT INTO temporal_depth_jobs VALUES(?,?,?,'perception','queued',1,?,0)
+                ON CONFLICT(asset_id,revision,slot,kind) DO UPDATE SET state='queued',attempts=attempts+1,job_key=excluded.job_key,next_attempt=0
+                WHERE attempts<3 AND (state='pending' OR (state='retry_pending' AND next_attempt<=?))""",(asset,rev,slot,key,now)).rowcount:
+                raise ValueError('Temporal window no longer eligible')
+            db.execute("""INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET
+                state='running',updated=excluded.updated,result=NULL,error=NULL""",(key,asset,rev,'running',now,None,None))
+            db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,agent,json.dumps(p)))
+        self.remember_frames(agent,p,body,key)
+        self.active_batches[key]='visual'
+        task=asyncio.create_task(self.infer(key,p,body))
+        self.r.tasks.add(task);task.add_done_callback(self.r.tasks.discard)
+        return {'key':key,'state':'running'}
+
+    def accept(self,agent,key,body):
+        # Validate bounded JPEGs before claiming inference; no frame bytes reach SQLite/logs.
+        with self.r.db() as db:
+            row=db.execute('SELECT j.payload,a.state,j.lease_until FROM native_jobs j JOIN media_analysis a ON a.key=j.key WHERE j.key=? AND j.agent_id=?',(key,agent)).fetchone()
+        if not row or row[1]!='sampling' or row[2]<time.time():raise ValueError('Job is not actively leased')
+        p=json.loads(row[0]);a=self.r.get(p['asset_id'])
+        if a['revision']!=p['revision']:raise ValueError('Photos asset revision changed')
+        self.validate_frame_batch(p,body)
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             if p.get('acquisition') and not self.acquisition.active_in(db,agent,p['acquisition']['id']):raise ValueError('Acquisition authorization changed before frame publication')
@@ -1113,21 +1201,24 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             if origin:
                 with self.r.db() as db:
                     owner=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
-                    if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin):
+                    if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin,target_key=key):
                         raise ValueError('Reused acquisition authorization changed')
             # Cache only authorized, validated whole-source derivatives before
             # invoking any model. Inference failure must not force reacquisition.
             try:
-                if not origin and await asyncio.to_thread(self.prepared.frames,key,p,body):
+                if not origin and not p.get('shared_source_evidence') and await asyncio.to_thread(self.prepared.frames,key,p,body):
                     preparation='frames_ready_from_shared_samples'
             except Exception as error:
                 logging.getLogger(__name__).warning('Presentation preparation deferred: %s',type(error).__name__)
                 preparation='deferred'
             async with self.r.worker:
+                if p.get('shared_source_evidence'):
+                    with self.r.db() as db:
+                        if not self.acquisition.shared_visual_allowed(db,key,p):raise ValueError('Shared window authorization changed')
                 if origin:
                     with self.r.db() as db:
                         owner=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
-                        if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin):
+                        if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin,target_key=key):
                             raise ValueError('Reused acquisition authorization changed before inference')
                 if p['sampling'].get('browser_only'):
                     with self.r.db() as db:
@@ -1193,7 +1284,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     if state!='running' or current!=p['revision'] or not authorized:raise ValueError('Analysis cancelled, agent revoked or revision changed')
                     if origin:
                         owner=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
-                        if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin):
+                        if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin,target_key=key):
                             raise ValueError('Reused acquisition authorization changed before publication')
                         report['reused_source_evidence']=origin
                     root=key+':'+semantic[0].level
@@ -1861,6 +1952,17 @@ def install(app,native,require_auth):
         agent=await asyncio.to_thread(native.authenticate,req)
         body=await req.json() if req.headers.get("content-length","0")!="0" else {}
         return await asyncio.to_thread(native.claim,agent,body.get("network_grant_key") if isinstance(body,dict) else None)
+    @app.post('/api/media/agent/jobs/{key}/shared-window/{slot}/frames',status_code=202)
+    async def shared_window_frames(req:Request,key:str,slot:int):
+        agent=native.authenticate(req)
+        data=bytearray()
+        async for chunk in req.stream():
+            if len(data)+len(chunk)>4_100_000:raise HTTPException(413,'Frame batch exceeds policy limit')
+            data.extend(chunk)
+        try:return native.submit_shared_window(agent,key,slot,Frames.model_validate_json(data))
+        except (ValueError,TypeError,KeyError,OSError):
+            raise HTTPException(422,'Invalid, expired or unavailable shared temporal batch')
+
     @app.post('/api/media/agent/jobs/{key}/frames',status_code=202)
     async def frames(req:Request,key:str):
         agent=native.authenticate(req)

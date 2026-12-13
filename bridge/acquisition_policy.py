@@ -105,18 +105,19 @@ class AcquisitionPolicy:
             if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
             if row[1]=='active':db.execute('UPDATE acquisition_leases SET actual=?,state=? WHERE id=?',(max(actual,row[2]),state,key))
         return {'recorded':True}
-    def shared_windows(self,owner,parent_key):
+    def shared_windows(self,owner,parent_key,*,reserve=False):
         """Read-only offer for at most two canonical windows on a live visual source.
 
-        An offer does not reserve a child job, accept frames or authorize a
-        second download. Native consumption needs a separate publication contract.
+        A reserved offer pins at most two visual windows to the active parent.
+        It does not reserve a child job, accept frames or authorize a second
+        download. Submission requires the completed source receipt.
         """
         if self.n.maintenance or self.n.keyword_busy or self.n.inflight or self.n.retrieval.governor.active:return None
         try:from .temporal_depth import windows
         except ImportError:from temporal_depth import windows
         now=time.time()
         with self.r.db() as db:
-            db.execute('BEGIN')
+            db.execute('BEGIN IMMEDIATE' if reserve else 'BEGIN')
             row=db.execute("""SELECT j.payload,l.id,min(j.lease_until,l.expires),n.payload
                 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
                 JOIN acquisition_leases l ON l.id=json_extract(j.payload,'$.acquisition.id')
@@ -147,16 +148,78 @@ class AcquisitionPolicy:
             offered=[]
             for slot,(start,end) in enumerate(windows(duration)):
                 kinds=[]
-                for kind in ('perception','understanding'):
+                for kind in (('perception',) if reserve else ('perception','understanding')):
                     state,attempts,retry=states.get((slot,kind),('pending',0,0))
                     if state=='pending' or (state=='retry_pending' and attempts<3 and retry<=now):kinds.append(kind)
                 if kinds:offered.append({'slot':slot,'start':start,'end':end,'kinds':kinds})
                 if len(offered)==2:break
             if not offered:return None
-            return {'parent_key':parent_key,'acquisition_id':row[1],'asset_id':asset,'revision':rev,
+            plan={'parent_key':parent_key,'acquisition_id':row[1],'asset_id':asset,'revision':rev,
                     'local_identifier':p['local_identifier'],'duration':duration,'windows':offered,
                     'expires_at':row[2],'network_allowed':False,'publication_authorized':False,
                     'coverage':'sampled_windows_not_continuous','max_windows':2}
+            if reserve:
+                if p.get('shared_window_offer') is not None:
+                    return p['shared_window_offer'] if p['shared_window_offer']==plan else None
+                p['shared_window_offer']=plan
+                db.execute('UPDATE native_jobs SET payload=? WHERE key=? AND agent_id=?',(json.dumps(p),parent_key,owner))
+            return plan
+
+
+    def shared_visual_source(self,db,owner,parent_key,slot,now):
+        """Revalidate the immutable offer and completed byte receipt in the caller's transaction."""
+        row=db.execute("""SELECT j.payload,l.id,l.epoch,l.expires,n.payload,n.local_id
+            FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+            JOIN acquisition_leases l ON l.id=json_extract(j.payload,'$.acquisition.id')
+            JOIN native_assets n ON n.agent_id=j.agent_id AND n.asset_id=m.asset_id
+            JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
+            JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
+            WHERE j.key=? AND j.agent_id=? AND m.state='completed'
+            AND l.owner=j.agent_id AND l.asset=m.asset_id AND l.revision=m.revision
+            AND l.state='completed' AND l.actual>0 AND l.purpose='visual' AND l.expires>?
+            AND json_extract(n.payload,'$.revision')=a.revision
+            AND n.local_id=json_extract(j.payload,'$.local_identifier')
+            AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)""",
+            (parent_key,owner,now)).fetchone()
+        if not row or self.n.maintenance:return None
+        p,ref=json.loads(row[0]),json.loads(row[4])
+        cap=self.read(db);policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+        if cap['epoch']!=row[2] or not cap['policy']['enabled'] or cap['policy']['paused']:return None
+        if not policy.get('enabled') or policy.get('mode')!='perception' or not policy.get('temporal_depth'):return None
+        if p['sampling'].get('automatic_network_retry')!='v1' or p['sampling'].get('network_access') is not True or p.get('purpose')!='perception':return None
+        asset,rev,duration=p['asset_id'],p['revision'],p['duration']
+        if ref.get('duration')!=duration or ref.get('media_type')!='video' or ref.get('local_identifier')!=row[5]:return None
+        if policy.get('asset_ids') and asset not in policy['asset_ids']:return None
+        if not policy.get('include_screen_media') and ref.get('capture_kind') in ('screenshot','screen_recording'):return None
+        if any(db.execute('SELECT 1 FROM '+table+" WHERE asset_id=? AND revision=? AND state='stopped'",(asset,rev)).fetchone()
+               for table in ('indexing_progress','semantic_enrichment','temporal_depth_jobs')):return None
+        offer=p.get('shared_window_offer') or {}
+        if (offer.get('acquisition_id')!=row[1] or offer.get('parent_key')!=parent_key
+            or offer.get('revision')!=rev or offer.get('asset_id')!=asset or offer.get('duration')!=duration
+            or offer.get('local_identifier')!=row[5] or offer.get('expires_at',0)<=now):return None
+        matches=[w for w in offer.get('windows',[]) if w['slot']==slot and 'perception' in w['kinds']]
+        if len(matches)!=1:return None
+        try:from .temporal_depth import windows
+        except ImportError:from temporal_depth import windows
+        canonical=windows(duration)
+        if type(slot) is not int or not 0<=slot<len(canonical):return None
+        start,end=canonical[slot]
+        if (matches[0]['start'],matches[0]['end'])!=(start,end):return None
+        return p,{'parent_key':parent_key,'acquisition_id':row[1],'acquisition_epoch':row[2],
+                  'slot':slot,'start':start,'end':end,'coverage':'sampled_frames'}
+
+    def shared_visual_allowed(self,db,key,p):
+        origin=p.get('shared_source_evidence')
+        if not origin:return False
+        job=db.execute("SELECT j.agent_id,j.payload FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE j.key=? AND m.state='running'",(key,)).fetchone()
+        if not job or json.loads(job[1])!=p:return False
+        source=self.shared_visual_source(db,job[0],origin['parent_key'],origin['slot'],time.time())
+        if not source or source[1]!=origin:return False
+        parent=source[0]
+        if any(p.get(k)!=parent.get(k) for k in ('asset_id','revision','local_identifier','duration','space','digest')):return False
+        if (p['sampling'].get('window_start'),p['sampling'].get('window_end'))!=(origin['start'],origin['end']):return False
+        return bool(db.execute("""SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND slot=?
+            AND kind='perception' AND state='queued' AND job_key=?""",(p['asset_id'],p['revision'],origin['slot'],key)).fetchone())
 
     def status(self):
         with self.r.db() as db:
@@ -199,6 +262,8 @@ def install(app,native,require_auth):
         return response(lambda:broker.configure(Update(**p,expected_epoch=b.expected_epoch,confirmed=True,provenance='Native owner control: '+b.action)))
     @app.post('/api/media/agent/acquisition/shared-windows/{parent_key}')
     def shared_windows(req:Request,parent_key:str):return response(lambda:{'offer':broker.shared_windows(native.authenticate(req),parent_key)})
+    @app.post('/api/media/agent/acquisition/reserve-windows/{parent_key}')
+    def reserve_windows(req:Request,parent_key:str):return response(lambda:{'offer':broker.shared_windows(native.authenticate(req),parent_key,reserve=True)})
     @app.post('/api/media/agent/acquisition/{key}/active')
     def active(req:Request,key:str):return {'active':broker.active(native.authenticate(req),key)}
     @app.post('/api/media/agent/acquisition/{key}/receipt')

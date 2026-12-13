@@ -9,9 +9,11 @@ from array import array
 try:
     from .media_intelligence import Observation
     from .native_reference import acquisition_retry_at
+    from .prepared_media import PreviewAdmissionDeferred
 except ImportError:
     from media_intelligence import Observation
     from native_reference import acquisition_retry_at
+    from prepared_media import PreviewAdmissionDeferred
 
 def windows(duration):
     if not math.isfinite(duration) or duration<=0:return []
@@ -334,6 +336,19 @@ INSERT OR IGNORE INTO indexing_lane VALUES(1,0);
             return (tuple(row),policy_snapshot) if row else None
 
     async def step(self,policy,kind_filter=None):
+        # Receipt-backed windows are already acquired; do not ask the original
+        # source or reset its retry clock. Reserve the canonical semantic row
+        # inside the same transaction as managed-only analysis admission.
+        if policy.enabled and policy.temporal_depth and policy.semantic_enrichment and kind_filter in (None,'understanding'):
+            with self.r.db() as db:candidate=self.n.managed_temporal_candidate(db)
+            if candidate:
+                asset,rev,owner,window=candidate
+                try:
+                    job=await self.n.analyze(asset,purpose='understanding',depth_window=window,
+                        expected_owner=owner,expected_revision=rev,managed_samples_only=True)
+                    return job['state'] in ('running','completed')
+                except (PreviewAdmissionDeferred,ValueError):
+                    return False
         if not self.n.pipeline_enabled and kind_filter in (None,'perception'):
             await asyncio.to_thread(self.reconcile_visual_reuse_page,policy)
         selection=asyncio.create_task(asyncio.to_thread(self.select_candidate,policy,kind_filter))

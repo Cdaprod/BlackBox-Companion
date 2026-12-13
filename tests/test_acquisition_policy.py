@@ -508,3 +508,121 @@ def test_event_demand_lineage_and_shared_window_offer(native,monkeypatch):
         configure(broker,paused=True)
         assert broker.shared_windows(owner,parent['key']) is None
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case',['valid','revoked','wrong_window','foreign','failed_receipt','semantic_revoked','semantic_stopped','semantic_expired','semantic_retry','semantic_cancelled','semantic_race'])
+def test_shared_visual_window_admission_and_publication(native,monkeypatch,case):
+    import asyncio
+    from dataclasses import replace
+    from test_native_agents import frames
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    from bridge.temporal_depth import windows
+    broker,owner,asset=setup(native)
+    configure(broker)
+    body=reference();body.assets[0].revision='r2';body.assets[0].duration=41
+    native.discover(owner,body)
+    policy=IndexingPolicy(enabled=True,temporal_depth=True,semantic_enrichment=True,concept_tags=False)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r2','source_network_required',1,time.time()+3600))
+    vision=native.vision
+    def semantic_vision(profile,endpoint,body=None):
+        if case=='semantic_revoked' and endpoint=='/api/chat':configure(broker,paused=True)
+        return vision(profile,endpoint,body)
+    monkeypatch.setattr(native,'vision',semantic_vision)
+    space={'model':'fixture','dimensions':2}
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:space)
+    child_phase=False
+    async def encode(key,space,images):
+        if case=='revoked' and child_phase:configure(broker,paused=True)
+        return {'space':space,'vectors':[[1.,0.] for _ in images]}
+    monkeypatch.setattr(native.perception,'encode_frames',encode)
+    async def run():
+        nonlocal child_phase
+        offer=(await native.admit_network_candidate(owner))['job']
+        parent=native.claim(owner,offer['key'])['job']
+        plan=broker.shared_windows(owner,parent['key'],reserve=True)
+        assert plan and len(plan['windows'])==2
+        assert broker.shared_windows(owner,parent['key'],reserve=True)==plan
+        a,b=windows(41)[0]
+        batch=frames();batch.revision='r2'
+        for frame,fraction in zip(batch.frames,(.14,.50,.84)):
+            frame.requested_seconds=frame.actual_seconds=a+(b-a)*fraction
+        with pytest.raises(ValueError):native.submit_shared_window(owner,parent['key'],0,batch)
+        parent_batch=frames();parent_batch.revision='r2'
+        for frame,fraction in zip(parent_batch.frames,(.14,.50,.84)):
+            frame.requested_seconds=frame.actual_seconds=41*fraction
+        native.accept(owner,parent['key'],parent_batch)
+        await asyncio.gather(*native.r.tasks)
+        assert native.r.job(parent['key'])['state']=='completed'
+        child_phase=True
+        broker.finish(owner,parent['acquisition']['id'],1024,'failed' if case=='failed_receipt' else 'completed')
+        if case=='wrong_window':batch.frames[0].actual_seconds=b+1
+        if case in ('foreign','wrong_window','failed_receipt'):
+            with pytest.raises(ValueError):native.submit_shared_window('foreign' if case=='foreign' else owner,parent['key'],0,batch)
+            with native.r.db() as db:assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==1
+            return
+        job=native.submit_shared_window(owner,parent['key'],0,batch)
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            state,raw=db.execute('SELECT state,result FROM media_analysis WHERE key=?',(job['key'],)).fetchone()
+            assert state==('error' if case=='revoked' else 'completed')
+            assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+            assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
+            assert db.execute('SELECT count(*) FROM retrieval_records WHERE id LIKE ?',(job['key']+':visual:%',)).fetchone()[0]==(0 if case=='revoked' else 3)
+            if case!='revoked':
+                assert json.loads(raw)['shared_source_evidence']['acquisition_id']==parent['acquisition']['id']
+                assert db.execute("SELECT job_key FROM temporal_depth_jobs WHERE asset_id=? AND revision='r2' AND slot=0 AND kind='perception'",(asset,)).fetchone()[0]==job['key']
+        with pytest.raises(ValueError):native.submit_shared_window(owner,parent['key'],0,batch)
+        if case.startswith('semantic_') or case=='valid':
+            if case in ('semantic_stopped','semantic_retry'):
+                with native.r.db() as db:db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding',?,0,NULL,?)",(asset,'r2','stopped' if case=='semantic_stopped' else 'retry_pending',time.time()+3600))
+            if case=='semantic_expired':native.shared_frames.clear()
+            if case=='semantic_cancelled':
+                cancelled=await native.analyze(asset,purpose='understanding',depth_window=(a,b),expected_owner=owner,expected_revision='r2')
+                native.fail(cancelled['key'],'cancelled','Operator cancelled')
+            if case=='semantic_race':
+                analyze=native.analyze
+                async def raced(*args,**kwargs):
+                    native.shared_frames.clear()
+                    return await analyze(*args,**kwargs)
+                monkeypatch.setattr(native,'analyze',raced)
+            if case not in ('valid','semantic_revoked'):
+                assert not await native.indexer.depth.step(policy,'understanding')
+                with native.r.db() as db:
+                    assert db.execute("SELECT count(*) FROM media_analysis WHERE state IN ('running','queued','sampling')").fetchone()[0]==0
+                    assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+                    assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
+                    assert db.execute('SELECT count(*) FROM source_acquisition_failures').fetchone()[0]==1
+                return
+            assert await native.indexer.depth.step(policy,'understanding')
+            await asyncio.gather(*native.r.tasks)
+            with native.r.db() as db:
+                semantic=db.execute("SELECT job_key FROM temporal_depth_jobs WHERE asset_id=? AND revision='r2' AND slot=0 AND kind='understanding'",(asset,)).fetchone()[0]
+                state,raw=db.execute('SELECT state,result FROM media_analysis WHERE key=?',(semantic,)).fetchone()
+                if case=='semantic_revoked':
+                    assert state=='error'
+                    assert db.execute('SELECT count(*) FROM semantic_observations WHERE analysis_key=?',(semantic,)).fetchone()[0]==0
+                    assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+                    return
+                assert state=='completed'
+                report=json.loads(raw)
+                assert report['reused_source_evidence']['acquisition_id']==parent['acquisition']['id']
+                assert report['reused_source_evidence']['analysis_key']==job['key']
+                assert report['sampling']['window_start']==a and report['sampling']['window_end']==b
+                assert all(o['coverage']=='sampled_frames' for o in report['observations'])
+                assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+            a,b=windows(41)[1]
+            batch=frames();batch.revision='r2'
+            for frame,fraction in zip(batch.frames,(.14,.50,.84)):
+                frame.requested_seconds=frame.actual_seconds=a+(b-a)*fraction
+            second=native.submit_shared_window(owner,parent['key'],1,batch)
+            await asyncio.gather(*native.r.tasks)
+            assert native.r.job(second['key'])['state']=='completed'
+            with pytest.raises(ValueError):native.submit_shared_window(owner,parent['key'],2,batch)
+            with native.r.db() as db:
+                native.indexer.depth.reconcile(db)
+                assert db.execute("SELECT count(*) FROM temporal_depth_jobs WHERE asset_id=? AND state='completed' AND kind='perception'",(asset,)).fetchone()[0]==2
+                assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+                assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
+    asyncio.run(run())
