@@ -1,0 +1,127 @@
+"""Wire-level source lease regression with generated A/V, not a Photos library."""
+import base64
+import hashlib
+import time
+
+import pytest
+from fastapi import HTTPException
+from fastapi.testclient import TestClient
+
+from bridge.acquisition_policy import AcquisitionPolicy, Update
+from bridge.transcription import NativeAudio
+from bridge.photokit_render_sources import install, Chunk, Complete, CHUNK
+from bridge.render_executor import probe, file_digest
+from test_render_executor import studio, wait
+
+
+@pytest.fixture
+def provider(studio,tmp_path):
+    native,composition,old,app,allowed,paths=studio
+    native.audio=NativeAudio(native)
+    native.acquisition=AcquisitionPolicy(native)
+    native.acquisition.configure(Update(enabled=True,expected_epoch=0,confirmed=True,
+        provenance='generated fixture',max_concurrent=1,max_source_bytes=8*1024**2,
+        temporary_budget_bytes=256*1024**2))
+    def auth(req):
+        if req.headers.get('x-test')!='owner':raise HTTPException(401)
+    spool=tmp_path/'private-render-spool'
+    sources=install(app,native,auth,old.root,spool)
+    service=native.production.rendering
+    with native.r.db() as db:
+        owner=db.execute('SELECT id FROM media_agents').fetchone()[0]
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),owner))
+    sources.claim(owner)
+    yield native,composition,service,app,paths,sources,owner
+    for event in list(service.cancellations.values()):event.set()
+    for task in list(service.tasks.values()):task.join(timeout=15)
+
+
+def claim(sources,owner,timeout=10):
+    deadline=time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        job=sources.claim(owner)['job']
+        if job:return job
+        time.sleep(.05)
+    pytest.fail('Render source not claimed')
+
+
+def deliver(native,sources,owner,job,path):
+    raw=path.read_bytes();key=job['session_id'];lease=job['acquisition']['id']
+    native.acquisition.finish(owner,lease,len(raw),'active')
+    assert sources.active(owner,key)['active'] is True
+    for offset in range(0,len(raw),CHUNK):
+        part=raw[offset:offset+CHUNK]
+        assert sources.chunk(owner,key,Chunk(offset=offset,data=base64.b64encode(part).decode()))['offset']==offset+len(part)
+    receipt=Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True)
+    assert sources.complete(owner,key,receipt)['state']=='ready'
+
+
+def test_exact_grant_and_two_source_render(provider):
+    native,composition,service,app,paths,sources,owner=provider
+    rev=composition['revision_id'];plan=native.production.render_plan(rev);pid=plan['plan_id']
+    endpoint=f'/api/media/compositions/{rev}'
+    before={asset:file_digest(path) for asset,path in paths.items()}
+    with TestClient(app) as client:
+        headers={'x-test':'owner'};body={'plan_id':pid,'confirmed':True}
+        assert client.post(endpoint+'/render-grant',json=body).status_code==401
+        assert client.post(endpoint+'/renders',headers=headers,json=body).status_code==403
+        assert client.post(endpoint+'/render-grant',headers=headers,json={**body,'confirmed':False}).status_code==403
+        assert client.post(endpoint+'/render-grant',headers=headers,json={**body,'plan_id':'a'*64}).status_code==409
+        grant=client.post(endpoint+'/render-grant',headers=headers,json=body)
+        assert grant.status_code==200,grant.text
+        job=client.post(endpoint+'/renders',headers=headers,json=body)
+        assert job.status_code==200,job.text
+        key=job.json()['job_id']
+        claimed=[]
+        for _ in range(2):
+            source=claim(sources,owner);claimed.append(source['asset_id'])
+            assert source['job_id']==key and source['plan_id']==pid
+            assert source['request_id']==grant.json()['request_id']
+            assert source['execution_grant']==grant.json()['grant_id']
+            assert source['composition_revision']==rev
+            assert source['intervals_us']==((500000,1500000),)
+            with pytest.raises(HTTPException) as denied:sources.active('other-agent',source['session_id'])
+            assert denied.value.status_code==404
+            deliver(native,sources,owner,source,paths[source['asset_id']])
+        assert set(claimed)==set(paths)
+        result=wait(service,key)
+        assert result['state']=='completed',result
+        assert result['publishing_allowed'] is False
+        assert len([s for s in probe(service.output(key,'video'))['streams'] if s['codec_type']=='audio'])==1
+        assert client.post(endpoint+'/renders',headers=headers,json=body).status_code==403
+    assert before=={asset:file_digest(path) for asset,path in paths.items()}
+    assert not list(sources.root.iterdir())
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        assert db.execute("SELECT count(*) FROM acquisition_leases WHERE purpose='render_source' AND state='completed'").fetchone()[0]==2
+
+
+@pytest.mark.parametrize('action',['cancel','revoke','bad_receipt','policy'])
+def test_source_fail_closed_and_cleanup(provider,action):
+    native,composition,service,app,paths,sources,owner=provider
+    rev=composition['revision_id'];plan=native.production.render_plan(rev)
+    grant=sources.issue(plan,True)
+    job=service.submit(rev,plan['plan_id'],True)
+    source=claim(sources,owner);key=source['session_id']
+    raw=paths[source['asset_id']].read_bytes()
+    if action=='bad_receipt':
+        native.acquisition.finish(owner,source['acquisition']['id'],len(raw),'active')
+        sources.chunk(owner,key,Chunk(offset=0,data=base64.b64encode(raw).decode()))
+        with pytest.raises(HTTPException) as invalid:
+            sources.complete(owner,key,Complete(bytes=len(raw),sha256='a'*64,native_copy_removed=True))
+        assert invalid.value.status_code==409
+    elif action=='cancel':service.cancel(job['job_id'])
+    elif action=='revoke':sources.revoke(grant['grant_id'])
+    else:
+        policy=native.acquisition.status()
+        native.acquisition.configure(Update(**{**policy['policy'],'paused':True},
+            expected_epoch=policy['epoch'],confirmed=True,provenance='fixture pause'))
+    result=wait(service,job['job_id'])
+    assert result['state'] in ('failed','cancelled'),result
+    deadline=time.monotonic()+3
+    while sources.sessions and time.monotonic()<deadline:time.sleep(.05)
+    assert not sources.sessions
+    assert not list(sources.root.iterdir())
+    assert not (service.root/job['job_id']).exists()
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0

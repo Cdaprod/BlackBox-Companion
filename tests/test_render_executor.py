@@ -167,6 +167,15 @@ def test_browser_composition_render_and_continuous_review(studio):
         video.evaluate('(video)=>{video.currentTime=1.25}')
         expect(page.get_by_role('link',name='Download video',exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+        # Recovery is authoritative even in a fresh browser context.
+        page.evaluate('sessionStorage.clear()')
+        page.reload()
+        page.locator('[data-view="assets"]').click()
+        page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
+        page.locator('#assets-compositions > details > summary').click()
+        page.get_by_text('Render & deliver',exact=True).click()
+        expect(page.get_by_label('Saved render history')).to_be_visible()
+        expect(page.get_by_role('link',name='Download video',exact=True)).to_be_visible(timeout=15000)
         assert not errors,errors
         browser.close()
 

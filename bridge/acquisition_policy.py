@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS acquisition_authorizations(epoch INTEGER PRIMARY KEY,
 CREATE TABLE IF NOT EXISTS acquisition_leases(id TEXT PRIMARY KEY,owner TEXT NOT NULL,asset TEXT NOT NULL,revision TEXT NOT NULL,purpose TEXT NOT NULL,epoch INTEGER NOT NULL,state TEXT NOT NULL,reserved INTEGER NOT NULL,actual INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL,expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audio_acquisitions(audio_lease TEXT PRIMARY KEY,acquisition TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS acquisition_event_origin(acquisition TEXT PRIMARY KEY,event_id TEXT NOT NULL,requested REAL NOT NULL,expires REAL NOT NULL,priority_turn INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS render_source_buffers(id TEXT PRIMARY KEY,root TEXT NOT NULL,reserved INTEGER NOT NULL,owner TEXT NOT NULL,acquisition TEXT);
 CREATE INDEX IF NOT EXISTS acquisition_lease_window ON acquisition_leases(created,state);
 CREATE UNIQUE INDEX IF NOT EXISTS acquisition_source_active ON acquisition_leases(owner,asset,revision) WHERE state='active';'''
 
@@ -74,7 +75,8 @@ class AcquisitionPolicy:
         p=self.read(db)['policy']
         if not p['enabled'] or p['paused'] or self.n.maintenance:return False
         active=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(now,)).fetchone()
-        if active[0]>=p['max_concurrent'] or active[1]+p['max_source_bytes']>p['temporary_budget_bytes']:return False
+        retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
+        if active[0]>=p['max_concurrent'] or active[1]+retained+p['max_source_bytes']>p['temporary_budget_bytes']:return False
         # Failed or expired transfers may have consumed bytes; never treat them as free.
         used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
         hourly=db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]

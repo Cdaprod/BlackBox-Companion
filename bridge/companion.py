@@ -491,6 +491,14 @@ def install(app, require_auth):
     install_native(app, native, require_auth)
     install_curation(app, native.curation, require_auth)
     install_progressive(app, native.indexer, require_auth)
+    # Owner commissioning must configure distinct private source and output roots.
+    render_output=os.getenv('COMPANION_RENDER_OUTPUT_ROOT')
+    render_spool=os.getenv('COMPANION_RENDER_SOURCE_ROOT')
+    if render_output or render_spool:
+        if not render_output or not render_spool:raise ValueError('Both render roots required')
+        try:from .photokit_render_sources import install as install_render_sources
+        except ImportError:from photokit_render_sources import install as install_render_sources
+        install_render_sources(app,native,require_auth,render_output,render_spool)
     install_production(app, native.production, require_auth)
     install_perception(app, native.perception, require_auth)
     install_quality(app, native.perception.quality, require_auth)

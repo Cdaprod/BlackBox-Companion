@@ -247,7 +247,8 @@ import Darwin
                     do {
                         if !self.updateRequested && !self.busy && !self.previewLoading {
                             let playbackHandled = await self.pollPlayback(client)
-                            let browserHandled = playbackHandled || Task.isCancelled || self.updateRequested ? true : await self.pollBrowserPreview(client)
+                            let renderHandled = playbackHandled || Task.isCancelled || self.updateRequested ? true : await self.pollRenderSource(client)
+                            let browserHandled = renderHandled || Task.isCancelled || self.updateRequested ? true : await self.pollBrowserPreview(client)
                             let capabilityHandled = browserHandled || Task.isCancelled || self.updateRequested ? true : await self.pollCapability(client)
                             let handled = capabilityHandled || Task.isCancelled || self.updateRequested ? true : await self.pollMetadata(client)
                             if !self.updateRequested && !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
@@ -489,6 +490,27 @@ import Darwin
         Task {
             do {_=try await syncAudioGrant(client)}
             catch {audioGrantSynced=nil}
+        }
+    }
+    private var nextRenderSourcePoll=ContinuousClock.now
+    private func pollRenderSource(_ client: CompanionClient) async -> Bool {
+        guard photosAuthorized,!updateRequested,!busy,!previewLoading,
+              ContinuousClock.now>=nextRenderSourcePoll else {return false}
+        busy=true;defer {busy=false}
+        do {
+            let reply=try await client.post("api/media/agent/render-sources/claim",timeout:5)
+            guard let job=reply["job"] as? [String:Any] else {return false}
+            do {
+                try await RenderSourceWorker.process(job,client:client,permitted:{self.photosAuthorized && !self.updateRequested && !self.previewLoading})
+            } catch {
+                if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({"0123456789abcdef".contains($0)}) {
+                    _=try? await client.post("api/media/agent/render-sources/"+key+"/fail",timeout:5)
+                }
+            }
+            return true
+        } catch {
+            nextRenderSourcePoll=ContinuousClock.now.advanced(by:.seconds(30))
+            return false
         }
     }
     private func pollBrowserPreview(_ client: CompanionClient) async -> Bool {

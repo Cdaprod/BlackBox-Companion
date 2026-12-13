@@ -1,0 +1,479 @@
+"""Concrete private PhotoKit source leases for the existing RenderExecutor.
+
+An operator grants one exact saved plan/request. Acquisition uses the shared
+policy and current Photos representation, not previews or an original export.
+No grant survives restart; buffer reservations survive until actual cleanup.
+"""
+import base64
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import threading
+import time
+
+from fastapi import HTTPException, Request
+from pydantic import BaseModel, ConfigDict, Field
+
+try:
+    from .render_executor import RenderExecutor, probe, file_digest
+    from .render_request import build_render_request, PROFILE
+    from .render_plan import digest
+    from .multitrack_render import build_track_render_plan
+except ImportError:
+    from render_executor import RenderExecutor, probe, file_digest
+    from render_request import build_render_request, PROFILE
+    from render_plan import digest
+    from multitrack_render import build_track_render_plan
+
+TOKEN = r'[a-f0-9]{48}'
+CHUNK = 512 * 1024
+LEASE_SECONDS = 180
+GRANT_SECONDS = 1800
+BUFFER_TABLE = """CREATE TABLE IF NOT EXISTS render_source_buffers(
+    id TEXT PRIMARY KEY, root TEXT NOT NULL, reserved INTEGER NOT NULL,
+    owner TEXT NOT NULL, acquisition TEXT)"""
+
+
+class Confirm(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    plan_id: str = Field(pattern=r'^[a-f0-9]{64}$')
+    confirmed: bool
+
+
+class TrackConfirm(Confirm):
+    revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class Chunk(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, hide_input_in_errors=True)
+    offset: int = Field(ge=0)
+    data: str = Field(min_length=1, max_length=699052)
+
+
+class Complete(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    bytes: int = Field(gt=0)
+    sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
+    native_copy_removed: bool
+
+
+def request_for(plan):
+    if plan['plan'].get('kind') == 'editorial_multitrack_render':
+        return digest({'kind': 'multitrack_render_request', 'plan_id': plan['plan_id']})
+    return build_render_request(plan, plan['plan_id'], PROFILE,
+        'sidecar_vtt' if plan['plan']['captions'] else 'none', True)['request_id']
+
+
+def intervals_for(plan):
+    result = {}
+    for segment in plan['plan']['segments'] + plan['plan'].get('dialogue_segments', []):
+        source = segment['source']
+        interval = segment['source_interval']
+        identity = (source['asset_id'], source['revision'])
+        result.setdefault(identity, set()).add((interval['start'], interval['end']))
+    if not result or len({a for a, _ in result}) != len(result):
+        raise ValueError('Ambiguous render source revisions')
+    return {identity: tuple(sorted(intervals)) for identity, intervals in result.items()}
+
+
+@dataclass
+class Lease:
+    key: str
+    scope: dict
+    owner: str
+    local: str
+    acquisition: dict
+    path: Path
+    check: object
+    expires: float
+    expected_duration: float
+    state: str = 'queued'
+    received: int = 0
+    checksum: object = field(default_factory=hashlib.sha256)
+
+
+class PhotoKitRenderSources:
+    def __init__(self, native, root, output):
+        self.native = native
+        self.r = native.r
+        self.acquisition = native.acquisition
+        self.lock = threading.RLock()
+        self.sessions = {}
+        self.workers = {}
+        self.grant = None
+        root = Path(root)
+        if not root.is_absolute() or root.is_symlink():
+            raise ValueError('Private absolute render spool required')
+        root.mkdir(mode=0o700, exist_ok=True)
+        self.root = root.resolve(strict=True)
+        if not self.root.is_dir() or self.root.stat().st_mode & 0o077:
+            raise ValueError('Render spool must be private')
+        for served in [Path(output), *(Path(value) for value in self.r.sources().values())]:
+            served = served.resolve()
+            if self.root.is_relative_to(served) or served.is_relative_to(self.root):
+                raise ValueError('Render source spool must be outside served storage')
+        with self.r.db() as db:
+            db.execute(BUFFER_TABLE)
+            old = db.execute('SELECT id,owner,acquisition FROM render_source_buffers WHERE root=?',
+                             (str(self.root),)).fetchall()
+        for key, owner, acquisition in old:
+            self._release(key, owner, acquisition, 0, 'failed')
+
+    def _source(self, db, identity, owner=None, local=None):
+        asset, revision = identity
+        sql = """SELECT n.agent_id,n.local_id,json_extract(n.payload,'$.duration')
+            FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+            JOIN media_assets a ON a.id=n.asset_id AND a.revision=? AND a.source='apple_photos'
+            WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision
+            AND json_extract(n.payload,'$.media_type')='video'
+            AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id
+              AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)"""
+        args = [revision, asset]
+        if owner is not None:
+            sql += ' AND n.agent_id=? AND n.local_id=?'
+            args += [owner, local]
+        else:
+            sql += ' AND g.last_seen>?'
+            args.append(time.time()-120)
+        return db.execute(sql+' ORDER BY g.last_seen DESC', args).fetchall()
+
+    def issue(self, plan, confirmed):
+        if confirmed is not True:
+            raise PermissionError('Explicit render source transfer authorization required')
+        intervals = intervals_for(plan)
+        with self.lock, self.r.db() as db:
+            if self.grant and (self.grant['state']=='executing' or self.grant['job_id'] is not None):
+                raise ValueError('Another render execution grant is active')
+            cap = self.acquisition.read(db)
+            if not self.acquisition.enabled(db) or self.native.maintenance:
+                raise PermissionError('Shared acquisition capability unavailable')
+            for identity, spans in intervals.items():
+                rows = [(a,l,d) for a,l,d in self._source(db, identity)
+                        if time.monotonic()-self.workers.get(a,float('-inf'))<120]
+                if not any(type(duration) in (int,float) and max(b for _,b in spans)<=duration*1e6+1
+                           and duration<=cap['policy']['max_source_seconds'] for _,_,duration in rows):
+                    raise ValueError('Current eligible Photos source unavailable')
+            grant = {'id': secrets.token_hex(24), 'plan_id': plan['plan_id'],
+                     'request_id': request_for(plan), 'revision': plan['plan']['composition_revision'],
+                     'intervals': intervals, 'agents': {}, 'epoch': cap['epoch'],
+                     'expires': time.monotonic()+GRANT_SECONDS, 'state': 'issued', 'job_id': None}
+            self.grant = grant
+            return {'grant_id': grant['id'], 'plan_id': grant['plan_id'], 'request_id': grant['request_id'],
+                    'revision': grant['revision'], 'expires_in': GRANT_SECONDS,
+                    'source_count': len(intervals), 'temporary_processing_copy': True,
+                    'publication_allowed': False, 'original_modification_allowed': False}
+
+    def _valid(self, plan_id, request_id, state):
+        g = self.grant
+        if not g or g['state'] != state or (g['plan_id'],g['request_id']) != (plan_id,request_id):
+            return False
+        if g['expires']<=time.monotonic() or self.native.maintenance:
+            return False
+        with self.r.db() as db:
+            cap = self.acquisition.read(db)
+            if cap['epoch'] != g['epoch'] or not self.acquisition.enabled(db):
+                return False
+            for identity, spans in g['intervals'].items():
+                bound = g['agents'].get(identity)
+                rows = self._source(db, identity, *bound) if bound else self._source(db, identity)
+                if not any(type(d) in (int,float) and max(b for _,b in spans)<=d*1e6+1
+                           and d<=cap['policy']['max_source_seconds'] for _,_,d in rows):
+                    return False
+        return True
+
+    def authorize(self, plan_id, request_id):
+        with self.lock:
+            return self._valid(plan_id, request_id, 'executing')
+
+    def begin(self, plan, confirmed, submit):
+        if confirmed is not True:
+            raise ValueError('Explicit render confirmation required')
+        pair = (plan['plan_id'], request_for(plan))
+        with self.lock:
+            if not self._valid(*pair, 'issued'):
+                raise PermissionError('Separate exact render execution grant required')
+            grant = self.grant
+            grant['state'] = 'executing'
+            try:
+                job = submit()
+                grant['job_id'] = job['job_id']
+                if job['state'] in ('completed','failed','cancelled'):
+                    self.grant = None
+                return job
+            except BaseException:
+                self.grant = None
+                raise
+
+    def retire(self, plan_id, request_id):
+        with self.lock:
+            g = self.grant
+            if g and (g['plan_id'],g['request_id'])==(plan_id,request_id):
+                self.grant = None
+
+    def revoke(self, key):
+        with self.lock:
+            if not self.grant or self.grant['id'] != key:
+                raise ValueError('Render grant unavailable')
+            self.grant['state'] = 'revoked'
+            return {'revoked': True}
+
+    def _release(self, key, owner, acquisition, actual, state):
+        if not re.fullmatch(TOKEN,key):
+            raise ValueError('Invalid private render buffer identity')
+        path = self.root/key
+        if path.is_symlink():
+            raise ValueError('Render source directory changed')
+        if path.exists():
+            # Only the exact file created by this broker is removed.
+            (path/'source.mov').unlink(missing_ok=True)
+            path.rmdir()
+        # An unacknowledged native failure retains its reservation until expiry.
+        if acquisition and state in ('completed','unused'):
+            self.acquisition.finish(owner, acquisition, actual, state)
+        with self.r.db() as db:
+            db.execute('DELETE FROM render_source_buffers WHERE id=? AND root=?',(key,str(self.root)))
+
+    @contextmanager
+    def resolve(self, scope, check):
+        identity = (scope['asset_id'],scope['revision'])
+        key = secrets.token_hex(24)
+        lease = None
+        with self.lock:
+            check()
+            g = self.grant
+            if (not g or g['revision']!=scope['composition_revision']
+                    or (g['plan_id'],g['request_id'])!=(scope['plan_id'],scope['request_id'])
+                    or g['intervals'].get(identity)!=scope['intervals_us']
+                    or g['job_id']!=scope['job_id']):
+                raise PermissionError('Source outside exact execution grant')
+            with self.r.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                cap = self.acquisition.read(db)['policy']
+                candidates = [(a,l,d) for a,l,d in self._source(db,identity)
+                              if time.monotonic()-self.workers.get(a,float('-inf'))<120
+                              and type(d) in (int,float) and max(b for _,b in scope['intervals_us'])<=d*1e6+1]
+                if not candidates:
+                    raise ValueError('No current render-capable Photos agent')
+                owner, local, duration = candidates[0]
+                maximum = cap['max_source_bytes']
+                reserved = db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
+                if shutil.disk_usage(self.root).free<reserved+maximum+512*1024**2:
+                    raise ValueError('Insufficient private source spool capacity')
+                db.execute('INSERT INTO render_source_buffers VALUES(?,?,?,?,NULL)',
+                           (key,str(self.root),maximum,owner))
+                acquisition = self.acquisition.reserve(db,owner,*identity,'render_source')
+                if not acquisition:
+                    raise ValueError('Shared acquisition resource admission unavailable')
+                db.execute('UPDATE render_source_buffers SET acquisition=? WHERE id=?',(acquisition['id'],key))
+            try:
+                directory = self.root/key
+                directory.mkdir(mode=0o700)
+                path = directory/'source.mov'
+                fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+                os.close(fd)
+                lease = Lease(key,dict(scope),owner,local,acquisition,path,check,
+                              time.monotonic()+min(LEASE_SECONDS,acquisition['expires_in']),duration)
+                self.sessions[key] = lease
+                g['agents'][identity]=(owner,local)
+            except BaseException:
+                self._release(key,owner,acquisition['id'],0,'unused')
+                raise
+        try:
+            while True:
+                with self.lock:
+                    check()
+                    if lease.state=='ready':
+                        break
+                    if lease.state=='failed' or time.monotonic()>=lease.expires:
+                        raise ValueError('Native render source unavailable or expired')
+                time.sleep(.2)
+            # Verify the retained file, not just the native claim or container header.
+            if lease.path.stat().st_size!=lease.received or file_digest(lease.path)!=lease.checksum.hexdigest():
+                raise ValueError('Received render source content changed')
+            measured=probe(lease.path)
+            videos=[stream for stream in measured['streams'] if stream['codec_type']=='video']
+            duration=float(measured['format']['duration'])
+            if len(videos)!=1 or not abs(duration-lease.expected_duration)<=.1:
+                raise ValueError('Received source does not match current Photos duration')
+            check()
+            yield lease.path
+        finally:
+            with self.lock:
+                self.sessions.pop(key,None)
+                self._release(key,lease.owner,lease.acquisition['id'],0,
+                              'completed' if lease.state=='ready' else 'failed')
+
+    def _active(self, owner, key):
+        lease = self.sessions.get(key)
+        if not lease or lease.owner!=owner:
+            raise HTTPException(404,'Render source lease unavailable')
+        if lease.state not in ('queued','claimed') or time.monotonic()>=lease.expires:
+            raise HTTPException(410,'Render source lease inactive')
+        try:
+            lease.check()
+            if not self.acquisition.active(owner,lease.acquisition['id']):
+                raise ValueError('Acquisition lease inactive')
+        except Exception:
+            raise HTTPException(410,'Render source lease inactive') from None
+        return lease
+
+    def claim(self, owner):
+        with self.lock:
+            now = time.monotonic()
+            self.workers = {a:t for a,t in self.workers.items() if now-t<120}
+            self.workers[owner] = now
+            for key, lease in self.sessions.items():
+                if lease.owner!=owner or lease.state!='queued':
+                    continue
+                try:
+                    self._active(owner,key)
+                except HTTPException:
+                    continue
+                lease.state='claimed'
+                return {'job': {**lease.scope,'session_id':key,'local_identifier':lease.local,
+                    'acquisition':lease.acquisition,'execution_grant':self.grant['id']}}
+            return {'job':None}
+
+    def active(self, owner, key):
+        with self.lock:
+            return {'active':self._active(owner,key).state=='claimed'}
+
+    def chunk(self, owner, key, body):
+        with self.lock:
+            lease = self._active(owner,key)
+            if lease.state!='claimed' or body.offset!=lease.received:
+                raise HTTPException(409,'Render source offset or state changed')
+            try:
+                raw = base64.b64decode(body.data,validate=True)
+            except ValueError:
+                raise HTTPException(422,'Invalid source chunk') from None
+            if not raw or len(raw)>CHUNK or lease.received+len(raw)>lease.acquisition['max_source_bytes']:
+                lease.state='failed'
+                raise HTTPException(413,'Render source exceeds bounded reservation')
+            try:
+                fd = os.open(lease.path,os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW)
+                with os.fdopen(fd,'ab') as out:
+                    if os.fstat(out.fileno()).st_size!=lease.received:
+                        raise ValueError('Private source buffer changed')
+                    out.write(raw)
+                lease.checksum.update(raw)
+                lease.received+=len(raw)
+            except (OSError,ValueError):
+                lease.state='failed'
+                raise HTTPException(409,'Private render buffer write failed') from None
+            return {'offset':lease.received}
+
+    def complete(self, owner, key, body):
+        with self.lock:
+            lease = self._active(owner,key)
+            if (lease.state!='claimed' or body.native_copy_removed is not True
+                    or body.bytes!=lease.received or body.sha256!=lease.checksum.hexdigest()):
+                lease.state='failed'
+                raise HTTPException(409,'Render source receipt mismatch')
+            with self.r.db() as db:
+                # Native posts an active actual-byte receipt before transfer.
+                row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
+                                 (lease.acquisition['id'],owner)).fetchone()
+                if not row or row[0]!=body.bytes:
+                    lease.state='failed'
+                    raise HTTPException(409,'Missing matching acquisition byte receipt')
+            self.acquisition.finish(owner,lease.acquisition['id'],body.bytes,'completed')
+            lease.state='ready'
+            return {'state':'ready','bytes':body.bytes}
+
+    def fail(self, owner, key):
+        with self.lock:
+            lease = self._active(owner,key)
+            lease.state='failed'
+            return {'state':'failed'}
+
+
+class PhotoKitRenderExecutor(RenderExecutor):
+    """One concrete executor, with the existing scoped resolver and grant checks."""
+    def __init__(self, native, output, sources):
+        self.sources = sources
+        super().__init__(native.production,output,None,sources.authorize,scoped_resolver=sources.resolve)
+
+    def list_jobs(self, revision, limit=20, offset=0):
+        return {**super().list_jobs(revision,limit,offset),'source_transfer_grant_required':True}
+
+    def submit(self, revision, plan_id, confirmed):
+        plan = self.production.render_plan(revision)
+        if plan['plan_id']!=plan_id:
+            raise ValueError('Saved render plan changed')
+        return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit(revision,plan_id,confirmed))
+
+    def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None):
+        plan = build_track_render_plan(self.production.get_track_draft(draft_id,revision),output)
+        if plan['plan_id']!=plan_id:
+            raise ValueError('Saved track render plan changed')
+        return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit_tracks(draft_id,revision,plan_id,confirmed,output))
+
+    def _run(self, job, plan, request, cancelled):
+        try:
+            super()._run(job,plan,request,cancelled)
+        finally:
+            self.sources.retire(plan['plan_id'],request['request_id'])
+
+
+def install(app, native, require_auth, output, root):
+    sources = PhotoKitRenderSources(native,root,output)
+    native.production.rendering = PhotoKitRenderExecutor(native,output,sources)
+    def guarded(fn):
+        try:
+            return fn()
+        except PermissionError as error:
+            raise HTTPException(403,str(error)) from None
+        except ValueError as error:
+            raise HTTPException(409,str(error)) from None
+
+    @app.post('/api/media/compositions/{revision}/render-grant')
+    def grant(req:Request,revision:str,body:Confirm):
+        require_auth(req)
+        def issue():
+            plan = native.production.render_plan(revision)
+            if plan['plan_id']!=body.plan_id:
+                raise ValueError('Saved render plan changed')
+            return sources.issue(plan,body.confirmed)
+        return guarded(issue)
+
+    @app.post('/api/media/editorial/track-drafts/{draft_id}/render-grant')
+    def track_grant(req:Request,draft_id:str,body:TrackConfirm):
+        require_auth(req)
+        def issue():
+            plan = build_track_render_plan(native.production.get_track_draft(draft_id,body.revision))
+            if plan['plan_id']!=body.plan_id:
+                raise ValueError('Saved track render plan changed')
+            return sources.issue(plan,body.confirmed)
+        return guarded(issue)
+
+    @app.delete('/api/media/render-grants/{key}')
+    def revoke(req:Request,key:str):
+        require_auth(req)
+        return guarded(lambda:sources.revoke(key))
+
+    @app.post('/api/media/agent/render-sources/claim')
+    def claim(req:Request):
+        return sources.claim(native.authenticate(req))
+
+    @app.post('/api/media/agent/render-sources/{key}/active')
+    def active(req:Request,key:str):
+        return sources.active(native.authenticate(req),key)
+
+    @app.post('/api/media/agent/render-sources/{key}/chunk')
+    def chunk(req:Request,key:str,body:Chunk):
+        return sources.chunk(native.authenticate(req),key,body)
+
+    @app.post('/api/media/agent/render-sources/{key}/complete')
+    def complete(req:Request,key:str,body:Complete):
+        return sources.complete(native.authenticate(req),key,body)
+
+    @app.post('/api/media/agent/render-sources/{key}/fail')
+    def fail(req:Request,key:str):
+        return sources.fail(native.authenticate(req),key)
+    return sources

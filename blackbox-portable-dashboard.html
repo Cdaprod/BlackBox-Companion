@@ -2698,32 +2698,74 @@ async function loadCompositionDrafts(){
   const renderPanel=document.createElement('details'),renderTitle=document.createElement('summary'),renderState=document.createElement('p'),renderVideo=document.createElement('video');
   renderTitle.textContent='Render & deliver';renderState.setAttribute('role','status');renderVideo.controls=true;renderVideo.playsInline=true;renderVideo.preload='metadata';renderVideo.hidden=true;renderVideo.style.cssText='width:100%;max-height:420px;background:#000;border-radius:12px';
   const consent=document.createElement('input');consent.type='checkbox';const consentLabel=document.createElement('label');consentLabel.append(consent,document.createTextNode(' Render this saved revision using its separate execution grant.'));
-  let renderJob=null,renderTimer=null;
-  const cancelOutput=button('Cancel render',async()=>{if(renderJob&&/^[a-f0-9]{32}$/.test(renderJob)){try{await requestBridge('/api/media/renders/'+renderJob,{method:'DELETE'});await showOutput()}catch(e){renderState.textContent='Cancellation status unknown: '+e.message+'. Reopen this panel to check again.'}}});cancelOutput.disabled=true;
+  let renderJob=null,renderTimer=null,renderGeneration=0;
+  const history=document.createElement('select');history.setAttribute('aria-label','Saved render history');history.hidden=true;
+  const historyStates=new Map(),missingArtifacts=new Set();
+  let grantRequired=false,grantId=null,grantPlan=null,grantExpiry=0,renderBusy=false;
+  const grantPanel=document.createElement('div');grantPanel.hidden=true;
+  const grantConsent=document.createElement('input');grantConsent.type='checkbox';const grantLabel=document.createElement('label');grantLabel.append(grantConsent,document.createTextNode(' Permit temporary transfer of the full current Photos sources for this saved render, within the existing acquisition policy. No publication or original modification.'));
+  const grantAvailable=()=>!grantRequired||!!grantPlan&&Date.now()<grantExpiry;
+  const syncRenderControls=()=>{startOutput.disabled=composition.source_stale||renderBusy||!grantAvailable();authorizeOutput.disabled=composition.source_stale||renderBusy;revokeOutput.disabled=!grantId};
+  const validRenderId=id=>typeof id==='string'&&/^[a-f0-9]{32}$/.test(id);
+  const resetRenderMedia=()=>{clearTimeout(renderTimer);renderVideo.pause();renderVideo.removeAttribute('src');renderVideo.load();renderVideo.hidden=true;files.replaceChildren()};
+  history.addEventListener('change',()=>{if(historyStates.has(history.value)){renderGeneration++;resetRenderMedia();renderJob=history.value;void showOutput()}});
+  const cancelOutput=button('Cancel render',async()=>{if(validRenderId(renderJob)){const selected=renderJob,generation=renderGeneration;try{await requestBridge('/api/media/renders/'+selected,{method:'DELETE'});if(renderJob===selected&&generation===renderGeneration)await showOutput()}catch(e){if(generation===renderGeneration)renderState.textContent='Cancellation status unknown: '+e.message+'. Reopen this panel to check again.'}}});cancelOutput.disabled=true;
   const files=document.createElement('div');files.className='row';files.style.flexWrap='wrap';
   const showOutput=async()=>{
    if(!renderJob||!panel.isConnected)return;
-   try{if(!/^[a-f0-9]{32}$/.test(renderJob||''))throw Error('Render job identity unavailable');const expectedJob=renderJob;const job=await requestBridge('/api/media/renders/'+renderJob);if(!renderPanel.open||renderJob!==expectedJob)return;if(job.job_id!==expectedJob)throw Error('Render job identity changed');renderState.textContent=job.state+' · '+Math.round(job.progress*100)+'%'+(job.error?' · '+job.error:'');
-    if(['queued','rendering','validating'].includes(job.state)){renderTimer=setTimeout(showOutput,1000);return}
-    cancelOutput.disabled=true;startOutput.disabled=composition.source_stale;files.replaceChildren();
+   const generation=renderGeneration;
+   try{if(!validRenderId(renderJob))throw Error('Render job identity unavailable');const expectedJob=renderJob;const job=await requestBridge('/api/media/renders/'+renderJob);if(!panel.isConnected||!renderPanel.open||renderJob!==expectedJob||generation!==renderGeneration)return;if(job.job_id!==expectedJob||job.revision!==composition.revision_id)throw Error('Render job identity changed');renderState.textContent=job.state+' · '+Math.round(job.progress*100)+'%'+(job.error?' · '+job.error:'');
+    if(['queued','rendering','validating'].includes(job.state)){renderBusy=true;cancelOutput.disabled=false;syncRenderControls();renderTimer=setTimeout(showOutput,1000);return}
+    renderBusy=false;cancelOutput.disabled=true;syncRenderControls();files.replaceChildren();
     if(job.state==='completed'){
+     if(missingArtifacts.has(job.job_id)){renderState.textContent='Completed job · artifact no longer available';return}
      const safePath=url=>typeof url==='string'&&/^\/api\/media\/renders\/[a-f0-9]{32}\/files\/(video|captions|metadata)(\?download=true)?$/.test(url)&&url.startsWith('/api/media/renders/'+renderJob+'/files/');
      if(!safePath(job.playback_url)||!safePath(job.download_url))throw Error('Render output paths could not be verified');
      renderVideo.src=bridgeConfig().url+job.playback_url;renderVideo.hidden=false;
      for(const [label,url] of [['Download video',job.download_url],['Captions',job.captions_url],['Metadata & lineage',job.metadata_url]])if(url&&safePath(url)){const link=document.createElement('a');link.className='btn';link.textContent=label;link.href=bridgeConfig().url+url;link.download='';files.append(link)}
      renderState.textContent+=' · Validated derivative · publication and rights remain separate';
-     sessionStorage.setItem('companion-render-'+composition.revision_id,job.job_id)
-    }
-   }catch(e){renderState.textContent=e.message;cancelOutput.disabled=true;startOutput.disabled=composition.source_stale}
+     }
+   }catch(e){if(generation!==renderGeneration||!renderPanel.open)return;renderState.textContent=e.message;cancelOutput.disabled=true;renderBusy=false;syncRenderControls()}
   };
+  const authorizeOutput=button('Authorize PhotoKit source transfer',async()=>{
+   if(!grantConsent.checked){renderState.textContent='Confirm the exact source-transfer permission first.';return}
+   authorizeOutput.disabled=true;
+   try{
+    const plan=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-plan');
+    const grant=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-grant',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:plan.plan_id,confirmed:true})});
+    if(grant.revision!==composition.revision_id||grant.plan_id!==plan.plan_id||!/^[a-f0-9]{48}$/.test(grant.grant_id)||!/^[a-f0-9]{64}$/.test(grant.request_id)||!Number.isFinite(grant.expires_in)||grant.expires_in<=0)throw Error('Render grant identity unavailable');
+    grantId=grant.grant_id;grantPlan=grant.plan_id;grantExpiry=Date.now()+grant.expires_in*1000;grantConsent.checked=false;
+    renderState.textContent='Source transfer authorized for this exact saved plan. Confirm render separately.';
+   }catch(e){renderState.textContent=e.message}finally{syncRenderControls()}
+  });
+  const revokeOutput=button('Revoke source-transfer grant',async()=>{if(!grantId)return;const selected=grantId;try{await requestBridge('/api/media/render-grants/'+selected,{method:'DELETE'});if(grantId===selected){grantId=null;grantPlan=null;grantExpiry=0;renderState.textContent='Render source grant revoked';syncRenderControls()}}catch(e){renderState.textContent='Revocation status unknown: '+e.message}});revokeOutput.disabled=true;
+  grantPanel.append(grantLabel,authorizeOutput,revokeOutput);
   const startOutput=button('Render saved composition',async()=>{
    if(!consent.checked){renderState.textContent='Confirm this saved revision first.';return}
+   if(!grantAvailable()){renderState.textContent='Authorize this exact Photos source transfer first.';return}
    startOutput.disabled=true;
-   try{const plan=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-plan');const job=await requestBridge('/api/media/compositions/'+composition.revision_id+'/renders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:plan.plan_id,confirmed:true})});if(!/^[a-f0-9]{32}$/.test(job.job_id||''))throw Error('Render job identity unavailable');renderJob=job.job_id;sessionStorage.setItem('companion-render-'+composition.revision_id,renderJob);cancelOutput.disabled=false;await showOutput()}
-   catch(e){renderState.textContent=e.message;startOutput.disabled=composition.source_stale}
+   try{const plan=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-plan');if(grantRequired&&plan.plan_id!==grantPlan)throw Error('Saved plan changed; authorize source transfer again');const job=await requestBridge('/api/media/compositions/'+composition.revision_id+'/renders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:plan.plan_id,confirmed:true})});grantPlan=null;grantExpiry=0;consent.checked=false;if(!validRenderId(job.job_id)||job.revision!==composition.revision_id)throw Error('Render job identity unavailable');if(!renderPanel.open||!panel.isConnected)return;renderGeneration++;resetRenderMedia();renderJob=job.job_id;if(!historyStates.has(renderJob)){historyStates.set(renderJob,job.state);const option=document.createElement('option');option.value=renderJob;option.textContent=job.state+' · '+renderJob.slice(0,8);history.prepend(option)}history.hidden=false;history.value=renderJob;cancelOutput.disabled=false;await showOutput()}
+   catch(e){renderState.textContent=e.message;renderBusy=false;syncRenderControls()}
   });startOutput.disabled=composition.source_stale;
-  renderPanel.addEventListener('toggle',async()=>{if(!renderPanel.open){clearTimeout(renderTimer);renderVideo.pause();return}try{const capability=await requestBridge('/api/media/rendering');if(!capability.executor_available){renderState.textContent='Executor implemented. This environment requires source-resolution commissioning and a separate execution grant.';startOutput.disabled=true;return}renderJob=sessionStorage.getItem('companion-render-'+composition.revision_id);if(renderJob)await showOutput()}catch(e){renderState.textContent=e.message}});
-  renderPanel.append(renderTitle,consentLabel,startOutput,cancelOutput,renderState,renderVideo,files);
+  renderPanel.addEventListener('toggle',async()=>{
+   const generation=++renderGeneration;resetRenderMedia();renderJob=null;historyStates.clear();missingArtifacts.clear();history.replaceChildren();history.hidden=true;grantPanel.hidden=true;cancelOutput.disabled=true;startOutput.disabled=true;renderBusy=false;
+   if(!renderPanel.open)return;
+   try{
+    const result=await requestBridge('/api/media/compositions/'+composition.revision_id+'/renders?limit=50');
+    if(generation!==renderGeneration||!renderPanel.open||!panel.isConnected)return;
+    if(result.revision!==composition.revision_id||!Array.isArray(result.jobs))throw Error('Render history identity changed');
+    if(!result.executor_available){renderState.textContent='Executor requires source-resolution commissioning and a separate execution grant.';return}
+    grantRequired=result.source_transfer_grant_required===true;grantPanel.hidden=!grantRequired;
+    for(const job of result.jobs){
+     if(!validRenderId(job.job_id)||job.revision!==composition.revision_id||!['queued','rendering','validating','completed','failed','cancelled'].includes(job.state)||historyStates.has(job.job_id))continue;
+     historyStates.set(job.job_id,job.state);if(job.state==='completed'&&!job.artifact_present)missingArtifacts.add(job.job_id);const option=document.createElement('option');option.value=job.job_id;option.textContent=job.state+' · '+job.job_id.slice(0,8)+(job.state==='completed'&&!job.artifact_present?' · artifact missing':'');history.append(option)
+    }
+    history.hidden=!historyStates.size;syncRenderControls();
+    renderJob=[...historyStates].find(([,state])=>['queued','rendering','validating'].includes(state))?.[0]||historyStates.keys().next().value||null;
+    if(renderJob){history.value=renderJob;await showOutput()}else renderState.textContent='No saved render jobs for this revision.';
+   }catch(e){if(generation===renderGeneration&&renderPanel.open)renderState.textContent='Render history unavailable: '+e.message}
+  });
+  renderPanel.append(renderTitle,history,grantPanel,consentLabel,startOutput,cancelOutput,renderState,renderVideo,files);
   panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,renderPanel,planPanel,limits,status);target.append(panel)
  }
 }
