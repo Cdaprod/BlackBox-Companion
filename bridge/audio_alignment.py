@@ -18,19 +18,20 @@ def _fields(bin_value):
     except (TypeError, ValueError, OverflowError):
         return None
     if (type(start) is not int or type(end) is not int
+            or not 0 <= start < end <= 86_400_000_000
             or not 900_000 <= end-start <= 1_010_000
             or not math.isfinite(rms) or not .015 <= rms <= 1
             or len(bands) != 8 or any(not math.isfinite(x) or x < 0 for x in bands)
             or (chroma and (len(chroma) != 12 or any(not math.isfinite(x) or x < 0 for x in chroma)))):
         return None
     energy=sum(bands)
-    if energy <= 1e-9:
+    if not math.isfinite(energy) or energy <= 1e-9:
         return None
     bands=tuple(x/energy for x in bands)
     if chroma:
         chroma_energy=sum(chroma)
-        chroma=tuple(x/chroma_energy for x in chroma) if chroma_energy > 1e-9 else ()
-    return start, bands, chroma
+        chroma=tuple(x/chroma_energy for x in chroma) if math.isfinite(chroma_energy) and chroma_energy > 1e-9 else ()
+    return start, bands, chroma, end
 
 
 def _signature_difference(left, right):
@@ -53,19 +54,33 @@ def align_bins(left, right, approximate_offset_us, max_lag_seconds=2):
     ≥4-second exact consecutive match, informative temporal changes on both
     sides, high similarity, and a decisive winning offset.
     """
-    if not isinstance(approximate_offset_us,int) or approximate_offset_us < 0:
+    if type(approximate_offset_us) is not int or not 0 <= approximate_offset_us <= 86_402_000_000:
         return None
-    if len(left)>200 or len(right)>200 or max_lag_seconds not in (0,1,2):
+    if not isinstance(left,(list,tuple)) or not isinstance(right,(list,tuple)):
         return None
-    l={round(item[0]/1_000_000):item for b in left if (item:=_fields(b)) is not None}
-    r=[item for b in right if (item:=_fields(b)) is not None]
+    if len(left)>200 or len(right)>200 or type(max_lag_seconds) is not int or max_lag_seconds not in (0,1,2):
+        return None
+    # Preserve exact endpoints; the coarse lookup must not silently collapse
+    # duplicate observations or depend on input order.
+    def unique_bins(rows,offset):
+        indexed={}
+        for row in rows:
+            item=_fields(row)
+            if item is None:continue
+            stamp=round((item[0]+offset)/1_000_000)
+            if stamp in indexed:return None
+            indexed[stamp]=item
+        return indexed
+    l=unique_bins(left,0)
+    r=unique_bins(right,approximate_offset_us)
+    if l is None or r is None:return None
     if len(l)<4 or len(r)<4:
         return None
     candidates=[]
     for lag in range(-max_lag_seconds,max_lag_seconds+1):
         pairs=[]
-        for b in r:
-            stamp=round((b[0]+approximate_offset_us)/1_000_000)+lag
+        for stamp,b in r.items():
+            stamp+=lag
             a=l.get(stamp)
             if a is not None:
                 pairs.append((stamp,a,b,_score(a,b)))
@@ -77,7 +92,9 @@ def align_bins(left, right, approximate_offset_us, max_lag_seconds=2):
         runs=[]
         current=[]
         for pair in pairs:
-            if current and pair[0]!=current[-1][0]+1:
+            if current and (pair[0]!=current[-1][0]+1
+                    or pair[1][0]!=current[-1][1][3]
+                    or pair[2][0]!=current[-1][2][3]):
                 runs.append(current)
                 current=[]
             current.append(pair)
@@ -95,7 +112,9 @@ def align_bins(left, right, approximate_offset_us, max_lag_seconds=2):
             # distinctive enough to establish an overlap.
             if max(changes_a,default=0)<.15 or max(changes_b,default=0)<.15:
                 continue
-            candidates.append((average,lag,len(run),run[0][0]))
+            candidates.append((average,lag,len(run),run[0][0],
+                [run[0][1][0],run[-1][1][3]],
+                [run[0][2][0],run[-1][2][3]]))
     candidates.sort(key=lambda x:(x[0],x[2]),reverse=True)
     if not candidates:
         return None
@@ -106,6 +125,8 @@ def align_bins(left, right, approximate_offset_us, max_lag_seconds=2):
     return {
         "approximate_offset_us":approximate_offset_us+best[1]*1_000_000,
         "matched_bins":best[2],
+        "first_interval_us":best[4],
+        "second_interval_us":best[5],
         "similarity":round(best[0],3),
         "basis":"time_constrained_nonstationary_spectral_candidate",
         "verified":False,

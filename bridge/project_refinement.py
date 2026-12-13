@@ -13,6 +13,8 @@ def refinement_action(original_sources, current_sources, preview_sources):
     original=_ids(original_sources)
     proposed=_ids(preview_sources)
     previous=_ids(current_sources) if current_sources is not None else original
-    if proposed==previous:return "unchanged"
+    # A redundant automatic variant is retired even if its evidence is
+    # unchanged from the latest preview. The reviewed parent stays intact.
     if proposed==original:return "revert_to_original" if current_sources is not None else "unchanged"
+    if proposed==previous:return "unchanged"
     return "publish"

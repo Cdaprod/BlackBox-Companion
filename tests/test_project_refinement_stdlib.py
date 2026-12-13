@@ -33,6 +33,9 @@ class RefinementDecisions(unittest.TestCase):
     def test_evidence_order_does_not_generate_duplicate(self):
         reordered=list(reversed(self.current))
         self.assertEqual(refinement_action(self.original,self.current,reordered),"unchanged")
+    def test_redundant_current_variant_retires_without_new_evidence(self):
+        self.assertEqual(refinement_action(self.original,self.original,self.original),"revert_to_original")
+
     def test_changed_source_revision_is_not_same_membership(self):
         altered=[source("a",["poster-a"],revision="r2"),*self.current[1:]]
         self.assertEqual(refinement_action(self.original,self.current,altered),"publish")

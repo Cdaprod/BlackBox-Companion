@@ -58,6 +58,36 @@ class AlignmentTests(unittest.TestCase):
         broken=[dict(x,end_us=x['start_us']+2_000_000) for x in first]
         self.assertIsNone(align_bins(first,broken,0))
 
+    def test_exact_paired_source_spans(self):
+        seq=[0,3,7,2,5,1,6]
+        left=[observation(i,b) for i,b in enumerate(seq)]
+        right=[observation(i,b) for i,b in enumerate(seq[2:])]
+        got=align_bins(left,right,2_000_000)
+        self.assertEqual(got['first_interval_us'],[2_000_000,7_000_000])
+        self.assertEqual(got['second_interval_us'],[0,5_000_000])
+        self.assertFalse(got['verified'])
+
+    def test_duplicate_bins_are_not_order_dependent(self):
+        seq=[0,3,7,2,5,1,6]
+        left=[observation(i,b) for i,b in enumerate(seq)]
+        ambiguous=[observation(2,4),*left]
+        self.assertIsNone(align_bins(ambiguous,left,0))
+        self.assertIsNone(align_bins(left+[observation(2,4)],left,0))
+
+    def test_rounded_continuity_is_not_exact_continuity(self):
+        left=[observation(i,b) for i,b in enumerate([0,3,7,2])]
+        for i,row in enumerate(left):
+            row['start_us']+=i*20_000
+            row['end_us']+=i*20_000
+        self.assertIsNone(align_bins(left,left,0))
+
+    def test_malformed_clock_and_input_are_rejected(self):
+        seq=[observation(i,b) for i,b in enumerate([0,3,7,2])]
+        for offset in (True,10**500):
+            self.assertIsNone(align_bins(seq,seq,offset))
+        self.assertIsNone(align_bins(None,seq,0))
+        self.assertIsNone(align_bins(seq,seq,0,max_lag_seconds=True))
+
     def test_valid_chroma_can_refine_without_claiming_continuity(self):
         seq=[0,3,7,2,5,1,6]
         left=[observation(i,b,chroma=[1.0 if x==b else 0 for x in range(12)]) for i,b in enumerate(seq)]

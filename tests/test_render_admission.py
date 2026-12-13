@@ -81,6 +81,12 @@ class AdmissionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             assess_admission(preflight, request)
 
+    def test_conflicting_revisions_for_one_asset_rejected(self):
+        preflight, request = fixture()
+        preflight['sources'][1] = {'asset_id': 'a', 'revision': 'r2'}
+        with self.assertRaises(ValueError):
+            assess_admission(preflight, request)
+
     def test_malformed_blockers_and_counts_rejected(self):
         for agent_count in (-1, True, None):
             preflight, request = fixture()
