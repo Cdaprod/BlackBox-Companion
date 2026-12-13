@@ -390,6 +390,139 @@ class RenderExecutor:
                     process.wait()
             process.stdout.close()
 
+    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, _job_id=None):
+        """Deliver a saved, operator-confirmed revision through the existing FFmpeg graph.
+
+        The one-job mutex protects production renders, and the same scoped
+        resolver supplies revision-bound source leases. Stream receipts persist
+        without retaining generated video. External destinations require their
+        own explicit authorization; sink is an already-approved consumer.
+        """
+        if confirmed is not True:
+            raise ValueError('Explicit render confirmation required')
+        if type(maximum_bytes) is not int or not 1 <= maximum_bytes <= 268435456:
+            raise ValueError('Invalid streaming byte limit')
+        plan = self.production.render_plan(revision)
+        if plan['plan_id'] != plan_id:
+            raise ValueError('Saved render plan changed')
+        request = build_render_request(plan, plan_id, PROFILE,
+            'sidecar_vtt' if plan['plan']['captions'] else 'none', True)
+        cancelled = threading.Event()
+        self._check(plan, request, cancelled)
+        if not self.lock.acquire(blocking=False):
+            raise ValueError('Another render is active')
+        job_id = _job_id or uuid.uuid4().hex
+        if not re.fullmatch(r'[a-f0-9]{32}',job_id):
+            self.lock.release()
+            raise ValueError('Invalid authorized render identity')
+        job = {'job_id':job_id,'revision':revision,'plan_id':plan_id,
+               'request_id':request['request_id'],'state':'queued','progress':0.0,
+               'error':None,'media_written':False,'publishing_allowed':False,
+               'kind':'fragmented_stream'}
+        self.cancellations[job_id] = cancelled
+        try:
+            self._save(job, state='rendering')
+            # Reuse the exact source/command derivation from _run below; it has
+            # no duplicate authorization or media-acquisition implementation.
+            return self._stream_job(job, plan, request, cancelled, sink, maximum_bytes)
+        finally:
+            self.cancellations.pop(job_id, None)
+            self.lock.release()
+
+    def _stream_job(self, job, preflight, request, cancelled, sink, maximum_bytes):
+        """Source-bound streaming executes in the exact existing render admission."""
+        key = job['job_id']
+        sources = ExitStack()
+        try:
+            self._check(preflight,request,cancelled)
+            plan=preflight['plan']
+            segments=plan['segments']
+            all_segments=segments+plan.get('dialogue_segments',[])
+            inputs=[];infos=[];hashes={};resolved={}
+            for segment in all_segments:
+                source=segment['source']
+                identity=(source['asset_id'],source['revision'])
+                if identity not in resolved:
+                    self._check(preflight,request,cancelled)
+                    if self.resolve_scoped is None:
+                        representation=self.resolve(dict(source))
+                    else:
+                        intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end'])
+                            for s in all_segments if s['source']==source}))
+                        scope=MappingProxyType({'job_id':key,
+                            'composition_revision':job['revision'],
+                            'plan_id':preflight['plan_id'],
+                            'request_id':request['request_id'],
+                            'asset_id':source['asset_id'],
+                            'revision':source['revision'],
+                            'intervals_us':intervals})
+                        representation=self.resolve_scoped(scope,
+                            lambda:self._check(preflight,request,cancelled))
+                        if (isinstance(representation,(str,os.PathLike))
+                                or not isinstance(representation,AbstractContextManager)):
+                            raise ValueError('Scoped source resolver must supply a managed lease')
+                    if not isinstance(representation,(str,os.PathLike)) and isinstance(representation,AbstractContextManager):
+                        representation=sources.enter_context(representation)
+                    self._check(preflight,request,cancelled)
+                    path=Path(representation).resolve(strict=True)
+                    if not path.is_file():
+                        raise ValueError('Source representation unavailable')
+                    resolved[identity]=(path,probe(path),file_digest(path))
+                path,info,source_hash=resolved[identity]
+                videos=[v for v in info['streams'] if v['codec_type']=='video']
+                if len(videos)!=1 or float(info['format']['duration'])*1000000+1<segment['source_interval']['end']:
+                    raise ValueError('Source interval exceeds validated video duration')
+                inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
+            self._check(preflight,request,cancelled)
+            width=plan['output']['width'];height=plan['output']['height']
+            audio=plan['audio']=='preserve'
+            command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-threads','2']
+            for path in inputs:command += ['-i',str(path)]
+            filters=[];concat=[]
+            for i,(segment,info) in enumerate(zip(segments,infos)):
+                start=segment['source_interval']['start']/1000000
+                duration=segment['duration']/1000000
+                filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]')
+                concat.append(f'[v{i}]')
+                if audio:
+                    tracks=[a for a in info['streams'] if a['codec_type']=='audio']
+                    if len(tracks)>1:
+                        raise ValueError('Multiple audio tracks require explicit selection')
+                    filters.append((f'[{i}:a:0]atrim=start={start:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration:.6f}[a{i}]') if tracks else (f'anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6f}[a{i}]'))
+                    concat.append(f'[a{i}]')
+            filters.append(''.join(concat)+f'concat=n={len(segments)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
+            command += ['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
+            command += (['-map','[a]','-c:a','aac','-ar','48000'] if audio else ['-an'])
+            command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p']
+            deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
+            def check():
+                if cancelled.is_set():
+                    raise RenderCancelled()
+                if self.authorize(preflight['plan_id'],request['request_id']) is not True:
+                    raise PermissionError('Separate streaming execution authorization required')
+            receipt=self._render_fragmented(command,sink,check,maximum_bytes=maximum_bytes,deadline=deadline)
+            self._check(preflight,request,cancelled)
+            for path,expected in hashes.values():
+                if file_digest(path)!=expected:
+                    raise ValueError('Source content changed during streaming')
+            sources.close()
+            self._check(preflight,request,cancelled)
+            self._save(job,state='completed',progress=1.,artifact=receipt,
+                       temporary=True,media_written=False,
+                       recreatable_from_saved_revision=True)
+            return self.status(key)
+        except RenderCancelled:
+            self._save(job,state='cancelled',error='Streaming cancelled')
+            raise
+        except Exception as error:
+            self._save(job,state='failed',error=str(error)[:2000])
+            raise
+        finally:
+            try:sources.close()
+            except Exception:
+                self._save(job,state='failed',error='Source lease cleanup failed')
+                raise
+
     def _run(self, job, preflight, request, cancelled):
         key = job['job_id'];work = self.root/('.work-'+key);final = self.root/key
         process = None

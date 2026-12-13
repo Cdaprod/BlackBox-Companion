@@ -525,3 +525,36 @@ def test_fragmented_mp4_pipe_fail_closed_capacity_and_revocation(studio):
         service._render_fragmented(command,lambda chunk:None,
                                    lambda: (_ for _ in ()).throw(PermissionError('Execution grant revoked')),
                                    maximum_bytes=1024*1024,deadline=time.monotonic()+30)
+
+def test_stream_saved_revision_no_derivative_file(studio):
+    import io
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    original={a:file_digest(path) for a,path in paths.items()}
+    stream=io.BytesIO()
+    job=service.stream_saved(revision,plan['plan_id'],True,stream.write)
+    assert job['state']=='completed'
+    assert job['artifact']['container']=='fragmented_mp4'
+    assert job['artifact']['sha256']==hashlib.sha256(stream.getvalue()).hexdigest()
+    assert b'moof' in stream.getvalue()
+    assert not list(service.root.iterdir())
+    assert original=={a:file_digest(path) for a,path in paths.items()}
+    assert service.status(job['job_id'])['media_written'] is False
+    with pytest.raises(ValueError,match='Saved render plan changed'):
+        service.stream_saved(revision,'a'*64,True,stream.write)
+
+def test_stream_saved_revocation_fails_closed(studio):
+    import io
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id'];plan=native.production.render_plan(revision)
+    chunks=[]
+    def revoke(chunk):
+        chunks.append(chunk)
+        allowed['value']=False
+    with pytest.raises(PermissionError):
+        service.stream_saved(revision,plan['plan_id'],True,revoke)
+    with native.r.db() as db:
+        row=db.execute("SELECT payload FROM render_jobs ORDER BY rowid DESC LIMIT 1").fetchone()
+    assert json.loads(row[0])['state']=='failed'
+    assert not list(service.root.iterdir())
