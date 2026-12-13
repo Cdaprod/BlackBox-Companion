@@ -1036,6 +1036,63 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         values=[n for n in record['neighbors'] if valid(n['asset_id'],n['revision'],n['node_id'])]
         return {'state':'sampled','neighbors':values,'coverage':record['coverage']}
 
+    def seed_discovery(self, asset_id, revision, limit=6):
+        """Read-only source-anchored discovery using existing evidence admission.
+
+        Similarity is an operator review candidate, never proof of a shared event.
+        """
+        if (type(asset_id) is not str or not re.fullmatch(r'[a-f0-9]{64}',asset_id)
+                or type(revision) is not str or not 1<=len(revision)<=128
+                or type(limit) is not int or not 2<=limit<=6):
+            raise ValueError('Exact seed identity and bounded candidate limit required')
+        def pending(state):
+            return {'seed_asset_id':asset_id,'seed_revision':revision,'state':state,
+                    'sources':[],'scene_intervals':[],'requires_review':True,
+                    'event_verified':False,'render_authorized':False,'media_acquired':False}
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            neighbors=self.visual_neighbors(db,asset_id,revision)
+            if neighbors['state']!='sampled':return pending(neighbors['state'])
+            row=db.execute("SELECT payload FROM media_relationships WHERE id=?",
+                           ('visual-neighbors:'+asset_id,)).fetchone()
+            if not row:return pending('unavailable')
+            try:
+                evidence=json.loads(row[0]);seed=evidence['node_id']
+                if not isinstance(seed,str) or not seed:return pending('unavailable')
+                matches=[{'asset_id':asset_id,'revision':revision,'node_id':seed}]
+                ordered=sorted(neighbors['neighbors'],key=lambda n:(-n['similarity'],n['asset_id']))
+                matches.extend({'asset_id':n['asset_id'],'revision':n['revision'],
+                                'node_id':n['node_id']} for n in ordered)
+                if len(matches)<2:return pending('no_current_neighbors')
+                candidates=contextual_candidates(db,{'visual':{'matches':matches}},6,
+                                                discovery_type='story',expanded=True)
+                qualified={(s['asset_id'],s['revision']):s for s in candidates['sources']}
+                root=qualified.get((asset_id,revision))
+                if root is None:return pending('seed_evidence_unavailable')
+                selected=[root]
+                for n in ordered:
+                    source=qualified.get((n['asset_id'],n['revision']))
+                    if source is not None and source not in selected:selected.append(source)
+                    if len(selected)>=limit:break
+                if len(selected)<2:return pending('neighbor_evidence_unavailable')
+                selected.sort(key=lambda s:(s['capture_time_ms'] is None,
+                                            s['capture_time_ms'] or 0,s['asset_id']))
+                try:from .discovery_plans import contextual_delivery
+                except ImportError:from discovery_plans import contextual_delivery
+                delivery=contextual_delivery(selected)
+                return {'kind':'seed_anchored_visual_candidate',
+                        'seed_asset_id':asset_id,'seed_revision':revision,
+                        'seed_evidence_id':seed,
+                        'state':'reviewable' if delivery['scene_intervals'] else 'membership_only',
+                        'sources':selected,'source_count':len(selected),
+                        **delivery,'requires_review':True,'event_verified':False,
+                        'project_verified':False,'render_authorized':False,
+                        'execution_authorized':False,'media_acquired':False,
+                        'basis':'Current same-space sampled visual neighbors; intervals require their own observations',
+                        'coverage':'Bounded vector neighborhood, not complete library search'}
+            except (KeyError,TypeError,ValueError,sqlite3.Error):
+                return pending('evidence_unavailable')
+
     def relationships(self,candidate_rows=None):
         # Read-only reconciliation of the rebuildable suggestion cache.
         # Saved selections, current revisions and active concept support must match.
@@ -1893,6 +1950,13 @@ def install(app,production,require_auth):
             path=executor().output(key,role)
             return FileResponse(path,media_type={'video':'video/mp4','captions':'text/vtt','metadata':'application/json'}[role],filename=path.name if download else None,headers={'Cache-Control':'private, no-store'})
         except (ValueError,FileNotFoundError,KeyError):raise HTTPException(404,'Deliverable unavailable')
+
+    @app.get('/api/media/assets/{asset_id}/seed-discovery')
+    def seed_discovery(req:Request,asset_id:str,revision:str,limit:int=6):
+        require_auth(req)
+        try:return production.seed_discovery(asset_id,revision,limit)
+        except ValueError as error:raise HTTPException(422,str(error)) from None
+
 
     @app.get('/api/media/relationships')
     def relationships(req:Request):
