@@ -3,6 +3,7 @@
 No production resolver or grant issuer is installed here. The same executor can be
 commissioned with a source-side resolver; tests use explicit generated-file roots.
 """
+from contextlib import AbstractContextManager, ExitStack
 import hashlib
 import json
 import os
@@ -59,7 +60,10 @@ def vtt(cues):
 class RenderExecutor:
     """One admitted render at a time, durable status, cancellable child process.
 
-    resolver(source) must return an explicitly authorized local representation.
+    resolver(source) must return an explicitly authorized local representation,
+    or a context manager yielding a private, revision-bound temporary path.
+    A leased representation remains owned by its resolver until encoding and
+    validation finish; release must succeed before derivative publication.
     authorize(plan_id, request_id) must recheck a separate execution grant. It is
     called before acquisition, before encoding and before output registration.
     A user confirmation in the HTTP body is NOT this grant.
@@ -190,6 +194,7 @@ class RenderExecutor:
     def _run(self, job, preflight, request, cancelled):
         key = job['job_id'];work = self.root/('.work-'+key);final = self.root/key
         process = None
+        sources = ExitStack()
         try:
             if shutil.disk_usage(self.root).free < 128*1024*1024 + preflight['plan']['duration']*2:
                 raise ValueError('Insufficient free output storage for bounded rendering')
@@ -202,6 +207,8 @@ class RenderExecutor:
                 if identity not in resolved:
                     self._check(preflight,request,cancelled)
                     representation=self.resolve(dict(source))
+                    if not isinstance(representation,(str,os.PathLike)) and isinstance(representation,AbstractContextManager):
+                        representation=sources.enter_context(representation)
                     # Resolution may block; do not read a representation after revocation.
                     self._check(preflight,request,cancelled)
                     path=Path(representation).resolve(strict=True)
@@ -250,9 +257,15 @@ class RenderExecutor:
                             except ValueError:pass
                 reader=threading.Thread(target=progress,daemon=True);reader.start()
                 deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
+                next_authority_check=time.monotonic()
                 while process.poll() is None:
                     if cancelled.wait(.1):raise RenderCancelled()
-                    if time.monotonic()>deadline:raise TimeoutError('Encoding exceeded bounded runtime')
+                    now=time.monotonic()
+                    if now>deadline:raise TimeoutError('Encoding exceeded bounded runtime')
+                    if now>=next_authority_check:
+                        if self.authorize(preflight['plan_id'],request['request_id']) is not True:
+                            raise PermissionError('Separate render execution authorization required')
+                        next_authority_check=now+1
                 reader.join(timeout=2)
                 process.stdout.close()
                 if process.returncode:raise ValueError('Encoding failed: '+(work/'encoder.log').read_text()[-1500:])
@@ -265,10 +278,11 @@ class RenderExecutor:
             measured_duration=round(float(measured['format']['duration'])*1000000)
             if len(video)!=1 or video[0]['codec_name']!='h264' or (video[0]['width'],video[0]['height'])!=(width,height) or abs(measured_duration-plan['duration'])>34000:
                 raise ValueError('Encoded output failed geometry, codec or duration validation')
-            if multitrack and audio:
-                streams=[s for s in measured['streams'] if s['codec_type']=='audio']
+            streams=[s for s in measured['streams'] if s['codec_type']=='audio']
+            if audio:
                 if len(streams)!=1 or int(streams[0].get('sample_rate',0))!=48000 or abs(float(streams[0].get('start_time',0)))>.034 or abs(float(streams[0].get('duration',0))*1000000-plan['duration'])>60000:
-                    raise ValueError('Encoded dialogue failed audio synchronization validation')
+                    raise ValueError('Encoded audio failed synchronization validation')
+            elif streams:raise ValueError('Encoded output unexpectedly contains audio')
             # Fully decode the output; a readable container alone is insufficient.
             subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(output),'-f','null','-'],capture_output=True,timeout=120,check=True)
             artifact={'sha256':file_digest(output),'bytes':output.stat().st_size,'container':'mp4','width':width,'height':height,'duration_us':measured_duration}
@@ -289,6 +303,10 @@ class RenderExecutor:
             manifest={'asset_id':asset_id,'lineage':lineage,'artifact_verified':True,'download_ready':True,'publishing_allowed':False,'rights_cleared':False,'caption_provenance':'machine_transcript' if multitrack else 'operator_authored','preparation_draft':draft,'delivery_intent':intent}
             (work/'deliverable.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
             (work/'encoder.log').unlink(missing_ok=True)
+            self._check(preflight,request,cancelled)
+            # Lease exit may revalidate source identity or report failed cleanup.
+            # Never publish a derivative before all source leases are released.
+            sources.close()
             self._check(preflight,request,cancelled)
             os.rename(work,final)
             try:
@@ -313,5 +331,10 @@ class RenderExecutor:
                 try:process.wait(timeout=3)
                 except subprocess.TimeoutExpired:process.kill();process.wait()
                 if process.stdout:process.stdout.close()
-            shutil.rmtree(work,ignore_errors=True)
-            self.cancellations.pop(key,None);self.tasks.pop(key,None);self.lock.release()
+            try:
+                sources.close()
+            except Exception:
+                self._save(job,state='failed',error='Source lease cleanup or final validation failed')
+            finally:
+                shutil.rmtree(work,ignore_errors=True)
+                self.cancellations.pop(key,None);self.tasks.pop(key,None);self.lock.release()

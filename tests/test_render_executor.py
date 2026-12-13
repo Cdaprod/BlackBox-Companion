@@ -237,3 +237,42 @@ def test_revocation_during_source_resolution_prevents_probe(studio,monkeypatch):
     for task in list(service.tasks.values()):task.join(timeout=5)
     assert probes==[]
     assert not list(service.root.iterdir())
+
+
+@pytest.mark.parametrize('mode',['complete','cancel','release_failure'])
+def test_managed_render_source_lease_lifecycle(studio,tmp_path,mode):
+    """Leased temporary representations are released on every terminal path."""
+    from contextlib import contextmanager
+    import shutil
+    native,composition,service,app,allowed,paths=studio
+    events=[]
+    staged=tmp_path/'leased'
+    staged.mkdir()
+    @contextmanager
+    def lease(source):
+        asset=source['asset_id']
+        path=staged/(asset+'.mp4')
+        shutil.copyfile(paths[asset],path)
+        events.append(('enter',asset))
+        try:
+            if mode=='cancel':
+                for event in service.cancellations.values():event.set()
+            yield path
+        finally:
+            path.unlink()
+            events.append(('exit',asset))
+            if mode=='release_failure':raise ValueError('Source lease final validation failed')
+    service.resolve=lease
+    plan=native.production.render_plan(composition['revision_id'])
+    job=service.submit(composition['revision_id'],plan['plan_id'],True)
+    terminal=wait(service,job['job_id'])
+    for task in list(service.tasks.values()):task.join(timeout=10)
+    assert not list(staged.iterdir())
+    assert sorted(a for kind,a in events if kind=='enter')==sorted(a for kind,a in events if kind=='exit')
+    if mode=='complete':
+        assert terminal['state']=='completed',terminal
+        assert service.output(job['job_id'],'video').is_file()
+    else:
+        assert terminal['state']==('cancelled' if mode=='cancel' else 'failed'),terminal
+        assert not list(service.root.iterdir())
+        assert not terminal['media_written']
