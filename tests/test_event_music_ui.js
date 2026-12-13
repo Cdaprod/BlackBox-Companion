@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const path=require('node:path');
 const html=fs.readFileSync(path.join(__dirname,'..','blackbox-portable-dashboard.html'),'utf8');
 const start='   const sound=event.audio||{};';
-const end='   variants.append(music);';
+const end='   if(candidates.length)variants.append(music);';
 assert.equal(html.split(start).length,2);
 const fragment=start+html.split(start)[1].split(end)[0]+end+'return {music,candidates};';
 class E {
@@ -37,5 +37,7 @@ assert.equal(output.music.children[2].children[0].onclick,undefined);
 variants=new E('div');
 const none=render({sources,audio:{music_passages:invalid}},document,duration,variants);
 assert.equal(none.candidates.length,0);
-assert.match(none.music.children[2].textContent,/does not establish silence/);
+assert.equal(variants.children.length,0);
+assert.equal(render({sources,audio:{}},document,duration,variants).candidates.length,0);
+assert.equal(variants.children.length,0);
 console.log('8 event-music UI admission, provenance and non-rendering checks passed');
