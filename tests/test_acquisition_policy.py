@@ -150,3 +150,61 @@ def test_managed_frontier_checks_shared_capacity_before_offer(native):
     with native.r.db() as db:
         assert native.network_candidate(db,owner,time.time()) is None
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+
+
+@pytest.mark.parametrize('revocation',['none','before','during'])
+def test_managed_cloud_samples_reuse_for_exact_semantic_job(native,monkeypatch,revocation):
+    import asyncio
+    from test_native_agents import frames
+    from dataclasses import replace
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    broker,owner,asset=setup(native)
+    configure(broker)
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(IndexingPolicy(enabled=True,semantic_enrichment=True).model_dump_json(),))
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r1','source_network_required',1,time.time()+3600))
+    seen=[]
+    original=native.infer
+    async def infer(key,p,body):
+        if p['purpose']=='perception':
+            native.fail(key,'completed','fixture visual completion')
+            native.active_batches.pop(key,None)
+            return
+        seen.append((key,p,body.sampling_seconds))
+        await original(key,p,body)
+    monkeypatch.setattr(native,'infer',infer)
+    vision=native.vision
+    def revoke_during_inference(profile,endpoint,body=None):
+        if revocation=='during' and endpoint=='/api/chat':configure(broker,enabled=False)
+        return vision(profile,endpoint,body)
+    monkeypatch.setattr(native,'vision',revoke_during_inference)
+    async def run():
+        offer=(await native.admit_network_candidate(owner))['job']
+        job=native.claim(owner,offer['key'])['job']
+        semantic=await native.analyze(asset,purpose='understanding',expected_owner=owner,expected_revision='r1')
+        native.accept(owner,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        broker.finish(owner,job['acquisition']['id'],1024,'completed')
+        if revocation=='before':configure(broker,enabled=False)
+        assert native.reuse_ready() is (revocation!='before')
+        if revocation=='before':
+            assert not seen
+            assert native.r.job(semantic['key'])['state']=='queued'
+            return
+        await asyncio.gather(*native.r.tasks)
+        assert len(seen)==1 and seen[0][0]==semantic['key'] and seen[0][2]==0
+        if revocation=='during':
+            assert native.r.job(semantic['key'])['state']=='error'
+            with native.r.db() as db:
+                assert db.execute('SELECT count(*) FROM semantic_observations WHERE analysis_key=?',(semantic['key'],)).fetchone()[0]==0
+            return
+        report=native.r.job(semantic['key'])['result']
+        assert report['reused_source_evidence']['analysis_key']==job['key']
+        assert report['reused_source_evidence']['acquisition_epoch']==1
+        assert all(o['coverage']=='sampled_frames' for o in report['observations'])
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+            assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
+            assert db.execute('SELECT count(*) FROM source_acquisition_failures').fetchone()[0]==1
+    asyncio.run(run())

@@ -877,14 +877,47 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 tuple(sampling['fractions']),sampling.get('max_edge'),sampling.get('representation'),
                 sampling.get('network_access',False))
 
-    def remember_frames(self,agent,p,body):
-        if not self.pipeline_enabled or p['sampling'].get('network_access'):return
+    def managed_reuse_allowed(self,db,agent,p,origin):
+        """Verify a completed managed acquisition for compatible sampled evidence."""
+        if not origin or p.get('purpose')!='understanding' or p['sampling'].get('network_access') or p['sampling'].get('browser_only'):return False
+        broker=getattr(self,'acquisition',None)
+        if not broker:return False
+        policy=broker.read(db)
+        if policy['epoch']!=origin['acquisition_epoch'] or not broker.enabled(db) or self.maintenance:return False
+        indexing=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+        if not indexing.get('enabled') or not indexing.get('semantic_enrichment') or (indexing.get('asset_ids') and p['asset_id'] not in indexing['asset_ids']):return False
+        row=db.execute("""SELECT j.payload,n.payload FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+            JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
+            JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0
+            JOIN native_assets n ON n.agent_id=j.agent_id AND n.asset_id=a.id
+            WHERE j.key=? AND j.agent_id=? AND a.id=? AND a.revision=? AND m.state IN ('running','completed')
+            AND n.local_id=json_extract(j.payload,'$.local_identifier')
+            AND json_extract(n.payload,'$.revision')=a.revision""",
+            (origin['analysis_key'],agent,p['asset_id'],p['revision'])).fetchone()
+        if not row:return False
+        source,ref=map(json.loads,row)
+        if not indexing.get('include_screen_media') and ref.get('capture_kind') in ('screenshot','screen_recording'):return False
+        if source['sampling'].get('automatic_network_retry')!='v1' or source['sampling'].get('network_access') is not True:return False
+        if self.evidence_identity(agent,source)[:-1]!=self.evidence_identity(agent,p)[:-1]:return False
+        acquisition=source.get('acquisition') or {}
+        if acquisition.get('epoch')!=policy['epoch']:return False
+        return bool(db.execute("""SELECT 1 FROM acquisition_leases WHERE id=? AND owner=? AND asset=? AND revision=?
+            AND epoch=? AND purpose='visual' AND state='completed' AND actual>0""",
+            (acquisition.get('id'),agent,p['asset_id'],p['revision'],policy['epoch'])).fetchone())
+
+    def remember_frames(self,agent,p,body,key=None):
+        if not self.pipeline_enabled:return
+        origin=None
+        if p['sampling'].get('network_access'):
+            acquisition=p.get('acquisition') or {}
+            if not key or p['sampling'].get('automatic_network_retry')!='v1' or not acquisition.get('id') or type(acquisition.get('epoch')) is not int:return
+            origin={'analysis_key':key,'acquisition_epoch':acquisition['epoch'],'coverage':'sampled_frames','network_acquired':True}
         identity=self.evidence_identity(agent,p)
         # Only bounded, validated fast representations; no durable source media.
         if len(self.shared_frames)>=4 and identity not in self.shared_frames:
             self.shared_frames.pop(next(iter(self.shared_frames)))
         token=object()
-        self.shared_frames[identity]=(token,body.model_copy(deep=True),time.monotonic()+180)
+        self.shared_frames[identity]=(token,body.model_copy(deep=True),time.monotonic()+180,origin)
         self.shared_metrics['acquisitions']+=1
         def expire():
             current=self.shared_frames.get(identity)
@@ -910,8 +943,15 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 AND n.local_id=json_extract(j.payload,'$.local_identifier') ORDER BY m.updated LIMIT 100""").fetchall()
             for key,agent,raw in rows:
                 p=json.loads(raw);lane=self.batch_lane(p)
+                if p['sampling'].get('network_access'):continue
                 if lane in occupied:continue
                 entry=self.shared_frames.get(self.evidence_identity(agent,p))
+                if not entry and not p['sampling'].get('network_access'):
+                    network_identity=self.evidence_identity(agent,p)[:-1]+(True,)
+                    candidate=self.shared_frames.get(network_identity)
+                    if candidate and candidate[2]>time.monotonic() and self.managed_reuse_allowed(db,agent,p,candidate[3]):
+                        entry=candidate
+                        p={**p,'reused_source_evidence':entry[3]}
                 if not entry or entry[2]<=time.monotonic():continue
                 if db.execute('UPDATE media_analysis SET state="running",updated=? WHERE key=? AND state="queued"',(time.time(),key)).rowcount!=1:continue
                 body=entry[1].model_copy(deep=True)
@@ -967,7 +1007,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute("""INSERT INTO source_local_observations VALUES(?,?,?,?)
                     ON CONFLICT(agent_id,asset_id,revision) DO UPDATE SET observed=excluded.observed""",
                     (agent,p['asset_id'],p['revision'],now))
-        self.remember_frames(agent,p,body)
+        self.remember_frames(agent,p,body,key)
         self.active_batches[key]=self.batch_lane(p)
         task=asyncio.create_task(self.infer(key,p,body))
         self.r.tasks.add(task);task.add_done_callback(self.r.tasks.discard)
@@ -976,16 +1016,27 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
     async def infer(self,key,p,body):
         started=time.monotonic()
         preparation=None
+        origin=p.get('reused_source_evidence')
         try:
+            if origin:
+                with self.r.db() as db:
+                    owner=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
+                    if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin):
+                        raise ValueError('Reused acquisition authorization changed')
             # Cache only authorized, validated whole-source derivatives before
             # invoking any model. Inference failure must not force reacquisition.
             try:
-                if await asyncio.to_thread(self.prepared.frames,key,p,body):
+                if not origin and await asyncio.to_thread(self.prepared.frames,key,p,body):
                     preparation='frames_ready_from_shared_samples'
             except Exception as error:
                 logging.getLogger(__name__).warning('Presentation preparation deferred: %s',type(error).__name__)
                 preparation='deferred'
             async with self.r.worker:
+                if origin:
+                    with self.r.db() as db:
+                        owner=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
+                        if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin):
+                            raise ValueError('Reused acquisition authorization changed before inference')
                 if p['sampling'].get('browser_only'):
                     with self.r.db() as db:
                         valid=db.execute('SELECT 1 FROM media_analysis m JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision JOIN native_jobs j ON j.key=m.key JOIN media_agents agent ON agent.id=j.agent_id AND agent.revoked=0 WHERE m.key=? AND m.state="running"',(key,)).fetchone()
@@ -1048,6 +1099,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     current=db.execute('SELECT revision FROM media_assets WHERE id=?',(p['asset_id'],)).fetchone()[0]
                     authorized=db.execute('SELECT 1 FROM native_jobs j JOIN media_agents a ON a.id=j.agent_id WHERE j.key=? AND a.revoked=0',(key,)).fetchone()
                     if state!='running' or current!=p['revision'] or not authorized:raise ValueError('Analysis cancelled, agent revoked or revision changed')
+                    if origin:
+                        owner=db.execute('SELECT agent_id FROM native_jobs WHERE key=?',(key,)).fetchone()
+                        if not owner or not self.managed_reuse_allowed(db,owner[0],p,origin):
+                            raise ValueError('Reused acquisition authorization changed before publication')
+                        report['reused_source_evidence']=origin
                     root=key+':'+semantic[0].level
                     for i,o in enumerate(semantic):
                         encoded=o.model_dump_json();oid=hashlib.sha256(encoded.encode()).hexdigest()
