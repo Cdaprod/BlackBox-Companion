@@ -1670,6 +1670,28 @@ function initEventReviews(){
    }
    variants.append(details)
   }
+   const sound=event.audio||{};
+   const candidates=(Array.isArray(sound.music_passages)?sound.music_passages:[]).filter(pass=>
+    pass&&pass.requires_review===true&&pass.render_authorized===false&&
+    pass.complete_passage_verified===false&&pass.source_original_preserved===true&&
+    Number.isSafeInteger(pass.start_us)&&Number.isSafeInteger(pass.end_us)&&
+    pass.start_us>=0&&pass.end_us>pass.start_us&&
+    event.sources.some(source=>source.asset_id===pass.asset_id&&source.revision===pass.revision&&
+      pass.end_us<=Math.round(source.duration_seconds*1000000))).slice(0,80);
+   const music=document.createElement('details');music.className='scene-details event-music-review';
+   const musicTitle=document.createElement('summary');musicTitle.textContent='Music review · '+candidates.length+' unverified intervals';
+   const caveat=document.createElement('p');caveat.textContent='Machine sound labels only. These are not verified complete musical passages or synchronized overlaps. Source originals remain available; no render or publication is authorized.';
+   music.append(musicTitle,caveat);
+   const musicList=document.createElement('ol');
+   for(const passage of candidates){
+    const index=event.sources.findIndex(source=>source.asset_id===passage.asset_id&&source.revision===passage.revision);
+    const row=document.createElement('li');
+    row.textContent='Recording '+(index+1)+' · '+duration(passage.start_us)+'–'+duration(passage.end_us)+' · '+duration(passage.end_us-passage.start_us)+' observed · Listening review required';
+    musicList.append(row)
+   }
+   if(candidates.length)music.append(musicList);
+   else{const empty=document.createElement('p');empty.textContent='No authorized music-classification intervals yet; this does not establish silence.';music.append(empty)}
+   variants.append(music);
   const collection=document.createElement('details');collection.className='scene-details';
   const summary=document.createElement('summary');summary.textContent='Explore event collection · '+event.sources.length+' source videos';
   const list=document.createElement('ol');for(const source of event.sources){const li=document.createElement('li');li.textContent=new Date(source.capture_time_ms).toLocaleTimeString()+' · '+source.duration_seconds.toFixed(1)+'s · '+source.asset_id.slice(0,10);list.append(li)}

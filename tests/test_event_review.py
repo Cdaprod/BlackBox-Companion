@@ -59,7 +59,11 @@ def test_event_workspace_shows_private_review_modes():
     group,evidence=fixture()
     event=dict(start_ms=group['sources'][0]['capture_time_ms'],sources=group['sources'],described_count=len(evidence),
                located_together_count=0,basis='Capture time candidate',short=event_review_manifest(group,evidence,mode='short'),highlights=event_review_manifest(group,evidence),
-               archive=event_review_manifest(group,evidence,mode='archive'))
+               archive=event_review_manifest(group,evidence,mode='archive'),
+               audio=dict(state='observed',music_passages=[dict(asset_id='0',revision='r1',
+                   start_us=5_000_000,end_us=8_000_000,requires_review=True,
+                   complete_passage_verified=False,alignment_verified=False,
+                   source_original_preserved=True,render_authorized=False)]))
     assets=[dict(asset_id=s['asset_id'],revision=s['revision'],source='apple_photos',media_type='video',filename='scene-'+s['asset_id']+'.mov',duration=40,context=dict(description='Fixture scene '+s['asset_id'])) for s in group['sources']]
     root=Path(__file__).resolve().parents[1]
     calls=[]
@@ -85,6 +89,9 @@ def test_event_workspace_shows_private_review_modes():
         card=page.locator('#event-reviews .event-deliverable')
         expect(card).to_have_count(1)
         expect(card.get_by_text('51 video references',exact=False)).to_be_visible()
+        card.get_by_text('Music review · 1 unverified intervals',exact=True).click()
+        expect(card.get_by_text('Listening review required',exact=False)).to_be_visible()
+        expect(card.get_by_text('Machine sound labels only.',exact=False)).to_be_visible()
         expect(card.locator('.scene-strip .scene-panel')).to_have_count(5)
         card.get_by_text('Full event review',exact=False).click()
         expect(card.get_by_role('button',name='Play full event')).to_be_visible()
