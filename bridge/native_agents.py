@@ -636,7 +636,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 if automatic_network_retry:
                     candidate=self.network_candidate(db,expected_owner,now,asset_id=asset_id)
                     if candidate!=(asset_id,a['revision'],node[1]):raise PreviewAdmissionDeferred('Automatic network source no longer eligible')
-                cooldown=90 if automatic_network_retry else 600
+                capability=getattr(self,'acquisition',None)
+                managed=bool(capability and capability.read(db)['epoch']>0)
+                cooldown=(30 if managed else 90) if automatic_network_retry else 600
                 if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
                     AND (m.updated>? OR m.state IN ('queued','sampling','running')) LIMIT 1""",(expected_owner,now-cooldown)).fetchone():
                     raise PreviewAdmissionDeferred('Network retry cooling down')
@@ -670,11 +672,16 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
         if not policy.get('enabled') or policy.get('mode')!='perception':return None
         acquisition=getattr(self,'acquisition',None)
-        if acquisition and acquisition.read(db)['epoch']>0 and not acquisition.enabled(db):return None
+        managed=acquisition.read(db) if acquisition else None
+        managed=managed if managed and managed['epoch']>0 else None
+        if managed and not acquisition.has_capacity(db,now):return None
+        # Preserve an inter-offer fairness interval for other native work.
+        # Managed jobs share the durable broker's hourly and byte budgets.
+        cooldown=30 if managed else 90
         if db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
             WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1'
-            AND (m.state IN ('queued','sampling','running') OR m.updated>?) LIMIT 1""",(agent,now-90)).fetchone():return None
-        if db.execute("""SELECT count(*) FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+            AND (m.state IN ('queued','sampling','running') OR m.updated>?) LIMIT 1""",(agent,now-cooldown)).fetchone():return None
+        if not managed and db.execute("""SELECT count(*) FROM native_jobs j JOIN media_analysis m ON m.key=j.key
             WHERE j.agent_id=? AND json_extract(j.payload,'$.sampling.user_network_retry')='v1' AND m.updated>?""",(agent,now-3600)).fetchone()[0]>=12:return None
         if db.execute("SELECT count(*) FROM media_analysis WHERE state IN ('queued','sampling','running') AND updated>?",(now-900,)).fetchone()[0]>=5:return None
         q="""SELECT a.id,a.revision,n.local_id,f.next_attempt AS retry_at,
@@ -689,7 +696,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=a.id)
             AND json_extract(n.payload,'$.media_type')='video'
             AND json_type(n.payload,'$.duration') IN ('integer','real')
-            AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<=120
+            AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<=?
             AND NOT EXISTS(SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
                 WHERE j.agent_id=f.agent_id AND m.asset_id=a.id AND m.revision=a.revision
                 AND (m.state IN ('queued','sampling','running') OR
@@ -698,7 +705,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             AND NOT EXISTS(SELECT 1 FROM indexing_progress p WHERE p.asset_id=a.id AND p.revision=a.revision AND p.state='stopped')
             AND NOT EXISTS(SELECT 1 FROM semantic_enrichment p WHERE p.asset_id=a.id AND p.revision=a.revision AND p.state='stopped')
             AND NOT EXISTS(SELECT 1 FROM temporal_depth_jobs p WHERE p.asset_id=a.id AND p.revision=a.revision AND p.state='stopped')"""
-        args=[agent,now-86400]
+        args=[agent,managed['policy']['max_source_seconds'] if managed else 120,now-86400]
         if not policy.get('include_screen_media'):q+=" AND coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording')"
         ids=policy.get('asset_ids',[])
         if ids:q+=' AND a.id IN ('+','.join('?' for _ in ids)+')';args.extend(ids)

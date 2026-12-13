@@ -110,3 +110,43 @@ def test_operator_confirmation_and_native_pause_boundaries(native):
     response=client.post(root,headers={'x-owner':'yes'},json=body)
     assert response.status_code==200 and response.headers['cache-control']=='private, no-store'
     assert client.get(root,headers={'x-owner':'yes'}).json()['epoch']==1
+
+
+def test_managed_network_frontier_uses_authorized_budget_not_legacy_history(native,monkeypatch):
+    import asyncio
+    broker,owner,asset=setup(native)
+    configure(broker,max_per_hour=60)
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    now=time.time()
+    with native.r.db() as db:
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r1','source_network_required',1,now+3600))
+        for i in range(12):
+            key='historical-network-'+str(i)
+            db.execute("INSERT INTO media_analysis VALUES(?,?,?,'completed',?,NULL,NULL)",(key,'historical-'+str(i),'r1',now-120))
+            db.execute("INSERT INTO native_jobs VALUES(?,?,?,0)",(key,owner,json.dumps({'sampling':{'user_network_retry':'v1'}})))
+        assert native.network_candidate(db,owner,now)==(asset,'r1','local1')
+    # A managed offer must actually reserve the current policy epoch.
+    offer=asyncio.run(native.admit_network_candidate(owner))['job']
+    assert offer
+    with native.r.db() as db:
+        payload=json.loads(db.execute('SELECT payload FROM native_jobs WHERE key=?',(offer['key'],)).fetchone()[0])
+        assert payload['acquisition']['epoch']==1
+        assert payload['acquisition']['unmetered_only'] is True
+        assert native.network_candidate(db,owner,time.time()) is None
+    configure(broker,paused=True)
+    assert native.claim(owner)['job'] is None
+    assert broker.status()['states']['revoked']==1
+
+
+def test_managed_frontier_checks_shared_capacity_before_offer(native):
+    broker,owner,asset=setup(native)
+    configure(broker,max_per_hour=1)
+    grant=reserve(broker,owner,asset)
+    assert grant
+    with native.r.db() as db:
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r1','source_network_required',1,time.time()+3600))
+        assert native.network_candidate(db,owner,time.time()) is None
+    broker.finish(owner,grant['id'],100,'completed')
+    with native.r.db() as db:
+        assert native.network_candidate(db,owner,time.time()) is None
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
