@@ -744,9 +744,19 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         # knowledge; duration is only a proxy for acquisition cost.
         # Carry reference columns through flags. Rejoining two materialized
         # catalog-sized CTEs can select a quadratic nested-loop plan in SQLite.
+        # Reserve one in four managed visual reservations for existing live
+        # demand (including event membership hints). Other turns retain the
+        # ordinary cost/coverage order. No separate queue or permission.
+        demand_turn=False
+        if managed and asset_id is None:
+            demand_turn=db.execute("SELECT count(*) FROM acquisition_leases WHERE owner=? AND epoch=? AND purpose='visual'",
+                (agent,managed['epoch'])).fetchone()[0]%4==0
         row=db.execute(cte+"""SELECT id,revision,local_id FROM flags
             WHERE NOT sampled AND NOT summary
-            ORDER BY (poster OR description),duration,retry_at,id,local_id LIMIT 1""",params).fetchone()
+            ORDER BY CASE WHEN ? THEN EXISTS(SELECT 1 FROM intelligence_demand d
+                WHERE d.owner=? AND d.asset_id=flags.id AND d.revision=flags.revision AND d.expires>?)
+                ELSE 0 END DESC,
+                (poster OR description),duration,retry_at,id,local_id LIMIT 1""",params+[demand_turn,agent,now]).fetchone()
         return tuple(row) if row else None
 
     def network_offer(self,agent):

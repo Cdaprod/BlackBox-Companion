@@ -142,6 +142,39 @@ def capture_timestamp(payload):
         return round(date.timestamp()*1000), 'legacy_provider_display_prefix'
     except (ValueError, OverflowError, OSError):return None
 
+def capture_timeline(sources):
+    """Map capture metadata to a separate contiguous review clock, without media access."""
+    if not isinstance(sources,list) or len(sources)>MAX_SESSION_MEMBERS:raise ValueError('Invalid timeline membership')
+    seen=set()
+    for s in sources:
+        if not isinstance(s,dict) or any(type(s.get(k)) is not str or not s[k] for k in ('asset_id','revision')):
+            raise ValueError('Invalid timeline source identity')
+        if s['asset_id'] in seen:raise ValueError('Duplicate timeline source')
+        seen.add(s['asset_id'])
+        stamp=s.get('capture_time_ms');duration=s.get('duration_seconds')
+        if type(stamp) is not int or not -62135596800000<=stamp<=253402300799999:
+            raise ValueError('Invalid capture clock')
+        if type(duration) not in (int,float) or not math.isfinite(duration) or not 0<duration<=86400 or round(duration*1000000)<1:
+            raise ValueError('Invalid timeline duration')
+    ordered=sorted(sources,key=lambda s:(s['capture_time_ms'],s['asset_id']))
+    origin=ordered[0]['capture_time_ms'] if ordered else None
+    cursor=0;coverage_end=None;items=[]
+    for s in ordered:
+        offset=(s['capture_time_ms']-origin)*1000
+        duration=round(s['duration_seconds']*1000000)
+        end=offset+duration
+        items.append({'asset_id':s['asset_id'],'revision':s['revision'],'time_basis':s.get('time_basis','unknown'),
+            'capture_offset_us':offset,'capture_end_us':end,'source_start_us':0,'source_end_us':duration,
+            'sequence_start_us':cursor,'sequence_end_us':cursor+duration,
+            'gap_from_prior_coverage_us':None if coverage_end is None else offset-coverage_end})
+        cursor+=duration
+        coverage_end=end if coverage_end is None else max(coverage_end,end)
+    return {'schema_version':1,'capture_origin_ms':origin,'sources':items,
+        'sequence_duration_us':cursor,'capture_span_us':coverage_end or 0,
+        'basis':'provider capture timestamps and durations; overlaps and gaps are candidates only',
+        'continuity_verified':False,'requires_review':True,'acquisition_authorized':False,
+        'render_authorized':False,'publishing_allowed':False}
+
 def event_review_manifest(group, observations, *, mode='highlights'):
     """Produce private review instructions, not an export or verified narrative.
     
@@ -150,6 +183,7 @@ def event_review_manifest(group, observations, *, mode='highlights'):
     Each chapter fits the existing browser review budget (120 thirty-second windows).
     """
     if mode not in ('short','highlights','archive'):raise ValueError('Invalid event review mode')
+    timeline=capture_timeline(group['sources']) if mode=='archive' else None
     sources=sorted(group['sources'],key=lambda x:(x['capture_time_ms'],x['asset_id']))
     chapters=[];beats=[];windows=0;previous=None;remaining=60_000_000 if mode=='short' else 300_000_000
     min_interval=2_000_000
@@ -191,6 +225,7 @@ def event_review_manifest(group, observations, *, mode='highlights'):
         if mode!='archive' and remaining<=0:break
     flush()
     return {'mode':mode,'chapters':chapters,'duration_us':sum(c['duration_us'] for c in chapters),
+            **({'capture_timeline':timeline} if timeline is not None else {}),
             'source_count':len({b['asset_id'] for c in chapters for b in c['beats']}),
             'membership_count':len(sources),'requires_review':True,'render_authorized':False,
             'publishing_allowed':False,'audio_continuity_verified':False}

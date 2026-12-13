@@ -325,3 +325,30 @@ def test_visual_acquisition_can_share_one_exact_audio_chunk(native,monkeypatch,c
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
         assert db.execute('SELECT state FROM acquisition_leases').fetchone()[0]=='active'
     broker.finish(owner,visual['acquisition']['id'],1024,'completed')
+
+
+def test_network_frontier_reserves_bounded_turn_for_live_event_demand(native,monkeypatch):
+    broker,owner,short=setup(native)
+    configure(broker)
+    body=reference()
+    body.assets[0].local_identifier='event-next'
+    body.assets[0].cloud_identifier='event-next'
+    body.assets[0].duration=30
+    event=native.discover(owner,body)['assets'][0]['asset_id']
+    now=time.time()
+    assert native.record_interest(owner,'event-next','r1','select')
+    with native.r.db() as db:
+        for asset in (short,event):
+            db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r1','source_network_required',1,now+3600))
+        # An event hint affects ordering, never the eligibility or resource policy.
+        assert native.network_candidate(db,owner,now)==(event,'r1','event-next')
+        db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,actual,created,expires) VALUES(?,?,?,?, 'visual',1,'completed',1024,1024,?,?)",('historical-visual',owner,event,'r1',now-120,now-60))
+        assert native.network_candidate(db,owner,now)==(short,'r1','local1')
+        for index in range(3):
+            db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,actual,created,expires) VALUES(?,?,?,?, 'visual',1,'completed',1024,1024,?,?)",('history-'+str(index),owner,event,'r1',now-120,now-60))
+        assert native.network_candidate(db,owner,now)==(event,'r1','event-next')
+        db.execute("UPDATE intelligence_demand SET expires=?",(now-1,))
+        assert native.network_candidate(db,owner,now)==(short,'r1','local1')
+        db.execute("UPDATE intelligence_demand SET expires=?",(now+1800,))
+        db.execute("INSERT INTO semantic_enrichment VALUES(?,?,'stopped',0,NULL,0)",(event,'r1'))
+        assert native.network_candidate(db,owner,now)==(short,'r1','local1')

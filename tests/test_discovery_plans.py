@@ -145,4 +145,26 @@ class DiscoveryTests(unittest.TestCase):
         self.s.reconcile()
         with self.p.r.db() as db:db.execute("UPDATE discovery_plans SET payload='{}'")
         self.assertEqual(self.s.list()['discoveries'],[])
+
+    def test_event_archive_retains_capture_clock_and_concat_clock(self):
+        from bridge.discovery_plans import event_review_manifest
+        group={'sources':[
+            {'asset_id':'c','revision':'r1','capture_time_ms':14000,'duration_seconds':8,'time_basis':'typed_provider_creation_date'},
+            {'asset_id':'a','revision':'r1','capture_time_ms':1000,'duration_seconds':10,'time_basis':'typed_provider_creation_date'},
+            {'asset_id':'b','revision':'r1','capture_time_ms':8000,'duration_seconds':3,'time_basis':'typed_provider_creation_date'},
+        ]}
+        timeline=event_review_manifest(group,{},mode='archive')['capture_timeline']
+        self.assertEqual([s['asset_id'] for s in timeline['sources']],['a','b','c'])
+        self.assertEqual([s['capture_offset_us'] for s in timeline['sources']],[0,7000000,13000000])
+        self.assertEqual([s['sequence_start_us'] for s in timeline['sources']],[0,10000000,13000000])
+        self.assertEqual([s['gap_from_prior_coverage_us'] for s in timeline['sources']],[None,-3000000,3000000])
+        self.assertEqual(timeline['sequence_duration_us'],21000000)
+        self.assertEqual(timeline['capture_span_us'],21000000)
+        self.assertFalse(timeline['continuity_verified'])
+        self.assertFalse(timeline['acquisition_authorized'])
+        self.assertFalse(timeline['render_authorized'])
+        self.assertEqual(timeline,event_review_manifest(group,{},mode='archive')['capture_timeline'])
+        duplicate={'sources':group['sources']+[dict(group['sources'][0],revision='r2')]}
+        with self.assertRaises(ValueError):event_review_manifest(duplicate,{},mode='archive')
+
 if __name__=='__main__':unittest.main()
