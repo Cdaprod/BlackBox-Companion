@@ -117,3 +117,47 @@ def test_experimental_icloud_range_no_original_fallback(monkeypatch):
     with pytest.raises(ValueError):resolver.resolve_preview(Asset())
     assert session.response.closed
     with pytest.raises(ValueError):resolver.resolve_preview(Asset(),'medium')
+
+
+def test_render_source_resolves_exact_registered_revision_without_copy(runtime,tmp_path):
+    import shutil,subprocess
+    from bridge.render_executor import probe
+    if not shutil.which('ffmpeg'):pytest.skip('ffmpeg required')
+    path=tmp_path/'media'/'generated.mp4'
+    subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=30:d=1','-c:v','libx264','-threads','1',str(path)],check=True,timeout=30)
+    asset=runtime.register('local',path.name)
+    source={key:asset[key] for key in ('asset_id','revision')}
+    assert runtime.resolve_render_source(source,lambda a,r:True)==path.resolve()
+    assert probe(path)['streams'][0]['width']==160
+    assert sorted(p.name for p in path.parent.iterdir())==['clip.mp4','generated.mp4']
+    assert runtime.get(asset['asset_id'])['revision']==source['revision']
+    for denied in (False,1,{'allowed':False}):
+        with pytest.raises(PermissionError):runtime.resolve_render_source(source,lambda a,r:denied)
+    with pytest.raises(ValueError):runtime.resolve_render_source(dict(source,locator=str(path)),lambda a,r:True)
+    path.write_bytes(b'changed')
+    with pytest.raises(ValueError):runtime.resolve_render_source(source,lambda a,r:True)
+    assert runtime.get(asset['asset_id'])['revision']==source['revision']
+
+
+def test_render_source_rechecks_source_grant_and_blocks_native_fallback(runtime,tmp_path,monkeypatch):
+    asset=runtime.register('local','clip.mp4')
+    source={key:asset[key] for key in ('asset_id','revision')}
+    calls=iter([True,False])
+    with pytest.raises(PermissionError):runtime.resolve_render_source(source,lambda a,r:next(calls))
+    with runtime.db() as db:
+        db.execute("UPDATE media_assets SET source='apple_photos' WHERE id=?",(asset['asset_id'],))
+    def forbidden(*args):pytest.fail('Native source must not reach filesystem resolution')
+    monkeypatch.setattr(runtime,'path',forbidden)
+    with pytest.raises(ValueError):runtime.resolve_render_source(source,lambda a,r:True)
+
+
+def test_render_source_rejects_file_change_during_final_grant(runtime,tmp_path):
+    asset=runtime.register('local','clip.mp4')
+    source={key:asset[key] for key in ('asset_id','revision')}
+    calls=[]
+    def authorize(a,r):
+        calls.append((a,r))
+        if len(calls)==2:(tmp_path/'media'/'clip.mp4').write_bytes(b'changed during grant')
+        return True
+    with pytest.raises(ValueError):runtime.resolve_render_source(source,authorize)
+    assert runtime.get(asset['asset_id'])['revision']==source['revision']

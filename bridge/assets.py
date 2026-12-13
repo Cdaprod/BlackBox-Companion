@@ -189,6 +189,39 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
             db.execute('INSERT OR REPLACE INTO media_representations VALUES(?,?,?)',(asset_id,kind,json.dumps(entry)))
         return entry
 
+    def resolve_render_source(self, source, authorize):
+        """Resolve a registered filesystem revision without changing catalog state.
+
+        The caller must inject a separate source grant. This adapter neither
+        acquires PhotoKit originals nor authorizes a render job.
+        """
+        if (not isinstance(source, dict) or set(source) != {'asset_id', 'revision'}
+                or any(not isinstance(v, str) or not v for v in source.values())):
+            raise ValueError('Exact source identity required')
+        asset_id, expected = source['asset_id'], source['revision']
+        if authorize(asset_id, expected) is not True:
+            raise PermissionError('Separate source authorization required')
+        asset = self.get(asset_id)
+        if asset['revision'] != expected:
+            raise ValueError('Registered source revision changed')
+        if asset['source'] in ('apple_photos', 'productions'):
+            raise ValueError('Source requires its own revision-bound resolver')
+        path = self.path(asset['source'], asset['locator'])
+        observed = path.stat()
+        if not stat.S_ISREG(observed.st_mode) or stat_revision(observed) != expected:
+            raise ValueError('Source representation changed')
+        if authorize(asset_id, expected) is not True:
+            raise PermissionError('Separate source authorization required')
+        current = self.get(asset_id)
+        if any(current[key] != asset[key] for key in ('source', 'locator', 'revision')):
+            raise ValueError('Registered source changed during resolution')
+        final_path = self.path(current['source'], current['locator'])
+        final_stat = final_path.stat()
+        if (final_path != path or not stat.S_ISREG(final_stat.st_mode)
+                or stat_revision(final_stat) != expected):
+            raise ValueError('Source representation changed during resolution')
+        return path
+
     def resolve(self, asset_id):
         asset = self.get(asset_id)
         path = self.path(asset['source'], asset['locator'])
