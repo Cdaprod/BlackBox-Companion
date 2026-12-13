@@ -1548,3 +1548,42 @@ def test_periodic_coverage_measurement_is_durable_and_idempotent(native):
         assert samples[-1]['eligible']==1
         assert samples[-1]['withEvidence']==0
         assert db.execute("SELECT count(*) FROM media_analysis").fetchone()[0]==0
+
+
+
+def test_semantic_fresh_preference_preserves_due_retry_and_cooldown(native,monkeypatch):
+    import time
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    owner=native.pair('Mac')['agent_id']
+    ids=[]
+    for i in range(6):
+        ref=reference().model_dump()
+        ref['assets'][0].update(local_identifier=f'semantic-local{i}',cloud_identifier=f'semantic-cloud{i}')
+        ids.append(native.discover(owner,Discovery.model_validate(ref))['assets'][0]['asset_id'])
+    due,future,*fresh=sorted(ids)
+    now=time.time()
+    with native.r.db() as db:
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(now,owner))
+        for asset,deadline in ((due,now-1),(future,now+3600)):
+            db.execute('INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)',
+                       (owner,asset,'r1','source_network_required',1,deadline))
+            db.execute("INSERT INTO semantic_enrichment VALUES(?,?,'retry_pending',1,NULL,?)",(asset,'r1',now-1))
+    calls=[]
+    async def analyze(asset,**kwargs):
+        calls.append((asset,kwargs))
+        return {'key':'fixture-'+asset,'state':'queued'}
+    monkeypatch.setattr(native,'analyze',analyze)
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,enrichment_interval_seconds=0)
+    async def run():
+        for i in range(4):
+            assert await native.indexer.enrich(policy)
+        assert [asset for asset,_ in calls]==fresh[:3]+[due]
+        assert all(kw.get('expected_revision')=='r1' for _,kw in calls)
+        assert await native.indexer.enrich(policy)
+        assert calls[-1][0]==fresh[3]
+        assert not await native.indexer.enrich(policy)
+    asyncio.run(run())
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM source_acquisition_failures').fetchone()[0]==2
+        assert db.execute('SELECT next_attempt FROM source_acquisition_failures WHERE asset_id=?',(future,)).fetchone()[0]==now+3600
+        assert db.execute('SELECT attempts FROM semantic_enrichment WHERE asset_id=?',(future,)).fetchone()[0]==1

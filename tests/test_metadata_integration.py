@@ -203,7 +203,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         self.n.analyze=analyze
         policy=IndexingPolicy(enabled=True,semantic_enrichment=True)
         self.assertTrue(asyncio.run(self.n.indexer.enrich(policy)))
-        self.assertEqual(calls,[(self.asset,{'purpose':'understanding','hydrate':True})])
+        self.assertEqual(calls,[(self.asset,{'purpose':'understanding','hydrate':True,'expected_revision':'r1'})])
         self.assertFalse(asyncio.run(self.n.indexer.enrich(policy)))
         self.assertEqual(VisionResult(description='A tool operates.',keywords=[' Tool ','tool','work  bench','']).keywords,['Tool','work bench'])
 
@@ -290,7 +290,7 @@ class RuntimeIntegrationTests(unittest.TestCase):
         with self.r.db() as db:
             row=db.execute('SELECT state,attempts,job_key FROM semantic_enrichment WHERE asset_id=?',(self.asset,)).fetchone()
             self.assertEqual(tuple(row),('queued',2,'upgrade'))
-        self.assertEqual(calls,[{'purpose':'understanding','hydrate':True}])
+        self.assertEqual(calls,[{'purpose':'understanding','hydrate':True,'expected_revision':'r1'}])
         self.assertFalse(asyncio.run(self.n.indexer.enrich(policy)))
 
     def test_gap_matrix_and_persisted_neighbors_are_revision_bound(self):

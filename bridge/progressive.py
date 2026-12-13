@@ -56,6 +56,7 @@ class ProgressiveIndexing:
         self._semantic_hint_scope=None;self._semantic_hint_cursor=('','');self._semantic_live_cursor=('','')
         self.frontier_metrics={'attempted':0,'empty':0}
         self._local_preference_turn=0
+        self._semantic_acquisition_turn=0
         self._frontier_coverage_cursor=('','')
         self.coverage_metrics={'state':'not_started'}
         self.summary_backfill_metrics={'runs':0,'published':0,'errors':0,'failure_streak':0,'last':None}
@@ -505,12 +506,24 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     if row:self._semantic_live_cursor=tuple(row)
                     elif page:self._semantic_live_cursor=tuple(page[-1])
                     else:self._semantic_live_cursor=('','')
-            # Preserve the original ordering on ordinary turns and when the
-            # preferred scope has no candidates; long videos cannot be starved.
-            if row is None:row=db.execute(query+""" ORDER BY CASE WHEN EXISTS(SELECT 1 FROM media_analysis h WHERE h.asset_id=a.id AND h.revision!=a.revision AND h.state='completed' AND json_extract(h.result,'$.observations[0].predicate')='sampled_video_description') THEN 0 ELSE 1 END, CASE WHEN s.state='completed' THEN 0 ELSE 1 END, CASE WHEN EXISTS(SELECT 1 FROM virtual_clips c
-                WHERE json_valid(c.payload) AND CAST(json_extract(c.payload,'$.asset_id') AS TEXT)=a.id
-                AND CAST(json_extract(c.payload,'$.revision') AS TEXT)=a.revision) THEN 0 ELSE 1 END,
-                a.id LIMIT 1""",args).fetchone()
+            # Reserve ordinary turns for lower-cost discovery, but keep a
+            # periodic oldest-due retry and fall back if fresh work is exhausted.
+            # Existing cooldown predicates remain in every query.
+            if row is None:
+                ordering=""" ORDER BY CASE WHEN EXISTS(SELECT 1 FROM media_analysis h WHERE h.asset_id=a.id AND h.revision!=a.revision AND h.state='completed' AND json_extract(h.result,'$.observations[0].predicate')='sampled_video_description') THEN 0 ELSE 1 END, CASE WHEN s.state='completed' THEN 0 ELSE 1 END, CASE WHEN EXISTS(SELECT 1 FROM virtual_clips c
+                    WHERE json_valid(c.payload) AND CAST(json_extract(c.payload,'$.asset_id') AS TEXT)=a.id
+                    AND CAST(json_extract(c.payload,'$.revision') AS TEXT)=a.revision) THEN 0 ELSE 1 END,
+                    a.id LIMIT 1"""
+                if not prefer_retry:
+                    self._semantic_acquisition_turn+=1
+                    if self._semantic_acquisition_turn%4==0:
+                        row=db.execute(query+" AND s.state='retry_pending' ORDER BY s.next_attempt,a.id LIMIT 1",args).fetchone()
+                    else:
+                        fresh=query+""" AND NOT EXISTS(SELECT 1 FROM source_acquisition_failures f
+                            WHERE f.agent_id=n.agent_id AND f.asset_id=a.id AND f.revision=a.revision
+                            AND f.reason='source_network_required')"""
+                        row=db.execute(fresh+ordering,args).fetchone()
+                if row is None:row=db.execute(query+ordering,args).fetchone()
             if not row:return False
             asset,revision=row
             # Inspect actual evidence rather than treating a job receipt as completeness.
@@ -550,7 +563,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     remaining=understanding_gaps(sampled_context(db,asset,revision))['gaps']
                     db.execute('UPDATE semantic_enrichment SET state=?,job_key=?,next_attempt=? WHERE asset_id=? AND revision=?',('review_required' if remaining and upgraded else 'completed',prior_key,-1 if not remaining or upgraded else 0,asset,revision))
                 return True
-            kwargs={'purpose':'understanding','hydrate':True}
+            kwargs={'purpose':'understanding','hydrate':True,'expected_revision':revision}
             if policy.temporal_depth and os.getenv('MEDIA_SHARED_SHORT_SEMANTICS','0')=='1':kwargs['shared_semantics']=True
             job=await self.n.analyze(asset,**kwargs)
             with self.r.db() as db:

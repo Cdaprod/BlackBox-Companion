@@ -630,7 +630,7 @@ def test_enrichment_requires_perception_and_is_rate_limited(native,monkeypatch):
         assert not await native.indexer.enrich(policy)
         with native.r.db() as db:db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('visual',asset,'r1','completed',time.time(),json.dumps({'purpose':'direct_perception'}),None))
         assert await native.indexer.enrich(policy)
-        assert calls==[{'purpose':'understanding','hydrate':True}]
+        assert calls==[{'purpose':'understanding','hydrate':True,'expected_revision':'r1'}]
         assert not await native.indexer.enrich(policy)
     asyncio.run(run())
 
