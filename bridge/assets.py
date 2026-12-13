@@ -222,6 +222,37 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
             raise ValueError('Source representation changed during resolution')
         return path
 
+    @contextmanager
+    def open_render_source(self, source, authorize):
+        """Hold one read-only, revision-checked descriptor for a consumer.
+
+        Consumers must use this descriptor, not reopen its pathname. This
+        detects mutation and revocation at handoff and successful exit; it
+        does not lock the original or grant execution authority.
+        """
+        path = self.resolve_render_source(source, authorize)
+        asset_id, expected = source['asset_id'], source['revision']
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            stream = os.fdopen(fd, 'rb')
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            def revalidate():
+                if authorize(asset_id, expected) is not True:
+                    raise PermissionError('Separate source authorization required')
+                observed = os.fstat(stream.fileno())
+                if not stat.S_ISREG(observed.st_mode) or stat_revision(observed) != expected:
+                    raise ValueError('Opened source representation changed')
+                if self.resolve_render_source(source, authorize) != path:
+                    raise ValueError('Registered source path changed')
+                if stat_revision(os.fstat(stream.fileno())) != expected:
+                    raise ValueError('Opened source representation changed')
+            revalidate()
+            yield stream
+            revalidate()
+
     def resolve(self, asset_id):
         asset = self.get(asset_id)
         path = self.path(asset['source'], asset['locator'])

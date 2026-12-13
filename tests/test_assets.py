@@ -161,3 +161,45 @@ def test_render_source_rejects_file_change_during_final_grant(runtime,tmp_path):
         return True
     with pytest.raises(ValueError):runtime.resolve_render_source(source,authorize)
     assert runtime.get(asset['asset_id'])['revision']==source['revision']
+
+
+def test_render_source_lease_validates_open_descriptor_and_closes(runtime,tmp_path,monkeypatch):
+    path=tmp_path/'media'/'clip.mp4'
+    asset=runtime.register('local',path.name)
+    source={key:asset[key] for key in ('asset_id','revision')}
+    with runtime.open_render_source(source,lambda a,r:True) as stream:
+        assert stream.read()==b'0123456789'
+        assert not stream.closed
+    assert stream.closed
+    original=runtime.resolve_render_source
+    def replace_after_resolution(*args):
+        resolved=original(*args)
+        replacement=path.with_suffix('.new')
+        replacement.write_bytes(b'not the registered source')
+        replacement.replace(path)
+        return resolved
+    monkeypatch.setattr(runtime,'resolve_render_source',replace_after_resolution)
+    with pytest.raises(ValueError):
+        with runtime.open_render_source(source,lambda a,r:True):pytest.fail('Replacement was opened')
+
+
+def test_render_source_lease_revalidates_and_releases_on_failure(runtime,tmp_path):
+    path=tmp_path/'media'/'clip.mp4'
+    asset=runtime.register('local',path.name)
+    source={key:asset[key] for key in ('asset_id','revision')}
+    grant={'allowed':True}
+    with pytest.raises(PermissionError):
+        with runtime.open_render_source(source,lambda a,r:grant['allowed']) as stream:
+            grant['allowed']=False
+    assert stream.closed
+    with pytest.raises(ValueError):
+        with runtime.open_render_source(source,lambda a,r:True) as stream:
+            path.write_bytes(b'modified while leased')
+    assert stream.closed
+    assert runtime.get(asset['asset_id'])['revision']==source['revision']
+    asset=runtime.register('local',path.name)
+    source['revision']=asset['revision']
+    with pytest.raises(RuntimeError,match='consumer failure'):
+        with runtime.open_render_source(source,lambda a,r:True) as stream:
+            raise RuntimeError('consumer failure')
+    assert stream.closed
