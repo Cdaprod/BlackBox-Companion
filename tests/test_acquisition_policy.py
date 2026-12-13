@@ -544,6 +544,7 @@ def test_shared_visual_window_admission_and_publication(native,monkeypatch,case)
         plan=broker.shared_windows(owner,parent['key'],reserve=True)
         assert plan and len(plan['windows'])==2
         assert broker.shared_windows(owner,parent['key'],reserve=True)==plan
+        assert not broker.shared_window_ready(owner,parent['key'],0)
         a,b=windows(41)[0]
         batch=frames();batch.revision='r2'
         for frame,fraction in zip(batch.frames,(.14,.50,.84)):
@@ -555,8 +556,12 @@ def test_shared_visual_window_admission_and_publication(native,monkeypatch,case)
         native.accept(owner,parent['key'],parent_batch)
         await asyncio.gather(*native.r.tasks)
         assert native.r.job(parent['key'])['state']=='completed'
+        assert not broker.shared_window_ready(owner,parent['key'],0)
         child_phase=True
         broker.finish(owner,parent['acquisition']['id'],1024,'failed' if case=='failed_receipt' else 'completed')
+        assert broker.shared_window_ready(owner,parent['key'],0)==(case!='failed_receipt')
+        assert not broker.shared_window_ready('foreign',parent['key'],0)
+        assert not broker.shared_window_ready(owner,parent['key'],2)
         if case=='wrong_window':batch.frames[0].actual_seconds=b+1
         if case in ('foreign','wrong_window','failed_receipt'):
             with pytest.raises(ValueError):native.submit_shared_window('foreign' if case=='foreign' else owner,parent['key'],0,batch)

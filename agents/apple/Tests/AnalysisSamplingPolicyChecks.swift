@@ -26,3 +26,18 @@ for raw in [
     catch AnalysisSamplingPolicy.Invalid.sampling { }
 }
 print("10 sampling policy checks passed")
+
+
+let duration=41.0
+let offer:[String:Any]=["parent_key":"parent","acquisition_id":"receipt","local_identifier":"local","revision":"revision","duration":duration,"network_allowed":false,"publication_authorized":false,"max_windows":2,"expires_at":1100.0,"windows":[["slot":0,"start":0.0,"end":duration/3,"kinds":["perception"]],["slot":1,"start":duration/3,"end":duration*2/3,"kinds":["perception"]]]]
+func windows(_ offer:[String:Any]) throws -> [SharedTemporalWindow] {
+    try SharedTemporalWindow.parse(offer,parent:"parent",acquisition:"receipt",local:"local",revision:"revision",duration:41,now:1000)
+}
+let accepted=try windows(offer)
+precondition(accepted.count==2 && accepted[0].requested.count==3 && accepted[1].slot==1)
+let invalid:[(String,Any)]=[("network_allowed",true),("network_allowed",0),("publication_authorized",true),("revision","stale"),("parent_key","foreign"),("acquisition_id","wrong"),("expires_at",999),("max_windows",3),("windows",[["slot":0,"start":0.0,"end":20.0,"kinds":["perception"]]]),("windows",[["slot":true,"start":0.0,"end":duration/3,"kinds":["perception"]]]),("windows",[["slot":0,"start":0.0,"end":duration/3,"kinds":["understanding"]]])]
+for (key,value) in invalid {
+    var bad=offer;bad[key]=value
+    do {_=try windows(bad);fatalError("Invalid shared window offer accepted")}catch AnalysisSamplingPolicy.Invalid.sampling {}
+}
+print("12 shared temporal window offer checks passed")

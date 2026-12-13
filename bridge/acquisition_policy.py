@@ -208,6 +208,16 @@ class AcquisitionPolicy:
         return p,{'parent_key':parent_key,'acquisition_id':row[1],'acquisition_epoch':row[2],
                   'slot':slot,'start':start,'end':end,'coverage':'sampled_frames'}
 
+    def shared_window_ready(self,owner,parent_key,slot):
+        """Read-only admission hint; actual submission repeats all guards."""
+        if self.n.maintenance or self.n.keyword_busy or self.n.inflight or self.n.retrieval.governor.active:return False
+        with self.r.db() as db:
+            now=time.time()
+            if not self.shared_visual_source(db,owner,parent_key,slot,now):return False
+            if db.execute("SELECT 1 FROM media_analysis WHERE state IN ('sampling','running') LIMIT 1").fetchone():return False
+            if db.execute("SELECT 1 FROM audio_chunks WHERE state='claimed' AND lease_until>? LIMIT 1",(now,)).fetchone():return False
+            return True
+
     def shared_visual_allowed(self,db,key,p):
         origin=p.get('shared_source_evidence')
         if not origin:return False
@@ -264,6 +274,9 @@ def install(app,native,require_auth):
     def shared_windows(req:Request,parent_key:str):return response(lambda:{'offer':broker.shared_windows(native.authenticate(req),parent_key)})
     @app.post('/api/media/agent/acquisition/reserve-windows/{parent_key}')
     def reserve_windows(req:Request,parent_key:str):return response(lambda:{'offer':broker.shared_windows(native.authenticate(req),parent_key,reserve=True)})
+    @app.post('/api/media/agent/acquisition/shared-window-ready/{parent_key}/{slot}')
+    def shared_window_ready(req:Request,parent_key:str,slot:int):
+        return response(lambda:{'ready':broker.shared_window_ready(native.authenticate(req),parent_key,slot)})
     @app.post('/api/media/agent/acquisition/{key}/active')
     def active(req:Request,key:str):return {'active':broker.active(native.authenticate(req),key)}
     @app.post('/api/media/agent/acquisition/{key}/receipt')

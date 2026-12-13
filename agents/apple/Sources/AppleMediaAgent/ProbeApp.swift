@@ -332,6 +332,53 @@ import Darwin
         defer {if audioGrantGeneration == generation {audioGrantUpdate=nil}}
         return try await update.value
     }
+    // Borrow only the current automatic visual processing copy. The visual
+    // owner keeps cleanup and byte accounting; audio retains its own grant.
+    private func shareManagedAudio(_ source:ManagedAcquisition.Source,visualKey:String,acquisitionID:String,
+                                   local:String,revision:String,deadline:ContinuousClock.Instant,client:CompanionClient) async {
+        func permitted(_ speech:Bool)->Bool {
+            guard ContinuousClock.now<deadline,UserDefaults.standard.bool(forKey:"automaticCloudHydration"),
+                  audioWorkPermitted(speech:speech),let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+            return AssetDiscovery.revision(current)==revision
+        }
+        guard permitted(false),deadline>ContinuousClock.now.advanced(by:.seconds(15)) else {return}
+        do {
+            let consent=try await syncAudioGrant(client)
+            guard consent.enabled,permitted(consent.speech) else {return}
+            let reply=try await client.post("api/media/agent/audio/claim-shared/"+visualKey,timeout:5)
+            guard let job=reply["job"] as? [String:Any],let lease=job["lease"] as? String,
+                  job["local_identifier"] as? String == local,job["revision"] as? String == revision,
+                  job["shared_acquisition"] as? String == acquisitionID,job["network_allowed"] as? Bool == false,
+                  let start=job["start_us"] as? Int64,let end=job["end_us"] as? Int64,
+                  start>=0,end>start,end-start<=30_000_000 else {return}
+            let speech=consent.speech && job["speech"] as? Bool == true
+            var result:[String:Any]=["state":"cancelled"]
+            if permitted(speech),let active=try? await client.post("api/media/agent/audio/"+lease+"/active",timeout:3),
+               active["active"] as? Bool == true,permitted(speech) {
+                let classify=(job["classify"] as? Bool ?? false) || speech
+                let worker=Task.detached(priority:.utility) {
+                    try await AudioEvidence.analyze(AVURLAsset(url:source.url),start:start,end:end,classify:classify,speech:speech)
+                }
+                let watchdog=Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds:1_000_000_000)
+                        if Task.isCancelled {return}
+                        let active=permitted(speech) ? (try? await client.post("api/media/agent/audio/"+lease+"/active",timeout:3)) : nil
+                        if active?["active"] as? Bool != true || !permitted(speech) {worker.cancel();return}
+                    }
+                }
+                defer {watchdog.cancel()}
+                do {result=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})}
+                catch {result=["state":worker.isCancelled ? "cancelled":"unavailable"]}
+            }
+            // Consent/revision changes must not publish acoustic or speech evidence.
+            if !permitted(speech) {result=["state":"cancelled"]}
+            let current=audioConsent()
+            if !current.enabled || (speech && !current.speech) {_=try await syncAudioGrant(client);return}
+            _=try await client.post("api/media/agent/audio/"+lease+"/receipt",result,timeout:5)
+        } catch {audioGrantSynced=nil}
+    }
+
     private func pollAudio(_ client:CompanionClient) async {
         guard nextAudioPoll<=ContinuousClock.now else {return}
         nextAudioPoll=ContinuousClock.now.advanced(by:.seconds(15))
@@ -957,9 +1004,10 @@ import Darwin
             var managedVisual:ManagedAcquisition.Source?
             let visualAcquisition=job["acquisition"] as? [String:Any]
             let visualAcquisitionID=visualAcquisition?["id"] as? String
+            var receiptSent=false
             defer {
                 managedVisual?.cleanup()
-                if let visualAcquisitionID {
+                if let visualAcquisitionID,!receiptSent {
                     let bytes=managedVisual?.bytes ?? 0,state=managedVisual == nil ? "failed":"completed"
                     Task {_=try? await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/receipt",["actual_bytes":bytes,"state":state],timeout:5)}
                 }
@@ -1060,6 +1108,61 @@ import Darwin
                 frames.append(["requested_seconds":requested[i],"actual_seconds":actual,"jpeg":data.base64EncodedString()])
                 previous=actual
             }
+            var children:[(slot:Int,payload:[String:Any])]=[]
+            func childPermitted()->Bool {
+                guard !Task.isCancelled,!updateRequested,!previewLoading,photosAuthorized,
+                      UserDefaults.standard.bool(forKey:"automaticCloudHydration"),
+                      !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                      [.nominal,.fair].contains(ProcessInfo.processInfo.thermalState),memoryPressureSafe(),
+                      let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision
+                else {return false}
+                return ContinuousClock.now<deadline
+            }
+            // Reserve only while the parent lease is sampling. The bounded
+            // child buffers contain JPEGs, never copies of the original.
+            if managedVisual != nil,let visualAcquisitionID,rawSampling["automatic_network_retry"] as? String == "v1",
+               childPermitted(),deadline>ContinuousClock.now.advanced(by:.seconds(65)),
+               let response=try? await client.post("api/media/agent/acquisition/reserve-windows/"+key,timeout:5),
+               let offer=response["offer"] as? [String:Any],
+               let windows=try? SharedTemporalWindow.parse(offer,parent:key,acquisition:visualAcquisitionID,local:local,revision:revision,duration:asset.duration,now:Date().timeIntervalSince1970) {
+                for window in windows {
+                    do {
+                        guard childPermitted(),deadline>ContinuousClock.now.advanced(by:.seconds(50)),
+                              (try await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/active",timeout:3))["active"] as? Bool == true
+                        else {break}
+                        let requested=window.requested
+                        let sampleTimes=requested.map {CMTime(seconds:$0,preferredTimescale:600)}
+                        let windowBegan=ContinuousClock.now
+                        let batch=try await MediaAccess.generatedFrames(generator,at:sampleTimes,timeout:try budget(12,reserve:40))
+                        guard batch.count==requested.count else {break}
+                        var childFrames:[[String:Any]]=[]
+                        var prior = -1.0
+                        for i in requested.indices {
+                            guard childPermitted(),let frame=batch[i] else {throw MediaAccess.AccessError.noFrame}
+                            let actual=frame.actualTime.seconds
+                            guard actual.isFinite,actual>=window.start,actual<=window.end,actual>=prior,abs(actual-requested[i])<=1 else {throw MediaAccess.AccessError.noFrame}
+                            let data=try await MediaAccess.jpeg(frame.image,maxEdge:sampling.maxEdge)
+                            guard data.count<=1_000_000 else {throw MediaAccess.AccessError.noFrame}
+                            childFrames.append(["requested_seconds":requested[i],"actual_seconds":actual,"jpeg":data.base64EncodedString()])
+                            prior=actual
+                        }
+                        guard childPermitted(),(try await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/active",timeout:3))["active"] as? Bool == true else {break}
+                        var memory=rusage();getrusage(RUSAGE_SELF,&memory)
+                        let elapsed=windowBegan.duration(to:ContinuousClock.now)
+                        children.append((window.slot,["revision":revision,"frames":childFrames,"sampling_seconds":Double(elapsed.components.seconds)+Double(elapsed.components.attoseconds)/1e18,"native_peak_memory_bytes":memory.ru_maxrss]))
+                    } catch {break}
+                }
+            }
+            // Sample the visual frames first. Audio may borrow the same source
+            // only while enough of the original lease remains for frame delivery.
+            if let managedVisual,let visualAcquisitionID,
+               rawSampling["automatic_network_retry"] as? String == "v1",
+               deadline>ContinuousClock.now.advanced(by:.seconds(50)) {
+                await shareManagedAudio(managedVisual,visualKey:key,acquisitionID:visualAcquisitionID,
+                                        local:local,revision:revision,
+                                        deadline:min(deadline.advanced(by:.seconds(-25)),ContinuousClock.now.advanced(by:.seconds(35))),client:client)
+            }
+            try Task.checkCancellation()
             failure="revision_changed"
             guard let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
             var usage=rusage();getrusage(RUSAGE_SELF,&usage)
@@ -1068,6 +1171,29 @@ import Darwin
             failure="frame_delivery_transport"
             _=try await client.post("api/media/agent/jobs/"+key+"/frames",payload,timeout:try budget(20,reserve:0))
             frames.removeAll()
+            // Complete the original byte receipt only after parent frame
+            // acceptance and cleanup. Never publish a child on an active receipt.
+            if !children.isEmpty,let source=managedVisual,let visualAcquisitionID {
+                playbackSession?.close();playbackSession=nil
+                source.cleanup()
+                let receipt=try? await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/receipt",["actual_bytes":source.bytes,"state":"completed"],timeout:5)
+                receiptSent=receipt?["recorded"] as? Bool == true
+                if receiptSent {
+                    for child in children {
+                        // Readiness is advisory; the atomic server admission
+                        // rechecks every guard. No retries of ambiguous submissions.
+                        var ready=false
+                        while childPermitted(),deadline>ContinuousClock.now.advanced(by:.seconds(10)) {
+                            guard let state=try? await client.post("api/media/agent/acquisition/shared-window-ready/"+key+"/"+String(child.slot),timeout:3) else {break}
+                            if state["ready"] as? Bool == true {ready=true;break}
+                            try? await Task.sleep(nanoseconds:1_000_000_000)
+                        }
+                        guard ready,childPermitted() else {break}
+                        guard (try? await client.post("api/media/agent/jobs/"+key+"/shared-window/"+String(child.slot)+"/frames",child.payload,timeout:5)) != nil else {break}
+                    }
+                }
+                children.removeAll()
+            }
             agentStatus="Frames delivered to local inference · no media files exported"
         } catch {
             if error is CancellationError {failure="cancelled"}
