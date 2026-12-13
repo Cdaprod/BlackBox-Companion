@@ -69,3 +69,18 @@ changes; it limits the expensive Codex session.
 - AUD-05 (uninterrupted musical passages across recordings) is out of scope, not a verified or required feature. Do not schedule music-specific work or use it as a completion gate. Retain existing optional read-only music evidence; no music UI when qualifying evidence is absent.
 - Audio playback, speech intelligence, general acoustic alignment and preservation of original audio remain supported. Silent and speech-free recordings must remain eligible for visual discovery, composition and rendering.
 - Focus completion on seed-driven related discovery, adaptive multi-clip composition, real video playback, source resolution, rendering and usable browser workflows. Do not invent library use cases.
+
+## Owner engineering priority — 2026-12-13
+
+- P0: Authorized revision-bound PhotoKit source resolution and actual synchronized
+  audiovisual rendering. Preserve original audio when requested, including valid
+  silent sources; measure real playback and output fidelity. Do not widen source
+  access or bypass execution consent.
+- P1: Revision-bound, source-anchored semantic relationship discovery.
+- P1: Adaptive composition manifests supporting larger, chapter-based productions.
+- P2: Persistent render-job discovery and cross-session recovery.
+
+P0 is the critical production dependency. Advance independent P1/P2 work when
+blocked without consuming Codex inference or inventing another media pipeline.
+Music-specific reconstruction remains outside scope. Acceptance requires real
+current-source evidence, not fixtures alone, and exact deployed revision receipts.
