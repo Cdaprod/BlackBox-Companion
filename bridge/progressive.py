@@ -432,6 +432,7 @@ CREATE TABLE IF NOT EXISTS enrichment_admission(id INTEGER PRIMARY KEY CHECK(id=
             db.execute('UPDATE semantic_enrichment SET state="stale" WHERE NOT EXISTS(SELECT 1 FROM media_assets a WHERE a.id=semantic_enrichment.asset_id AND a.revision=semantic_enrichment.revision)')
             last=db.execute('SELECT updated FROM enrichment_admission WHERE id=1').fetchone()
             if last and time.time()-last[0]<policy.enrichment_interval_seconds:return False
+            managed=self.n.managed_semantic_candidate(db,preferred_asset) if not prefer_retry else None
             query="""SELECT DISTINCT a.id,a.revision FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
 JOIN media_agents agent ON agent.id=n.agent_id AND agent.revoked=0 AND agent.last_seen>?
 LEFT JOIN semantic_enrichment s ON s.asset_id=a.id AND s.revision=a.revision
@@ -450,7 +451,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             # The manifest is a scheduling hint, not authority. Reserve only a
             # bounded share of semantic turns for high-yield shared short jobs.
             # Recheck live vectors, current revision, stops and concurrent work.
-            row=self.demand_candidate(db,query+" AND NOT EXISTS(SELECT 1 FROM retrieval_records r WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL AND json_extract(r.payload,'$.predicate')='sampled_video_description')",args,'semantic') if not preferred_asset and not prefer_retry else None
+            row=managed[:2] if managed else self.demand_candidate(db,query+" AND NOT EXISTS(SELECT 1 FROM retrieval_records r WHERE r.asset_id=a.id AND r.revision=a.revision AND r.vector IS NOT NULL AND json_extract(r.payload,'$.predicate')='sampled_video_description')",args,'semantic') if not preferred_asset and not prefer_retry else None
             if prefer_retry:
                 row=db.execute(query+" AND s.state='retry_pending' ORDER BY s.next_attempt,a.id LIMIT 1",args).fetchone()
             if row is None and preferred_asset:
@@ -554,6 +555,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                 return True
             if keyword_only and self.n.inflight:return False
             upgrade=True
+            previous_enrichment=db.execute('SELECT state,attempts,job_key,next_attempt FROM semantic_enrichment WHERE asset_id=? AND revision=?',(asset,revision)).fetchone() if managed else None
             db.execute('INSERT INTO semantic_enrichment VALUES(?,?,"starting",1,NULL,0) ON CONFLICT(asset_id,revision) DO UPDATE SET state="starting",attempts=attempts+1',(asset,revision))
             db.execute('INSERT OR REPLACE INTO enrichment_admission VALUES(1,?)',(time.time(),))
         try:
@@ -564,6 +566,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     db.execute('UPDATE semantic_enrichment SET state=?,job_key=?,next_attempt=? WHERE asset_id=? AND revision=?',('review_required' if remaining and upgraded else 'completed',prior_key,-1 if not remaining or upgraded else 0,asset,revision))
                 return True
             kwargs={'purpose':'understanding','hydrate':True,'expected_revision':revision}
+            if managed:kwargs.update(expected_owner=managed[2],managed_samples_only=True)
             if policy.temporal_depth and os.getenv('MEDIA_SHARED_SHORT_SEMANTICS','0')=='1':kwargs['shared_semantics']=True
             job=await self.n.analyze(asset,**kwargs)
             with self.r.db() as db:
@@ -574,7 +577,13 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
                     state='review_required' if gaps and upgrade and not all(g.startswith('keywords_') for g in gaps) else 'completed'
                 db.execute('UPDATE semantic_enrichment SET state=?,job_key=?,next_attempt=? WHERE asset_id=? AND revision=?',(state,job['key'],-1 if state=='review_required' or state=='completed' and not gaps else 0,asset,revision))
         except Exception:
-            with self.r.db() as db:db.execute('UPDATE semantic_enrichment SET state=CASE WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=? WHERE asset_id=? AND revision=?',(time.time()+60,asset,revision))
+            with self.r.db() as db:
+                if managed:
+                    # Cache expiry or admission races must not consume source attempts.
+                    if previous_enrichment:
+                        db.execute("UPDATE semantic_enrichment SET state=?,attempts=?,job_key=?,next_attempt=? WHERE asset_id=? AND revision=? AND state='starting'",(*previous_enrichment,asset,revision))
+                    else:db.execute("DELETE FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='starting'",(asset,revision))
+                else:db.execute('UPDATE semantic_enrichment SET state=CASE WHEN attempts>=3 THEN "failed" ELSE "retry_pending" END,next_attempt=? WHERE asset_id=? AND revision=?',(time.time()+60,asset,revision))
         return True
 
     def reconcile_indexing_progress(self):

@@ -540,7 +540,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 db.execute("UPDATE media_analysis SET result=? WHERE key=? AND state='completed'",(json.dumps(current),key))
         finally:self.keyword_busy=False
 
-    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False,expected_owner=None,expected_revision=None,network_retry=False,automatic_network_retry=False):
+    async def analyze(self,asset_id,profile='default',purpose='understanding',quality_start=0,quality_end=None,preview_refresh=False,browser_only=False,hydrate=False,depth_window=None,repair_frames=False,motion_probe=False,repair_visual=False,video_sequence=False,shared_semantics=False,expected_owner=None,expected_revision=None,network_retry=False,automatic_network_retry=False,managed_samples_only=False):
         if profile=='default':profile=os.getenv('PHOTOS_VISION_PROFILE','container')
         if profile not in ('container','host'):raise ValueError('Unknown local inference profile')
         a=self.r.get(asset_id)
@@ -643,6 +643,24 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     AND (m.updated>? OR m.state IN ('queued','sampling','running')) LIMIT 1""",(expected_owner,now-cooldown)).fetchone():
                     raise PreviewAdmissionDeferred('Network retry cooling down')
                 payload['network_retry_expires']=now+300
+            reused=None
+            if managed_samples_only:
+                if expected_owner is None or expected_revision is None or not self.pipeline_enabled or self.keyword_busy:
+                    raise PreviewAdmissionDeferred('Managed evidence admission unavailable')
+                entry=self.shared_frames.get(self.evidence_identity(node[0],payload)[:-1]+(True,))
+                active=db.execute("""SELECT j.payload FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                    WHERE m.state IN ('sampling','running')""").fetchall()
+                if (not entry or entry[2]<=time.monotonic() or not self.managed_reuse_allowed(db,node[0],payload,entry[3])
+                    or len(active)>=self.perception.admission_limit() or len(self.active_batches)>=self.perception.admission_limit()
+                    or 'semantic' in self.active_batches.values() or any(self.batch_lane(json.loads(raw))=='semantic' for raw, in active)):
+                    raise PreviewAdmissionDeferred('Managed evidence expired, revoked or inference busy')
+                if db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                    WHERE m.asset_id=? AND m.revision=? AND m.state IN ('queued','sampling','running')
+                    AND json_extract(j.payload,'$.purpose')='understanding'""",(asset_id,a['revision'])).fetchone():
+                    raise PreviewAdmissionDeferred('Compatible semantic work already active')
+                payload={**payload,'reused_source_evidence':entry[3]}
+                reused=entry[1].model_copy(deep=True)
+                reused.sampling_seconds=0
             old=db.execute('SELECT state,updated FROM media_analysis WHERE key=?',(key,)).fetchone()
             if browser_only and old and old[0]=='completed' and not self.perception.previews.get(asset_id,a['revision'],0,86400):old=None
             if old and (old[0]=='completed' or old[0] in ('queued','sampling','running') and time.time()-old[1]<900):
@@ -662,8 +680,14 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     reservation=self.acquisition.reserve(db,expected_owner,asset_id,a['revision'],'visual')
                     if not reservation:raise PreviewAdmissionDeferred('Persistent acquisition policy deferred admission')
                     payload['acquisition']=reservation
-            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state="queued",updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],'queued',time.time(),None,None))
+            state='running' if reused is not None else 'queued'
+            db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state,updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],state,time.time(),None,None))
             db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,node[0],json.dumps(payload)))
+        if reused is not None:
+            self.shared_metrics['reuses']+=1
+            self.active_batches[key]=self.batch_lane(payload)
+            task=asyncio.create_task(self.infer(key,payload,reused))
+            self.r.tasks.add(task);task.add_done_callback(self.r.tasks.discard)
         return self.r.job(key)
 
     def network_candidate(self,db,agent,now,asset_id=None):
@@ -877,6 +901,36 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 tuple(sampling['fractions']),sampling.get('max_edge'),sampling.get('representation'),
                 sampling.get('network_access',False))
 
+    def managed_semantic_candidate(self,db,preferred_asset=None):
+        """Bounded cache-first candidate; never opens or queues a source."""
+        if not self.pipeline_enabled or self.keyword_busy or self.maintenance:return None
+        now=time.time()
+        for identity,entry in tuple(self.shared_frames.items()):
+            agent,asset,revision,local,duration,fractions,edge,representation,network=identity
+            if not network or not entry[3] or entry[2]<=time.monotonic():continue
+            if preferred_asset and asset!=preferred_asset:continue
+            if fractions!=tuple(SAMPLING['fractions']) or edge!=SAMPLING['max_edge'] or representation!=SAMPLING['representation']:continue
+            p={'asset_id':asset,'revision':revision,'local_identifier':local,'duration':duration,
+               'purpose':'understanding','sampling':{**SAMPLING,'network_access':False}}
+            if not self.managed_reuse_allowed(db,agent,p,entry[3]):continue
+            if db.execute("""SELECT 1 FROM media_analysis m JOIN native_jobs j ON j.key=m.key
+                WHERE m.asset_id=? AND m.revision=? AND m.state IN ('queued','sampling','running')
+                AND json_extract(j.payload,'$.purpose')='understanding'""",(asset,revision)).fetchone():continue
+            prior=db.execute('SELECT state,attempts,job_key,next_attempt FROM semantic_enrichment WHERE asset_id=? AND revision=?',(asset,revision)).fetchone()
+            if prior:
+                if prior[0]!='retry_pending' or prior[1]>=3:continue
+                if prior[3]>now:
+                    # Only an acquisition-induced delay is irrelevant to cached evidence.
+                    if not db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                        JOIN source_acquisition_failures f ON f.agent_id=j.agent_id AND f.asset_id=m.asset_id AND f.revision=m.revision
+                        WHERE j.key=? AND j.agent_id=? AND m.asset_id=? AND m.revision=? AND m.state='error'
+                        AND f.reason='source_network_required' AND f.next_attempt>=?
+                        AND coalesce(json_extract(j.payload,'$.sampling.network_access'),0)=0
+                        AND m.error IN ('Source acquisition deferred by shared cooldown','Photos sampling: source_network_required; previous observations preserved')""",
+                        (prior[2],agent,asset,revision,prior[3])).fetchone():continue
+            return asset,revision,agent
+        return None
+
     def managed_reuse_allowed(self,db,agent,p,origin):
         """Verify a completed managed acquisition for compatible sampled evidence."""
         if not origin or p.get('purpose')!='understanding' or p['sampling'].get('network_access') or p['sampling'].get('browser_only'):return False
@@ -885,7 +939,14 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         policy=broker.read(db)
         if policy['epoch']!=origin['acquisition_epoch'] or not broker.enabled(db) or self.maintenance:return False
         indexing=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
-        if not indexing.get('enabled') or not indexing.get('semantic_enrichment') or (indexing.get('asset_ids') and p['asset_id'] not in indexing['asset_ids']):return False
+        if not indexing.get('enabled') or indexing.get('mode')!='perception' or not indexing.get('semantic_enrichment') or (indexing.get('asset_ids') and p['asset_id'] not in indexing['asset_ids']):return False
+        asset,revision=p['asset_id'],p['revision']
+        if db.execute("""SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
+            UNION ALL SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'""",
+            (asset,revision,asset,revision)).fetchone():return False
+        if p['sampling'].get('temporal_depth') or p['sampling'].get('shared_short_semantics'):
+            if not indexing.get('temporal_depth'):return False
+            if db.execute("SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND kind='understanding' AND state='stopped'",(asset,revision)).fetchone():return False
         row=db.execute("""SELECT j.payload,n.payload FROM native_jobs j JOIN media_analysis m ON m.key=j.key
             JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
             JOIN media_agents g ON g.id=j.agent_id AND g.revoked=0

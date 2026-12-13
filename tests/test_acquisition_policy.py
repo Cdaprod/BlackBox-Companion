@@ -208,3 +208,74 @@ def test_managed_cloud_samples_reuse_for_exact_semantic_job(native,monkeypatch,r
             assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
             assert db.execute('SELECT count(*) FROM source_acquisition_failures').fetchone()[0]==1
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case',['fresh','acquisition_retry','inference_retry','stopped','revoked','failed_receipt','expired','temporal','admission_race'])
+def test_scheduler_admits_managed_samples_without_original_retry(native,monkeypatch,case):
+    import asyncio
+    from dataclasses import replace
+    from test_native_agents import frames
+    native.retrieval.governor.policy=replace(native.retrieval.governor.policy,analysis_concurrency=2)
+    monkeypatch.setenv('MEDIA_INDEPENDENT_SEMANTICS','1')
+    broker,owner,asset=setup(native)
+    configure(broker)
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    monkeypatch.setenv('MEDIA_SHARED_SHORT_SEMANTICS','1' if case=='temporal' else '0')
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,enrichment_interval_seconds=0,temporal_depth=case=='temporal')
+    deadline=time.time()+3600
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r1','source_network_required',1,deadline))
+    original=native.infer
+    async def infer(key,p,body):
+        if p['purpose']=='perception':
+            native.fail(key,'completed','fixture visual completion')
+            native.active_batches.pop(key,None)
+        else:await original(key,p,body)
+    monkeypatch.setattr(native,'infer',infer)
+    async def run():
+        offer=(await native.admit_network_candidate(owner))['job']
+        job=native.claim(owner,offer['key'])['job']
+        native.accept(owner,job['key'],frames())
+        await asyncio.gather(*native.r.tasks)
+        broker.finish(owner,job['acquisition']['id'],1024,'failed' if case=='failed_receipt' else 'completed')
+        if case in ('acquisition_retry','inference_retry','stopped','admission_race'):
+            prior=await native.analyze(asset,purpose='understanding',hydrate=True,expected_owner=owner,expected_revision='r1')
+            native.fail(prior['key'],'error','Local inference failed validation' if case=='inference_retry' else 'Source acquisition deferred by shared cooldown')
+            with native.r.db() as db:
+                db.execute("INSERT INTO semantic_enrichment VALUES(?,?,?,?,?,?)",(asset,'r1','stopped' if case=='stopped' else 'retry_pending',0,prior['key'],deadline))
+        if case=='revoked':configure(broker,enabled=False)
+        if case=='expired':native.shared_frames.clear()
+        if case=='admission_race':
+            analyze=native.analyze
+            async def raced(*args,**kwargs):
+                native.shared_frames.clear()
+                return await analyze(*args,**kwargs)
+            monkeypatch.setattr(native,'analyze',raced)
+        admitted=await native.indexer.enrich(policy)
+        assert native.claim(owner)['job'] is None
+        if case not in ('fresh','acquisition_retry','temporal'):
+            assert admitted is (case=='admission_race')
+            with native.r.db() as db:
+                assert db.execute("SELECT count(*) FROM media_analysis WHERE state IN ('queued','sampling','running')").fetchone()[0]==0
+                assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+                assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]==deadline
+                if case=='admission_race':assert tuple(db.execute('SELECT state,attempts,job_key,next_attempt FROM semantic_enrichment').fetchone())==('retry_pending',0,prior['key'],deadline)
+            return
+        assert admitted
+        await asyncio.gather(*native.r.tasks)
+        with native.r.db() as db:
+            key=db.execute('SELECT job_key FROM semantic_enrichment WHERE asset_id=?',(asset,)).fetchone()[0]
+            state,raw=db.execute('SELECT state,result FROM media_analysis WHERE key=?',(key,)).fetchone()
+            assert state=='completed'
+            report=json.loads(raw)
+            assert report['reused_source_evidence']['analysis_key']==job['key']
+            if case=='temporal':
+                assert report['sampling']['shared_short_semantics']=='v1'
+                assert {o['predicate'] for o in report['observations']} >= {'sampled_video_description','sampled_interval_description'}
+                assert all(o['coverage']=='sampled_frames' for o in report['observations'])
+                assert db.execute("SELECT job_key FROM temporal_depth_jobs WHERE asset_id=? AND kind='understanding' AND slot=0",(asset,)).fetchone()[0]==key
+            assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+            assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]==deadline
+            assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
+    asyncio.run(run())
