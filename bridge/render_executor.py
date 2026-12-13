@@ -320,6 +320,76 @@ class RenderExecutor:
             self._extend_retention(key)
         return path
 
+    def _pump_fragments(self, process, sink, check, deadline, maximum):
+        """Stream bounded FFmpeg binary output with consumer-driven backpressure.
+
+        The sink is a synchronous callback: FFmpeg cannot outrun a slow sink
+        because reads resume only after that callback returns. No media is
+        retained by this pump. Callers own their destination and rollback.
+        """
+        import selectors
+        if not callable(sink) or not callable(check):
+            raise ValueError('Fragment sink and authority check required')
+        if type(maximum) is not int or maximum <= 0:
+            raise ValueError('Positive fragment capacity required')
+        digest = hashlib.sha256()
+        total = 0
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                check()
+                if time.monotonic() > deadline:
+                    raise TimeoutError('Fragment encoding exceeded bounded runtime')
+                if not selector.select(.1):
+                    if process.poll() is not None:
+                        # stdout can still contain buffered bytes after exit.
+                        continue
+                    continue
+                block = os.read(process.stdout.fileno(), 65536)
+                if not block:
+                    break
+                if total + len(block) > maximum:
+                    raise ValueError('Fragment output exceeded admitted capacity')
+                check()
+                sink(block)
+                digest.update(block)
+                total += len(block)
+        check()
+        if process.wait(timeout=3):
+            raise ValueError('Fragment encoding failed')
+        return {'sha256':digest.hexdigest(),'bytes':total}
+
+    def _render_fragmented(self, command, sink, check, *, maximum_bytes, deadline):
+        """Execute the existing FFmpeg filter graph as fragmented MP4 on pipe:1.
+
+        An already-authorized caller supplies the exact command up to muxer
+        output arguments. This method does not grant acquisition or delivery
+        authority and never creates a durable media representation.
+        """
+        if not command or command[0] != 'ffmpeg':
+            raise ValueError('FFmpeg command required')
+        check()
+        arguments = [*command, '-movflags',
+                     '+empty_moov+default_base_moof+frag_keyframe',
+                     '-f', 'mp4', 'pipe:1']
+        # A small stderr pipe can deadlock FFmpeg even when stdout is drained.
+        # Keep stderr bounded and off the filesystem; the caller receives only
+        # the sanitized failure classification.
+        process = subprocess.Popen(arguments, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL)
+        try:
+            result = self._pump_fragments(process, sink, check, deadline,
+                                          maximum_bytes)
+            return {**result, 'container':'fragmented_mp4'}
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            process.stdout.close()
+
     def _run(self, job, preflight, request, cancelled):
         key = job['job_id'];work = self.root/('.work-'+key);final = self.root/key
         process = None

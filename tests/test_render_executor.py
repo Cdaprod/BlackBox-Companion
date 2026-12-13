@@ -471,3 +471,57 @@ def test_asgi_interrupted_send_releases_artifact(studio):
     asyncio.run(exercise())
     assert key not in service._artifact_leases
     assert service.release_temporary(key)['released']
+
+def test_fragmented_mp4_pipe_actual_audiovisual_backpressure(studio):
+    """FFmpeg produces valid AV fragments without ever writing an output file."""
+    import io
+    import tempfile
+    native,composition,service,app,allowed,paths=studio
+    media=list(paths.values())
+    output=io.BytesIO()
+    batches=[]
+    checks=[]
+    cancelled=False
+    def gate():
+        checks.append(1)
+        if not allowed['value']:
+            raise PermissionError('Execution grant revoked')
+    def consume(chunk):
+        assert 0<len(chunk)<=65536
+        batches.append(len(chunk))
+        output.write(chunk)
+        time.sleep(.005)
+    command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error',
+             '-i',str(media[0]),'-t','1','-map','0:v:0','-map','0:a:0',
+             '-c:v','libx264','-preset','ultrafast','-threads','1',
+             '-c:a','aac']
+    receipt=service._render_fragmented(command,consume,gate,
+                                        maximum_bytes=1024*1024,
+                                        deadline=time.monotonic()+30)
+    data=output.getvalue()
+    assert b'moof' in data and b'mdat' in data and b'moov' in data
+    assert receipt['container']=='fragmented_mp4'
+    assert receipt['sha256']==hashlib.sha256(data).hexdigest()
+    assert receipt['bytes']==len(data)>0
+    assert len(checks)>2 and batches
+    decoded=subprocess.run(['ffprobe','-v','error','-show_streams',
+                            '-of','json','pipe:0'],input=data,capture_output=True,check=True)
+    streams=json.loads(decoded.stdout)['streams']
+    assert {stream['codec_type'] for stream in streams}=={'audio','video'}
+    assert not (service.root/'video.mp4').exists()
+
+def test_fragmented_mp4_pipe_fail_closed_capacity_and_revocation(studio):
+    import io
+    native,composition,service,app,allowed,paths=studio
+    media=list(paths.values())
+    command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error',
+             '-i',str(media[0]),'-t','1','-map','0:v:0','-map','0:a:0',
+             '-c:v','libx264','-preset','ultrafast','-threads','1','-c:a','aac']
+    with pytest.raises(ValueError,match='admitted capacity'):
+        service._render_fragmented(command,lambda chunk:None,lambda:None,
+                                   maximum_bytes=128,deadline=time.monotonic()+30)
+    allowed['value']=False
+    with pytest.raises(PermissionError,match='revoked'):
+        service._render_fragmented(command,lambda chunk:None,
+                                   lambda: (_ for _ in ()).throw(PermissionError('Execution grant revoked')),
+                                   maximum_bytes=1024*1024,deadline=time.monotonic()+30)
