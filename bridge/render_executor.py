@@ -70,7 +70,7 @@ class RenderExecutor:
     called before acquisition, before encoding and before output registration.
     A user confirmation in the HTTP body is NOT this grant.
     """
-    def __init__(self, production, output_root, resolver, authorize, *, scoped_resolver=None):
+    def __init__(self, production, output_root, resolver, authorize, *, scoped_resolver=None, ephemeral=False, retention_seconds=1800):
         self.production = production
         self.r = production.r
         self.root = Path(output_root).resolve(strict=True)
@@ -79,9 +79,24 @@ class RenderExecutor:
         self.resolve = resolver
         self.resolve_scoped = scoped_resolver
         self.authorize = authorize
+        self.ephemeral = ephemeral is True
+        self.retention_seconds = retention_seconds
+        self._retention_lock = threading.RLock()
+        self._retention_timers = {}
+        if self.ephemeral and (type(retention_seconds) is not int or not 60 <= retention_seconds <= 3600):
+            raise ValueError('Bounded temporary render retention required')
         self.lock = threading.Lock()
         self.cancellations = {}
         self.tasks = {}
+        if self.ephemeral:
+            # A bridge process can restart without replacing its tmpfs mount.
+            # Drop only our exact previous render directories, never sources
+            # or arbitrary files. The saved composition/metadata live in SQLite.
+            for prior in self.root.iterdir():
+                if (not re.fullmatch(r'(?:[.]work-)?[a-f0-9]{32}',prior.name)
+                        or prior.is_symlink() or not prior.is_dir()):
+                    raise ValueError('Unexpected entry in private ephemeral render root')
+                shutil.rmtree(prior)
         self.r.production_output_root = str(self.root)
         with self.r.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS render_jobs(id TEXT PRIMARY KEY, revision TEXT, state TEXT, payload TEXT)')
@@ -91,6 +106,43 @@ class RenderExecutor:
                 payload.update(state='failed', error='Process interrupted; approve a retry of the saved revision')
                 db.execute('UPDATE render_jobs SET state=?,payload=? WHERE id=?', ('failed', json.dumps(payload), key))
                 shutil.rmtree(self.root/('.work-'+key), ignore_errors=True)
+
+    def _extend_retention(self, key):
+        """On access, extend one temporary derivative's bounded review window."""
+        if not self.ephemeral:
+            return
+        with self._retention_lock:
+            old = self._retention_timers.pop(key, None)
+            if old:
+                old.cancel()
+            timer = threading.Timer(self.retention_seconds, self.release_temporary, args=(key,))
+            timer.daemon = True
+            self._retention_timers[key] = timer
+            timer.start()
+
+    def release_temporary(self, key):
+        """Delete generated media, never the saved recipe or source library."""
+        if not self.ephemeral:
+            raise ValueError('Only temporary renders may be released')
+        with self._retention_lock:
+            job = self.status(key)
+            if job['state'] not in ('completed', 'failed', 'cancelled'):
+                raise ValueError('Active render cannot be released; cancel first')
+            path = self.root / key
+            if not re.fullmatch(r'[a-f0-9]{32}', key) or path.is_symlink():
+                raise ValueError('Invalid temporary artifact identity')
+            if path.exists():
+                shutil.rmtree(path)
+            timer = self._retention_timers.pop(key, None)
+            if timer:
+                timer.cancel()
+            if job.get('media_written') or job.get('artifact_present', True):
+                for attr in ('playback_url', 'download_url', 'captions_url', 'metadata_url'):
+                    job.pop(attr, None)
+                self._save(job, media_written=False, artifact_present=False,
+                           released_at=time.time())
+            return {'job_id':key, 'released':True, 'recipe_retained':True,
+                    'requires_new_render_authorization':True}
 
     def _save(self, job, **changes):
         job.update(changes, updated=time.time())
@@ -103,7 +155,18 @@ class RenderExecutor:
             row = db.execute('SELECT payload FROM render_jobs WHERE id=?', (key,)).fetchone()
         if not row:
             raise ValueError('Render job not found')
-        return json.loads(row[0])
+        payload = json.loads(row[0])
+        if self.ephemeral:
+            path = self.root / key / 'video.mp4'
+            present = payload.get('state') == 'completed' and path.is_file()
+            payload['artifact_present'] = present
+            payload['temporary'] = True
+            payload['recreatable_from_saved_revision'] = True
+            if not present:
+                for attr in ('playback_url', 'download_url', 'captions_url', 'metadata_url'):
+                    payload.pop(attr, None)
+                payload['media_written'] = False
+        return payload
 
     def list_jobs(self, revision, limit=20, offset=0):
         """Private, bounded recall of one saved revision; never admits execution."""
@@ -124,6 +187,8 @@ class RenderExecutor:
             result={k:item.get(k) for k in ('job_id','revision','plan_id','request_id','kind','state','progress','updated','media_written')}
             result['publishing_allowed']=False
             result['artifact_present']=False
+            result['temporary']=self.ephemeral
+            result['recreatable_from_saved_revision']=self.ephemeral
             if state=='completed':
                 try:
                     path=self.output(key,'video')
@@ -224,6 +289,8 @@ class RenderExecutor:
         path = (self.root/key/filename).resolve(strict=True)
         if not path.is_relative_to(self.root/key) or not path.is_file():
             raise ValueError('Deliverable unavailable')
+        if self.ephemeral:
+            self._extend_retention(key)
         return path
 
     def _run(self, job, preflight, request, cancelled):
@@ -355,14 +422,22 @@ class RenderExecutor:
             self._check(preflight,request,cancelled)
             os.rename(work,final)
             try:
-                with self.r.db() as db:
-                    db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?)',(asset_id,'productions',key+'/video.mp4','composition-'+key[:8]+'.mp4',artifact['sha256'],artifact['bytes']))
-                    db.execute('INSERT INTO media_representations VALUES(?,?,?)',(asset_id,'rendered',json.dumps({'revision':artifact['sha256'],'technical':artifact,'lineage':lineage})))
-                if hasattr(self.r,'native'):self.r.native.retrieval.upsert_metadata(self.r.get(asset_id))
-                self._save(job,state='completed',progress=1.,media_written=True,asset_id=asset_id,artifact=artifact,
+                # Temporary renders live only in the commissioned memory-backed
+                # output root. Do not publish them as durable media assets.
+                if not self.ephemeral:
+                    with self.r.db() as db:
+                        db.execute('INSERT INTO media_assets VALUES(?,?,?,?,?,?)',(asset_id,'productions',key+'/video.mp4','composition-'+key[:8]+'.mp4',artifact['sha256'],artifact['bytes']))
+                        db.execute('INSERT INTO media_representations VALUES(?,?,?)',(asset_id,'rendered',json.dumps({'revision':artifact['sha256'],'technical':artifact,'lineage':lineage})))
+                    if hasattr(self.r,'native'):self.r.native.retrieval.upsert_metadata(self.r.get(asset_id))
+                self._save(job,state='completed',progress=1.,media_written=True,
+                           artifact_present=True,temporary=self.ephemeral,
+                           recreatable_from_saved_revision=self.ephemeral,
+                           asset_id=None if self.ephemeral else asset_id,artifact=artifact,
                            playback_url=f'/api/media/renders/{key}/files/video',download_url=f'/api/media/renders/{key}/files/video?download=true',
                            captions_url=f'/api/media/renders/{key}/files/captions' if plan['captions'] else None,
                            metadata_url=f'/api/media/renders/{key}/files/metadata')
+                if self.ephemeral:
+                    self._extend_retention(key)
             except BaseException:
                 # A valid file with incomplete registration is retained for diagnostics/retry.
                 raise
@@ -382,4 +457,6 @@ class RenderExecutor:
                 self._save(job,state='failed',error='Source lease cleanup or final validation failed')
             finally:
                 shutil.rmtree(work,ignore_errors=True)
+                if self.ephemeral and job.get('state')!='completed':
+                    shutil.rmtree(final,ignore_errors=True)
                 self.cancellations.pop(key,None);self.tasks.pop(key,None);self.lock.release()

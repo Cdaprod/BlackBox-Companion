@@ -123,6 +123,16 @@ class PhotoKitRenderSources:
                              (str(self.root),)).fetchall()
         for key, owner, acquisition in old:
             self._release(key, owner, acquisition, 0, 'failed')
+        # The process can die between private-file creation and ledger commit.
+        # Reclaim only exact source buffer identities with no unknown contents.
+        for entry in self.root.iterdir():
+            if not re.fullmatch(TOKEN, entry.name) or entry.is_symlink() or not entry.is_dir():
+                raise ValueError('Unexpected private source spool entry')
+            source = entry/'source.mov'
+            if source.is_symlink():
+                raise ValueError('Private render source replaced by symlink')
+            source.unlink(missing_ok=True)
+            entry.rmdir()
 
     def _source(self, db, identity, owner=None, local=None):
         asset, revision = identity
@@ -268,7 +278,9 @@ class PhotoKitRenderSources:
                 owner, local, duration = candidates[0]
                 maximum = cap['max_source_bytes']
                 reserved = db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
-                if shutil.disk_usage(self.root).free<reserved+maximum+512*1024**2:
+                # Free tmpfs bytes already exclude every retained buffer; do
+                # not count committed reservations twice. Leave encoder headroom.
+                if shutil.disk_usage(self.root).free<maximum+64*1024**2:
                     raise ValueError('Insufficient private source spool capacity')
                 # AcquisitionPolicy.has_capacity already reserves source bytes.
                 # The buffer row tracks bytes retained after acquisition completion;
@@ -411,7 +423,7 @@ class PhotoKitRenderExecutor(RenderExecutor):
     """One concrete executor, with the existing scoped resolver and grant checks."""
     def __init__(self, native, output, sources):
         self.sources = sources
-        super().__init__(native.production,output,None,sources.authorize,scoped_resolver=sources.resolve)
+        super().__init__(native.production,output,None,sources.authorize,scoped_resolver=sources.resolve,ephemeral=True,retention_seconds=1800)
 
     def list_jobs(self, revision, limit=20, offset=0):
         return {**super().list_jobs(revision,limit,offset),'source_transfer_grant_required':True}

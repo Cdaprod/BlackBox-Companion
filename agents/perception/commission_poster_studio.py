@@ -23,6 +23,82 @@ OVERRIDE = ROOT / ".runtime/mvge-caption-20261208/candidate.yaml"
 RECEIPT = OVERRIDE.with_name("poster-studio-3d88ddd-receipt.json")
 BACKUP = OVERRIDE.with_name("prior-poster-studio-3d88ddd.yaml")
 UPGRADE = False
+RENDER_OUTPUT = "/dev/shm/companion-render-outputs"
+RENDER_SOURCE = "/dev/shm/companion-render-sources"
+RENDER_ENV = {"COMPANION_RENDER_OUTPUT_ROOT": RENDER_OUTPUT,
+              "COMPANION_RENDER_SOURCE_ROOT": RENDER_SOURCE}
+RENDER_MIN_FREE = 320 * 1024**2
+
+def render_roots(*, create=False):
+    """Require private tmpfs roots: rendered bytes never enter durable volumes."""
+    import os
+    import shutil
+    import stat
+    from pathlib import Path
+    base = Path("/dev/shm")
+    require(base.is_dir() and not base.is_symlink() and base.is_mount(),
+            "Expected isolated shared-memory mount")
+    mounts = Path("/proc/mounts").read_text().splitlines()
+    require(any(m.split()[1:3] == ["/dev/shm", "tmpfs"] for m in mounts),
+            "Render storage is not a memory-backed tmpfs")
+    require(shutil.disk_usage(base).free >= RENDER_MIN_FREE,
+            "Insufficient shared-memory render capacity")
+    for value in (RENDER_OUTPUT, RENDER_SOURCE):
+        path = Path(value)
+        require(path.parent == base and not path.is_symlink(),
+                "Render roots must be direct, non-symlink volume children")
+        if create:
+            path.mkdir(mode=0o700, exist_ok=True)
+        require(path.is_dir() and not path.is_symlink() and path.resolve() == path,
+                "Configured render root missing or replaced")
+        require(path.stat().st_uid == os.getuid() and path.stat().st_mode & 0o077 == 0,
+                "Render root must be owned by service account and private")
+    return True
+
+def validate_render_paths(*, create=False):
+    """Run tmpfs admission as the live unprivileged bridge user."""
+    import inspect as inspect_module
+    body = inspect_module.getsource(require) + "\n" + inspect_module.getsource(render_roots)
+    body = ("RENDER_OUTPUT=" + repr(RENDER_OUTPUT) + "\nRENDER_SOURCE=" + repr(RENDER_SOURCE)
+            + "\nRENDER_MIN_FREE=" + repr(RENDER_MIN_FREE) + "\n" + body
+            + "\nrender_roots(create=" + repr(create) + ")")
+    subprocess.run([DOCKER,"exec","blackbox-companion-blackbox-bridge-1","python","-c",body],
+                   cwd=ROOT, check=True, timeout=20)
+
+def render_override(raw):
+    """Append only the exact two private roots to the existing final override."""
+    candidate = replace_image(raw)
+    require(b"COMPANION_RENDER_OUTPUT_ROOT" not in candidate
+            and b"COMPANION_RENDER_SOURCE_ROOT" not in candidate,
+            "Unexpected existing render override")
+    require(candidate.endswith(b"\n"), "Expected newline-terminated final override")
+    return candidate + (
+        b"    environment:\n"
+        b"      COMPANION_RENDER_OUTPUT_ROOT: /dev/shm/companion-render-outputs\n"
+        b"      COMPANION_RENDER_SOURCE_ROOT: /dev/shm/companion-render-sources\n"
+    )
+
+def verify_render_configuration(old, updated):
+    """Only the bridge image and two exact environment keys may change."""
+    import copy
+    expected = copy.deepcopy(old)
+    expected["services"]["blackbox-bridge"]["image"] = TAG
+    for key, value in RENDER_ENV.items():
+        require(key not in expected["services"]["blackbox-bridge"].get("environment", {}),
+                "Render environment already active")
+        expected["services"]["blackbox-bridge"].setdefault("environment", {})[key] = value
+    require(updated == expected, "Unexpected effective Compose changes")
+
+def verify_render_runtime(before, after):
+    """No change to mounts, other environment or companion containers."""
+    previous = dict(x.split("=", 1) for x in env(before))
+    current = dict(x.split("=", 1) for x in env(after))
+    require(all(key not in previous for key in RENDER_ENV),
+            "Render roots unexpectedly active before upgrade")
+    require({key: current.pop(key, None) for key in RENDER_ENV} == RENDER_ENV,
+            "Expected private render roots absent at runtime")
+    require(current == previous and mounts(after) == mounts(before),
+            "Unexpected runtime environment or mount changes")
 
 def require(condition, message):
     if not condition:
@@ -120,12 +196,12 @@ def preflight():
                       "poster_description_enabled":data["poster_description_activation"] is not None}),flush=True)
     return before,compose,config,data
 
-def deploy(before,compose,config):
+def deploy(before,compose,config, *, enable_render=False):
     require(before["Image"]==BASE,"Bridge is already on candidate")
     prior=OVERRIDE.read_bytes()
     require(not BACKUP.exists() or BACKUP.read_bytes()==prior,"Rollback copy differs")
     if not BACKUP.exists():atomic(BACKUP,prior)
-    candidate=replace_image(prior)
+    candidate=render_override(prior) if enable_render else replace_image(prior)
     other=others()
     paused=changed=attempted=success=False
     try:
@@ -137,21 +213,36 @@ def deploy(before,compose,config):
             require(retained["posters"] is not None,"Prior bridge lacks poster lineage")
         else:
             require(retained["poster_activation"] is None and not retained["posters"],"Poster evidence already exists")
+        if enable_render:
+            # The operator has explicitly authorized this cutover. Prepare
+            # tmpfs directories as container uid 10001, not on persistent volumes.
+            validate_render_paths(create=True)
         changed=True
         atomic(OVERRIDE,candidate)
         updated=json.loads(run(compose+["config","--format","json"]))
-        require(updated["services"]["blackbox-bridge"]["image"]==TAG,"Candidate image mismatch")
-        updated["services"]["blackbox-bridge"]["image"]=config["services"]["blackbox-bridge"]["image"]
-        require(updated==config,"Unexpected compose changes")
+        if enable_render:
+            verify_render_configuration(config,updated)
+        else:
+            require(updated["services"]["blackbox-bridge"]["image"]==TAG,"Candidate image mismatch")
+            updated["services"]["blackbox-bridge"]["image"]=config["services"]["blackbox-bridge"]["image"]
+            require(updated==config,"Unexpected compose changes")
         attempted=True
         subprocess.run(compose+["up","-d","--no-deps","--no-build","--pull","never","blackbox-bridge"],cwd=ROOT,check=True,timeout=120)
         wait_ready()
         after=inspect()
-        require(after["Image"]==IMAGE and env(after)==env(before) and mounts(after)==mounts(before) and others()==other,"Runtime isolation check failed")
+        require(after["Image"]==IMAGE and others()==other,"Runtime isolation check failed")
+        if enable_render:
+            verify_render_runtime(before,after)
+            validate_render_paths()
+        else:
+            require(env(after)==env(before) and mounts(after)==mounts(before),
+                    "Unexpected runtime environment or mount changes")
         current=snapshot()
         check_retention(retained,current)
         require("cuts" in api("/api/media/cuts/feed?profile=blackbox_stock"),"Creative Feed unavailable")
-        atomic(RECEIPT,json.dumps({"source":SOURCE,"image":IMAGE,"state":"verified","vectors_retained":len(retained["vectors"]),"created":time.time()}).encode())
+        atomic(RECEIPT,json.dumps({"source":SOURCE,"image":IMAGE,"state":"verified",
+            "vectors_retained":len(retained["vectors"]), "render_roots_enabled":enable_render,
+            "created":time.time()}).encode())
         success=True
         print("Bridge release verified; existing poster activation preserved" if UPGRADE else "Bridge release verified; poster activation is still disabled",flush=True)
     finally:
@@ -161,7 +252,10 @@ def deploy(before,compose,config):
                 if attempted:
                     subprocess.run(compose+["up","-d","--no-deps","--no-build","--pull","never","blackbox-bridge"],cwd=ROOT,check=True,timeout=120)
                     wait_ready()
-                    require(inspect()["Image"]==BASE,"Prior image restoration unverified")
+                    restored=inspect()
+                    require(restored["Image"]==BASE and env(restored)==env(before)
+                            and mounts(restored)==mounts(before) and others()==other,
+                            "Prior bridge rollback isolation unverified")
                 print("Prior override retained/restored",flush=True)
         finally:
             if paused:resume()
@@ -199,6 +293,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check",action="store_true",help="Read-only preflight (default)")
     parser.add_argument("--apply",action="store_true",help="Locally authorize guarded bridge release")
+    parser.add_argument("--enable-render-roots",action="store_true",
+                        help="Explicitly commission two private render roots during --apply")
     parser.add_argument("--activate",action="store_true",help="Locally authorize poster inference after verified release")
     parser.add_argument("--upgrade-revision",help="Verified scheduler source commit")
     parser.add_argument("--upgrade-image",help="Verified immutable scheduler image ID")
@@ -212,6 +308,10 @@ def main():
             parser.error("Upgrade requires both identities and preserves existing activation")
         configure_upgrade(args.upgrade_revision,args.upgrade_image,args.from_revision,args.from_image)
     if args.check and (args.apply or args.activate):parser.error("--check is read-only")
+    if args.enable_render_roots and not args.apply:
+        parser.error("--enable-render-roots requires operator-authorized --apply")
+    if args.enable_render_roots and args.activate:
+        parser.error("Separate poster activation from render-root commissioning")
     if not (args.apply or args.activate):
         preflight()
         return
@@ -219,7 +319,8 @@ def main():
     with (ROOT/".runtime/creative-channel-cutover.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         before,compose,config,_=preflight()
-        if args.apply and before["Image"]==BASE:deploy(before,compose,config)
+        if args.apply and before["Image"]==BASE:
+            deploy(before,compose,config,enable_render=args.enable_render_roots)
         if args.activate:activate()
 
 if __name__=="__main__":

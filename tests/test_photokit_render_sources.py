@@ -139,3 +139,26 @@ def test_expired_unused_grant_does_not_block_new_authorization(provider):
     assert first['grant_id']!=second['grant_id']
     assert second['plan_id']==plan['plan_id']
     assert sources.revoke(second['grant_id'])=={'revoked':True}
+
+def test_orphan_source_buffer_is_reclaimed_after_restart(provider):
+    """A crash before the durable ledger insert cannot strand source bytes."""
+    from bridge.photokit_render_sources import PhotoKitRenderSources
+    native,composition,service,app,paths,sources,owner=provider
+    orphan=sources.root/('a'*48)
+    orphan.mkdir(mode=0o700)
+    (orphan/'source.mov').write_bytes(b'unfinished synthetic acquisition')
+    restored=PhotoKitRenderSources(native,sources.root,service.root)
+    assert restored.root==sources.root
+    assert not orphan.exists()
+
+
+def test_source_restart_rejects_symlinked_orphan(provider,tmp_path):
+    from bridge.photokit_render_sources import PhotoKitRenderSources
+    native,composition,service,app,paths,sources,owner=provider
+    link=sources.root/('b'*48)
+    link.symlink_to(tmp_path,target_is_directory=True)
+    with pytest.raises(ValueError,match='Unexpected private source spool entry'):
+        PhotoKitRenderSources(native,sources.root,service.root)
+    assert link.is_symlink()
+    link.unlink()
+

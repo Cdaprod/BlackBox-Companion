@@ -2711,19 +2711,31 @@ async function loadCompositionDrafts(){
   history.addEventListener('change',()=>{if(historyStates.has(history.value)){renderGeneration++;resetRenderMedia();renderJob=history.value;void showOutput()}});
   const cancelOutput=button('Cancel render',async()=>{if(validRenderId(renderJob)){const selected=renderJob,generation=renderGeneration;try{await requestBridge('/api/media/renders/'+selected,{method:'DELETE'});if(renderJob===selected&&generation===renderGeneration)await showOutput()}catch(e){if(generation===renderGeneration)renderState.textContent='Cancellation status unknown: '+e.message+'. Reopen this panel to check again.'}}});cancelOutput.disabled=true;
   const files=document.createElement('div');files.className='row';files.style.flexWrap='wrap';
+  const releaseOutput=button('Discard temporary video',async()=>{
+   if(!validRenderId(renderJob))return;
+   const selected=renderJob,generation=renderGeneration;releaseOutput.disabled=true;
+   try{const receipt=await requestBridge('/api/media/renders/'+selected+'/release',{method:'POST'});
+    if(receipt.job_id!==selected||receipt.recipe_retained!==true)throw Error('Temporary release receipt invalid');
+    if(renderJob!==selected||renderGeneration!==generation)return;
+    missingArtifacts.add(selected);resetRenderMedia();await showOutput();
+   }catch(e){if(renderGeneration===generation){renderState.textContent='Temporary release unverified: '+e.message;releaseOutput.disabled=false}}
+  });releaseOutput.disabled=true;
   const showOutput=async()=>{
    if(!renderJob||!panel.isConnected)return;
    const generation=renderGeneration;
    try{if(!validRenderId(renderJob))throw Error('Render job identity unavailable');const expectedJob=renderJob;const job=await requestBridge('/api/media/renders/'+renderJob);if(!panel.isConnected||!renderPanel.open||renderJob!==expectedJob||generation!==renderGeneration)return;if(job.job_id!==expectedJob||job.revision!==composition.revision_id)throw Error('Render job identity changed');renderState.textContent=job.state+' · '+Math.round(job.progress*100)+'%'+(job.error?' · '+job.error:'');
+    releaseOutput.disabled=true;
     if(['queued','rendering','validating'].includes(job.state)){renderBusy=true;cancelOutput.disabled=false;syncRenderControls();renderTimer=setTimeout(showOutput,1000);return}
     renderBusy=false;cancelOutput.disabled=true;syncRenderControls();files.replaceChildren();
     if(job.state==='completed'){
+     if(job.temporary===true&&job.artifact_present===false){resetRenderMedia();renderState.textContent='Temporary copy released · Saved composition can be rendered again';return}
      if(missingArtifacts.has(job.job_id)){renderState.textContent='Completed job · artifact no longer available';return}
      const safePath=url=>typeof url==='string'&&/^\/api\/media\/renders\/[a-f0-9]{32}\/files\/(video|captions|metadata)(\?download=true)?$/.test(url)&&url.startsWith('/api/media/renders/'+renderJob+'/files/');
      if(!safePath(job.playback_url)||!safePath(job.download_url))throw Error('Render output paths could not be verified');
      renderVideo.src=bridgeConfig().url+job.playback_url;renderVideo.hidden=false;
      for(const [label,url] of [['Download video',job.download_url],['Captions',job.captions_url],['Metadata & lineage',job.metadata_url]])if(url&&safePath(url)){const link=document.createElement('a');link.className='btn';link.textContent=label;link.href=bridgeConfig().url+url;link.download='';files.append(link)}
      renderState.textContent+=' · Validated derivative · publication and rights remain separate';
+     releaseOutput.disabled=job.temporary!==true;
      }
    }catch(e){if(generation!==renderGeneration||!renderPanel.open)return;renderState.textContent=e.message;cancelOutput.disabled=true;renderBusy=false;syncRenderControls()}
   };
@@ -2748,6 +2760,7 @@ async function loadCompositionDrafts(){
    catch(e){renderState.textContent=e.message;renderBusy=false;syncRenderControls()}
   });startOutput.disabled=composition.source_stale;
   renderPanel.addEventListener('toggle',async()=>{
+   releaseOutput.disabled=true;
    const generation=++renderGeneration;resetRenderMedia();renderJob=null;historyStates.clear();missingArtifacts.clear();history.replaceChildren();history.hidden=true;grantPanel.hidden=true;cancelOutput.disabled=true;startOutput.disabled=true;renderBusy=false;
    if(!renderPanel.open)return;
    try{
@@ -2766,6 +2779,7 @@ async function loadCompositionDrafts(){
    }catch(e){if(generation===renderGeneration&&renderPanel.open)renderState.textContent='Render history unavailable: '+e.message}
   });
   renderPanel.append(renderTitle,history,grantPanel,consentLabel,startOutput,cancelOutput,renderState,renderVideo,files);
+  renderPanel.insertBefore(releaseOutput,renderState);
   panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,renderPanel,planPanel,limits,status);target.append(panel)
  }
 }

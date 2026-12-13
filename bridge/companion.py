@@ -496,6 +496,22 @@ def install(app, require_auth):
     render_spool=os.getenv('COMPANION_RENDER_SOURCE_ROOT')
     if render_output or render_spool:
         if not render_output or not render_spool:raise ValueError('Both render roots required')
+        # A direct environment override must not write generated media onto
+        # a durable path even if it bypasses the guarded deployment procedure.
+        if (render_output,render_spool)!=('/dev/shm/companion-render-outputs',
+                                          '/dev/shm/companion-render-sources'):
+            raise ValueError('Memory-only render roots required')
+        memory=Path('/dev/shm')
+        if not memory.is_mount() or memory.is_symlink() or not any(
+                line.split()[1:3]==['/dev/shm','tmpfs']
+                for line in Path('/proc/mounts').read_text().splitlines()):
+            raise ValueError('Render storage is not a tmpfs filesystem')
+        for expected in (render_output,render_spool):
+            root=Path(expected)
+            if (not root.is_dir() or root.is_symlink() or
+                    root.resolve(strict=True)!=root or
+                    root.stat().st_uid!=os.getuid() or root.stat().st_mode & 0o077):
+                raise ValueError('Private memory-only render root required')
         try:from .photokit_render_sources import install as install_render_sources
         except ImportError:from photokit_render_sources import install as install_render_sources
         install_render_sources(app,native,require_auth,render_output,render_spool)

@@ -122,12 +122,14 @@ def test_default_application_has_no_execution_authority(studio):
         assert response.status_code==403
 
 
-def test_browser_composition_render_and_continuous_review(studio):
+@pytest.mark.parametrize('temporary',[False,True])
+def test_browser_composition_render_and_continuous_review(studio,temporary):
     """Real HTML -> actual API -> generated inputs -> encoder -> browser video."""
     import os
     from urllib.parse import urlsplit
     from playwright.sync_api import sync_playwright, expect
     native,composition,service,app,allowed,paths=studio
+    service.ephemeral=temporary
     html=(Path(__file__).resolve().parents[1]/'blackbox-portable-dashboard.html').read_text()
     with TestClient(app) as client, sync_playwright() as playwright:
         browser=playwright.chromium.launch(headless=True,executable_path=os.getenv('CHROMIUM_EXECUTABLE'))
@@ -176,6 +178,17 @@ def test_browser_composition_render_and_continuous_review(studio):
         page.get_by_text('Render & deliver',exact=True).click()
         expect(page.get_by_label('Saved render history')).to_be_visible()
         expect(page.get_by_role('link',name='Download video',exact=True)).to_be_visible(timeout=15000)
+        release=page.get_by_role('button',name='Discard temporary video',exact=True)
+        if temporary:
+            expect(release).to_be_enabled()
+            release.click()
+            expect(page.locator('#assets-compositions')).to_contain_text('Temporary copy released',timeout=10000)
+            expect(page.get_by_role('link',name='Download video',exact=True)).to_have_count(0)
+            recorded=service.list_jobs(composition['revision_id'])['jobs'][0]
+            assert recorded['temporary'] and not recorded['artifact_present']
+            assert native.production.render_plan(composition['revision_id'])['plan_id']
+        else:
+            expect(release).to_be_disabled()
         assert not errors,errors
         browser.close()
 
@@ -353,3 +366,61 @@ def test_render_job_recall_is_private_revision_scoped_and_restart_safe(studio):
         native.production.rendering=None
         unavailable=client.get(route,headers=owner).json()
         assert unavailable['executor_available'] is False and unavailable['execution_authorized'] is False
+
+def test_ephemeral_review_release_and_recreation(studio):
+    """Render bytes are disposable, while original media and exact plan persist."""
+    native,composition,service,app,allowed,paths=studio
+    service.ephemeral=True
+    service.retention_seconds=1800
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    originals={asset:file_digest(path) for asset,path in paths.items()}
+    with native.r.db() as db:
+        durable_before=db.execute("SELECT count(*) FROM media_assets WHERE source='productions'").fetchone()[0]
+    with TestClient(app) as client:
+        headers={'x-test':'owner'}
+        route=f'/api/media/compositions/{revision}/renders'
+        job=client.post(route,headers=headers,json={'plan_id':plan['plan_id'],'confirmed':True}).json()
+        first=wait(service,job['job_id'])
+        assert first['state']=='completed',first
+        assert first['temporary'] and first['artifact_present'] and first['media_written']
+        assert service.output(first['job_id'],'video').is_file()
+        assert client.get(first['playback_url'],headers=headers).status_code==200
+        assert client.post(f"/api/media/renders/{first['job_id']}/release").status_code==401
+        released=client.post(f"/api/media/renders/{first['job_id']}/release",headers=headers)
+        assert released.status_code==200,released.text
+        assert released.json()['recipe_retained'] is True
+        assert not (service.root/first['job_id']).exists()
+        status=client.get(f"/api/media/renders/{first['job_id']}",headers=headers).json()
+        assert status['state']=='completed' and status['temporary']
+        assert not status['artifact_present'] and not status['media_written']
+        assert 'playback_url' not in status
+        assert client.get(first['playback_url'],headers=headers).status_code==404
+        listing=client.get(f'/api/media/compositions/{revision}/renders',headers=headers).json()
+        assert listing['jobs'][0]['temporary'] and not listing['jobs'][0]['artifact_present']
+        assert native.production.render_plan(revision)['plan_id']==plan['plan_id']
+        subsequent=client.post(route,headers=headers,json={'plan_id':plan['plan_id'],'confirmed':True}).json()
+        assert subsequent['job_id']!=first['job_id']
+        second=wait(service,subsequent['job_id'])
+        assert second['state']=='completed' and second['artifact']['sha256']==first['artifact']['sha256']
+        assert client.post(f"/api/media/renders/{second['job_id']}/release",headers=headers).status_code==200
+    with native.r.db() as db:
+        assert db.execute("SELECT count(*) FROM media_assets WHERE source='productions'").fetchone()[0]==durable_before
+    assert originals=={asset:file_digest(path) for asset,path in paths.items()}
+
+def test_ephemeral_startup_reclaims_staged_outputs_and_rejects_symlinks(studio,tmp_path):
+    native,composition,service,app,allowed,paths=studio
+    completed=service.root/('a'*32)
+    incomplete=service.root/('.work-'+'b'*32)
+    completed.mkdir();incomplete.mkdir()
+    (completed/'video.mp4').write_bytes(b'previous disposable output')
+    (incomplete/'video.mp4').write_bytes(b'partial output')
+    restored=RenderExecutor(native.production,service.root,service.resolve,service.authorize,ephemeral=True)
+    assert restored.ephemeral is True
+    assert not completed.exists() and not incomplete.exists()
+    suspicious=service.root/('c'*32)
+    suspicious.symlink_to(tmp_path,target_is_directory=True)
+    with pytest.raises(ValueError,match='Unexpected entry'):
+        RenderExecutor(native.production,service.root,service.resolve,service.authorize,ephemeral=True)
+    assert suspicious.is_symlink()
+    suspicious.unlink()

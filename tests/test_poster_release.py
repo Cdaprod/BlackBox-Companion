@@ -88,3 +88,54 @@ class PosterReleaseTests(unittest.TestCase):
             release.check_retention(old,new)
             for delta in ({'poster_description_ids':[]},{'poster_description_activation':None}):
                 with self.assertRaises(RuntimeError):release.check_retention(old,{**new,**delta})
+
+    def test_render_override_is_exact_and_rejects_duplicate_keys(self):
+        raw=b'services:\n  blackbox-bridge:\n    image: old\n'
+        overlay=release.render_override(raw)
+        self.assertEqual(overlay.count(b'COMPANION_RENDER_OUTPUT_ROOT'),1)
+        self.assertEqual(overlay.count(b'COMPANION_RENDER_SOURCE_ROOT'),1)
+        self.assertIn(release.TAG.encode(),overlay)
+        with self.assertRaises(RuntimeError):
+            release.render_override(overlay)
+        with self.assertRaises(RuntimeError):
+            release.render_override(b'services:\n  blackbox-bridge:\n    image: old')
+
+    def test_render_compose_allowlist(self):
+        from copy import deepcopy
+        old={'services':{'blackbox-bridge':{'image':'existing','environment':{'INVENTORY_DB':'/var/lib/blackbox/inventory.sqlite3'},'volumes':['existing']},'caddy':{'image':'existing-dashboard'}}}
+        updated=deepcopy(old)
+        updated['services']['blackbox-bridge']['image']=release.TAG
+        updated['services']['blackbox-bridge']['environment'].update(release.RENDER_ENV)
+        release.verify_render_configuration(old,updated)
+        for altered in (
+            {'services':{'blackbox-bridge':{'image':'new'}}},
+            {**updated,'networks':{'unapproved':{}}},
+            {**updated,'services':{**updated['services'],'caddy':{'image':'replacement'}}},
+            {**updated,'services':{**updated['services'],'blackbox-bridge':{**updated['services']['blackbox-bridge'],'volumes':['changed']}}},
+        ):
+            with self.assertRaises(RuntimeError):
+                release.verify_render_configuration(old,altered)
+        bad=deepcopy(updated)
+        bad['services']['blackbox-bridge']['environment']['COMPANION_RENDER_SOURCE_ROOT']='/var/spool/blackbox'
+        with self.assertRaises(RuntimeError):
+            release.verify_render_configuration(old,bad)
+
+    def test_render_runtime_preserves_other_env_mounts(self):
+        before={'Config':{'Env':['A=B']},'Mounts':['existing']}
+        after={'Config':{'Env':['A=B']+[k+'='+v for k,v in release.RENDER_ENV.items()]},'Mounts':['existing']}
+        with patch.object(release,'env',side_effect=lambda x:x['Config']['Env']), patch.object(release,'mounts',side_effect=lambda x:x['Mounts']):
+            release.verify_render_runtime(before,after)
+            for bad in (
+                {'Config':{'Env':['A=unexpected']+[k+'='+v for k,v in release.RENDER_ENV.items()]},'Mounts':['existing']},
+                {'Config':after['Config'],'Mounts':['changed']},
+                {'Config':{'Env':['A=B','COMPANION_RENDER_OUTPUT_ROOT=/tmp/unexpected','COMPANION_RENDER_SOURCE_ROOT='+release.RENDER_SOURCE]},'Mounts':['existing']}
+            ):
+                with self.assertRaises(RuntimeError):
+                    release.verify_render_runtime(before,bad)
+
+    def test_render_storage_validation_only_on_explicit_apply(self):
+        with patch.object(release,'validate_render_paths') as private:
+            with self.assertRaisesRegex(RuntimeError,'Bridge is already on candidate'):
+                release.deploy({'Image':'other'},[],{},enable_render=True)
+            private.assert_not_called()
+
