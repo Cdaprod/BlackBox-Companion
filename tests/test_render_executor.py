@@ -386,6 +386,20 @@ def test_ephemeral_review_release_and_recreation(studio):
         assert first['temporary'] and first['artifact_present'] and first['media_written']
         assert service.output(first['job_id'],'video').is_file()
         assert client.get(first['playback_url'],headers=headers).status_code==200
+        key=first['job_id']
+        with service.artifact_lease(key,'video') as path:
+            with service.artifact_lease(key,'video'):
+                service._expire_temporary(key)
+                assert path.is_file()
+                assert client.post(f'/api/media/renders/{key}/release',headers=headers).status_code==409
+                partial=client.get(first['playback_url'],headers={**headers,'Range':'bytes=0-15'})
+                assert partial.status_code==206 and len(partial.content)==16
+            assert service._artifact_leases[key]==1
+        assert key not in service._artifact_leases
+        with pytest.raises(RuntimeError):
+            with service.artifact_lease(key,'video'):
+                raise RuntimeError('transfer interrupted')
+        assert key not in service._artifact_leases
         assert client.post(f"/api/media/renders/{first['job_id']}/release").status_code==401
         released=client.post(f"/api/media/renders/{first['job_id']}/release",headers=headers)
         assert released.status_code==200,released.text

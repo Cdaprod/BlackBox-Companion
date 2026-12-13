@@ -1953,9 +1953,21 @@ def install(app,production,require_auth):
     def render_file(req:Request,key:str,role:str,download:bool=False):
         require_auth(req)
         from fastapi.responses import FileResponse
+        from contextlib import ExitStack
+        service=executor()
+        class LeasedResponse(FileResponse):
+            async def __call__(self, scope, receive, send):
+                with ExitStack() as stack:
+                    try:
+                        stack.enter_context(service.artifact_lease(key,role))
+                    except (ValueError,FileNotFoundError):
+                        from starlette.responses import Response
+                        await Response(status_code=404)(scope,receive,send)
+                        return
+                    await super().__call__(scope,receive,send)
         try:
-            path=executor().output(key,role)
-            return FileResponse(path,media_type={'video':'video/mp4','captions':'text/vtt','metadata':'application/json'}[role],filename=path.name if download else None,headers={'Cache-Control':'private, no-store'})
+            path=service.output(key,role)
+            return LeasedResponse(path,media_type={'video':'video/mp4','captions':'text/vtt','metadata':'application/json'}[role],filename=path.name if download else None,headers={'Cache-Control':'private, no-store'})
         except (ValueError,FileNotFoundError,KeyError):raise HTTPException(404,'Deliverable unavailable')
 
     @app.get('/api/media/assets/{asset_id}/seed-discovery')

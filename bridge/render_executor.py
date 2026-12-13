@@ -3,7 +3,7 @@
 No production resolver or grant issuer is installed here. The same executor can be
 commissioned with a source-side resolver; tests use explicit generated-file roots.
 """
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -83,6 +83,7 @@ class RenderExecutor:
         self.retention_seconds = retention_seconds
         self._retention_lock = threading.RLock()
         self._retention_timers = {}
+        self._artifact_leases = {}
         if self.ephemeral and (type(retention_seconds) is not int or not 60 <= retention_seconds <= 3600):
             raise ValueError('Bounded temporary render retention required')
         self.lock = threading.Lock()
@@ -115,16 +116,42 @@ class RenderExecutor:
             old = self._retention_timers.pop(key, None)
             if old:
                 old.cancel()
-            timer = threading.Timer(self.retention_seconds, self.release_temporary, args=(key,))
+            timer = threading.Timer(self.retention_seconds, self._expire_temporary, args=(key,))
             timer.daemon = True
             self._retention_timers[key] = timer
             timer.start()
+
+    def _expire_temporary(self, key):
+        with self._retention_lock:
+            if self._artifact_leases.get(key):
+                self._extend_retention(key)
+                return
+            self.release_temporary(key)
+
+    @contextmanager
+    def artifact_lease(self, key, role):
+        """Pin a validated artifact for the lifetime of an actual transfer."""
+        with self._retention_lock:
+            path = self.output(key, role)
+            self._artifact_leases[key] = self._artifact_leases.get(key, 0) + 1
+        try:
+            yield path
+        finally:
+            with self._retention_lock:
+                count = self._artifact_leases[key] - 1
+                if count:
+                    self._artifact_leases[key] = count
+                else:
+                    self._artifact_leases.pop(key)
+                    self._extend_retention(key)
 
     def release_temporary(self, key):
         """Delete generated media, never the saved recipe or source library."""
         if not self.ephemeral:
             raise ValueError('Only temporary renders may be released')
         with self._retention_lock:
+            if self._artifact_leases.get(key):
+                raise ValueError('Temporary artifact is in use')
             job = self.status(key)
             if job['state'] not in ('completed', 'failed', 'cancelled'):
                 raise ValueError('Active render cannot be released; cancel first')
