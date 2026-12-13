@@ -72,8 +72,17 @@ def render_override(raw):
             and b"COMPANION_RENDER_SOURCE_ROOT" not in candidate,
             "Unexpected existing render override")
     require(candidate.endswith(b"\n"), "Expected newline-terminated final override")
-    return candidate + (
-        b"    environment:\n"
+    environment = b"    environment:\n"
+    if environment in candidate:
+        require(candidate.count(environment) == 1, "Duplicate existing environment map")
+        tail = candidate.split(environment, 1)[1]
+        require(bool(tail) and all(line.startswith(b"      ") and b":" in line
+                                  for line in tail.splitlines()),
+                "Unexpected content after final bridge environment block")
+        prefix = b""
+    else:
+        prefix = environment
+    return candidate + prefix + (
         b"      COMPANION_RENDER_OUTPUT_ROOT: /dev/shm/companion-render-outputs\n"
         b"      COMPANION_RENDER_SOURCE_ROOT: /dev/shm/companion-render-sources\n"
     )

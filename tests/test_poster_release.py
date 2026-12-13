@@ -139,3 +139,14 @@ class PosterReleaseTests(unittest.TestCase):
                 release.deploy({'Image':'other'},[],{},enable_render=True)
             private.assert_not_called()
 
+
+    def test_render_overlay_merges_existing_final_environment(self):
+        old=b'services:\n  blackbox-bridge:\n    image: old\n    environment:\n      NATIVE_INTELLIGENCE_INSPECTION: "1"\n      MEDIA_PREPARED_CAPTION_INFERENCE: "1"\n'
+        overlay=release.render_override(old)
+        self.assertEqual(overlay.count(b'    environment:\n'),1)
+        self.assertIn(b'      NATIVE_INTELLIGENCE_INSPECTION: "1"\n',overlay)
+        self.assertIn(b'      MEDIA_PREPARED_CAPTION_INFERENCE: "1"\n',overlay)
+        self.assertEqual(overlay.count(b'COMPANION_RENDER_SOURCE_ROOT:'),1)
+        self.assertEqual(overlay.count(b'COMPANION_RENDER_OUTPUT_ROOT:'),1)
+        with self.assertRaises(RuntimeError):
+            release.render_override(old+b'  second-service:\n    image: unexpected\n')
