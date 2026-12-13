@@ -438,3 +438,36 @@ def test_ephemeral_startup_reclaims_staged_outputs_and_rejects_symlinks(studio,t
         RenderExecutor(native.production,service.root,service.resolve,service.authorize,ephemeral=True)
     assert suspicious.is_symlink()
     suspicious.unlink()
+
+def test_asgi_interrupted_send_releases_artifact(studio):
+    import asyncio
+    native,composition,service,app,allowed,paths=studio
+    service.ephemeral=True
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    with TestClient(app) as client:
+        job=client.post(f'/api/media/compositions/{revision}/renders',
+                        headers={'x-test':'owner'},
+                        json={'plan_id':plan['plan_id'],'confirmed':True}).json()
+        first=wait(service,job['job_id'])
+    key=first['job_id']
+    assert first['state']=='completed'
+    async def exercise():
+        async def receive():
+            return {'type':'http.disconnect'}
+        async def send(message):
+            if message['type']=='http.response.body':
+                assert service._artifact_leases.get(key)==1
+                service._expire_temporary(key)
+                assert service.output(key,'video').exists()
+                raise OSError('client disconnected')
+        scope={'type':'http','asgi':{'version':'3.0','spec_version':'2.4'},
+               'http_version':'1.1','method':'GET','scheme':'http',
+               'path':first['playback_url'],'raw_path':first['playback_url'].encode(),
+               'query_string':b'','root_path':'','headers':[(b'x-test',b'owner')],
+               'client':('127.0.0.1',12345),'server':('localhost',80)}
+        with pytest.raises(OSError,match='client disconnected'):
+            await app(scope,receive,send)
+    asyncio.run(exercise())
+    assert key not in service._artifact_leases
+    assert service.release_temporary(key)['released']
