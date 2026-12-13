@@ -909,6 +909,7 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         sampling=p['sampling']
         return (agent,p['asset_id'],p['revision'],p['local_identifier'],p['duration'],
                 tuple(sampling['fractions']),sampling.get('max_edge'),sampling.get('representation'),
+                (sampling.get('window_start',0),sampling.get('window_end',p['duration'])),
                 sampling.get('network_access',False))
 
     def managed_semantic_candidate(self,db,preferred_asset=None):
@@ -916,8 +917,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         if not self.pipeline_enabled or self.keyword_busy or self.maintenance:return None
         now=time.time()
         for identity,entry in tuple(self.shared_frames.items()):
-            agent,asset,revision,local,duration,fractions,edge,representation,network=identity
-            if not network or not entry[3] or entry[2]<=time.monotonic():continue
+            agent,asset,revision,local,duration,fractions,edge,representation,window,network=identity
+            if not network or not entry[3] or entry[2]<=time.monotonic() or window!=(0,duration):continue
             if preferred_asset and asset!=preferred_asset:continue
             if fractions!=tuple(SAMPLING['fractions']) or edge!=SAMPLING['max_edge'] or representation!=SAMPLING['representation']:continue
             p={'asset_id':asset,'revision':revision,'local_identifier':local,'duration':duration,
@@ -1047,6 +1048,10 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         for f,fraction in zip(body.frames,p['sampling']['fractions']):
             if f.actual_seconds<previous or f.actual_seconds>p['duration']+.2 or abs(f.requested_seconds-p['duration']*fraction)>.1 or abs(f.actual_seconds-f.requested_seconds)>1:
                 raise ValueError('Invalid chronological coverage')
+            if p['sampling'].get('temporal_depth') and not (
+                p['sampling']['window_start']<=f.requested_seconds<=p['sampling']['window_end'] and
+                p['sampling']['window_start']<=f.actual_seconds<=p['sampling']['window_end']):
+                raise ValueError('Frame outside exact temporal window')
             previous=f.actual_seconds
             raw=base64.b64decode(f.jpeg,validate=True)
             if len(raw)>1_000_000 or not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):raise ValueError('Invalid bounded JPEG')

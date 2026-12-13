@@ -2027,10 +2027,10 @@ def install(app,production,require_auth):
         if not 1<=limit<=10 or not 0<end_ms-start_ms<=3*86400000:
             raise HTTPException(422,'Choose a capture range of at most three days')
         try:
-            from .discovery_plans import event_review_manifest
+            from .discovery_plans import event_review_manifest,timeline_dependencies
             from .transcription import event_audio_evidence
         except ImportError:
-            from discovery_plans import event_review_manifest
+            from discovery_plans import event_review_manifest,timeline_dependencies
             from transcription import event_audio_evidence
         with production.r.db() as db:
             db.execute('BEGIN')
@@ -2040,7 +2040,7 @@ def install(app,production,require_auth):
                 events=[]
                 geo_sets=[{s['asset_id'] for s in g['sources']} for g in report['geographic']['sessions']]
                 for group in report['sessions']:
-                    evidence={};network_required=0;deferred=0
+                    evidence={};observations={};network_required=0;deferred=0
                     now=time.time()
                     for source in group['sources']:
                         key=(source['asset_id'],source['revision'])
@@ -2053,10 +2053,12 @@ def install(app,production,require_auth):
                             deferred+=int(failure[0]>now)
                         if observed:
                             ref,visibility,items=observed
+                            observations[key]=items
                             usable=[o for o in items if o['end']>o['start']]
                             if usable:evidence[key]=max(usable,key=lambda o:(o['end']-o['start'],len(o['description']),o['id']))
                     ids={s['asset_id'] for s in group['sources']}
                     located=max((len(ids&g) for g in geo_sets),default=0)
+                    audio=event_audio_evidence(db,group['sources'])
                     events.append({'event_id':group['session_id'],'kind':'event_candidate','start_ms':group['start_ms'],
                         'end_ms':group['end_ms'],'sources':group['sources'],'located_together_count':located,
                         'described_count':len(evidence),'basis':'Capture-time proximity; location corroboration when available. Event identity and continuity require review.',
@@ -2065,7 +2067,8 @@ def install(app,production,require_auth):
                         'short':event_review_manifest(group,evidence,mode='short'),
                         'highlights':event_review_manifest(group,evidence,mode='highlights'),
                         'archive':event_review_manifest(group,evidence,mode='archive'),
-                        'audio':event_audio_evidence(db,group['sources']),
+                        'timeline_intelligence':timeline_dependencies(db,group,observations,policy,now=now,audio_evidence=audio),
+                        'audio':audio,
                         'event_verified':False,'publishing_allowed':False})
                 return {'events':events,'session_count':report['session_count'],'truncated':report['truncated'],
                         'scope':report['scope'],'execution_authorized':False}

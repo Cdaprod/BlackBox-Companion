@@ -167,4 +167,31 @@ class DiscoveryTests(unittest.TestCase):
         duplicate={'sources':group['sources']+[dict(group['sources'][0],revision='r2')]}
         with self.assertRaises(ValueError):event_review_manifest(duplicate,{},mode='archive')
 
+
+    def test_timeline_overlap_projection_retains_paired_source_spans(self):
+        from bridge.discovery_plans import capture_timeline,timeline_overlap_candidates
+        clock=capture_timeline([
+            {'asset_id':'a','revision':'r1','capture_time_ms':1000,'duration_seconds':10},
+            {'asset_id':'b','revision':'r1','capture_time_ms':8000,'duration_seconds':8}])
+        def visual(key,left,right):
+            return {'evidence_id':key,'evidence_fingerprint':'fp-'+key,'modality':'visual',
+                    'source_interval_us':[left,right]}
+        mapped=[
+            {'asset_id':'a','revision':'r1','observations':[visual('a-frame',7000000,9000000)],'audio':{'grant_enabled':True}},
+            {'asset_id':'b','revision':'r1','observations':[visual('b-frame',0,2000000)],'audio':{'grant_enabled':True}}]
+        overlap={'first_asset_id':'a','first_revision':'r1','second_asset_id':'b','second_revision':'r1',
+                 'first_interval_us':[6000000,10000000],'second_interval_us':[0,4000000],
+                 'approximate_offset_us':6000000,'matched_bins':4,'similarity':.98}
+        result=timeline_overlap_candidates(clock,mapped,{'overlaps':[overlap,dict(overlap,second_revision='stale')]})
+        self.assertEqual(len(result['acoustic']),1)
+        self.assertEqual(result['acoustic'][0]['first']['source_interval_us'],[6000000,10000000])
+        self.assertEqual(result['acoustic'][0]['second']['capture_interval_us'],[7000000,11000000])
+        self.assertEqual(result['acoustic'][0]['second']['sequence_interval_us'],[10000000,14000000])
+        self.assertFalse(result['acoustic'][0]['alignment_verified'])
+        self.assertEqual(result['visual'][0]['metadata_intersection_us'],[7000000,9000000])
+        self.assertFalse(result['visual'][0]['visual_match_verified'])
+        self.assertFalse(result['continuity_verified'])
+        mapped[1]['audio']['grant_enabled']=False
+        self.assertEqual(timeline_overlap_candidates(clock,mapped,{'overlaps':[overlap]})['acoustic'],[])
+
 if __name__=='__main__':unittest.main()

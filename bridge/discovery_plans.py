@@ -175,6 +175,150 @@ def capture_timeline(sources):
         'continuity_verified':False,'requires_review':True,'acquisition_authorized':False,
         'render_authorized':False,'publishing_allowed':False}
 
+def timeline_overlap_candidates(clock,mapped,audio):
+    """Project existing candidates, never align, match content or authorize an edit."""
+    coords={(s['asset_id'],s['revision']):s for s in clock['sources']}
+    evidence={(s['asset_id'],s['revision']):s for s in mapped}
+    def span(key,interval):
+        s=coords.get(key)
+        if not s or not isinstance(interval,(tuple,list)) or len(interval)!=2:return None
+        a,b=interval
+        if type(a) is not int or type(b) is not int or not 0<=a<b<=s['source_end_us']:return None
+        return {'asset_id':key[0],'revision':key[1],'source_interval_us':[a,b],
+            'capture_interval_us':[s['capture_offset_us']+a,s['capture_offset_us']+b],
+            'sequence_interval_us':[s['sequence_start_us']+a,s['sequence_start_us']+b]}
+    acoustic=[];visual=[]
+    for o in (audio or {}).get('overlaps',[])[:40]:
+        first=(o.get('first_asset_id'),o.get('first_revision'))
+        second=(o.get('second_asset_id'),o.get('second_revision'))
+        if first==second or not all(evidence.get(k,{}).get('audio',{}).get('grant_enabled') for k in (first,second)):continue
+        left=span(first,o.get('first_interval_us'));right=span(second,o.get('second_interval_us'))
+        similarity=o.get('similarity');bins=o.get('matched_bins');offset=o.get('approximate_offset_us')
+        if not left or not right or type(bins) is not int or bins<4 or type(offset) is not int or type(similarity) not in (int,float) or not 0<=similarity<=1:continue
+        acoustic.append({'first':left,'second':right,'approximate_offset_us':offset,
+            'matched_bins':bins,'similarity':similarity,'basis':'existing acoustic overlap candidate',
+            'alignment_verified':False,'requires_review':True})
+    # Adjacent recordings only; eight observations per source, forty pairs
+    # globally. A span intersection is not a visual content match.
+    keys=list(coords)
+    for first,second in zip(keys,keys[1:]):
+        if len(visual)>=40:break
+        for a in evidence.get(first,{}).get('observations',[])[:8]:
+            if a.get('modality')!='visual':continue
+            left=span(first,a.get('source_interval_us'))
+            if not left:continue
+            for b in evidence.get(second,{}).get('observations',[])[:8]:
+                if len(visual)>=40:break
+                if b.get('modality')!='visual':continue
+                right=span(second,b.get('source_interval_us'))
+                if not right:continue
+                start=max(left['capture_interval_us'][0],right['capture_interval_us'][0])
+                end=min(left['capture_interval_us'][1],right['capture_interval_us'][1])
+                if start>=end:continue
+                visual.append({'first':{**left,'evidence_id':a['evidence_id'],'evidence_fingerprint':a['evidence_fingerprint']},
+                    'second':{**right,'evidence_id':b['evidence_id'],'evidence_fingerprint':b['evidence_fingerprint']},
+                    'metadata_intersection_us':[start,end],
+                    'basis':'metadata-projected sampled spans; not visual content matching',
+                    'visual_match_verified':False,'requires_review':True})
+    return {'acoustic':acoustic,'visual':visual,'continuity_verified':False,'alignment_verified':False,
+        'render_authorized':False,'candidate_limit_per_modality':40}
+
+def timeline_dependencies(db,group,observations,policy,*,now=None,audio_evidence=None):
+    """Read-only dependency projection over current source references and scheduler state.
+
+    Window states are progress records, not independent evidence qualification.
+    Mapped observation spans retain their existing evidence identity; the
+    capture clock is metadata-derived, never an acoustic synchronization.
+    """
+    now=time.time() if now is None else now
+    clock=capture_timeline(group['sources'])
+    try:from .temporal_depth import windows
+    except ImportError:from temporal_depth import windows
+    durations={(s['asset_id'],s['revision']):s['duration_seconds'] for s in group['sources']}
+    tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    result=[]
+    for source in clock['sources']:
+        asset,rev=source['asset_id'],source['revision']
+        duration=source['source_end_us']
+        exact_duration=durations[(asset,rev)]
+        owner=None
+        if not policy.get('asset_ids') or asset in policy['asset_ids']:
+            row=db.execute("""SELECT n.agent_id FROM native_assets n
+                JOIN media_assets a ON a.id=n.asset_id AND a.revision=?
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision
+                AND json_extract(n.payload,'$.local_identifier')=n.local_id
+                AND json_extract(n.payload,'$.media_type')='video'
+                AND json_type(n.payload,'$.duration') IN ('integer','real')
+                AND json_extract(n.payload,'$.duration')=?
+                AND (? OR coalesce(json_extract(n.payload,'$.capture_kind'),'unknown') NOT IN ('screenshot','screen_recording'))
+                AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=a.id)
+                ORDER BY g.last_seen DESC,n.agent_id LIMIT 1""",(rev,asset,exact_duration,bool(policy.get('include_screen_media')))).fetchone()
+            if row:owner=row[0]
+        route='unclassified' if owner else 'unavailable'
+        retry_at=None;receipts={};demand=False;states={};audio={'grant_enabled':False,'authorized':False,'speech_authorized':False,'chunk_states':{}}
+        mapped=[]
+        stopped=any(db.execute('SELECT 1 FROM '+table+" WHERE asset_id=? AND revision=? AND state='stopped' LIMIT 1",(asset,rev)).fetchone() for table in ('indexing_progress','semantic_enrichment','temporal_depth_jobs') if table in tables)
+        if owner:
+            if 'source_acquisition_failures' in tables:
+                failure=db.execute("SELECT reason,next_attempt FROM source_acquisition_failures WHERE agent_id=? AND asset_id=? AND revision=?",(owner,asset,rev)).fetchone()
+                if failure:
+                    route='network_required_observed' if failure[0]=='source_network_required' else 'source_failure_observed'
+                    retry_at=failure[1]
+            if 'acquisition_leases' in tables:
+                receipts={state:count for state,count in db.execute("SELECT state,count(*) FROM acquisition_leases WHERE owner=? AND asset=? AND revision=? GROUP BY state",(owner,asset,rev))}
+            if 'intelligence_demand' in tables:
+                demand=bool(db.execute("SELECT 1 FROM intelligence_demand WHERE owner=? AND asset_id=? AND revision=? AND expires>?",(owner,asset,rev,now)).fetchone())
+            if 'temporal_depth_jobs' in tables:
+                # A recorded job owned by another or no longer current agent
+                # is not evidence that the selected source's work is complete.
+                for slot,kind,state,key,job_owner,job_state in db.execute("""SELECT d.slot,d.kind,d.state,d.job_key,j.agent_id,m.state
+                    FROM temporal_depth_jobs d LEFT JOIN native_jobs j ON j.key=d.job_key
+                    LEFT JOIN media_analysis m ON m.key=d.job_key AND m.asset_id=d.asset_id AND m.revision=d.revision
+                    WHERE d.asset_id=? AND d.revision=? ORDER BY d.slot,d.kind""",(asset,rev)):
+                    states[(slot,kind)]=state if state=='stopped' or (not key and state!='completed') or (job_owner==owner and (state!='completed' or job_state=='completed')) else 'review_required'
+            if 'audio_grants' in tables and 'audio_chunks' in tables:
+                grant=db.execute("SELECT enabled,speech,epoch FROM audio_grants WHERE owner=?",(owner,)).fetchone()
+                if grant and grant[0]:
+                    allowed=bool(policy.get('enabled')) and not stopped
+                    audio={'grant_enabled':True,'authorized':allowed,'speech_authorized':allowed and bool(grant[1]),
+                        'chunk_states':dict(db.execute("SELECT state,count(*) FROM audio_chunks WHERE owner=? AND asset=? AND revision=? AND epoch=? GROUP BY state",(owner,asset,rev,grant[2])))}
+            # Input is the existing event editorial evidence validator's bounded
+            # output; never promote point samples into continuous intervals.
+            for o in observations.get((asset,rev),[])[:8]:
+                left,right=o.get('start'),o.get('end')
+                if (type(left) not in (int,float) or type(right) not in (int,float)
+                    or not math.isfinite(left) or not math.isfinite(right) or not 0<=left<=right
+                    or round(right*1000000)>duration or not o.get('id') or not o.get('fingerprint')):continue
+                interval=[round(left*1000000),round(right*1000000)]
+                mapped.append({'evidence_id':o['id'],'evidence_fingerprint':o['fingerprint'],
+                    'modality':o.get('modality','visual'),'level':o.get('level'),
+                    'source_interval_us':interval,'capture_interval_us':[source['capture_offset_us']+v for v in interval],
+                    'sequence_interval_us':[source['sequence_start_us']+v for v in interval],
+                    'continuous_coverage_verified':False})
+        exact_windows=windows(exact_duration)
+        count=len(exact_windows)
+        # Exact same equal-partition policy as temporal_depth.windows; show at
+        # most eight unfinished windows per source, with explicit totals.
+        pending=[];completed={'perception':0,'understanding':0};unavailable=not owner
+        for slot,(start,end) in enumerate(exact_windows):
+            values={kind:states.get((slot,kind),'unavailable' if unavailable else 'pending') for kind in completed}
+            for kind in completed:completed[kind]+=int(values[kind]=='completed')
+            if len(pending)<8 and any(v!='completed' for v in values.values()):
+                pending.append({'slot':slot,'start_us':round(start*1000000),'end_us':round(end*1000000),**values})
+        audio['expected_chunks']=math.ceil(duration/30000000)
+        audio['basis']='current grant and scheduler chunk states; not continuous evidence qualification'
+        result.append({'asset_id':asset,'revision':rev,'source_route':route,'local_retry_at':retry_at,
+            'active_demand':demand,'stopped':stopped,'acquisition_receipt_states':receipts,'observations':mapped,
+            'temporal':{'enabled':bool(policy.get('temporal_depth')),'expected_windows':count,
+                'completed_job_counts':completed,'windows':pending,'window_page_limit':8,
+                'basis':'scheduler progress; not continuous evidence qualification'},
+            'audio':audio,'requires_review':True})
+    return {'schema_version':1,'timeline_id':identity(clock),'sources':result,
+        'overlap_candidates':timeline_overlap_candidates(clock,result,audio_evidence),
+        'coverage_basis':'bounded existing evidence and current scheduler state; no original access',
+        'acquisition_authorized':False,'render_authorized':False,'continuity_verified':False}
+
 def event_review_manifest(group, observations, *, mode='highlights'):
     """Produce private review instructions, not an export or verified narrative.
     

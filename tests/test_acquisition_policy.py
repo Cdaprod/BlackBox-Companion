@@ -352,3 +352,120 @@ def test_network_frontier_reserves_bounded_turn_for_live_event_demand(native,mon
         db.execute("UPDATE intelligence_demand SET expires=?",(now+1800,))
         db.execute("INSERT INTO semantic_enrichment VALUES(?,?,'stopped',0,NULL,0)",(event,'r1'))
         assert native.network_candidate(db,owner,now)==(short,'r1','local1')
+
+
+def test_event_timeline_dependencies_pin_revision_and_map_sampled_intervals(native):
+    from bridge.discovery_plans import timeline_dependencies
+    broker,owner,asset=setup(native)
+    configure(broker)
+    now=time.time()
+    group={'sources':[{'asset_id':asset,'revision':'r1','capture_time_ms':1000,
+        'duration_seconds':10,'time_basis':'typed_provider_creation_date'}]}
+    observations={(asset,'r1'):[{'id':'sample','fingerprint':'fixture','start':1.5,'end':6.5,
+        'level':'L0','description':'Sampled context'}]}
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True).model_dump()
+    with native.r.db() as db:
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",
+            (owner,asset,'r1','source_network_required',1,now+3600))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','stopped',0,NULL,0)",(asset,'r1'))
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'perception','pending',0,NULL,0)",(asset,'r1'))
+        result=timeline_dependencies(db,group,observations,policy,now=now)
+        item=result['sources'][0]
+        assert item['source_route']=='network_required_observed'
+        assert item['local_retry_at']==now+3600
+        assert item['temporal']['windows'][0]['perception']=='pending'
+        assert item['temporal']['windows'][0]['understanding']=='stopped'
+        assert item['audio']['grant_enabled'] is True
+        assert item['audio']['authorized'] is False
+        assert item['observations'][0]['capture_interval_us']==[1500000,6500000]
+        assert item['observations'][0]['sequence_interval_us']==[1500000,6500000]
+        assert item['observations'][0]['continuous_coverage_verified'] is False
+        assert not result['acquisition_authorized'] and not result['render_authorized']
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+        db.execute("UPDATE media_agents SET revoked=1 WHERE id=?",(owner,))
+        stale=timeline_dependencies(db,group,observations,policy,now=now)['sources'][0]
+        assert stale['source_route']=='unavailable'
+        assert stale['observations']==[] and not stale['audio']['authorized']
+
+
+def test_exact_temporal_cache_identity_cannot_alias_window_bounds(native):
+    from bridge.native_agents import SAMPLING
+    job={'asset_id':'a','revision':'r1','local_identifier':'local1','duration':60,
+        'sampling':{**SAMPLING,'network_access':True}}
+    baseline=native.evidence_identity('owner',job)
+    explicit={**job,'sampling':{**job['sampling'],'window_start':0,'window_end':60}}
+    assert native.evidence_identity('owner',explicit)==baseline
+    # Even identical supplied fractions may not lend evidence to a different
+    # interval identity. Exact long-window samples require exact bounds.
+    wrong={**job,'sampling':{**job['sampling'],'window_start':0,'window_end':20}}
+    assert native.evidence_identity('owner',wrong)!=baseline
+
+
+def test_temporal_sampling_rejects_actual_frame_outside_requested_window(native):
+    import asyncio
+    from test_native_agents import frames
+    owner=native.pair('Window owner')['agent_id']
+    asset=native.discover(owner,reference())['assets'][0]['asset_id']
+    async def run():
+        offered=await native.analyze(asset,purpose='understanding',depth_window=(4,6),
+                                     expected_owner=owner,expected_revision='r1')
+        job=native.claim(owner)['job']
+        assert job['key']==offered['key']
+        batch=frames()
+        for f,fraction in zip(batch.frames,job['sampling']['fractions']):
+            f.requested_seconds=f.actual_seconds=job['duration']*fraction
+        batch.frames[0].actual_seconds=3.9
+        with pytest.raises(ValueError,match='window'):
+            native.accept(owner,job['key'],batch)
+        assert native.r.job(job['key'])['state']=='sampling'
+        assert not native.shared_frames
+    asyncio.run(run())
+
+
+def test_event_api_reports_exact_window_dependencies_without_acquisition(native):
+    from bridge.production import install as install_production
+    from bridge.temporal_depth import windows
+    broker,owner,asset=setup(native)
+    configure(broker)
+    stamp=int(time.time()*1000)-60000
+    first=reference()
+    first.assets[0].creation_date_ms=stamp
+    native.discover(owner,first)
+    second=reference()
+    second.assets[0].local_identifier='next'
+    second.assets[0].cloud_identifier='next'
+    second.assets[0].duration=41
+    second.assets[0].creation_date_ms=stamp+7000
+    other=native.discover(owner,second)['assets'][0]['asset_id']
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True)
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        # A corrupt completed progress marker with no source analysis must
+        # not make a window disappear from the dependency report.
+        db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'perception','completed',0,NULL,0)",(other,'r1'))
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_production(app,native.production,auth)
+    path='/api/media/discoveries/event-reviews?start_ms='+str(stamp-1000)+'&end_ms='+str(stamp+60000)
+    with TestClient(app) as client:
+        assert client.get(path).status_code==401
+        result=client.get(path,headers={'x-owner':'yes'})
+        assert result.status_code==200,result.text
+        event=result.json()['events'][0]
+        timeline=event['archive']['capture_timeline']
+        dependencies=event['timeline_intelligence']
+        assert dependencies['timeline_id']==__import__('bridge.discovery_plans',fromlist=['identity']).identity(timeline)
+        assert [x['asset_id'] for x in dependencies['sources']]==[asset,other]
+        assert timeline['sources'][1]['gap_from_prior_coverage_us']==-3000000
+        assert timeline['sources'][1]['sequence_start_us']==10000000
+        assert dependencies['sources'][1]['temporal']['expected_windows']==3
+        slots=dependencies['sources'][1]['temporal']['windows']
+        assert [(x['start_us'],x['end_us']) for x in slots]==[(round(a*1000000),round(b*1000000)) for a,b in windows(41)]
+        assert slots[0]['perception']=='review_required'
+        assert dependencies['sources'][1]['audio']['expected_chunks']==2
+        assert not dependencies['acquisition_authorized']
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==0
