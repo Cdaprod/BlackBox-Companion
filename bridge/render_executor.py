@@ -14,6 +14,8 @@ import tempfile
 import threading
 import time
 import uuid
+import re
+from types import MappingProxyType
 
 try:
     from .render_plan import digest
@@ -68,13 +70,14 @@ class RenderExecutor:
     called before acquisition, before encoding and before output registration.
     A user confirmation in the HTTP body is NOT this grant.
     """
-    def __init__(self, production, output_root, resolver, authorize):
+    def __init__(self, production, output_root, resolver, authorize, *, scoped_resolver=None):
         self.production = production
         self.r = production.r
         self.root = Path(output_root).resolve(strict=True)
         if not self.root.is_dir():
             raise ValueError('Configured output storage must be an existing directory')
         self.resolve = resolver
+        self.resolve_scoped = scoped_resolver
         self.authorize = authorize
         self.lock = threading.Lock()
         self.cancellations = {}
@@ -101,6 +104,38 @@ class RenderExecutor:
         if not row:
             raise ValueError('Render job not found')
         return json.loads(row[0])
+
+    def list_jobs(self, revision, limit=20, offset=0):
+        """Private, bounded recall of one saved revision; never admits execution."""
+        if not isinstance(revision,str) or not re.fullmatch(r'[a-f0-9]{64}',revision):
+            raise ValueError('Exact saved revision required')
+        if type(limit) is not int or not 1<=limit<=50 or type(offset) is not int or not 0<=offset<=10000:
+            raise ValueError('Invalid render job page')
+        with self.r.db() as db:
+            rows=db.execute('SELECT id,state,payload FROM render_jobs WHERE revision=? ORDER BY rowid DESC LIMIT ? OFFSET ?',
+                            (revision,limit+1,offset)).fetchall()
+        jobs=[]
+        for key,state,raw in rows[:limit]:
+            try:item=json.loads(raw)
+            except (TypeError,ValueError):continue
+            if not re.fullmatch(r'[a-f0-9]{32}',key) or not isinstance(item,dict) or item.get('job_id')!=key or item.get('revision')!=revision or item.get('state')!=state:continue
+            if state not in ('queued','rendering','validating','completed','failed','cancelled'):continue
+            # No raw errors, private filesystem paths or stored arbitrary URLs.
+            result={k:item.get(k) for k in ('job_id','revision','plan_id','request_id','kind','state','progress','updated','media_written')}
+            result['publishing_allowed']=False
+            result['artifact_present']=False
+            if state=='completed':
+                try:
+                    path=self.output(key,'video')
+                    artifact=item.get('artifact',{})
+                    result['artifact_present']=path.stat().st_size==artifact.get('bytes')
+                except (OSError,ValueError,TypeError,KeyError):pass
+                if result['artifact_present']:
+                    result['playback_url']=f'/api/media/renders/{key}/files/video'
+                    result['download_url']=f'/api/media/renders/{key}/files/video?download=true'
+            jobs.append(result)
+        return {'revision':revision,'jobs':jobs,'next_offset':offset+limit if len(rows)>limit else None,
+                'executor_available':True,'execution_authorized':False,'publishing_allowed':False}
 
     def _check(self, plan, request, cancelled):
         if cancelled.is_set():
@@ -206,7 +241,17 @@ class RenderExecutor:
                 # Resolver owns provider/network policy. Never accept request-supplied paths.
                 if identity not in resolved:
                     self._check(preflight,request,cancelled)
-                    representation=self.resolve(dict(source))
+                    if self.resolve_scoped is None:
+                        representation=self.resolve(dict(source))
+                    else:
+                        intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end'])
+                            for s in all_segments if s['source']==source}))
+                        scope=MappingProxyType({'job_id':key,'composition_revision':job['revision'],
+                            'plan_id':preflight['plan_id'],'request_id':request['request_id'],
+                            'asset_id':source['asset_id'],'revision':source['revision'],'intervals_us':intervals})
+                        representation=self.resolve_scoped(scope,lambda:self._check(preflight,request,cancelled))
+                        if isinstance(representation,(str,os.PathLike)) or not isinstance(representation,AbstractContextManager):
+                            raise ValueError('Scoped source resolver must supply a managed lease')
                     if not isinstance(representation,(str,os.PathLike)) and isinstance(representation,AbstractContextManager):
                         representation=sources.enter_context(representation)
                     # Resolution may block; do not read a representation after revocation.

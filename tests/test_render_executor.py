@@ -276,3 +276,71 @@ def test_managed_render_source_lease_lifecycle(studio,tmp_path,mode):
         assert terminal['state']==('cancelled' if mode=='cancel' else 'failed'),terminal
         assert not list(service.root.iterdir())
         assert not terminal['media_written']
+
+
+@pytest.mark.parametrize('mode',['complete','revoked','cancelled','unmanaged'])
+def test_scoped_source_resolution_contract(studio,tmp_path,mode):
+    from contextlib import contextmanager
+    native,composition,service,app,allowed,paths=studio
+    seen=[];released=[]
+    revision=composition['revision_id'];plan=native.production.render_plan(revision)
+    def resolve(scope,check):
+        seen.append(dict(scope))
+        assert scope['composition_revision']==revision
+        assert scope['plan_id']==plan['plan_id']
+        assert scope['revision']=='r1'
+        assert scope['intervals_us']==((500000,1500000),)
+        with pytest.raises(TypeError):scope['revision']='changed'
+        if mode=='unmanaged':return paths[scope['asset_id']]
+        @contextmanager
+        def lease():
+            try:
+                check()
+                if mode=='revoked':allowed['value']=False
+                if mode=='cancelled':service.cancellations[scope['job_id']].set()
+                check()
+                yield paths[scope['asset_id']]
+            finally:released.append(scope['asset_id'])
+        return lease()
+    service.resolve_scoped=resolve
+    job=wait(service,service.submit(revision,plan['plan_id'],True)['job_id'])
+    assert seen and all(s['job_id']==job['job_id'] and s['request_id']==job['request_id'] for s in seen)
+    if mode=='complete':
+        assert job['state']=='completed',job
+        assert len(seen)==2 and len(released)==2
+    else:
+        assert job['state']==('cancelled' if mode=='cancelled' else 'failed'),job
+        assert not job['media_written']
+        assert not list(service.root.glob('[!.]*'))
+        assert len(released)==(0 if mode=='unmanaged' else 1)
+
+
+def test_render_job_recall_is_private_revision_scoped_and_restart_safe(studio):
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id'];plan=native.production.render_plan(revision)
+    job=wait(service,service.submit(revision,plan['plan_id'],True)['job_id'])
+    assert job['state']=='completed',job
+    for task in list(service.tasks.values()):task.join(timeout=10)
+    recovered=RenderExecutor(native.production,service.root,service.resolve,service.authorize)
+    native.production.rendering=recovered
+    route=f'/api/media/compositions/{revision}/renders'
+    owner={'x-test':'owner'}
+    with TestClient(app) as client:
+        assert client.get(route).status_code==401
+        result=client.get(route,headers=owner).json()
+        assert result['execution_authorized'] is False
+        assert len(result['jobs'])==1
+        row=result['jobs'][0]
+        assert row['job_id']==job['job_id'] and row['artifact_present'] is True
+        assert row['playback_url']==job['playback_url']
+        assert 'error' not in row
+        assert client.get('/api/media/compositions/'+'a'*64+'/renders',headers=owner).json()['jobs']==[]
+        assert client.get(route+'?limit=51',headers=owner).status_code==422
+        assert client.get(route+'?offset=-1',headers=owner).status_code==422
+        assert client.get(route+'?offset=1',headers=owner).json()['jobs']==[]
+        recovered.output(job['job_id'],'video').unlink()
+        missing=client.get(route,headers=owner).json()['jobs'][0]
+        assert missing['artifact_present'] is False and 'playback_url' not in missing
+        native.production.rendering=None
+        unavailable=client.get(route,headers=owner).json()
+        assert unavailable['executor_available'] is False and unavailable['execution_authorized'] is False

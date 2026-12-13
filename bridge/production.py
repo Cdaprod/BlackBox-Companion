@@ -1863,6 +1863,16 @@ def install(app,production,require_auth):
         except PermissionError as error:raise HTTPException(403,str(error))
         except ValueError as error:raise HTTPException(409,str(error))
 
+    @app.get('/api/media/compositions/{revision}/renders')
+    def list_render_jobs(req:Request,revision:str,limit:int=20,offset:int=0):
+        require_auth(req)
+        if not re.fullmatch(r'[a-f0-9]{64}',revision) or not 1<=limit<=50 or not 0<=offset<=10000:
+            raise HTTPException(422,'Exact revision and bounded page required')
+        service=getattr(production,'rendering',None)
+        if service is None:return {'revision':revision,'jobs':[],'next_offset':None,'executor_available':False,'execution_authorized':False,'publishing_allowed':False}
+        try:return service.list_jobs(revision,limit,offset)
+        except ValueError as error:raise HTTPException(422,str(error))
+
     @app.get('/api/media/renders/{key}')
     def render_status(req:Request,key:str):
         require_auth(req)
