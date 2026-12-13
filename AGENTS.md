@@ -63,3 +63,9 @@ changes; it limits the expensive Codex session.
   projects with more than two clips, keyboard/touch controls and failures.
   Report untested paths and backend blockers separately from frontend completion.
   Publish only coherent reviewed changes under the existing release discipline.
+
+## Owner product scope — 2026-12-13
+
+- AUD-05 (uninterrupted musical passages across recordings) is out of scope, not a verified or required feature. Do not schedule music-specific work or use it as a completion gate. Retain existing optional read-only music evidence; no music UI when qualifying evidence is absent.
+- Audio playback, speech intelligence, general acoustic alignment and preservation of original audio remain supported. Silent and speech-free recordings must remain eligible for visual discovery, composition and rendering.
+- Focus completion on seed-driven related discovery, adaptive multi-clip composition, real video playback, source resolution, rendering and usable browser workflows. Do not invent library use cases.

@@ -10,7 +10,7 @@ Updated 2026-12-12. Active Codex engineering with Handoff continuity. This regis
 | AUD-02 | Verified | Real locally analyzed PhotoKit media yields bounded timestamped acoustic receipts; no-track, no-words, retry cooldown and scoped policy/revocation behavior independently checked in live runtime and isolated policy tests (see acceptance below). |
 | AUD-03 | Verified | Real recognized speech -> canonical receipt -> compatible persistent vector -> nonlexical retrieval; verified in deployed runtime against two authorized source recordings and independent paraphrase queries (see 2026-12-12 acceptance below). |
 | AUD-04 | Partial | Calibrated acoustic fingerprints/chroma/onset/tempo and overlap alignment; validate against known overlapping performances, preserve uncertainty. |
-| AUD-05 | Outstanding | Actual event review preserves complete musical passages and avoids duplicated overlapping audio only on verified alignment. |
+| AUD-05 | Out of scope | Owner confirmed uninterrupted musical passages across recordings are not a required use case. Existing optional evidence review is retained; continuous musical reconstruction is not a completion gate. |
 | PERF-01 | Partial | Measure eligible backlog, visual throughput, memory pressure, audio admission and cancellation; benchmark before/after, no unbounded concurrency or starvation. Target 7000 vectors/hour is an aspiration, not measured throughput. |
 | DISC-01 | Partial | Automatic multimodal grouping across dates, incremental membership refinement, stable identities, evidence-backed titles and chapter boundaries. Existing typed saved query groups are available. |
 | DISC-02 | Partial | Demand-driven enrichment replenishment bounded by policy/cooldowns; verify event coverage improves without repeated acquisition. |
@@ -24,6 +24,10 @@ Updated 2026-12-12. Active Codex engineering with Handoff continuity. This regis
 | MCP-01 | Partial | Existing operator and scoped read-only editorial tools registered on server; verify actual connected ChatGPT plugin tool discovery, permissions and end-to-end plan/recall. |
 | MCP-02 | Partial | Evidence-backed agentic storyline selection, bounded orchestration and review handoff across Companion/Handoff/BlackBox; no routine Codex sessions. |
 | QA-01 | Partial | Full regression and actual source-backed acceptance: Dec 10 recital, cross-date engineering project, authorized speech example, distinct stock candidate. Record exact deployed revision, retained evidence and unresolved blockers. |
+
+## Owner scope decision — 2026-12-13
+
+AUD-05 is closed as out of scope, not verified. Historical notes below record previous work and do not override this decision. Stop active music-specific engineering and acceptance rounds. Retain optional existing interval evidence; preserve ordinary audio playback, original audio in renders, speech retrieval and general acoustic alignment. Neither music, speech nor an audio track is required for visual discovery, composition or rendering. Prioritize seed-driven discovery, adaptive multi-source composition, actual playback and authorized rendering.
 
 ## Execution order
 
