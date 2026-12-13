@@ -259,7 +259,9 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             db.executescript("""CREATE TABLE IF NOT EXISTS intelligence_demand(
                 owner TEXT,asset_id TEXT,revision TEXT,strength INTEGER,first_requested REAL,updated REAL,expires REAL,
                 PRIMARY KEY(owner,asset_id,revision));
-                CREATE INDEX IF NOT EXISTS intelligence_demand_due ON intelligence_demand(expires,strength);""")
+                CREATE INDEX IF NOT EXISTS intelligence_demand_due ON intelligence_demand(expires,strength);
+                CREATE TABLE IF NOT EXISTS event_demand_origin(owner TEXT,asset_id TEXT,revision TEXT,event_id TEXT,requested REAL,expires REAL,
+                PRIMARY KEY(owner,asset_id,revision));""")
             db.execute("""CREATE TABLE IF NOT EXISTS source_local_observations(
                 agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
                 observed REAL NOT NULL,PRIMARY KEY(agent_id,asset_id,revision))""")
@@ -677,9 +679,23 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             if network_retry and getattr(self,'acquisition',None):
                 capability=self.acquisition.read(db)
                 if capability['epoch']>0:
+                    demand_origin=None
+                    if automatic_network_retry:
+                        hint=db.execute("""SELECT e.event_id,e.requested,e.expires FROM event_demand_origin e JOIN intelligence_demand d
+                            ON d.owner=e.owner AND d.asset_id=e.asset_id AND d.revision=e.revision
+                            WHERE e.owner=? AND e.asset_id=? AND e.revision=? AND e.expires>? AND d.expires>?""",
+                            (expected_owner,asset_id,a['revision'],now,now)).fetchone()
+                        if hint:
+                            turn=db.execute("SELECT count(*) FROM acquisition_leases WHERE owner=? AND epoch=? AND purpose='visual'",
+                                (expected_owner,capability['epoch'])).fetchone()[0]
+                            demand_origin={'event_id':hint[0],'requested':hint[1],'expires':hint[2],'priority_turn':turn%4==0}
                     reservation=self.acquisition.reserve(db,expected_owner,asset_id,a['revision'],'visual')
                     if not reservation:raise PreviewAdmissionDeferred('Persistent acquisition policy deferred admission')
                     payload['acquisition']=reservation
+                    if demand_origin:
+                        payload['demand_provenance']=demand_origin
+                        db.execute('INSERT INTO acquisition_event_origin VALUES(?,?,?,?,?)',(reservation['id'],demand_origin['event_id'],
+                            demand_origin['requested'],demand_origin['expires'],int(demand_origin['priority_turn'])))
             state='running' if reused is not None else 'queued'
             db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET state=excluded.state,updated=excluded.updated,error=NULL',(key,asset_id,a['revision'],state,time.time(),None,None))
             db.execute('INSERT OR REPLACE INTO native_jobs VALUES(?,?,?,0)',(key,node[0],json.dumps(payload)))
@@ -1233,10 +1249,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         return {'state':'available','retained_requests':len(rows),'ttfi_poster':latency(1),'direct_sampled_understanding':latency(2),
                 'basis':'persisted lineage/job timestamps; pre-existing evidence is zero; bounded retained cohort'}
 
-    def record_interest(self,agent,local,revision,action):
+    def record_interest(self,agent,local,revision,action,*,event_id=None):
         """An expiring priority hint, never permission or a job reservation."""
         strength={'search':1,'select':2,'play':3,'inspect':4}.get(action)
         if strength is None:return False
+        if event_id is not None and (action!='select' or type(event_id) is not str or len(event_id)!=64 or any(c not in '0123456789abcdef' for c in event_id)):return False
         now=time.time()
         # Yield briefly to an active SQLite writer, without unbounded retries
         # or a global 30-second lock wait in an interactive request.
@@ -1250,10 +1267,10 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                     if attempt==2:return False
                     time.sleep(.02*(attempt+1))
                     continue
-                return self._record_interest_locked(db,agent,local,revision,action,strength,now)
+                return self._record_interest_locked(db,agent,local,revision,action,strength,now,event_id=event_id)
         return False
 
-    def _record_interest_locked(self,db,agent,local,revision,action,strength,now):
+    def _record_interest_locked(self,db,agent,local,revision,action,strength,now,*,event_id=None):
             row=db.execute("""SELECT a.id FROM native_assets n JOIN media_assets a ON a.id=n.asset_id
                 JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
                 WHERE n.agent_id=? AND n.local_id=? AND a.revision=? AND json_extract(n.payload,'$.revision')=a.revision
@@ -1270,6 +1287,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 (agent,asset,revision,strength,now,now,now+(300 if action=='search' else 1800),now,now))
             db.execute("""DELETE FROM intelligence_demand WHERE owner=? AND rowid NOT IN
                 (SELECT rowid FROM intelligence_demand WHERE owner=? ORDER BY strength DESC,updated DESC LIMIT 128)""",(agent,agent))
+            if event_id is not None:
+                db.execute('INSERT OR REPLACE INTO event_demand_origin VALUES(?,?,?,?,?,?)',(agent,asset,revision,event_id,now,now+1800))
+            db.execute("""DELETE FROM event_demand_origin WHERE expires<=? OR NOT EXISTS(
+                SELECT 1 FROM intelligence_demand d WHERE d.owner=event_demand_origin.owner AND d.asset_id=event_demand_origin.asset_id
+                AND d.revision=event_demand_origin.revision)""",(now,))
             self.indexer.prepared_captions.offer_priority(asset,agent,revision)
             return True
 

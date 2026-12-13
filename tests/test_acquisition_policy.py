@@ -469,3 +469,42 @@ def test_event_api_reports_exact_window_dependencies_without_acquisition(native)
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
         assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==0
         assert db.execute('SELECT count(*) FROM intelligence_demand').fetchone()[0]==0
+
+
+def test_event_demand_lineage_and_shared_window_offer(native,monkeypatch):
+    import asyncio
+    from bridge.temporal_depth import windows
+    broker,owner,asset=setup(native)
+    configure(broker)
+    body=reference()
+    body.assets[0].duration=41
+    body.assets[0].revision='r2'
+    native.discover(owner,body)
+    policy=IndexingPolicy(enabled=True,semantic_enrichment=True,temporal_depth=True)
+    event='a'*64
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',(policy.model_dump_json(),))
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r2','source_network_required',1,time.time()+3600))
+    assert native.record_interest(owner,'local1','r2','select',event_id=event)
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    async def run():
+        offer=(await native.admit_network_candidate(owner))['job']
+        parent=native.claim(owner,offer['key'])['job']
+        assert parent['demand_provenance']['event_id']==event
+        assert parent['demand_provenance']['priority_turn'] is True
+        with native.r.db() as db:
+            db.execute('DELETE FROM intelligence_demand')
+            assert tuple(db.execute('SELECT event_id,priority_turn FROM acquisition_event_origin WHERE acquisition=?',(parent['acquisition']['id'],)).fetchone())==(event,1)
+        plan=broker.shared_windows(owner,parent['key'])
+        assert plan['acquisition_id']==parent['acquisition']['id']
+        assert plan['network_allowed'] is False and plan['publication_authorized'] is False
+        assert plan['windows']==[{'slot':i,'start':a,'end':b,'kinds':['perception','understanding']} for i,(a,b) in enumerate(windows(41))][:2]
+        assert broker.shared_windows('foreign',parent['key']) is None
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+            assert db.execute('SELECT count(*) FROM media_analysis').fetchone()[0]==1
+            db.execute("INSERT INTO temporal_depth_jobs VALUES(?,?,0,'understanding','stopped',0,NULL,0)",(asset,'r2'))
+        assert broker.shared_windows(owner,parent['key']) is None
+        configure(broker,paused=True)
+        assert broker.shared_windows(owner,parent['key']) is None
+    asyncio.run(run())

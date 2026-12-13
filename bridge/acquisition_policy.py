@@ -29,6 +29,7 @@ SCHEMA='''CREATE TABLE IF NOT EXISTS acquisition_policy(id INTEGER PRIMARY KEY C
 CREATE TABLE IF NOT EXISTS acquisition_authorizations(epoch INTEGER PRIMARY KEY,payload TEXT NOT NULL,provenance TEXT NOT NULL,updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS acquisition_leases(id TEXT PRIMARY KEY,owner TEXT NOT NULL,asset TEXT NOT NULL,revision TEXT NOT NULL,purpose TEXT NOT NULL,epoch INTEGER NOT NULL,state TEXT NOT NULL,reserved INTEGER NOT NULL,actual INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL,expires REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audio_acquisitions(audio_lease TEXT PRIMARY KEY,acquisition TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS acquisition_event_origin(acquisition TEXT PRIMARY KEY,event_id TEXT NOT NULL,requested REAL NOT NULL,expires REAL NOT NULL,priority_turn INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS acquisition_lease_window ON acquisition_leases(created,state);
 CREATE UNIQUE INDEX IF NOT EXISTS acquisition_source_active ON acquisition_leases(owner,asset,revision) WHERE state='active';'''
 
@@ -104,6 +105,59 @@ class AcquisitionPolicy:
             if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
             if row[1]=='active':db.execute('UPDATE acquisition_leases SET actual=?,state=? WHERE id=?',(max(actual,row[2]),state,key))
         return {'recorded':True}
+    def shared_windows(self,owner,parent_key):
+        """Read-only offer for at most two canonical windows on a live visual source.
+
+        An offer does not reserve a child job, accept frames or authorize a
+        second download. Native consumption needs a separate publication contract.
+        """
+        if self.n.maintenance or self.n.keyword_busy or self.n.inflight or self.n.retrieval.governor.active:return None
+        try:from .temporal_depth import windows
+        except ImportError:from temporal_depth import windows
+        now=time.time()
+        with self.r.db() as db:
+            db.execute('BEGIN')
+            row=db.execute("""SELECT j.payload,l.id,min(j.lease_until,l.expires),n.payload
+                FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                JOIN acquisition_leases l ON l.id=json_extract(j.payload,'$.acquisition.id')
+                JOIN native_assets n ON n.agent_id=j.agent_id AND n.asset_id=m.asset_id
+                JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
+                WHERE j.key=? AND j.agent_id=? AND m.state='sampling'
+                AND l.owner=j.agent_id AND l.asset=m.asset_id AND l.revision=m.revision AND l.purpose='visual'
+                AND json_extract(j.payload,'$.purpose')='perception'
+                AND json_extract(j.payload,'$.sampling.automatic_network_retry')='v1'
+                AND json_extract(j.payload,'$.sampling.network_access')=1
+                AND json_extract(n.payload,'$.revision')=a.revision
+                AND n.local_id=json_extract(j.payload,'$.local_identifier')
+                AND NOT EXISTS(SELECT 1 FROM native_assets x WHERE x.agent_id=n.agent_id AND x.local_id=n.local_id AND x.asset_id!=n.asset_id)""",
+                (parent_key,owner)).fetchone()
+            if not row or row[2]<=now+50 or not self.active_in(db,owner,row[1]):return None
+            p,ref=json.loads(row[0]),json.loads(row[3])
+            asset,rev,duration=p['asset_id'],p['revision'],p['duration']
+            if ref.get('duration')!=duration or ref.get('media_type')!='video' or duration<=20:return None
+            policy=json.loads(db.execute('SELECT payload FROM indexing_policy WHERE id=1').fetchone()[0])
+            if not policy.get('enabled') or policy.get('mode')!='perception' or not policy.get('temporal_depth'):return None
+            if policy.get('asset_ids') and asset not in policy['asset_ids']:return None
+            if not policy.get('include_screen_media') and ref.get('capture_kind') in ('screenshot','screen_recording'):return None
+            if any(db.execute('SELECT 1 FROM '+table+" WHERE asset_id=? AND revision=? AND state='stopped'",(asset,rev)).fetchone()
+                   for table in ('indexing_progress','semantic_enrichment','temporal_depth_jobs')):return None
+            if db.execute("SELECT 1 FROM media_analysis WHERE state IN ('sampling','running') AND key!=? LIMIT 1",(parent_key,)).fetchone():return None
+            states={(slot,kind):(state,attempts,retry) for slot,kind,state,attempts,retry in db.execute(
+                'SELECT slot,kind,state,attempts,next_attempt FROM temporal_depth_jobs WHERE asset_id=? AND revision=?',(asset,rev))}
+            offered=[]
+            for slot,(start,end) in enumerate(windows(duration)):
+                kinds=[]
+                for kind in ('perception','understanding'):
+                    state,attempts,retry=states.get((slot,kind),('pending',0,0))
+                    if state=='pending' or (state=='retry_pending' and attempts<3 and retry<=now):kinds.append(kind)
+                if kinds:offered.append({'slot':slot,'start':start,'end':end,'kinds':kinds})
+                if len(offered)==2:break
+            if not offered:return None
+            return {'parent_key':parent_key,'acquisition_id':row[1],'asset_id':asset,'revision':rev,
+                    'local_identifier':p['local_identifier'],'duration':duration,'windows':offered,
+                    'expires_at':row[2],'network_allowed':False,'publication_authorized':False,
+                    'coverage':'sampled_windows_not_continuous','max_windows':2}
+
     def status(self):
         with self.r.db() as db:
             row=self.read(db);now=time.time()
@@ -143,6 +197,8 @@ def install(app,native,require_auth):
         if b.action=='revoke':p['enabled']=False
         if b.action=='resume' and not p['enabled']:raise HTTPException(409,'Revoked capability requires operator authorization')
         return response(lambda:broker.configure(Update(**p,expected_epoch=b.expected_epoch,confirmed=True,provenance='Native owner control: '+b.action)))
+    @app.post('/api/media/agent/acquisition/shared-windows/{parent_key}')
+    def shared_windows(req:Request,parent_key:str):return response(lambda:{'offer':broker.shared_windows(native.authenticate(req),parent_key)})
     @app.post('/api/media/agent/acquisition/{key}/active')
     def active(req:Request,key:str):return {'active':broker.active(native.authenticate(req),key)}
     @app.post('/api/media/agent/acquisition/{key}/receipt')

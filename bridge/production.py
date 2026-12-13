@@ -2093,7 +2093,15 @@ def install(app,production,require_auth):
             for source in group['sources']:
                 asset,rev=source['asset_id'],source['revision']
                 observed=production.editorial._evidence(db,asset,rev,policy,event_review=True)
-                if observed and any(min(source['duration_seconds'],o['end'])-max(0,o['start'])>=2 for o in observed[2]):continue
+                described=bool(observed and any(min(source['duration_seconds'],o['end'])-max(0,o['start'])>=2 for o in observed[2]))
+                if described:
+                    if not policy.get('temporal_depth'):continue
+                    try:from .temporal_depth import windows
+                    except ImportError:from temporal_depth import windows
+                    expected=2*len(windows(source['duration_seconds']))
+                    completed=db.execute("SELECT count(*) FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='completed'",(asset,rev)).fetchone()[0]
+                    if completed>=expected:continue
+                if policy.get('asset_ids') and asset not in policy['asset_ids']:continue
                 if db.execute("""SELECT 1 FROM indexing_progress WHERE asset_id=? AND revision=? AND state='stopped'
                     UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
                     UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",
@@ -2110,7 +2118,7 @@ def install(app,production,require_auth):
             selected=[candidates[round(i*(len(candidates)-1)/max(1,count-1))] for i in range(count)]
         recorded=0
         for _,_,asset,rev,owner,local in selected:
-            recorded+=int(production.r.native.record_interest(owner,local,rev,'select'))
+            recorded+=int(production.r.native.record_interest(owner,local,rev,'select',event_id=event_id))
         return {'priority_recorded':recorded,'remaining_candidates':max(0,len(candidates)-recorded),
                 'basis':'Existing bounded scheduler hints; no override of consent, stopped work, cooldowns or resource budgets'}
 
