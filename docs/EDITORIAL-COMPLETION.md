@@ -337,3 +337,15 @@ DISC-01: chapter review responses now attach exact source/revision/evidence/time
 - Connector and quality (MCP-01 → MCP-02 → QA-01): verify BlackBox's own connected editorial tool discovery and permissions, evidence-backed storyline review/handoff, then full regressions and the actual recital, cross-date project, authorized speech and stock cases. Handoff commissioning does not itself satisfy BlackBox MCP acceptance.
 
 The initial agent policy still permits only four source/test paths. A separate owner-private proposal expands to 16 explicit paths and nine named standard-library checks (58 tests passed against the isolated committed native snapshot). It is not activated; richer runtime/Swift/FFmpeg/browser tests need their existing native authorization and environment. No additional acquisition, credentials, private media, publishing authority, model inference or scheduled automation.
+
+### 2026-12-12 expanded Symphony policy — evidence integrity
+
+Owner reviewed and installed the 16-path, nine-check policy; the live connector reports the unchanged pinned image and three-worker limit. Native inspection verified byte-for-byte equality with the reviewed preview, owner-private mode and the original rollback backup.
+
+Objective `181a87462a376c570798e56e63887567eddafb49322c9def8c0eaff564cb3ee0` linked three independent agents on `b0eea3b`. New tests reproduced all three source defects. Reviewed patches were integrated and non-force pushed as `83ef22efb623869bfbc58420483892a78531546d`.
+
+- AUD-04: acoustic candidates now retain both exact source-relative time spans, reject ambiguous duplicate time bins, split runs across actual timestamp gaps, and reject malformed clocks. Similarity remains a candidate, never verified alignment or permission to remove audio. The conservative exact-boundary rule may reject near-contiguous observations; calibration with genuine overlapping recordings remains outstanding.
+- DISC-02: a redundant automatic refinement is retired even when its membership already equals the original; unchanged distinct variants retain their no-op behavior. The existing transaction and source authorization checks remain authoritative.
+- EDIT-03: the read-only admission assessment rejects contradictory revisions of the same asset, while keeping all execution and publication authorization denied.
+
+Generation 2 ran Acoustic (11 tests), Refinement (10), Admission (10), then dependent Integration (64 tests across the approved source snapshot), all exit 0. All three agents closed without pending cleanup. The objective controller correctly reports stale final acceptance because the pre-existing dashboard working tree is dirty. No bridge or dashboard deployment or live-media acceptance occurred in this increment. The register remains **6/20 Verified**. No additional inference, scheduled automation, or media authorization.
