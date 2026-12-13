@@ -48,6 +48,14 @@ class RenderPlanTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build_render_plan(c, r, s, a)
 
+    def test_invalid_selection_clocks_fail_closed(self):
+        for clock in (None,True,float('inf'),float('nan'),'1',-1,10**100):
+            with self.subTest(clock=clock):
+                c,r,s,a=fixture()
+                s['clip0']['start']=clock
+                with self.assertRaises(ValueError):
+                    build_render_plan(c,r,s,a)
+
     def test_hash_recipe_selection_and_clock_mismatch(self):
         for fault in ('hash', 'recipe_hash', 'recipe_audio', 'selection', 'gap', 'caption', 'duration'):
             with self.subTest(fault=fault):

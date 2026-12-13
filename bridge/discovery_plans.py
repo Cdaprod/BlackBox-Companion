@@ -19,7 +19,7 @@ def identity(value):
 
 def candidate(relation):
     """Only previously reconciled relationship evidence is admissible."""
-    if relation.get('kind')!='shared_inferred_concepts':return None
+    if not isinstance(relation,dict) or relation.get('kind')!='shared_inferred_concepts':return None
     sources=relation.get('sources')
     shared=relation.get('shared_concepts')
     if not isinstance(sources,list) or len(sources)!=2 or not isinstance(shared,list) or len(shared)<2:return None
@@ -642,6 +642,28 @@ def contextual_destination_proposal(db,key,profile,config,*,current=True,scene_l
     return {**plan,'plan_id':identity(plan),'draft_available':profile!='blackbox_stock' and distinct>=2}
 
 
+def chapter_review_evidence(scenes, interval_index):
+    """Describe only the exact current observed intervals chosen for review."""
+    references=[]
+    for scene in scenes:
+        key=tuple(scene[k] for k in ('asset_id','revision','evidence_id','start_us','end_us'))
+        evidence=interval_index.get(key)
+        if evidence is None or any(evidence.get(k)!=scene.get(k) for k in ('evidence_modality','interval_basis')):
+            raise ValueError('Chapter interval evidence changed')
+        excerpt=evidence.get('excerpt')
+        references.append({**{k:scene[k] for k in ('asset_id','revision','evidence_id','start_us','end_us','evidence_modality','interval_basis')},
+            'excerpt':excerpt[:200] if isinstance(excerpt,str) else None,
+            'provenance':evidence.get('provenance')})
+    preferred=next((r for r in references if r['evidence_modality']=='speech' and r['excerpt'] and r['excerpt'].strip()),None)
+    if preferred is None:
+        preferred=next((r for r in references if r['excerpt'] and r['excerpt'].strip()),None)
+    return {'suggested_title':preferred['excerpt'][:100].strip() if preferred else None,
+        'title_evidence_id':preferred['evidence_id'] if preferred else None,
+        'title_basis':'verbatim observation excerpt; candidate label only',
+        'references':references,'requires_review':True,'narrative_verified':False,
+        'continuity_verified':False,'render_authorized':False,'publishing_allowed':False}
+
+
 def contextual_chapter_proposal(db,key,profile=None,config=None,*,current=True,max_chapters=50):
     """Partition current canonical scene proposals without splitting source passages.
 
@@ -673,6 +695,21 @@ def contextual_chapter_proposal(db,key,profile=None,config=None,*,current=True,m
             capacity+=1;continue
         pending.append(scene);duration+=length
     if pending:chunks.append(pending)
+    # Reopen and validate the saved evidence before attaching review excerpts.
+    row=db.execute("SELECT payload,state FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate'",(key,)).fetchone()
+    if not row or (current and row[1]!='current'):raise ValueError('Saved group unavailable or superseded')
+    group=json.loads(row[0]);policy=relationship_policy(db)
+    if identity(group)!=key or not RelationshipLedger.valid(db,group,policy):raise ValueError('Saved group evidence changed')
+    interval_index={}
+    for source in group['sources']:
+        source['duration_seconds']=contextual_duration(current_source(db,source['asset_id'],source['revision'],policy))
+        for entry in source['evidence']:
+            record=db.execute('SELECT payload FROM retrieval_records WHERE id=?',(entry['record_id'],)).fetchone()
+            if not record:raise ValueError('Chapter interval evidence changed')
+            entry.update(contextual_evidence(json.loads(record[0]),entry['record_id'],entry['channel']))
+        contextual_delivery([source])
+        for evidence in source['scene_intervals']:
+            interval_index[tuple(evidence[k] for k in ('asset_id','revision','evidence_id','start_us','end_us'))]=evidence
     chapters=[];offset=0;chosen=[]
     for index,scenes in enumerate(chunks,1):
         length=sum(s['end_us']-s['start_us'] for s in scenes)
@@ -683,7 +720,8 @@ def contextual_chapter_proposal(db,key,profile=None,config=None,*,current=True,m
             plan['duration_preference_met']=None if stock else config['preferred_output_seconds'][0]*1_000_000<=length<=chapter_budget
         plan_id=identity(plan)
         plan.update(plan_id=plan_id,draft_available=not stock and len({s['asset_id'] for s in scenes})>=2)
-        chapters.append({'chapter_id':plan_id,'index':index,'timeline_start_us':offset,'plan':plan})
+        chapters.append({'chapter_id':plan_id,'index':index,'timeline_start_us':offset,'plan':plan,
+            'review_evidence':chapter_review_evidence(scenes,interval_index)})
         offset+=length;chosen.extend(scenes)
     result={'schema_version':1,'kind':'contextual_editorial_chapters','relationship_id':key,
         'title':full['title'],'profile':profile,'chapters':chapters,'chapter_count':len(chapters),

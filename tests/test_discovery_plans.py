@@ -70,6 +70,74 @@ class DiscoveryTests(unittest.TestCase):
             self.assertTrue(all(len(call.args[0])<=2 for call in calls.call_args_list))
         with self.assertRaises(ValueError):self.s.list(limit=0)
 
+    def test_chapter_review_evidence_is_exact_and_deterministic(self):
+        from bridge.discovery_plans import chapter_review_evidence, contextual_delivery
+        source={'asset_id':'a','revision':'r1','duration_seconds':20,'capture_time_ms':1000,
+            'time_basis':'typed_provider_creation_date','evidence':[
+                {'record_id':'speech1','modality':'speech','start_seconds':1,'end_seconds':4,
+                 'excerpt':'Assemble the cabinet','provenance':'native_speech'},
+                {'record_id':'poster','modality':'visual','start_seconds':None,'end_seconds':None,
+                 'excerpt':'Unobserved timing','provenance':'poster'}]}
+        contextual_delivery([source])
+        scene={k:source['scene_intervals'][0][k] for k in
+            ('asset_id','revision','start_us','end_us','evidence_id','evidence_modality','interval_basis')}
+        index={(v['asset_id'],v['revision'],v['evidence_id'],v['start_us'],v['end_us']):v
+               for v in source['scene_intervals']}
+        result=chapter_review_evidence([scene],index)
+        self.assertEqual(result,chapter_review_evidence([scene],index))
+        self.assertEqual(result['suggested_title'],'Assemble the cabinet')
+        self.assertEqual(result['references'][0]['evidence_id'],'speech1')
+        self.assertEqual(result['references'][0]['start_us'],1000000)
+        self.assertFalse(result['narrative_verified'])
+        self.assertFalse(result['render_authorized'])
+        self.assertNotIn('Unobserved timing',str(result))
+        for changes in ({'revision':'r2'},{'start_us':0},{'evidence_id':'poster'},{'evidence_modality':'visual'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                chapter_review_evidence([{**scene,**changes}],index)
+
+    def test_chapter_projection_keeps_existing_plan_identity(self):
+        from unittest.mock import patch
+        from bridge.discovery_plans import contextual_chapter_proposal, contextual_editorial_proposal, canonical
+        sources=[]
+        with self.p.r.db() as db:
+            db.executescript("CREATE TABLE contextual_relationships(id TEXT,payload TEXT,state TEXT,kind TEXT);"
+                             "CREATE TABLE indexing_policy(id INTEGER,payload TEXT);"
+                             "CREATE TABLE retrieval_records(id TEXT,payload TEXT);")
+            for asset in ('a','b'):
+                node='speech-'+asset
+                observation={'modality':'audio','predicate':'spoken_text',
+                    'start_seconds':1,'end_seconds':4,'value':'Cabinet assembly '+asset,
+                    'provenance':'native_speech'}
+                db.execute('INSERT INTO retrieval_records VALUES(?,?)',(node,json.dumps(observation)))
+                sources.append({'asset_id':asset,'revision':'r1','evidence':[{'record_id':node,'channel':'text'}]})
+            group={'kind':'contextual_collection_candidate','sources':sources,'title':'Workshop','discovery_type':'project'}
+            key=identity(group)
+            db.execute('INSERT INTO contextual_relationships VALUES(?,?,?,?)',(key,canonical(group),'current',group['kind']))
+            with patch('bridge.discovery_plans.RelationshipLedger.valid',return_value=True), patch(
+                    'bridge.discovery_plans.current_source',return_value=[{'duration':10}]):
+                original=contextual_editorial_proposal(db,key)
+                report=contextual_chapter_proposal(db,key)
+                self.assertEqual(report,contextual_chapter_proposal(db,key))
+                self.assertEqual(report['chapter_count'],1)
+                chapter=report['chapters'][0]
+                plan=chapter['plan']
+                self.assertEqual(plan['scenes'],original['scenes'])
+                self.assertEqual(plan['plan_id'],identity({k:v for k,v in plan.items()
+                    if k not in ('plan_id','draft_available')}))
+                evidence=chapter['review_evidence']
+                self.assertEqual(evidence['suggested_title'],'Cabinet assembly a')
+                self.assertEqual([r['evidence_id'] for r in evidence['references']],['speech-a','speech-b'])
+                self.assertFalse(evidence['narrative_verified'])
+                self.assertFalse(report['execution_authorized'])
+                self.assertEqual(report['chapter_plan_id'],identity({k:v for k,v in report.items()
+                    if k!='chapter_plan_id'}))
+
+    def test_invalid_relationship_container_is_ignored(self):
+        for value in (None,[],42,'invalid'):
+            self.assertIsNone(candidate(value))
+        self.p.relations.insert(0,None)
+        self.assertEqual(self.s.reconcile(),1)
+
     def test_bad_source_and_generic_pair(self):
         r=relation();r['sources'][1]['asset_id']='b';self.assertIsNone(candidate(r))
         r=relation();r['shared_concepts']=['tools','tools'];self.assertIsNone(candidate(r))

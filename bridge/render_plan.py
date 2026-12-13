@@ -9,7 +9,12 @@ def digest(value):
 
 
 def ticks(value):
-    return int((Decimal(str(value)) * 1_000_000).to_integral_value())
+    if type(value) not in (int, float):
+        raise ValueError('Invalid numeric source clock')
+    clock = Decimal(str(value))
+    if not clock.is_finite() or not 0 <= clock < 1_000_000_000_000:
+        raise ValueError('Invalid numeric source clock')
+    return int((clock * 1_000_000).to_integral_value())
 
 
 def require(condition, message):
