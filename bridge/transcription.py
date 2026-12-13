@@ -363,6 +363,63 @@ class NativeAudio:
                 return {'job':{'lease':lease,'asset_id':asset,'revision':rev,'local_identifier':local,'start_us':start,'end_us':end,'network_allowed':bool(network_lease),'acquisition':network_lease,'speech':bool(grant[1]),'classify':bool(interested or grant[1])}}
             db.execute('INSERT OR REPLACE INTO audio_admission VALUES(?,?)',(owner,now))
         return {'job':None,'reason':'no_eligible_audio'}
+    def _shared_visual(self,db,owner,key):
+        """Only a live automatic managed visual sampling lease can lend its source."""
+        service=getattr(self.n,'acquisition',None)
+        if not service:return None
+        row=db.execute("""SELECT m.asset_id,m.revision,j.payload,l.id FROM native_jobs j
+            JOIN media_analysis m ON m.key=j.key
+            JOIN acquisition_leases l ON l.id=json_extract(j.payload,'$.acquisition.id')
+            WHERE j.key=? AND j.agent_id=? AND j.lease_until>? AND m.state='sampling'
+            AND l.owner=j.agent_id AND l.asset=m.asset_id AND l.revision=m.revision AND l.purpose='visual'
+            AND json_extract(j.payload,'$.purpose')='perception'
+            AND json_extract(j.payload,'$.sampling.automatic_network_retry')='v1'
+            AND json_extract(j.payload,'$.sampling.network_access')=1""",(key,owner,time.time())).fetchone()
+        if not row or not service.active_in(db,owner,row[3]) or not self._allowed(db,owner,row[0],row[1]):return None
+        source=self._source(db,owner,row[0],row[1])
+        payload=json.loads(row[2])
+        if not source or source[0]!=payload.get('local_identifier') or source[1]!=payload.get('duration'):return None
+        return row[0],row[1],source[0],source[1],row[3]
+
+    def _shared_link(self,db,owner,lease,asset,rev):
+        if not getattr(self.n,'acquisition',None):return None
+        row=db.execute("""SELECT j.key FROM audio_acquisitions a JOIN acquisition_leases l ON l.id=a.acquisition
+            LEFT JOIN native_jobs j ON json_extract(j.payload,'$.acquisition.id')=l.id
+            WHERE a.audio_lease=? AND l.owner=? AND l.asset=? AND l.revision=? AND l.purpose='visual'""",
+            (lease,owner,asset,rev)).fetchone()
+        return (row[0] or '') if row else None
+
+    def claim_shared(self,owner,visual_key):
+        """Admit one normal audio chunk from a live visual lease, without reserving bytes twice."""
+        if self.n.maintenance or self.n.inflight or self.n.keyword_busy or self.n.retrieval.governor.active:return {'job':None}
+        now=time.time()
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            source=self._shared_visual(db,owner,visual_key)
+            grant=db.execute('SELECT enabled,speech,epoch FROM audio_grants WHERE owner=?',(owner,)).fetchone()
+            if not source or not grant or not grant[0]:return {'job':None}
+            asset,rev,local,duration,acquisition=source
+            if db.execute("SELECT 1 FROM audio_acquisitions WHERE acquisition=?",(acquisition,)).fetchone():return {'job':None}
+            if db.execute("SELECT 1 FROM audio_chunks WHERE state='claimed' AND lease_until>?",(now,)).fetchone():return {'job':None}
+            if db.execute("""SELECT 1 FROM media_analysis WHERE state IN ('sampling','running') AND key!=? LIMIT 1""",(visual_key,)).fetchone():return {'job':None}
+            last=db.execute('SELECT updated FROM audio_admission WHERE owner=?',(owner,)).fetchone()
+            if last and now-last[0]<60:return {'job':None}
+            if db.execute("""SELECT 1 FROM audio_chunks WHERE owner=? AND asset=? AND revision=? AND epoch=?
+                AND (state IN ('blocked','no_track','claimed') OR next_attempt>?)""",(owner,asset,rev,grant[2],now)).fetchone():return {'job':None}
+            start=db.execute("""SELECT coalesce(max(end_us),0) FROM audio_chunks WHERE owner=? AND asset=? AND revision=?
+                AND epoch=? AND state='completed'""",(owner,asset,rev,grant[2])).fetchone()[0]
+            end=min(round(duration*1_000_000),start+self.CHUNK_US)
+            if end<=start:return {'job':None}
+            lease=secrets.token_hex(24)
+            db.execute("""INSERT INTO audio_chunks(owner,asset,revision,start_us,end_us,state,attempts,lease,lease_until,epoch,updated)
+                VALUES(?,?,?,?,?,'claimed',1,?,?,?,?) ON CONFLICT(owner,asset,revision,start_us) DO UPDATE SET
+                state='claimed',attempts=CASE WHEN epoch=excluded.epoch THEN attempts+1 ELSE 1 END,payload=NULL,lease=excluded.lease,lease_until=excluded.lease_until,epoch=excluded.epoch,updated=excluded.updated""",
+                (owner,asset,rev,start,end,lease,now+self.LEASE_SECONDS,grant[2],now))
+            db.execute('INSERT INTO audio_acquisitions VALUES(?,?)',(lease,acquisition))
+            db.execute('INSERT OR REPLACE INTO audio_admission VALUES(?,?)',(owner,now))
+            return {'job':{'lease':lease,'asset_id':asset,'revision':rev,'local_identifier':local,'start_us':start,'end_us':end,
+                           'network_allowed':False,'acquisition':None,'shared_acquisition':acquisition,'speech':bool(grant[1]),'classify':bool(grant[1])}}
+
     def acquisition_active(self,owner,lease):
         service=getattr(self.n,'acquisition',None)
         if service is None:return True
@@ -376,6 +433,10 @@ class NativeAudio:
             row=db.execute("""SELECT c.asset,c.revision FROM audio_chunks c JOIN audio_grants g ON g.owner=c.owner AND g.enabled=1 AND g.epoch=c.epoch
                 WHERE c.owner=? AND c.lease=? AND c.state='claimed' AND c.lease_until>?""",(owner,lease,time.time())).fetchone()
             if not row or not self._allowed(db,owner,*row):return False
+            shared=self._shared_link(db,owner,lease,*row)
+            if shared is not None:
+                return bool(self._shared_visual(db,owner,shared)) and not db.execute(
+                    "SELECT 1 FROM media_analysis WHERE state IN ('sampling','running') AND key!=? LIMIT 1",(shared,)).fetchone()
             return not db.execute("""SELECT 1 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
                 WHERE j.agent_id=? AND m.state IN ('sampling','running') LIMIT 1""",(owner,)).fetchone()
     def receive(self,owner,lease,b):
@@ -393,6 +454,8 @@ class NativeAudio:
                 if link:
                     acquisition_receipt=link[0]
                     if not acquisition.active_in(db,owner,link[0]):raise HTTPException(409,'Acquisition policy changed before receipt publication')
+                    shared=self._shared_link(db,owner,lease,asset,rev)
+                    if shared is not None and not self._shared_visual(db,owner,shared):raise HTTPException(409,'Shared source lease changed before receipt publication')
             grant=db.execute('SELECT enabled,epoch,speech FROM audio_grants WHERE owner=?',(owner,)).fetchone()
             if not grant or not grant[0] or grant[1]!=epoch or not self._allowed(db,owner,asset,rev):raise HTTPException(409,'Audio authorization or source changed')
             if b.state=='completed':
@@ -471,6 +534,8 @@ def install_native_audio(app,native,require_auth):
     def audio_grant(req:Request,b:AudioGrant):return broker.grant(native.authenticate(req),b)
     @app.post('/api/media/agent/audio/claim')
     def audio_claim(req:Request):return broker.claim(native.authenticate(req))
+    @app.post('/api/media/agent/audio/claim-shared/{visual_key}')
+    def audio_claim_shared(req:Request,visual_key:str):return broker.claim_shared(native.authenticate(req),visual_key)
     @app.post('/api/media/agent/audio/{lease}/active')
     def audio_active(req:Request,lease:str):return {'active':broker.active(native.authenticate(req),lease)}
     @app.post('/api/media/agent/audio/{lease}/receipt')

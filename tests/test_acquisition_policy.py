@@ -279,3 +279,49 @@ def test_scheduler_admits_managed_samples_without_original_retry(native,monkeypa
             assert db.execute('SELECT next_attempt FROM source_acquisition_failures').fetchone()[0]==deadline
             assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('case',['valid','no_audio_grant','foreign','revoked','speech_denied','expired_visual','manual'])
+def test_visual_acquisition_can_share_one_exact_audio_chunk(native,monkeypatch,case):
+    import asyncio
+    from bridge.transcription import AudioGrant,AudioReceipt
+    broker,owner,asset=setup(native)
+    configure(broker)
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:{'model':'fixture','dimensions':2})
+    native.audio.grant(owner,AudioGrant(enabled=case!='no_audio_grant',speech=False))
+    with native.r.db() as db:
+        db.execute("INSERT INTO source_acquisition_failures VALUES(?,?,?,?,?,?)",(owner,asset,'r1','source_network_required',1,time.time()+3600))
+    if case=='manual':
+        offer=asyncio.run(native.analyze(asset,purpose='perception',expected_owner=owner,expected_revision='r1',network_retry=True))
+    else:offer=asyncio.run(native.admit_network_candidate(owner))['job']
+    visual=native.claim(owner,offer['key'])['job']
+    if case=='expired_visual':
+        with native.r.db() as db:db.execute('UPDATE native_jobs SET lease_until=0 WHERE key=?',(visual['key'],))
+    caller=native.pair('Foreign')['agent_id'] if case=='foreign' else owner
+    result=native.audio.claim_shared(caller,visual['key'])
+    if case in ('no_audio_grant','foreign','expired_visual','manual'):
+        assert result['job'] is None
+        return
+    job=result['job']
+    assert job['asset_id']==asset and job['revision']=='r1' and job['local_identifier']=='local1'
+    assert job['shared_acquisition']==visual['acquisition']['id']
+    assert job['network_allowed'] is False and job['acquisition'] is None
+    assert job['start_us']==0 and job['end_us']==10_000_000 and not job['speech']
+    assert native.audio.active(owner,job['lease'])
+    assert native.audio.claim_shared(owner,visual['key'])['job'] is None
+    if case=='revoked':
+        configure(broker,paused=True)
+        assert not native.audio.active(owner,job['lease'])
+        with pytest.raises(Exception):native.audio.receive(owner,job['lease'],AudioReceipt(state='no_track'))
+        return
+    if case=='speech_denied':
+        with pytest.raises(Exception) as err:native.audio.receive(owner,job['lease'],AudioReceipt(state='completed',bins=[dict(start_us=0,end_us=1000000,rms=.3,zero_crossing=.2,bands=[.125]*8)],speech_state='completed'))
+        assert err.value.status_code==403
+        return
+    receipt=native.audio.receive(owner,job['lease'],AudioReceipt(state='completed',bins=[dict(start_us=0,end_us=1000000,rms=.3,zero_crossing=.2,bands=[.125]*8)]))
+    assert receipt['acquisition_receipt_id']==visual['acquisition']['id']
+    assert native.audio.claim_shared(owner,visual['key'])['job'] is None
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+        assert db.execute('SELECT state FROM acquisition_leases').fetchone()[0]=='active'
+    broker.finish(owner,visual['acquisition']['id'],1024,'completed')
