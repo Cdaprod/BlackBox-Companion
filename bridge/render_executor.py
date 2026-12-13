@@ -101,7 +101,7 @@ class RenderExecutor:
     def _check(self, plan, request, cancelled):
         if cancelled.is_set():
             raise RenderCancelled()
-        if not self.authorize(plan['plan_id'], request['request_id']):
+        if self.authorize(plan['plan_id'], request['request_id']) is not True:
             raise PermissionError('Separate render execution authorization required')
         if plan['plan'].get('kind')=='editorial_multitrack_render':
             draft=self.production.get_track_draft(plan['plan']['draft_id'],plan['plan']['composition_revision'])
@@ -201,7 +201,10 @@ class RenderExecutor:
                 # Resolver owns provider/network policy. Never accept request-supplied paths.
                 if identity not in resolved:
                     self._check(preflight,request,cancelled)
-                    path=Path(self.resolve(dict(source))).resolve(strict=True)
+                    representation=self.resolve(dict(source))
+                    # Resolution may block; do not read a representation after revocation.
+                    self._check(preflight,request,cancelled)
+                    path=Path(representation).resolve(strict=True)
                     if not path.is_file():raise ValueError('Source representation unavailable')
                     resolved[identity]=(path,probe(path),file_digest(path))
                 path,info,source_hash=resolved[identity]

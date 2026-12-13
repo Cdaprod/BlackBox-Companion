@@ -205,3 +205,35 @@ def test_transcript_evidence_retrieval_and_caption_mapping(studio,tmp_path):
         assert client.get('/api/media/narratives').status_code==401
     allowed['value']=False
     with pytest.raises(PermissionError):speech.start(asset,True)
+
+
+def test_render_grant_requires_explicit_boolean(studio):
+    native,composition,service,app,allowed,paths=studio
+    plan=native.production.render_plan(composition['revision_id'])
+    for malformed in ('denied', {'allowed':False}, 1):
+        allowed['value']=malformed
+        with pytest.raises(PermissionError):
+            service.submit(composition['revision_id'],plan['plan_id'],True)
+    assert not list(service.root.iterdir())
+
+
+def test_revocation_during_source_resolution_prevents_probe(studio,monkeypatch):
+    native,composition,service,app,allowed,paths=studio
+    plan=native.production.render_plan(composition['revision_id'])
+    original=service.resolve
+    probes=[]
+    def revoke(source):
+        path=original(source)
+        allowed['value']=False
+        return path
+    def observe(path):
+        probes.append(path)
+        return probe(path)
+    service.resolve=revoke
+    monkeypatch.setattr('bridge.render_executor.probe',observe)
+    job=service.submit(composition['revision_id'],plan['plan_id'],True)
+    result=wait(service,job['job_id'])
+    assert result['state']=='failed' and 'authorization' in result['error']
+    for task in list(service.tasks.values()):task.join(timeout=5)
+    assert probes==[]
+    assert not list(service.root.iterdir())
