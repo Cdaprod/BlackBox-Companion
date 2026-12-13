@@ -7,6 +7,34 @@ from test_render_plan import fixture
 
 
 class RenderRequestTests(unittest.TestCase):
+    def test_reject_forged_preflight_authority_and_missing_boundaries(self):
+        original = build_render_plan(*fixture())
+        for field, value in (
+            ('render_authorized', True),
+            ('media_written', True),
+            ('publishing_allowed', True),
+            ('blockers', []),
+            ('blockers', ['original_access_unverified', 'render_executor_not_implemented']),
+            ('blockers', ['operator_render_approval_required', 'render_executor_not_implemented']),
+            ('blockers', ['operator_render_approval_required', 'original_access_unverified']),
+            ('blockers', ['operator_render_approval_required', None, 'original_access_unverified', 'render_executor_not_implemented']),
+        ):
+            with self.subTest(field=field, value=value):
+                preflight = copy.deepcopy(original)
+                preflight[field] = value
+                with self.assertRaises(ValueError):
+                    build_render_request(preflight, original['plan_id'], PROFILE, 'sidecar_vtt', True)
+
+    def test_reject_noninteger_duration_without_execution(self):
+        original = build_render_plan(*fixture())
+        for duration in (True, 6_000_000.0, None, '6000000'):
+            with self.subTest(duration=duration):
+                preflight = copy.deepcopy(original)
+                preflight['plan']['duration'] = duration
+                preflight['plan_id'] = digest(preflight['plan'])
+                with self.assertRaises(ValueError):
+                    build_render_request(preflight, preflight['plan_id'], PROFILE, 'sidecar_vtt', True)
+
     def test_exact_identity_and_no_execution(self):
         args = fixture()
         plan = build_render_plan(*args)
