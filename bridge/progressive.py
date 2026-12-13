@@ -1194,20 +1194,29 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             db.execute(COVERAGE_HISTORY_SCHEMA)
             scope=coverage_scope(db)
             owners=[r[0] for r in db.execute("SELECT id FROM media_agents WHERE revoked=0 ORDER BY id")]
-        written=0
+        written=0;partial=0;latest=None
         for owner in owners:
             with self.r.db() as db:
                 if db.execute("SELECT 1 FROM intelligence_coverage_history WHERE owner=? AND scope=? AND bucket=?",(owner,scope,bucket)).fetchone():continue
                 with query_budget(db,seconds=5):
                     if coverage_scope(db)!=scope:continue
-                    counts=coverage_counts(db,owner)
-                    counts['vectorCount']=scoped_vector_count(db,owner)
+                    measured=time.time()
+                    counts={'vectorCount':scoped_vector_count(db,owner)}
+                try:
+                    with query_budget(db,seconds=5):
+                        if coverage_scope(db)!=scope:continue
+                        counts.update(coverage_counts(db,owner))
+                except InspectionBudgetExceeded:
+                    partial+=1
             with self.r.db() as db:
                 if coverage_scope(db)!=scope or not db.execute("SELECT 1 FROM media_agents WHERE id=? AND revoked=0",(owner,)).fetchone():continue
-                written+=db.execute("INSERT OR IGNORE INTO intelligence_coverage_history VALUES(?,?,?,?,?)",(owner,scope,bucket,now,json.dumps(counts))).rowcount
+                inserted=db.execute("INSERT OR IGNORE INTO intelligence_coverage_history VALUES(?,?,?,?,?)",(owner,scope,int(measured//60),measured,json.dumps(counts))).rowcount
+                written+=inserted
+                if inserted:latest=measured
         with self.r.db() as db:
             db.execute("DELETE FROM intelligence_coverage_history WHERE observed<?",(now-7*86400,))
-        self.coverage_metrics={'state':'measured','last_observed':now,'snapshots_written':written}
+        self.coverage_metrics={**self.coverage_metrics,'state':('vector_only' if partial else 'measured') if written else 'no_new_sample','snapshots_written':written,'partial_snapshots':partial}
+        if latest is not None:self.coverage_metrics['last_observed']=latest
         return written
 
     async def coverage_loop(self):

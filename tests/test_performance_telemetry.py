@@ -173,3 +173,31 @@ def test_coverage_budget_backoff_preserves_latest_success(monkeypatch):
     assert len(attempts) == 3
     assert delays == [120, 240, 60]
     assert indexer.coverage_metrics == {'state': 'measured', 'last_observed': 200}
+
+
+def test_coverage_timeout_does_not_discard_scoped_vector_measurement(tmp_path,monkeypatch):
+    import time,json
+    from bridge.progressive import ProgressiveIndexing
+    from bridge import native_intelligence_inspection as inspection
+    @contextmanager
+    def connect():
+        with sqlite3.connect(tmp_path/'history.sqlite') as db:yield db
+    with connect() as db:
+        db.executescript("CREATE TABLE indexing_policy(id INTEGER,payload TEXT); CREATE TABLE media_agents(id TEXT,revoked INTEGER);")
+        db.execute("INSERT INTO indexing_policy VALUES(1,'{}')")
+        db.execute("INSERT INTO media_agents VALUES('owner',0)")
+    monkeypatch.setattr(inspection,'scoped_vector_count',lambda db,owner:42)
+    def timeout(db,owner):raise inspection.InspectionBudgetExceeded('fixture coverage deadline')
+    monkeypatch.setattr(inspection,'coverage_counts',timeout)
+    indexer=SimpleNamespace(r=SimpleNamespace(db=connect),coverage_metrics={})
+    assert ProgressiveIndexing.record_coverage(indexer)==1
+    with connect() as db:
+        raw=json.loads(db.execute('SELECT payload FROM intelligence_coverage_history').fetchone()[0])
+        assert raw=={'vectorCount':42}
+        assert inspection.coverage_history(db,'owner',time.time())==[]
+        samples=inspection.coverage_history(db,'owner',time.time(),include_vector_only=True)
+        assert len(samples)==1 and samples[0]['vectorCount']==42
+    assert indexer.coverage_metrics['state']=='vector_only'
+    previous=indexer.coverage_metrics['last_observed']
+    assert ProgressiveIndexing.record_coverage(indexer)==0
+    assert indexer.coverage_metrics['last_observed']==previous

@@ -623,12 +623,14 @@ def scoped_vector_count(db,agent):
         WHERE r.provider='apple_photos' AND r.vector IS NOT NULL AND coalesce(c.active,1)=1""",
         args).fetchone()[0]
 
-def coverage_history(db,agent,now):
+def coverage_history(db,agent,now,*,include_vector_only=False):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='intelligence_coverage_history'").fetchone():return []
     rows=db.execute("""SELECT observed,payload FROM intelligence_coverage_history
         WHERE owner=? AND scope=? AND observed>=? AND observed<=? ORDER BY observed DESC LIMIT 121""",
         (agent,coverage_scope(db),now-7200,now)).fetchall()
-    return [{'observedAt':at,**json.loads(raw)} for at,raw in reversed(rows)]
+    points=[{'observedAt':at,**json.loads(raw)} for at,raw in reversed(rows)]
+    if include_vector_only:return points
+    return [point for point in points if all(k in point for k in ('eligible','withEvidence','poster','description','sampled','summary'))]
 
 def overview(db, agent):
     try:from .vector_throughput import observed_vector_rate
@@ -677,7 +679,8 @@ def overview(db, agent):
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='prepared_poster_lineage'").fetchone():
         poster={'present':poster_counts[0],'eligible':total,'vectors':poster_counts[1],
             'committedLastHour':poster_counts[2],'projection':project_sample(vectors(poster_ids),now,agent)}
-    history=coverage_history(db,agent,now)
+    history=coverage_history(db,agent,now,include_vector_only=True)
+    coverage_points=[point for point in history if all(k in point for k in ('eligible','withEvidence','poster','description','sampled','summary'))]
     return {'schemaVersion':1,'observedAt':now,'eligibleVideos':total,
         'coverage':[{'layer':key,'present':counts.get(key,0),'eligible':total} for key in ('L0','L1','L2','L3 visual','L3 text','L3 union')],
         'stages':[{'id':'queue','title':'Shared waiting queue (source or inference admission)','active':None,'queued':jobs.get('queued',0)},
@@ -690,7 +693,7 @@ def overview(db, agent):
             'missing':partition.get('missing',0),'withEvidence':total-partition.get('missing',0),
             'tiers':[{'id':k,'count':partition.get(k,0)} for k in ('missing','posterVisual','posterDescription','summary','sampled')],
             'facets':[{'id':k,'count':facets.get(k,0)} for k in ('poster','description','summary','sampled')],
-            'history':history},
+            'history':coverage_points},
         'vectorThroughput':observed_vector_rate(history,now)}
 
 def project_sample(rows,now,agent):
