@@ -508,6 +508,9 @@ def install(app, require_auth):
             raise ValueError('Render storage is not a tmpfs filesystem')
         for expected in (render_output,render_spool):
             root=Path(expected)
+            if root.is_symlink():
+                raise ValueError('Memory-only render root replaced by symlink')
+            root.mkdir(mode=0o700,exist_ok=True)
             if (not root.is_dir() or root.is_symlink() or
                     root.resolve(strict=True)!=root or
                     root.stat().st_uid!=os.getuid() or root.stat().st_mode & 0o077):
