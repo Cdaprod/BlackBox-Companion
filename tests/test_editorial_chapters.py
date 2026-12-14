@@ -170,3 +170,44 @@ def test_automatic_refinement_preserves_original_and_avoids_recursive_groups(nat
         assert db.execute('SELECT updated FROM contextual_relationships WHERE id=?',(automatic,)).fetchone()[0]==before_updated
         assert production.relationship_ledger.valid(db,value,policy)
     assert production.contextual_chapters(automatic)['planned_sources']==16
+
+
+def test_expanded_broll_keeps_old_draft_and_supports_changed_revision(native):
+    from bridge.production import TrackDraft
+    key,assets=seed(native,count=13)
+    production=native.production
+    asset=assets[-1];receipt='cross-chapter-speech';node=receipt+':speech:0'
+    segment=dict(start_us=1_000_000,end_us=2_320_000,text='CNC controller wiring cabinet')
+    record=dict(id=receipt,asset_id=asset,revision='r1',state='completed',
+        engine='apple_speech_on_device',cloud_used=False,segments=[segment])
+    with native.r.db() as db:
+        db.execute('INSERT INTO transcripts VALUES(?,?,?,?,?)',(receipt,asset,'r1','completed',json.dumps(record)))
+        native.retrieval._write(db,node,asset,'r1','','L3','apple_photos',speech_payload(segment,receipt),None)
+        hits=[dict(node_id='chapter-visual-'+str(i),asset_id=a,revision='r1') for i,a in enumerate(assets[:-1])]
+        hits.append(dict(node_id=node,asset_id=asset,revision='r1'))
+        group=contextual_candidates(db,{'text':{'matches':hits}},limit=13,query='CNC controller',discovery_type='project')
+        key=production.relationship_ledger.save_context(db,group,'CNC controller')
+    report=production.contextual_chapters(key)
+    chapter=next(c for c in report['chapters'] if any(s['evidence_modality']=='speech' for s in c['plan']['scenes']))
+    selector=dict(chapter_id=chapter['chapter_id'])
+    legacy=production.contextual_tracks(key,**selector)
+    assert not legacy['tracks']['broll_candidates']
+    old=production.save_track_draft(key,TrackDraft(track_plan_id=legacy['track_plan_id'],confirmed=True,**selector))
+    expanded=production.contextual_tracks(key,expanded_broll=True,**selector)
+    assert expanded['tracks']['dialogue']==legacy['tracks']['dialogue']
+    overlay=expanded['tracks']['broll_candidates'][0]
+    assert overlay['asset_id']!=asset
+    assert overlay['duration_us']==1_320_000
+    assert overlay['observed_source_end_us']-overlay['observed_source_start_us']==6_000_000
+    assert overlay['interval_basis']=='observed_interval' and len(overlay['shared_terms'])>=2
+    assert expanded['track_plan_id']!=legacy['track_plan_id']
+    body=dict(track_plan_id=expanded['track_plan_id'],expanded_broll=True,confirmed=True,**selector)
+    initial=production.save_track_draft(key,TrackDraft(**body,overlays=[]))
+    changed=production.save_track_draft(key,TrackDraft(**body,draft_id=initial['draft_id'],
+        expected_revision=initial['revision_id']))
+    assert changed['draft_id']==initial['draft_id'] and changed['parent_revision']==initial['revision_id']
+    assert changed['content']['tracks']['broll']
+    assert production.get_track_draft(initial['draft_id'],initial['revision_id'])==initial
+    assert production.get_track_draft(changed['draft_id'],changed['revision_id'])==changed
+    assert production.get_track_draft(old['draft_id'],old['revision_id'])==old
+    assert production.contextual_tracks(key,**selector)==legacy

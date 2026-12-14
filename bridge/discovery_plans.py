@@ -922,7 +922,7 @@ def contextual_chapter_proposal(db,key,profile=None,config=None,*,current=True,m
     return {**result,'chapter_plan_id':identity(result)}
 
 
-def editorial_track_review(plan, observations):
+def editorial_track_review(plan, observations, *, supplemental_visual=None):
     """Deterministic, non-executable track proposal from a validated scene plan.
 
     Speech stays in original source order and at its full recognized duration.
@@ -943,6 +943,16 @@ def editorial_track_review(plan, observations):
         return {w for w in re.findall(r'[^\W_]+',text[:4000].casefold()) if len(w)>=3 and w not in stops}
     def segment(s,offset):
         return {**s,'timeline_start_us':offset,'duration_us':s['end_us']-s['start_us']}
+    expanded=supplemental_visual is not None
+    candidate_visual=visual
+    if expanded:
+        # Additional scenes come from current, destination-scoped chapter plans.
+        # Do not alter the primary picture/dialogue sequence or legacy identity.
+        by_evidence={s['evidence_id']:s for s in visual}
+        for scene in supplemental_visual:
+            if scene['evidence_modality']=='visual' and scene['interval_basis']=='observed_interval':
+                by_evidence.setdefault(scene['evidence_id'],scene)
+        candidate_visual=list(by_evidence.values())
     picture=[];dialogue=[];overlays=[];used=set();offset=0
     for scene in speech or visual:
         base=segment(scene,offset)
@@ -954,25 +964,32 @@ def editorial_track_review(plan, observations):
             # Only independent observed intervals with concrete shared terms.
             # Do not manufacture a visual span from point/frame-only evidence.
             choices=[]
-            for candidate in visual:
+            for candidate in candidate_visual:
                 if candidate['asset_id']==scene['asset_id'] or candidate['evidence_id'] in used:continue
                 if candidate['interval_basis']!='observed_interval':continue
                 length=candidate['end_us']-candidate['start_us']
-                if not 0<length<=base['duration_us']:continue
+                if length<=0 or (not expanded and length>base['duration_us']):continue
                 shared=terms(scene)&terms(candidate)
                 if len(shared)<2:continue
-                choices.append((-len(shared),-length,candidate['asset_id'],candidate['start_us'],candidate['evidence_id'],candidate,sorted(shared)))
+                fit=min(length,base['duration_us'])
+                choices.append((-len(shared),-fit,candidate['asset_id'],candidate['start_us'],candidate['evidence_id'],candidate,sorted(shared)))
             if choices:
                 *_,chosen,shared=min(choices,key=lambda x:x[:5])
                 used.add(chosen['evidence_id'])
+                if expanded:
+                    # Trim only inside a real observed interval, retaining its full bounds.
+                    chosen={**chosen,'observed_source_start_us':chosen['start_us'],
+                            'observed_source_end_us':chosen['end_us'],
+                            'end_us':min(chosen['end_us'],chosen['start_us']+base['duration_us'])}
                 overlays.append({**segment(chosen,offset),'role':'candidate_broll','gain_policy':'mute_overlay_audio',
                     'supports_evidence_id':scene['evidence_id'],'shared_terms':shared,
-                    'alignment_basis':'lexical overlap; proposed passage start, timing not verified',
+                    'alignment_basis':('lexical overlap; bounded observed interval excerpt; timing and picture require review' if expanded else 'lexical overlap; proposed passage start, timing not verified'),
                     'requires_review':True})
         offset+=base['duration_us']
     tracks={'picture':picture,'dialogue':dialogue,'broll_candidates':overlays}
     contract={'schema_version':1,'kind':'editorial_track_review','relationship_id':plan['relationship_id'],
         'base_plan_id':plan['plan_id'],'profile':plan.get('profile'),'rate':1000000,'duration_us':offset,
+        **({'expanded_broll':True} if expanded else {}),
         'tracks':tracks,'unused_visual_evidence_ids':[s['evidence_id'] for s in visual if speech and s['evidence_id'] not in used],
         'sequence_basis':'complete recognized passages in existing capture order' if speech else 'visual-only sequential review',
         'speech_available':bool(speech),'audio_policy':'preserve_dialogue_mute_candidate_overlay' if speech else 'original_audio_unverified',

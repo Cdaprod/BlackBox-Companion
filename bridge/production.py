@@ -132,6 +132,7 @@ class TrackDraft(BaseModel):
     chapter_id:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
     profile:str|None=Field(default=None,max_length=80)
     confirmed:bool=Field(strict=True)
+    expanded_broll:bool=Field(default=False,strict=True)
     overlays:list[OverlayEdit]|None=Field(default=None,max_length=12)
     draft_id:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
     expected_revision:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
@@ -1400,21 +1401,28 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             return self._contextual_plan(db,key,profile,chapter_id=chapter_id)
 
     @staticmethod
-    def _track_plan(db,key,profile=None,chapter_id=None):
+    def _track_plan(db,key,profile=None,chapter_id=None,*,expanded_broll=False):
         plan=Production._contextual_plan(db,key,profile,chapter_id=chapter_id)
+        supplemental=None
+        if expanded_broll:
+            if not chapter_id:raise ValueError('Expanded B-roll requires an exact chapter')
+            report=Production._chapter_report(db,key,profile)
+            supplemental=[s for c in report['chapters'] if c['chapter_id']!=chapter_id
+                          for s in c['plan']['scenes'] if s['evidence_modality']=='visual'
+                          and s['interval_basis']=='observed_interval']
         observations={}
-        for scene in plan['scenes']:
+        for scene in plan['scenes']+(supplemental or []):
             row=db.execute('SELECT payload FROM retrieval_records WHERE id=? AND asset_id=? AND revision=?',
                 (scene['evidence_id'],scene['asset_id'],scene['revision'])).fetchone()
             if not row:raise ValueError('Track evidence unavailable')
             observations[scene['evidence_id']]=json.loads(row[0])
-        result=editorial_track_review(plan,observations)
+        result=editorial_track_review(plan,observations,supplemental_visual=supplemental)
         return {**result,**({'chapter_id':chapter_id} if chapter_id else {})}
 
-    def contextual_tracks(self,key,profile=None,chapter_id=None):
+    def contextual_tracks(self,key,profile=None,chapter_id=None,*,expanded_broll=False):
         with self.r.db() as db:
             db.execute('BEGIN')
-            return self._track_plan(db,key,profile,chapter_id)
+            return self._track_plan(db,key,profile,chapter_id,expanded_broll=expanded_broll)
 
     @staticmethod
     def _track_content(plan,edits=None):
@@ -1438,6 +1446,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             raise ValueError('Overlapping B-roll overlays')
         return {'schema_version':1,'kind':'editorial_multitrack_draft','relationship_id':plan['relationship_id'],
             **({'chapter_id':plan['chapter_id']} if plan.get('chapter_id') else {}),
+            **({'expanded_broll':True} if plan.get('expanded_broll') else {}),
             'profile':plan['profile'],'track_plan_id':plan['track_plan_id'],'rate':plan['rate'],'duration_us':plan['duration_us'],
             'tracks':{'picture':plan['tracks']['picture'],'dialogue':plan['tracks']['dialogue'],'broll':overlays},
             'audio_policy':plan['audio_policy'],'requires_review':True,'alignment_verified':False,
@@ -1484,7 +1493,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if bool(body.draft_id)!=bool(body.expected_revision):raise ValueError('Edits require draft ID and expected revision')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            plan=self._track_plan(db,key,body.profile,body.chapter_id)
+            plan=self._track_plan(db,key,body.profile,body.chapter_id,**({'expanded_broll':True} if body.expanded_broll else {}))
             if plan['track_plan_id']!=body.track_plan_id:raise ValueError('Track proposal changed; review again')
             content=self._track_content(plan,body.overlays)
             key_id=digest({'kind':'editorial_multitrack_draft','relationship_id':key,'track_plan_id':body.track_plan_id})
@@ -1519,7 +1528,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 raise ValueError('Splice source evidence changed')
             return {'draft_id':draft_id,'revision_id':revision,'parent_revision':row[0],'content':content,
                     'state':'review_only','media_written':False,'execution_authorized':False}
-        plan=Production._track_plan(db,content['relationship_id'],content['profile'],content.get('chapter_id'))
+        plan=Production._track_plan(db,content['relationship_id'],content['profile'],content.get('chapter_id'),**({'expanded_broll':True} if content.get('expanded_broll') else {}))
         if plan['track_plan_id']!=content['track_plan_id']:raise ValueError('Draft source evidence changed')
         edits=[OverlayEdit(evidence_id=x['evidence_id'],timeline_start_us=x['timeline_start_us']) for x in content['tracks']['broll']]
         if Production._track_content(plan,edits)!=content:raise ValueError('Draft track validation failed')
@@ -2235,9 +2244,9 @@ def install(app,production,require_auth):
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships/collections/{key}/tracks')
-    def contextual_tracks(req:Request,key:str,profile:str|None=None,chapter_id:str|None=None):
+    def contextual_tracks(req:Request,key:str,profile:str|None=None,chapter_id:str|None=None,expanded_broll:bool=False):
         require_auth(req)
-        try:return production.contextual_tracks(key,profile,chapter_id)
+        try:return production.contextual_tracks(key,profile,chapter_id,expanded_broll=expanded_broll)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.post('/api/media/relationships/collections/{key}/track-drafts')
