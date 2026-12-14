@@ -72,6 +72,41 @@ def checked_process(command,check=None,*,timeout,maximum_output=0):
         if process.stdout is not None:process.stdout.close()
 
 
+def alignment_review_segments(plan):
+    segments=plan['segments']
+    if len(segments)!=2 or segments[0]['source']['asset_id']==segments[1]['source']['asset_id']:
+        raise ValueError('Waveform review requires two distinct saved source intervals')
+    lengths=[s['source_interval']['end']-s['source_interval']['start'] for s in segments]
+    if lengths[0]!=lengths[1] or not 4_000_000<=lengths[0]<=12_000_000:
+        raise ValueError('Waveform review requires equal 4–12 second intervals')
+    return segments
+
+
+def review_waveforms(plan, resolved, check):
+    import numpy as np
+    try:from .audio_alignment import waveform_correspondence
+    except ImportError:from audio_alignment import waveform_correspondence
+    segments=alignment_review_segments(plan);samples=[];bindings=[]
+    for segment in segments:
+        source=segment['source'];interval=segment['source_interval']
+        path,info,sha=resolved[(source['asset_id'],source['revision'])]
+        if not any(s['codec_type']=='audio' for s in info['streams']):
+            return {'state':'unavailable_audio','waveform_correspondence_verified':False}
+        duration=interval['end']-interval['start'];count=round(duration*8000/1000000)
+        raw=checked_process(['ffmpeg','-v','error','-xerror','-ss',f"{interval['start']/1000000:.6f}",
+            '-i',str(path),'-t',f'{duration/1000000:.6f}','-map','0:a:0','-vn','-ac','1','-ar','8000',
+            '-f','f32le','pipe:1'],check,timeout=20,maximum_output=count*4+4096)
+        pcm=np.frombuffer(raw,dtype='<f4')
+        if len(pcm)<count:return {'state':'incomplete_audio','waveform_correspondence_verified':False}
+        samples.append(pcm[:count]);bindings.append({'source':source,'interval':interval,'source_sha256':sha})
+    check()
+    match=waveform_correspondence(*samples)
+    check()
+    return {'state':'matched' if match else 'inconclusive','sources':bindings,
+            'waveform_correspondence_verified':bool(match),**(match or {}),
+            'musical_continuity_verified':False,'splice_authorized':False}
+
+
 def probe(path,check=None):
     result=checked_process(['ffprobe','-v','error','-show_streams','-show_format',
                             '-of','json',str(path)],check,timeout=20,maximum_output=1024*1024)
@@ -540,7 +575,7 @@ class RenderExecutor:
                     process.wait()
             process.stdout.close()
 
-    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, _job_id=None, cancel_event=None):
+    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, _job_id=None, cancel_event=None, alignment_review=False):
         """Deliver a saved, operator-confirmed revision through the existing FFmpeg graph.
 
         The one-job mutex protects production renders, and the same scoped
@@ -557,6 +592,8 @@ class RenderExecutor:
         plan = self.production.render_plan(revision)
         if plan['plan_id'] != plan_id:
             raise ValueError('Saved render plan changed')
+        if alignment_review is True:alignment_review_segments(plan['plan'])
+        elif alignment_review is not False:raise ValueError('Invalid alignment review option')
         request = build_render_request(plan, plan_id, PROFILE,
             'sidecar_vtt' if plan['plan']['captions'] else 'none', True)
         cancelled = cancel_event if cancel_event is not None else threading.Event()
@@ -569,7 +606,7 @@ class RenderExecutor:
         job = {'job_id':job_id,'revision':revision,'plan_id':plan_id,
                'request_id':request['request_id'],'state':'queued','progress':0.0,
                'error':None,'media_written':False,'publishing_allowed':False,
-               'kind':'fragmented_stream'}
+               'kind':'fragmented_stream','alignment_review_requested':alignment_review}
         try:
             self._register_worker(job_id,cancelled)
             self._save(job, state='rendering')
@@ -636,6 +673,7 @@ class RenderExecutor:
                     raise ValueError('Source interval exceeds validated video duration')
                 inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
             self._check(preflight,request,cancelled)
+            alignment=review_waveforms(plan,resolved,check) if job.get('alignment_review_requested') else None
             command=encoding_command(plan,inputs,infos)
             deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
             def check():
@@ -653,6 +691,7 @@ class RenderExecutor:
             self._save(job,state='completed',progress=1.,artifact=receipt,
                        temporary=True,media_written=False,
                        completion_scope='encoder_output',delivery_verified=False,
+                       **({'audio_alignment':alignment} if alignment is not None else {}),
                        recreatable_from_saved_revision=True)
             return self.status(key)
         except RenderCancelled:

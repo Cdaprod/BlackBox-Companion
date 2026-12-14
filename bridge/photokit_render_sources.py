@@ -436,7 +436,7 @@ class PhotoKitRenderExecutor(RenderExecutor):
             raise ValueError('Saved track render plan changed')
         return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit_tracks(draft_id,revision,plan_id,confirmed,output))
 
-    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, cancel_event=None):
+    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, cancel_event=None, alignment_review=False):
         """No source may stream without the owner-issued exact PhotoKit grant."""
         plan=self.production.render_plan(revision)
         if plan['plan_id']!=plan_id:
@@ -445,6 +445,11 @@ class PhotoKitRenderExecutor(RenderExecutor):
             raise ValueError('Explicit streaming confirmation and sink required')
         if type(maximum_bytes) is not int or not 1 <= maximum_bytes <= 268435456:
             raise ValueError('Invalid streaming byte limit')
+        if alignment_review is True:
+            try:from .render_executor import alignment_review_segments
+            except ImportError:from render_executor import alignment_review_segments
+            alignment_review_segments(plan['plan'])
+        elif alignment_review is not False:raise ValueError('Invalid alignment review option')
         with self.sources.lock:
             if not self.sources._valid(plan_id,request_for(plan),'issued'):
                 raise PermissionError('Separate exact render execution grant required')
@@ -455,7 +460,7 @@ class PhotoKitRenderExecutor(RenderExecutor):
         try:
             return super().stream_saved(revision,plan_id,confirmed,sink,
                                         maximum_bytes=maximum_bytes,
-                                        _job_id=job_id,cancel_event=cancel_event)
+                                        _job_id=job_id,cancel_event=cancel_event,alignment_review=alignment_review)
         finally:
             self.sources.retire(plan_id,request_for(plan))
 

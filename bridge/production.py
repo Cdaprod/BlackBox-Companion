@@ -152,6 +152,7 @@ class SaveSeedDiscovery(BaseModel):
     confirmed:bool=Field(strict=True)
 
 class ExecuteStream(ExecuteRender):
+    alignment_review:bool=Field(default=False,strict=True)
     maximum_bytes:int=Field(default=67108864,ge=1,le=268435456,strict=True)
 
 class RenderRequest(BaseModel):
@@ -1981,7 +1982,7 @@ def install(app,production,require_auth):
                 def sink(chunk):
                     if not put('chunk',chunk):raise RenderCancelled()
                 result=service.stream_saved(revision,body.plan_id,True,sink,
-                                     maximum_bytes=body.maximum_bytes,cancel_event=stop)
+                                     maximum_bytes=body.maximum_bytes,cancel_event=stop,alignment_review=body.alignment_review)
                 outcome['job_id']=result['job_id']
                 put('end')
             except Exception as error:

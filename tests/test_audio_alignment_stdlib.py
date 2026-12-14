@@ -122,5 +122,35 @@ class AlignmentTests(unittest.TestCase):
         self.assertIn('uncertainty',got)
 
 
+
+
+class WaveformTests(unittest.TestCase):
+    def test_two_anchor_delay_and_ambiguity(self):
+        import numpy as np
+        from bridge.audio_alignment import waveform_correspondence
+        rng=np.random.default_rng(17)
+        first=rng.normal(0,.1,48000)
+        lag=1739
+        second=np.r_[rng.normal(0,.1,lag),first[:-lag]]*.6+rng.normal(0,.002,len(first))
+        result=waveform_correspondence(first,second)
+        self.assertEqual(result['lag_samples'],lag)
+        self.assertTrue(result['waveform_correspondence_verified'])
+        self.assertFalse(result['musical_continuity_verified'])
+        self.assertFalse(result['splice_authorized'])
+        self.assertIsNone(waveform_correspondence(first,rng.normal(0,.1,len(first))))
+        tone=.1*np.sin(np.arange(len(first))*2*np.pi*440/8000)
+        self.assertIsNone(waveform_correspondence(tone,tone))
+        self.assertIsNone(waveform_correspondence(np.zeros(len(first)),np.zeros(len(first))))
+        with self.assertRaises(ValueError):waveform_correspondence(first[:100],second[:100])
+
+    def test_disagreeing_anchors_fail_closed(self):
+        import numpy as np
+        from bridge.audio_alignment import waveform_correspondence
+        rng=np.random.default_rng(31)
+        a=rng.normal(0,.1,48000)
+        b=np.r_[np.roll(a[:24000],400),np.roll(a[24000:],800)]
+        self.assertIsNone(waveform_correspondence(a,b))
+
+
 if __name__ == '__main__':
     unittest.main()

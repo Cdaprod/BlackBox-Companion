@@ -667,3 +667,54 @@ def test_accounting_cleanup_failure_does_not_strand_execution_mutex(studio,monke
     assert not service.lock.locked()
     assert key not in service.cancellations and key not in service.tasks
     assert not list(service.root.glob('.work-*'))
+
+def test_waveform_review_uses_exact_leased_intervals_and_persists_receipt(studio,tmp_path):
+    import numpy as np
+    import wave
+    from contextlib import contextmanager
+    native,_,service,app,allowed,paths=studio
+    rng=np.random.default_rng(83)
+    pcm=rng.integers(-8000,8000,64000,dtype=np.int16)
+    lag=1739
+    shifted=np.r_[np.zeros(lag,dtype=np.int16),pcm[:-lag]]
+    ids=[];mapped={};leases=[]
+    owner=native.pair('Waveform synthetic sources')['agent_id']
+    for i,raw in enumerate((pcm,shifted)):
+        wav=tmp_path/f'wave-{i}.wav';video=tmp_path/f'wave-{i}.mov'
+        with wave.open(str(wav),'wb') as stream:
+            stream.setnchannels(1);stream.setsampwidth(2);stream.setframerate(8000);stream.writeframes(raw.astype('<i2').tobytes())
+        subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=red:s=320x180:r=30:d=8',
+                        '-i',str(wav),'-c:v','libx264','-threads','1','-c:a','pcm_s16le','-shortest',str(video)],
+                       check=True,capture_output=True)
+        asset=native.discover(owner,Discovery(assets=[dict(local_identifier=f'wave-{i}',revision='r1',filename=video.name,duration=8,width=320,height=180)]))['assets'][0]['asset_id']
+        mapped[asset]=video
+        ids.append(native.clip(VirtualClip(asset_id=asset,revision='r1',start=1,end=7,name='Waveform test'))['clip_id'])
+    composition=native.production.compose(Composition(name='Bounded waveform review',selection_ids=ids,output=Output(container='mp4',width=320,height=180,fit='contain')))
+    revision=composition['revision_id'];plan=native.production.render_plan(revision)
+    @contextmanager
+    def resolve(scope,check):
+        assert scope['intervals_us']==((1000000,7000000),)
+        assert scope['plan_id']==plan['plan_id']
+        leases.append(scope['asset_id'])
+        try:yield mapped[scope['asset_id']]
+        finally:leases.remove(scope['asset_id'])
+    service.resolve_scoped=resolve
+    endpoint=f'/api/media/compositions/{revision}/stream-review'
+    body={'plan_id':plan['plan_id'],'confirmed':True,'alignment_review':True}
+    with TestClient(app) as client:
+        assert client.post(endpoint,json=body).status_code==401
+        response=client.post(endpoint,headers={'x-test':'owner'},json=body)
+        assert response.status_code==200,response.text[:200]
+    assert not leases and not list(service.root.iterdir())
+    with native.r.db() as db:
+        rows=db.execute('select payload from render_jobs where revision=?',(revision,)).fetchall()
+    assert len(rows)==1
+    receipt=json.loads(rows[0][0])
+    evidence=receipt['audio_alignment']
+    assert evidence['state']=='matched' and evidence['waveform_correspondence_verified']
+    assert abs(evidence['lag_samples']-lag)<=1
+    assert not evidence['musical_continuity_verified'] and not evidence['splice_authorized']
+    assert all(x['interval']['start']==1000000 and x['interval']['end']==7000000 for x in evidence['sources'])
+    assert {x['source_sha256'] for x in evidence['sources']}=={file_digest(x) for x in mapped.values()}
+    assert receipt['artifact']['sha256']==hashlib.sha256(response.content).hexdigest()
+    assert not receipt['media_written'] and not receipt['publishing_allowed']

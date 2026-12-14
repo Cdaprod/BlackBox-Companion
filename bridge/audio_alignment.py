@@ -181,3 +181,45 @@ def event_overlap_candidates(sources, records, *, max_pairs=400, limit=40):
                 'second_asset_id':kb[0],'second_revision':kb[1],**match})
     matches.sort(key=lambda m:(-m['similarity'],-m['matched_bins'],m['first_asset_id'],m['second_asset_id']))
     return matches[:limit],{'compared_pairs':len(pairs),'truncated':truncated or len(matches)>limit}
+
+
+def waveform_correspondence(first, second, *, sample_rate=8000, max_lag_ms=1000):
+    """Bounded PCM correspondence; positive lag means second occurs later.
+
+    Two disjoint anchors must agree on a unique lag. This verifies signal
+    correspondence, not musical identity, continuity or permission to splice.
+    """
+    import numpy as np
+    if sample_rate!=8000 or type(max_lag_ms) is not int or not 1<=max_lag_ms<=1000:
+        raise ValueError('Invalid waveform review budget')
+    a=np.asarray(first,dtype=np.float64);b=np.asarray(second,dtype=np.float64)
+    if a.ndim!=1 or b.ndim!=1 or len(a)!=len(b) or not 4*sample_rate<=len(a)<=12*sample_rate:
+        raise ValueError('Waveform review requires equal bounded 4–12 second intervals')
+    if not np.isfinite(a).all() or not np.isfinite(b).all():raise ValueError('Invalid PCM')
+    lag=max_lag_ms*sample_rate//1000
+    middle=len(a)//2
+    results=[]
+    for start,end in ((lag,middle),(middle,len(a)-lag)):
+        x=a[start:end];x=x-x.mean()
+        y=b[start-lag:end+lag]
+        energy=np.dot(x,x)
+        if energy/len(x)<1e-6:return None
+        n=len(x);size=1<<(len(y)+n-2).bit_length()
+        corr=np.fft.irfft(np.fft.rfft(y,size)*np.fft.rfft(x[::-1],size),size)[n-1:n+2*lag]
+        sums=np.r_[0.,np.cumsum(y)];sq=np.r_[0.,np.cumsum(y*y)]
+        variance=sq[n:]-sq[:-n]-(sums[n:]-sums[:-n])**2/n
+        score=corr/np.sqrt(energy*np.maximum(variance,1e-20))
+        score[variance/n<1e-6]=-1.
+        best=int(np.argmax(score));peak=float(score[best])
+        alternatives=score.copy();radius=sample_rate//50
+        alternatives[max(0,best-radius):best+radius+1]=-1.
+        runner=float(alternatives.max())
+        if peak<.80 or peak-runner<.08:return None
+        results.append((best-lag,peak,peak-runner))
+    if abs(results[0][0]-results[1][0])>sample_rate//200:return None
+    return {'basis':'two_anchor_normalized_pcm_correlation','lag_samples':round(sum(r[0] for r in results)/2),
+            'sample_rate':sample_rate,'anchor_lags_samples':[r[0] for r in results],
+            'minimum_correlation':round(min(r[1] for r in results),6),
+            'minimum_peak_margin':round(min(r[2] for r in results),6),
+            'waveform_correspondence_verified':True,'musical_continuity_verified':False,
+            'splice_authorized':False}
