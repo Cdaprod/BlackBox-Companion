@@ -2,6 +2,14 @@
 
 Updated 2026-12-14. Active engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
 
+## Multitrack fidelity and live disconnect acceptance — 2026-12-14
+
+Deployed source `c1c2ecf5ad33780d4dc48ecb55352dc93dc334fb`, image `sha256:bd0628e1d75148570d286d0534d55d14b6ba023d9f7e7807020420552b4aa301`. Ordinary and multitrack rendering share absolute picture-cut frame quantization. Regression verifies 13 picture intervals, six fractional B-roll insertions, every decoded frame (60/60), source-time-dependent colors, independent 440 Hz dialogue, and no generated output file. Focused suite: 46 passed; guarded deployment `52c880bbe8df43c98ab3ec607c842393` exit 0, 42 exact source hashes and unchanged image configuration verified. Independent health inspection preserved actual streaming receipt `a134f8ceac63d7358421c69ce4531588`.
+
+Live disconnect acceptance `8b4149ba86e94edb97be2fb0d38e0ffc` passed using the previously authorized exact composition and plan: client disconnected after one PhotoKit source buffer was observed; new job `8dd8be6f40187192fdcd70b644e24cd2` ended cancelled, buffer ledger returned to zero in 0.203 seconds, both render roots empty, 512 MiB tmpfs free. No generated video or external delivery. EDIT-03 remains Partial: actual independent-dialogue multitrack library acceptance, additional cancellation phases and physical-device playback still require evidence.
+
+Hydration snapshot from the live performance endpoint: 3600-second telemetry window, 118 receipts, 378 images, 119 forward passes, 5689.8 ms mean request, active batch limit 2, peak host RSS 2,695,397,376 bytes. Recovery routes show large cumulative deferral counts (caption 9104, speech 8481, description 11215, poster 12255), not unique missing assets. These observations are not a controlled vector-throughput benchmark; PERF-01 remains Partial.
+
 ## Live fragmented audiovisual acceptance — 2026-12-14
 
 EDIT-03 bounded streaming acceptance increment: deployed bridge `12d86f24bf11e7744d347ac186d66bacbe3be6bf`, image `sha256:dd1b8dbd117496674032f1a76f0135de0b89fd0bab3156011b91b1994f5a08f0`. Guarded deployment job `37d43bd9de0a477b829311c1ff5b498d` passed, and independent inspection confirmed healthy container, exact committed HTTPS dashboard bytes, clean signed running native agent at `195cd54c393c121bd693217f9c10e435cf9d8889`.
