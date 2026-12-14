@@ -2,6 +2,14 @@
 
 Updated 2026-12-14. Active engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
 
+## Live fragmented audiovisual acceptance — 2026-12-14
+
+EDIT-03 bounded streaming acceptance increment: deployed bridge `12d86f24bf11e7744d347ac186d66bacbe3be6bf`, image `sha256:dd1b8dbd117496674032f1a76f0135de0b89fd0bab3156011b91b1994f5a08f0`. Guarded deployment job `37d43bd9de0a477b829311c1ff5b498d` passed, and independent inspection confirmed healthy container, exact committed HTTPS dashboard bytes, clean signed running native agent at `195cd54c393c121bd693217f9c10e435cf9d8889`.
+
+Actual authorized two-source PhotoKit stream job `ee6a7b03388c4648aa37cee6d12023b2` passed on the identical composition and plan from the failed timing test. Planned duration 19.805001 s; decoded video 594 frames, 0–19.833333 s; decoded audio 930 frames, 0–19.840 s. Original start tolerance 50 ms and end tolerance 120 ms were unchanged. First byte 9.511 s, total 21.761 s. Stream 6,358,573 bytes; durable encoder receipt `a134f8ceac63d7358421c69ce4531588`, SHA-256 `0cd800949b02af15b5c7d500a7b6c2d8462fc1ce60c12ab5f251d169a2534c65`. Independent post-stream inspection found zero source-buffer ledger rows, both private render roots empty and all 512 MiB tmpfs capacity free. No persistent generated media or external delivery.
+
+Post-cutover inventory: 54,114 vectors, 2,676 caption-lineage rows, 8,820 poster rows, 8,818 poster descriptions; both poster lanes remained enabled. Destination staging capability endpoint reports unconfigured, uncommissioned and publication unauthorized. Regression evidence for the deployed source: 70 passed and 8 subtests passed. EDIT-03 remains Partial pending broader multitrack, source-interval fidelity and live cancellation coverage; browser playback on physical devices and external destination acceptance are not established by this test.
+
 | ID | Status | Completion test |
 |---|---|---|
 | INF-01 | Verified | Immutable dashboard serves exact release bytes, TLS and auth preserved; repeat upgrade without truncation. |
