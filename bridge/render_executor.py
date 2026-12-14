@@ -22,13 +22,13 @@ try:
     from .render_request import build_render_request, PROFILE
     from .derivative_lineage import prepare_draft
     from .deliverable_contract import build_deliverable_draft
-    from .multitrack_render import build_track_render_plan, filter_graph
+    from .multitrack_render import build_track_render_plan, filter_graph, picture_filter
 except ImportError:
     from render_plan import digest
     from render_request import build_render_request, PROFILE
     from derivative_lineage import prepare_draft
     from deliverable_contract import build_deliverable_draft
-    from multitrack_render import build_track_render_plan, filter_graph
+    from multitrack_render import build_track_render_plan, filter_graph, picture_filter
 
 
 class RenderCancelled(Exception):
@@ -123,11 +123,9 @@ def encoding_command(plan, inputs, infos):
         # Quantize absolute cut boundaries, not individual clip lengths.
         # Independent audio concatenation prevents video rounding from
         # introducing accumulated silence at every cut.
+        graph,previous_frame=picture_filter(i,{**segment,'timeline_start':elapsed},width,height,previous_frame)
         elapsed+=segment['duration']
-        boundary=(elapsed*30+500000)//1000000
-        frames=boundary-previous_frame;previous_frame=boundary
-        if frames<1:raise ValueError('Source interval too short for a video frame')
-        filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/(30*TB),format=yuv420p[v{i}]')
+        filters.append(graph)
         videos.append(f'[v{i}]')
         if audio:
             tracks=[a for a in info['streams'] if a['codec_type']=='audio']

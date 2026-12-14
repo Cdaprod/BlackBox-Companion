@@ -57,13 +57,23 @@ def build_track_render_plan(draft,output=None):
     return {'plan_id':plan_id,'request_id':digest({'kind':'multitrack_render_request','plan_id':plan_id}),'plan':plan,'execution_authorized':False,'publishing_allowed':False}
 
 
+def picture_filter(index, segment, width, height, previous_frame):
+    """Use absolute timeline boundaries so fractional cuts cannot accumulate drift."""
+    start=segment['source_interval']['start']/1000000
+    duration=segment['duration']/1000000
+    boundary=((segment['timeline_start']+segment['duration'])*30+500000)//1000000
+    frames=boundary-previous_frame
+    if frames<1:raise ValueError('Source interval too short for a video frame')
+    return (f'[{index}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/(30*TB),format=yuv420p[v{index}]',boundary)
+
+
 def filter_graph(plan,infos):
     """Return FFmpeg graph for independent picture/dialogue tracks."""
-    width=plan['output']['width'];height=plan['output']['height'];filters=[];videos=[];audios=[]
+    width=plan['output']['width'];height=plan['output']['height'];filters=[];videos=[];audios=[];previous_frame=0
     for i,s in enumerate(plan['segments']):
-        start=s['source_interval']['start']/1000000;duration=s['duration']/1000000
-        filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]');videos.append(f'[v{i}]')
-    filters.append(''.join(videos)+f'concat=n={len(videos)}:v=1:a=0[v]')
+        graph,previous_frame=picture_filter(i,s,width,height,previous_frame)
+        filters.append(graph);videos.append(f'[v{i}]')
+    filters.append(''.join(videos)+f'concat=n={len(videos)}:v=1:a=0,setpts=N/(30*TB)[v]')
     for j,s in enumerate(plan['dialogue_segments']):
         i=len(videos)+j;start=s['source_interval']['start']/1000000;duration=s['duration']/1000000
         if len([v for v in infos[i]['streams'] if v['codec_type']=='audio'])!=1:raise ValueError('Dialogue requires exactly one measured audio stream')

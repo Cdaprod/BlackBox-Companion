@@ -151,3 +151,52 @@ def test_fragmented_and_staged_share_independent_dialogue_graph(studio):
     crossings=sum((a>=0)!=(b>=0) for a,b in zip(samples,samples[1:]))
     assert 420<crossings*48000/(2*len(samples))<460
     assert not list(executor.root.iterdir())
+
+
+def test_fractional_multitrack_cuts_preserve_source_offsets_and_dialogue(studio,tmp_path):
+    import io
+    import time
+    from bridge.render_executor import encoding_command,probe
+    native,_,executor,_,_,paths=studio
+    red,blue=list(paths)
+    # Distinct source-time colors: selecting the wrong offset gives yellow.
+    pattern=tmp_path/'offset-pattern.mp4'
+    subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=yellow:s=320x180:r=30:d=1',
+                    '-f','lavfi','-i','color=blue:s=320x180:r=30:d=1',
+                    '-filter_complex','[0:v][1:v]concat=n=2:v=1:a=0[v]','-map','[v]',
+                    '-c:v','libx264','-threads','1','-pix_fmt','yuv420p',str(pattern)],
+                   check=True,capture_output=True)
+    d=draft(paths)
+    overlays=[]
+    for i in range(6):
+        start=1_100_000+i*140_000
+        length=113_333
+        overlays.append(dict(asset_id=blue,revision='r1',start_us=start,end_us=start+length,
+                             duration_us=length,timeline_start_us=150_000+i*300_000,
+                             evidence_id='visual'+str(i),supports_evidence_id='speech1'))
+    d['content']['tracks']['broll']=overlays
+    plan=build_track_render_plan(d,dict(container='mp4',width=320,height=180,fit='contain'))['plan']
+    assert len(plan['segments'])==13
+    sources={red:paths[red],blue:pattern}
+    inputs=[sources[s['source']['asset_id']] for s in plan['segments']+plan['dialogue_segments']]
+    command=encoding_command(plan,inputs,[probe(p) for p in inputs])
+    stream=io.BytesIO()
+    executor._render_fragmented(command,stream.write,lambda:None,maximum_bytes=1024*1024,
+                                deadline=time.monotonic()+60)
+    data=stream.getvalue()
+    raw=subprocess.check_output(['ffmpeg','-v','error','-xerror','-i','pipe:0','-map','0:v:0',
+                                 '-vf','scale=1:1','-fps_mode','passthrough','-f','rawvideo','-pix_fmt','rgb24','pipe:1'],input=data)
+    assert len(raw)==60*3
+    for i in range(60):
+        # Absolute cut boundaries rounded to nearest 30 fps frame.
+        broll=any((s['timeline_start_us']*30+500000)//1000000<=i<
+                  ((s['timeline_start_us']+s['duration_us'])*30+500000)//1000000 for s in overlays)
+        pixel=raw[i*3:i*3+3];channel=2 if broll else 0
+        assert pixel[channel]>200 and sum(pixel)-pixel[channel]<60,(i,pixel)
+    pcm=subprocess.check_output(['ffmpeg','-v','error','-xerror','-i','pipe:0','-vn','-ac','1',
+                                 '-ar','48000','-f','s16le','pipe:1'],input=data)
+    assert abs(len(pcm)/96000-2)<=.12
+    samples=struct.unpack('<'+'h'*(len(pcm)//2),pcm)
+    crossings=sum((a>=0)!=(b>=0) for a,b in zip(samples,samples[1:]))
+    assert 420<crossings*48000/(2*len(samples))<460
+    assert not list(executor.root.iterdir())
