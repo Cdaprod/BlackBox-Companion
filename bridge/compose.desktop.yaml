@@ -1,0 +1,55 @@
+# Desktop-only Ollama GPU inference; never merge with compose.yaml.
+# Run: docker compose -f bridge/compose.desktop.yaml up -d --wait
+# Default is loopback-only. Use a private authenticated HTTPS tunnel/proxy
+# (e.g. host Tailscale Serve) to reach it from the MacBook.
+# For direct LAN access, explicitly set COMPANION_DESKTOP_BIND_IP to the
+# desktop LAN interface and restrict access to the MacBook at the host firewall.
+# Ollama itself has no authentication. Never expose it to the internet.
+# Use a stable DNS hostname (LAN DNS or private tunnel DNS) for OLLAMA_URL
+# in the controller's existing bridge/.env, then perform a guarded bridge
+# deployment. Removing that override restores local inference.
+# Apple Vision, MLX, PhotoKit, databases, and query inference stay on the Mac.
+name: blackbox-companion-inference
+services:
+  ollama:
+    image: ${COMPANION_DESKTOP_OLLAMA_IMAGE:-ollama/ollama:latest}
+    restart: unless-stopped
+    ports:
+      - "${COMPANION_DESKTOP_BIND_IP:-127.0.0.1}:${COMPANION_DESKTOP_PORT:-11434}:11434"
+    volumes:
+      - ollama-models:/root/.ollama
+    environment:
+      OLLAMA_HOST: "0.0.0.0:11434"
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_KEEP_ALIVE: "5m"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+  ollama-model-init:
+    image: ${COMPANION_DESKTOP_OLLAMA_IMAGE:-ollama/ollama:latest}
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3-vl:2b-instruct}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - 'case "$$OLLAMA_MODEL" in *-cloud*) exit 1;; esac; ollama show "$$OLLAMA_MODEL" >/dev/null 2>&1 || exec ollama pull "$$OLLAMA_MODEL"'
+    depends_on:
+      ollama:
+        condition: service_healthy
+    restart: "no"
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  ollama-models:
