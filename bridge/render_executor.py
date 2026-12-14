@@ -730,6 +730,97 @@ class RenderExecutor:
                 self._save(job,state='failed',error='Source lease cleanup failed')
                 raise
 
+    @contextmanager
+    def _stage_scoped_tracks(self, job, preflight, request, check):
+        """Normalize exact authorized intervals before releasing each original.
+
+        The stage is private and accounted in the existing buffer ledger. Keep
+        original content hashes in lineage; staged bytes are never source receipts.
+        """
+        plan=preflight['plan'];picture=plan['segments'];dialogue=plan['dialogue_segments']
+        segments=picture+dialogue;width=plan['output']['width'];height=plan['output']['height']
+        stage_id=uuid.uuid4().hex;stage=self.root/('.work-'+stage_id)
+        budget=96*1024**2;accounting=self._output_accounting()
+        paths={};hashes={};staged_hashes={}
+        identities={}
+        for index,segment in enumerate(segments):
+            source=segment['source'];identity=(source['asset_id'],source['revision'])
+            identities.setdefault(identity,[]).append((index,segment))
+        stage.mkdir(mode=0o700)
+        try:
+            if accounting:
+                with self.r.db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    accounting.reserve_buffer(db,stage_id,self.root,budget,'render-stage')
+            for identity,items in identities.items():
+                check()
+                intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end']) for _,s in items}))
+                scope=MappingProxyType({'job_id':job['job_id'],'composition_revision':job['revision'],
+                    'plan_id':preflight['plan_id'],'request_id':request['request_id'],
+                    'asset_id':identity[0],'revision':identity[1],'intervals_us':intervals})
+                representation=self.resolve_scoped(scope,check)
+                if not isinstance(representation,AbstractContextManager):
+                    raise ValueError('Scoped source resolver must supply a managed lease')
+                with representation as source_path:
+                    check();original=Path(source_path).resolve(strict=True)
+                    info=probe(original,check);sha=file_digest(original,check)
+                    if len([x for x in info['streams'] if x['codec_type']=='video'])!=1:
+                        raise ValueError('Exactly one source video stream required')
+                    duration=float(info['format']['duration'])
+                    for index,segment in items:
+                        if segment.get('expected_source_sha256',sha)!=sha:
+                            raise ValueError('Source content differs from verified alignment receipt')
+                        if duration*1000000+1<segment['source_interval']['end']:
+                            raise ValueError('Source interval exceeds measured duration')
+                        remaining=budget-sum(x.stat().st_size for x in stage.iterdir())
+                        if remaining<=0:raise ValueError('Bounded interval staging capacity exhausted')
+                        command=['ffmpeg','-v','error','-xerror','-nostdin','-threads','2','-i',str(original)]
+                        if index<len(picture):
+                            previous=(segment['timeline_start']*30+500000)//1000000
+                            graph,boundary=picture_filter(0,segment,width,height,previous)
+                            target=stage/(str(index)+'.mkv')
+                            command+=['-filter_complex_threads','1','-filter_complex',graph,'-map','[v0]','-an',
+                                '-c:v','libx264','-preset','ultrafast','-crf','0','-threads','2','-pix_fmt','yuv420p']
+                        else:
+                            if len([x for x in info['streams'] if x['codec_type']=='audio'])!=1:
+                                raise ValueError('Dialogue requires exactly one measured audio stream')
+                            target=stage/(str(index)+'.wav')
+                            start=segment['source_interval']['start']/1000000;length=segment['duration']/1000000
+                            command+=['-vn','-map','0:a:0','-af',
+                                f'atrim=start={start:.6f}:duration={length:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={length:.6f}',
+                                '-c:a','pcm_f32le']
+                        checked_process(command+['-fs',str(remaining),'-y',str(target)],check,timeout=120)
+                        if target.stat().st_size>remaining:raise ValueError('Bounded interval staging capacity exceeded')
+                        if index<len(picture):
+                            measured=json.loads(checked_process(['ffprobe','-v','error','-count_frames','-select_streams','v:0',
+                                '-show_entries','stream=nb_read_frames,width,height','-of','json',str(target)],
+                                check,timeout=30,maximum_output=65536))['streams']
+                            if len(measured)!=1 or int(measured[0].get('nb_read_frames',0))!=boundary-previous or (measured[0]['width'],measured[0]['height'])!=(width,height):
+                                raise ValueError('Staged picture interval incomplete')
+                        else:
+                            measured=probe(target,check)['streams']
+                            if len(measured)!=1 or int(measured[0]['sample_rate'])!=48000 or abs(int(measured[0].get('duration_ts',0))-round(segment['duration']*48000/1000000))>1:
+                                raise ValueError('Staged dialogue interval incomplete')
+                        paths[index]=target;staged_hashes[target]=file_digest(target,check)
+                    if file_digest(original,check)!=sha:raise ValueError('Source content changed during staging')
+                    hashes[identity]=(None,sha)
+                check()
+            command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-threads','2']
+            for index in range(len(segments)):command+=['-i',str(paths[index])]
+            filters=[f'[{i}:v:0]setpts=N/(30*TB)[v{i}]' for i in range(len(picture))]
+            filters.append(''.join(f'[v{i}]' for i in range(len(picture)))+f'concat=n={len(picture)}:v=1:a=0,setpts=N/(30*TB)[v]')
+            if dialogue:
+                filters.extend(f'[{len(picture)+j}:a:0]asetpts=N/SR/TB[d{j}]' for j in range(len(dialogue)))
+                filters.append(''.join(f'[d{j}]' for j in range(len(dialogue)))+f'concat=n={len(dialogue)}:v=0:a=1[a]')
+            command+=['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
+            command+=['-map','[a]','-c:a','aac','-ar','48000'] if dialogue else ['-an']
+            command+=['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
+            yield command,hashes,staged_hashes
+        finally:
+            shutil.rmtree(stage)
+            if accounting:self._release_output_reservation(stage_id)
+
+
     def _run(self, job, preflight, request, cancelled):
         key = job['job_id'];work = self.root/('.work-'+key);final = self.root/key
         process = None
@@ -741,43 +832,48 @@ class RenderExecutor:
             work.mkdir(mode=0o700)
             self._check(preflight, request, cancelled)
             plan = preflight['plan'];segments = plan['segments'];multitrack=plan.get('kind')=='editorial_multitrack_render';all_segments=segments+plan.get('dialogue_segments',[]);inputs=[];hashes={};infos=[];resolved={}
-            for segment in all_segments:
-                source = segment['source'];identity=(source['asset_id'],source['revision'])
-                # Resolver owns provider/network policy. Never accept request-supplied paths.
-                if identity not in resolved:
-                    self._check(preflight,request,cancelled)
-                    if self.resolve_scoped is None:
-                        representation=self.resolve(dict(source))
-                    else:
-                        intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end'])
-                            for s in all_segments if s['source']==source}))
-                        scope=MappingProxyType({'job_id':key,'composition_revision':job['revision'],
-                            'plan_id':preflight['plan_id'],'request_id':request['request_id'],
-                            'asset_id':source['asset_id'],'revision':source['revision'],'intervals_us':intervals})
-                        representation=self.resolve_scoped(scope,lambda:self._check(preflight,request,cancelled))
-                        if isinstance(representation,(str,os.PathLike)) or not isinstance(representation,AbstractContextManager):
-                            raise ValueError('Scoped source resolver must supply a managed lease')
-                    if not isinstance(representation,(str,os.PathLike)) and isinstance(representation,AbstractContextManager):
-                        representation=sources.enter_context(representation)
-                    # Resolution may block; do not read a representation after revocation.
-                    self._check(preflight,request,cancelled)
-                    path=Path(representation).resolve(strict=True)
-                    if not path.is_file():raise ValueError('Source representation unavailable')
-                    resolved[identity]=(path,probe(path,check),file_digest(path,check))
-                path,info,source_hash=resolved[identity]
-                if segment.get('expected_source_sha256',source_hash)!=source_hash:
-                    raise ValueError('Source content differs from verified alignment receipt')
-                videos=[s for s in info['streams'] if s['codec_type']=='video']
-                if len(videos)!=1:raise ValueError('Exactly one source video stream required')
-                duration=float(info['format']['duration'])
-                if duration*1000000+1 < segment['source_interval']['end']:
-                    raise ValueError('Source interval exceeds measured duration')
-                inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
+            staged = multitrack and self.ephemeral and self.resolve_scoped is not None and not plan.get('splice_review')
+            staged_hashes={}
+            if staged:
+                command,hashes,staged_hashes=sources.enter_context(self._stage_scoped_tracks(job,preflight,request,check))
+            else:
+                for segment in all_segments:
+                    source = segment['source'];identity=(source['asset_id'],source['revision'])
+                    # Resolver owns provider/network policy. Never accept request-supplied paths.
+                    if identity not in resolved:
+                        self._check(preflight,request,cancelled)
+                        if self.resolve_scoped is None:
+                            representation=self.resolve(dict(source))
+                        else:
+                            intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end'])
+                                for s in all_segments if s['source']==source}))
+                            scope=MappingProxyType({'job_id':key,'composition_revision':job['revision'],
+                                'plan_id':preflight['plan_id'],'request_id':request['request_id'],
+                                'asset_id':source['asset_id'],'revision':source['revision'],'intervals_us':intervals})
+                            representation=self.resolve_scoped(scope,lambda:self._check(preflight,request,cancelled))
+                            if isinstance(representation,(str,os.PathLike)) or not isinstance(representation,AbstractContextManager):
+                                raise ValueError('Scoped source resolver must supply a managed lease')
+                        if not isinstance(representation,(str,os.PathLike)) and isinstance(representation,AbstractContextManager):
+                            representation=sources.enter_context(representation)
+                        # Resolution may block; do not read a representation after revocation.
+                        self._check(preflight,request,cancelled)
+                        path=Path(representation).resolve(strict=True)
+                        if not path.is_file():raise ValueError('Source representation unavailable')
+                        resolved[identity]=(path,probe(path,check),file_digest(path,check))
+                    path,info,source_hash=resolved[identity]
+                    if segment.get('expected_source_sha256',source_hash)!=source_hash:
+                        raise ValueError('Source content differs from verified alignment receipt')
+                    videos=[s for s in info['streams'] if s['codec_type']=='video']
+                    if len(videos)!=1:raise ValueError('Exactly one source video stream required')
+                    duration=float(info['format']['duration'])
+                    if duration*1000000+1 < segment['source_interval']['end']:
+                        raise ValueError('Source interval exceeds measured duration')
+                    inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
             self._check(preflight, request, cancelled)
             width=plan['output']['width'];height=plan['output']['height']
             audio=plan['audio']=='preserve'
             maximum_output=self._reserve_output(key)
-            command=encoding_command(plan,inputs,infos)
+            if not staged:command=encoding_command(plan,inputs,infos)
             command += ['-fs',str(maximum_output),'-y','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]
             self._save(job,state='rendering')
             with open(work/'encoder.log','w') as error:
@@ -819,7 +915,9 @@ class RenderExecutor:
             self._save(job,state='validating')
             self._check(preflight, request, cancelled)
             for path,expected in hashes.values():
-                if file_digest(path,check)!=expected:raise ValueError('Source content changed during rendering')
+                if path is not None and file_digest(path,check)!=expected:raise ValueError('Source content changed during rendering')
+            for path,expected in staged_hashes.items():
+                if file_digest(path,check)!=expected:raise ValueError('Staged interval content changed during rendering')
             output=work/'video.mp4'
             if output.stat().st_size>maximum_output:
                 raise ValueError('Staged output exceeded admitted capacity; use bounded streaming')

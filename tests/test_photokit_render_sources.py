@@ -245,3 +245,42 @@ def test_render_waits_for_background_acquisition_without_expanding_policy(provid
     assert native.acquisition.status()['policy']==before['policy']
     service.release_temporary(job['job_id'])
     assert not list(sources.root.iterdir())
+
+
+def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monkeypatch):
+    from bridge.multitrack_render import build_track_render_plan
+    from test_multitrack_render import draft
+    import subprocess,struct,math
+    native,composition,service,app,paths,sources,owner=provider
+    d=draft(paths)
+    # Real saved-plan authority is exercised by the separate API tests.
+    monkeypatch.setattr(native.production,'get_track_draft',lambda *args:d)
+    output=dict(container='mp4',width=320,height=180,fit='contain')
+    plan=build_track_render_plan(d,output)
+    before={asset:file_digest(path) for asset,path in paths.items()}
+    sources.issue(plan,True)
+    job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+    for _ in range(2):
+        source=claim(sources,owner)
+        # At acquisition of the next source, no previous original may remain.
+        assert len(list(sources.root.glob('*/source.mov')))==1
+        deliver(native,sources,owner,source,paths[source['asset_id']])
+    result=wait(service,job['job_id'])
+    assert result['state']=='completed',result
+    video=service.output(job['job_id'],'video')
+    for timestamp,channel in ((.25,0),(.75,2),(1.75,0)):
+        pixel=subprocess.check_output(['ffmpeg','-v','error','-ss',str(timestamp),'-i',str(video),'-frames:v','1','-vf','scale=1:1','-f','rawvideo','-pix_fmt','rgb24','-'])
+        assert pixel[channel]>200 and sum(pixel)-pixel[channel]<60
+    raw=subprocess.check_output(['ffmpeg','-v','error','-ss','0.65','-t','0.5','-i',str(video),'-vn','-ac','1','-ar','48000','-f','s16le','-'])
+    samples=struct.unpack('<'+'h'*(len(raw)//2),raw)
+    assert math.sqrt(sum(x*x for x in samples)/len(samples))>1000
+    crossings=sum((a>=0)!=(b>=0) for a,b in zip(samples,samples[1:]))
+    assert 420<crossings*48000/(2*len(samples))<460
+    import json
+    manifest=json.loads(service.output(job['job_id'],'metadata').read_text())
+    assert manifest['lineage']['source_content_sha256']==before
+    assert manifest['publishing_allowed'] is False
+    assert not list(sources.root.iterdir()) and not list(service.root.glob('.work-*'))
+    service.release_temporary(job['job_id'])
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
