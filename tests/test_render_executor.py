@@ -509,6 +509,31 @@ def test_fragmented_mp4_pipe_actual_audiovisual_backpressure(studio):
     streams=json.loads(decoded.stdout)['streams']
     assert {stream['codec_type'] for stream in streams}=={'audio','video'}
     assert not (service.root/'video.mp4').exists()
+    # Twelve non-frame-aligned intervals expose cumulative rounding drift.
+    from bridge.render_executor import encoding_command
+    segments=[{'duration':1650417,'source_interval':{'start':100000,'end':1750417}} for _ in range(12)]
+    plan={'segments':segments,'duration':sum(s['duration'] for s in segments),
+          'output':{'width':320,'height':180},'audio':'preserve'}
+    inputs=[media[i%2] for i in range(12)]
+    command=encoding_command(plan,inputs,[probe(path) for path in inputs])
+    output=io.BytesIO()
+    service._render_fragmented(command,output.write,gate,maximum_bytes=4*1024*1024,
+                               deadline=time.monotonic()+60)
+    decoded=subprocess.run(['ffmpeg','-v','error','-xerror','-i','pipe:0',
+                            '-map','0:v:0','-map','0:a:0','-f','framemd5','pipe:1'],
+                           input=output.getvalue(),capture_output=True,check=True)
+    from fractions import Fraction
+    bases={};bounds={}
+    for line in decoded.stdout.decode().splitlines():
+        if line.startswith('#tb '):
+            key,value=line[4:].split(':',1);bases[int(key)]=Fraction(value.strip())
+        elif line and not line.startswith('#'):
+            fields=line.split(',');key=int(fields[0]);pts=int(fields[2]);end=pts+int(fields[3])
+            lo,hi=bounds.get(key,(pts,end));bounds[key]=(min(lo,pts),max(hi,end))
+    assert len(bounds)==2
+    for key,(lo,hi) in bounds.items():
+        assert abs(float(lo*bases[key]))<=.05
+        assert abs(float(hi*bases[key])-plan['duration']/1e6)<=.12
 
 def test_fragmented_mp4_pipe_fail_closed_capacity_and_revocation(studio):
     import io

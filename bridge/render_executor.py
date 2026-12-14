@@ -116,19 +116,27 @@ def encoding_command(plan, inputs, infos):
         command += ['-filter_complex_threads','1','-filter_complex',graph,'-map','[v]']
         command += (['-map','[a]','-c:a','aac','-ar','48000'] if audio else ['-an'])
         return command+['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
-    filters=[];concat=[]
+    filters=[];videos=[];audios=[];elapsed=0;previous_frame=0
     for i,(segment,info) in enumerate(zip(segments,infos)):
         start=segment['source_interval']['start']/1000000
         duration=segment['duration']/1000000
-        filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]')
-        concat.append(f'[v{i}]')
+        # Quantize absolute cut boundaries, not individual clip lengths.
+        # Independent audio concatenation prevents video rounding from
+        # introducing accumulated silence at every cut.
+        elapsed+=segment['duration']
+        boundary=(elapsed*30+500000)//1000000
+        frames=boundary-previous_frame;previous_frame=boundary
+        if frames<1:raise ValueError('Source interval too short for a video frame')
+        filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,tpad=stop_mode=clone:stop=2,trim=end_frame={frames},setpts=N/(30*TB),format=yuv420p[v{i}]')
+        videos.append(f'[v{i}]')
         if audio:
             tracks=[a for a in info['streams'] if a['codec_type']=='audio']
             if len(tracks)>1:
                 raise ValueError('Multiple audio tracks require explicit selection')
             filters.append((f'[{i}:a:0]atrim=start={start:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration:.6f}[a{i}]') if tracks else (f'anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6f}[a{i}]'))
-            concat.append(f'[a{i}]')
-    filters.append(''.join(concat)+f'concat=n={len(segments)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
+            audios.append(f'[a{i}]')
+    filters.append(''.join(videos)+f'concat=n={len(segments)}:v=1:a=0,setpts=N/(30*TB)[v]')
+    if audio:filters.append(''.join(audios)+f'concat=n={len(segments)}:v=0:a=1[a]')
     command += ['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
     command += (['-map','[a]','-c:a','aac','-ar','48000'] if audio else ['-an'])
     command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
@@ -510,7 +518,10 @@ class RenderExecutor:
         if not command or command[0] != 'ffmpeg':
             raise ValueError('FFmpeg command required')
         check()
-        arguments = [*command, '-movflags',
+        # The empty initial moov cannot carry the normal edit list that
+        # compensates for H.264 decode reordering. Avoid that offset for
+        # pipe delivery rather than weakening the decoded timing checks.
+        arguments = [*command, '-bf', '0', '-movflags',
                      '+empty_moov+default_base_moof+frag_keyframe',
                      '-f', 'mp4', 'pipe:1']
         # A small stderr pipe can deadlock FFmpeg even when stdout is drained.
