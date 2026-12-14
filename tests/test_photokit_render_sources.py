@@ -92,8 +92,13 @@ def test_exact_grant_and_two_source_render(provider):
     assert before=={asset:file_digest(path) for asset,path in paths.items()}
     assert not list(sources.root.iterdir())
     with native.r.db() as db:
-        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        rows=db.execute('SELECT id,reserved FROM render_source_buffers').fetchall()
+        assert len(rows)==1 and rows[0][0]==key
+        assert rows[0][1]==sum(p.stat().st_size for p in (service.root/key).iterdir())
         assert db.execute("SELECT count(*) FROM acquisition_leases WHERE purpose='render_source' AND state='completed'").fetchone()[0]==2
+    service.release_temporary(key)
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
 
 
 @pytest.mark.parametrize('action',['cancel','revoke','bad_receipt','policy'])
@@ -179,3 +184,37 @@ def test_stream_source_grant_requires_explicit_owner_confirmation(provider):
     assert sources.revoke(issued['grant_id'])=={'revoked':True}
     with pytest.raises(PermissionError,match='Separate exact'):
         service.stream_saved(composition['revision_id'],plan['plan_id'],True,buffer.write)
+
+
+def test_source_completion_retains_reservation_atomically(provider):
+    """A failed retained-buffer handoff must not free the active reservation."""
+    import sqlite3
+    from bridge.photokit_render_sources import Lease
+    native,composition,service,app,paths,sources,owner=provider
+    plan=native.production.render_plan(composition['revision_id'])
+    source=plan['plan']['segments'][0]['source']
+    key='b'*48
+    with native.r.db() as db:
+        acquisition=native.acquisition.reserve(db,owner,source['asset_id'],source['revision'],'render_source')
+        db.execute('INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
+                   (key,str(sources.root),0,owner,acquisition['id']))
+        db.execute("""CREATE TRIGGER fail_retained_buffer BEFORE UPDATE ON render_source_buffers
+            BEGIN SELECT RAISE(ABORT,'fixture handoff failure'); END""")
+    raw=b'generated source receipt'
+    native.acquisition.finish(owner,acquisition['id'],len(raw),'active')
+    lease=Lease(key,{},owner,'fixture',acquisition,sources.root/'unused',lambda:None,
+                time.monotonic()+30,2,state='claimed',received=len(raw))
+    lease.checksum.update(raw)
+    sources.sessions[key]=lease
+    receipt=Complete(bytes=len(raw),sha256=lease.checksum.hexdigest(),native_copy_removed=True)
+    with pytest.raises(sqlite3.IntegrityError,match='fixture handoff failure'):
+        sources.complete(owner,key,receipt)
+    with native.r.db() as db:
+        assert db.execute('SELECT state FROM acquisition_leases WHERE id=?',(acquisition['id'],)).fetchone()[0]=='active'
+        assert db.execute('SELECT reserved FROM render_source_buffers WHERE id=?',(key,)).fetchone()[0]==0
+        db.execute('DROP TRIGGER fail_retained_buffer')
+    assert sources.complete(owner,key,receipt)=={'state':'ready','bytes':len(raw)}
+    with native.r.db() as db:
+        assert db.execute('SELECT state FROM acquisition_leases WHERE id=?',(acquisition['id'],)).fetchone()[0]=='completed'
+        assert db.execute('SELECT reserved FROM render_source_buffers WHERE id=?',(key,)).fetchone()[0]==len(raw)
+    sources.sessions.pop(key)

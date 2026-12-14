@@ -63,6 +63,49 @@ def test_budget_expiry_and_current_source_checks(native):
     assert reserve(broker,owner,asset) is None
 
 
+def test_processing_reservations_account_unwritten_bytes_without_double_counting(native,tmp_path,monkeypatch):
+    from collections import namedtuple
+    import bridge.acquisition_policy as module
+    broker,owner,asset=setup(native)
+    configure(broker,max_source_bytes=8*1024**2,max_concurrent=4,temporary_budget_bytes=256*1024**2)
+    root=tmp_path/'buffers';root.mkdir(mode=0o700)
+    usage=namedtuple('usage','total used free')
+    mib=1024**2
+    monkeypatch.setattr(module.shutil,'disk_usage',lambda _:usage(100*mib,0,100*mib))
+    first='a'*32
+    with broker.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        broker.reserve_buffer(db,first,root,80*mib,owner,headroom_bytes=0)
+    with broker.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        with pytest.raises(ValueError,match='shared processing storage'):
+            broker.reserve_buffer(db,'b'*32,root,30*mib,owner,headroom_bytes=0)
+    directory=root/first;directory.mkdir()
+    with (directory/'video.mp4').open('wb') as stream:stream.truncate(80*mib)
+    monkeypatch.setattr(module.shutil,'disk_usage',lambda _:usage(100*mib,80*mib,20*mib))
+    with broker.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        broker.reserve_buffer(db,'c'*32,root,20*mib,owner,headroom_bytes=0)
+
+
+def test_processing_reservations_count_coexisting_native_and_bridge_copies(native,tmp_path):
+    broker,owner,asset=setup(native)
+    configure(broker,max_source_bytes=8*1024**2,max_concurrent=4,temporary_budget_bytes=256*1024**2)
+    grant=reserve(broker,owner,asset)
+    root=tmp_path/'buffers';root.mkdir(mode=0o700)
+    with broker.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        broker.reserve_buffer(db,'a'*48,root,8*1024**2,owner,grant['id'],headroom_bytes=0)
+        # Native 8 MiB + bridge 8 MiB + output 232 MiB + next 8 MiB fits.
+        broker.reserve_buffer(db,'b'*32,root,232*1024**2,owner,headroom_bytes=0)
+        assert broker.has_capacity(db)
+        db.execute('UPDATE render_source_buffers SET reserved=reserved+1 WHERE id=?',('b'*32,))
+        assert not broker.has_capacity(db)
+    status=broker.status()
+    assert status['processing_buffer_reserved_bytes']==240*1024**2+1
+    assert status['temporary_accounted_bytes']==248*1024**2+1
+
+
 def test_audio_policy_grant_and_pause_preserve_local_lane(native):
     broker,owner,asset=setup(native)
     configure(broker)

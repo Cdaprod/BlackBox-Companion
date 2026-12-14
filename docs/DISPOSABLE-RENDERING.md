@@ -73,3 +73,26 @@ Do not equate a passing unit test or a built bridge image with verified native
 Photos rendering. End-to-end acceptance requires an operator-authorized
 current-revision Photos source, video **and** audio verification, successful
 review playback, cleanup evidence and independently checked rollback.
+
+## Fragmented streaming review
+
+`POST /api/media/compositions/{revision}/stream-review` consumes the same exact
+saved plan and separate execution grant, emitting fragmented H.264/AAC MP4.
+The browser uses MediaSource, 64 KiB appends and bounded forward/back buffers;
+it does not accumulate the entire output as a Blob. Closing the review aborts
+the HTTP reader and propagates cancellation into acquisition and encoding.
+Unsupported browsers retain the separately authorized temporary-render option.
+
+The producer records `completion_scope=encoder_output`; `transport_state`
+distinguishes a sent HTTP response from an interrupted transfer.
+`delivery_verified=false` remains explicit because server writes do not prove
+client receipt or successful playback. Streaming retains no output binary.
+
+The existing acquisition buffer ledger reserves outstanding tmpfs bytes and
+accounts for native staging separately from the bridge copy during transfer.
+Staged output reserves at most 256 MiB (or one quarter of the configured
+processing budget), plus 4 MiB for metadata, and keeps 64 MiB filesystem
+headroom. Final size checks supplement FFmpeg's approximate output limit.
+Expired/released artifacts release reservations only after file cleanup.
+PhotoKit private caches and FFmpeg resident memory are not measured by this
+storage ledger; actual host pressure remains governed separately.

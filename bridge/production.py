@@ -1926,6 +1926,8 @@ def install(app,production,require_auth):
         except ValueError as error:raise HTTPException(409,str(error))
         queue=Queue(maxsize=1)
         stop=threading.Event()
+        outcome={}
+        drained=False
         def put(kind,value=None):
             while not stop.is_set():
                 try:
@@ -1937,13 +1939,33 @@ def install(app,production,require_auth):
             try:
                 def sink(chunk):
                     if not put('chunk',chunk):raise RenderCancelled()
-                service.stream_saved(revision,body.plan_id,True,sink,
+                result=service.stream_saved(revision,body.plan_id,True,sink,
                                      maximum_bytes=body.maximum_bytes,cancel_event=stop)
+                outcome['job_id']=result['job_id']
                 put('end')
             except Exception as error:
                 put('error',error)
         worker=threading.Thread(target=producer,daemon=True)
         worker.start()
+        async def retire():
+            # A send failure can bypass async-generator finalization. Own worker
+            # lifetime at the response boundary as well as in the iterator.
+            import anyio
+            stop.set()
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(worker.join,4)
+            if worker.is_alive():
+                raise RuntimeError('Review stream cleanup exceeded bounded shutdown')
+        class ReviewResponse(StreamingResponse):
+            async def __call__(self,scope,receive,send):
+                sent=False
+                try:
+                    await super().__call__(scope,receive,send)
+                    sent=drained
+                finally:
+                    await retire()
+                    if outcome.get('job_id'):
+                        service.record_stream_transport(outcome['job_id'],'sent' if sent else 'interrupted')
         async def receive():
             while True:
                 if await req.is_disconnected():
@@ -1957,18 +1979,23 @@ def install(app,production,require_auth):
                                     'Review stream could not start')
             if kind!='chunk':raise HTTPException(409,'Empty review stream')
         except BaseException:
-            stop.set()
+            await retire()
+            if outcome.get('job_id'):
+                service.record_stream_transport(outcome['job_id'],'interrupted')
             raise
         async def iterator():
+            nonlocal drained
             try:
                 yield value
                 while True:
                     kind,chunk=await receive()
-                    if kind=='end':return
+                    if kind=='end':
+                        drained=True
+                        return
                     if kind=='error':raise RuntimeError('Review stream interrupted')
                     yield chunk
             finally:stop.set()
-        return StreamingResponse(iterator(),media_type='video/mp4',
+        return ReviewResponse(iterator(),media_type='video/mp4',
                                  headers={'Cache-Control':'private, no-store',
                                           'X-Composition-Delivery':'temporary-review-only',
                                           'X-Publishing-Allowed':'false'})

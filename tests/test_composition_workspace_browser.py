@@ -48,6 +48,8 @@ def test_multiclip_edit_order_trim_and_unavailable_render():
                     return r.fulfill(body=(ROOT / 'blackbox-portable-dashboard.html').read_text(), content_type='text/html')
                 if path.endswith('.js'):
                     return r.fulfill(body='', content_type='application/javascript')
+                if path.endswith('/renders') and r.request.method == 'GET':
+                    return r.fulfill(json={'revision': composition['revision_id'], 'jobs': [], 'executor_available': False})
                 if path == '/api/media/compositions' and r.request.method == 'POST':
                     submitted.append(r.request.post_data_json)
                     composition['revision_id'] = '3' * 64
@@ -82,7 +84,7 @@ def test_multiclip_edit_order_trim_and_unavailable_render():
             expect(panel).to_have_attribute('open', '')
             render = panel.locator('details').filter(has=page.get_by_text('Render & deliver', exact=True))
             render.locator('summary').click()
-            expect(render.get_by_role('status')).to_contain_text('source-resolution commissioning')
+            expect(render.get_by_role('status').last).to_contain_text('source-resolution commissioning')
             expect(render.get_by_role('button', name='Render saved composition')).to_be_disabled()
             # A stale source must remain visible for recovery and never be saved or rendered.
             composition['source_stale'] = True

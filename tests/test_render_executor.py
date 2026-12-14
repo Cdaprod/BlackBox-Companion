@@ -607,3 +607,32 @@ def test_stream_external_cancel_during_scoped_acquisition(studio):
     assert released==[True]
     assert not service.lock.locked()
     assert not list(service.root.iterdir())
+
+
+def test_output_capacity_is_checked_after_encoder_exit(studio,monkeypatch):
+    native,composition,service,_,_,_=studio
+    monkeypatch.setattr(service,'_reserve_output',lambda key:1)
+    plan=native.production.render_plan(composition['revision_id'])
+    job=wait(service,service.submit(composition['revision_id'],plan['plan_id'],True)['job_id'])
+    assert job['state']=='failed'
+    assert 'admitted capacity' in job['error']
+    assert not (service.root/job['job_id']).exists()
+    assert not list(service.root.glob('.work-*'))
+
+
+def test_accounting_cleanup_failure_does_not_strand_execution_mutex(studio,monkeypatch):
+    import threading
+    native,composition,service,_,_,_=studio
+    plan=native.production.render_plan(composition['revision_id'])
+    request={'request_id':'a'*64}
+    key='f'*32
+    job=dict(job_id=key,revision=composition['revision_id'],state='queued')
+    event=threading.Event();event.set()
+    service.lock.acquire();service.cancellations[key]=event
+    def unavailable(key):raise RuntimeError('Accounting persistence unavailable')
+    monkeypatch.setattr(service,'_release_output_reservation',unavailable)
+    with pytest.raises(RuntimeError,match='Accounting persistence'):
+        service._run(job,plan,request,event)
+    assert not service.lock.locked()
+    assert key not in service.cancellations and key not in service.tasks
+    assert not list(service.root.glob('.work-*'))

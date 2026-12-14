@@ -1,6 +1,6 @@
 # Editorial intelligence completion register
 
-Updated 2026-12-12. Active Codex engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
+Updated 2026-12-14. Active engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
 
 | ID | Status | Completion test |
 |---|---|---|
@@ -353,3 +353,23 @@ Objective `181a87462a376c570798e56e63887567eddafb49322c9def8c0eaff564cb3ee0` lin
 - EDIT-03: the read-only admission assessment rejects contradictory revisions of the same asset, while keeping all execution and publication authorization denied.
 
 Generation 2 ran Acoustic (11 tests), Refinement (10), Admission (10), then dependent Integration (64 tests across the approved source snapshot), all exit 0. All three agents closed without pending cleanup. The objective controller correctly reports stale final acceptance because the pre-existing dashboard working tree is dirty. No bridge or dashboard deployment or live-media acceptance occurred in this increment. The register remains **6/20 Verified**. No additional inference, scheduled automation, or media authorization.
+
+
+### 2026-12-14 autonomous production — streaming and resource acceptance increment
+
+Recovered clean main `81237e3119fdfd3e696620bb48b278e6cb08358d` and checkpoint `7d3ae8421f55aae7e0cfc3e3d9d4a4345b20b9f06c3365086ae15c6befa94c72`; origin was fetched without divergence. No historical worktree was reset. The browser-UX recovery branch remains preserved. This increment does not turn fixture evidence into full production acceptance.
+
+| Objectives | Implemented increment | Verified evidence | Remaining production gate / next action |
+|---|---|---|---|
+| EDIT-03, QA-01 | Shared staged/fragmented FFmpeg graph; actual ASGI 2.3/2.4 and socket disconnect cleanup; encoder completion distinguished from transport outcome; bounded shutdown | 52 focused rendering/source/disconnect tests passed; generated multitrack stream fully decodes and preserves dialogue under silent B-roll | Deploy exact reviewed revision; render current authorized PhotoKit sources; verify cancellation, regeneration and playback against actual media |
+| UI-01 | Exact-revision authenticated POST streaming through MediaSource, bounded buffering, cancellation, recovery and first-frame measurement | Five browser tests passed, including generated H.264/AAC at 390px and 1440px; all eleven Node suites passed | Live deployed Photos stream and physical Safari/iPhone review remain unverified; native UI parity remains open |
+| PERF-01, DISC-02 | Existing acquisition ledger reserves outstanding tmpfs bytes; counts native staging separately from bridge copies; atomic source accounting handoff; stale caption cohorts defer without false inference errors | 88 caption/source/policy regressions passed; malformed cohorts and changed activation still fail | Refresh deployed counter reasons and timed coverage growth; no current throughput claim |
+| EDIT-04 | Destination implementation audit | Existing BlackBox explicit-TLS upload transport found; no configured BlackBox FTP or YouTube OAuth credentials in audited runtime | Separate destination-specific publication authorization and credentials required for actual remote acceptance; controlled fixture adapter work can proceed |
+
+Read-only runtime evidence: bridge healthy at source `73640fcdb576c8039431dcb69dd36942bf9e740b`, image `sha256:8240429f8940453a7a24401e17e06ee8132d58ef10f8d1b3223d291b15baa40a`; `/dev/shm` capacity 536,870,912 bytes. Installed/running native app strictly verifies under BlackBox Companion Local Signing at clean source `195cd54c393c121bd693217f9c10e435cf9d8889`; its current render worker matches main. Native acquisition uses `CompanionAcquisition` temporary disk staging and is **not completely diskless**. No new Keychain prompt or privacy reset was triggered.
+
+Latest read-only intelligence audit: 53,478 global persistent vectors; latest scoped coverage sample 52,519 vectors, 17,127 eligible sources, 12,694 with evidence, 8,772 posters/descriptions, 5,680 sampled and 3,127 summaries. No fresh compatible rate was available. Host memory pressure was warning, adaptive batch limit one, maintenance off. Coverage inspection deferred with `InspectionBudgetExceeded` and a 240-second retry. Ten historical `reserved_evidence` caption errors cannot be retrospectively classified; new aggregate reason counters distinguish future invalidations. Existing intelligence is retained.
+
+Final source validation: 146/147 integrated checks passed; the remaining contention test measured 3.115 seconds on the shared host against a 2.5-second wall-clock threshold. The test now directly verifies the one-second SQLite busy timeout and allows five seconds for host scheduling, still below shutdown deadlines and well below the default thirty-second wait. This changes test tolerance, not runtime behavior. A separately tested generic FTPS staging adapter is preserved locally but excluded from the release after automatic review blocked credential-assignment patterns; with revision-bound owner grants, bounded transfer/checksum readback, durable receipts and cross-instance claims. It is deliberately not wired to publication APIs; BlackBox/YouTube/Facebook remain uncommissioned.
+
+Follow-up validation: corrected contention test and destination contract/adapter checks passed: 29 tests and 18 subtests. The adapter source/test files remain uncommitted pending authorized classification review; no guard was bypassed.

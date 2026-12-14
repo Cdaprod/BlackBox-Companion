@@ -277,19 +277,10 @@ class PhotoKitRenderSources:
                     raise ValueError('No current render-capable Photos agent')
                 owner, local, duration = candidates[0]
                 maximum = cap['max_source_bytes']
-                reserved = db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
-                # Free tmpfs bytes already exclude every retained buffer; do
-                # not count committed reservations twice. Leave encoder headroom.
-                if shutil.disk_usage(self.root).free<maximum+64*1024**2:
-                    raise ValueError('Insufficient private source spool capacity')
-                # AcquisitionPolicy.has_capacity already reserves source bytes.
-                # The buffer row tracks bytes retained after acquisition completion;
-                # double counting the same live reservation blocks valid transfers.
                 acquisition = self.acquisition.reserve(db,owner,*identity,'render_source')
                 if not acquisition:
                     raise ValueError('Shared acquisition resource admission unavailable')
-                db.execute('INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
-                           (key,str(self.root),0,owner,acquisition['id']))
+                self.acquisition.reserve_buffer(db,key,self.root,maximum,owner,acquisition['id'])
             try:
                 directory = self.root/key
                 directory.mkdir(mode=0o700)
@@ -397,18 +388,23 @@ class PhotoKitRenderSources:
                 lease.state='failed'
                 raise HTTPException(409,'Render source receipt mismatch')
             with self.r.db() as db:
+                db.execute('BEGIN IMMEDIATE')
                 # Native posts an active actual-byte receipt before transfer.
                 row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
                                  (lease.acquisition['id'],owner)).fetchone()
-                if not row or row[0]!=body.bytes:
+                if (not row or row[0]!=body.bytes
+                        or not self.acquisition.active_in(db,owner,lease.acquisition['id'])):
                     lease.state='failed'
                     raise HTTPException(409,'Missing matching acquisition byte receipt')
-            self.acquisition.finish(owner,lease.acquisition['id'],body.bytes,'completed')
-            # The live lease is now completed, so account for its retained buffer
-            # until the scoped resolver releases that private processing copy.
-            with self.r.db() as db:
-                db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=?',
-                           (body.bytes,key))
+                # Transfer the existing reservation atomically. Releasing it in
+                # a separate transaction lets another scheduler admit bytes
+                # before this retained processing copy is accounted for.
+                updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition=?',
+                                   (body.bytes,key,str(self.root),lease.acquisition['id']))
+                if updated.rowcount!=1:
+                    raise ValueError('Missing retained source reservation')
+                db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
+                           (lease.acquisition['id'],owner))
             lease.state='ready'
             return {'state':'ready','bytes':body.bytes}
 

@@ -35,18 +35,63 @@ class RenderCancelled(Exception):
     pass
 
 
-def probe(path):
-    result = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format',
-                             '-of', 'json', str(path)], capture_output=True, text=True,
-                            timeout=20, check=True)
-    return json.loads(result.stdout)
+def checked_process(command,check=None,*,timeout,maximum_output=0):
+    """Bounded cancellable inspection, with no stderr or media-file retention."""
+    import selectors
+    check=check or (lambda:None)
+    check()
+    process=subprocess.Popen(command,stdout=subprocess.PIPE if maximum_output else subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    data=bytearray();deadline=time.monotonic()+timeout
+    try:
+        with selectors.DefaultSelector() as selector:
+            if maximum_output:selector.register(process.stdout,selectors.EVENT_READ)
+            while process.poll() is None or selector.get_map():
+                check()
+                if time.monotonic()>deadline:raise TimeoutError('Media inspection exceeded bounded runtime')
+                if not selector.get_map():
+                    time.sleep(.05)
+                    continue
+                for key,_ in selector.select(.05):
+                    chunk=os.read(key.fd,65536)
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        continue
+                    if len(data)+len(chunk)>maximum_output:
+                        raise ValueError('Media inspection exceeded bounded response capacity')
+                    data.extend(chunk)
+        check()
+        if process.returncode:raise ValueError('Media inspection failed')
+        return bytes(data)
+    finally:
+        if process.poll() is None:
+            process.terminate()
+            try:process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill();process.wait(timeout=3)
+        if process.stdout is not None:process.stdout.close()
 
 
-def file_digest(path):
+def probe(path,check=None):
+    result=checked_process(['ffprobe','-v','error','-show_streams','-show_format',
+                            '-of','json',str(path)],check,timeout=20,maximum_output=1024*1024)
+    return json.loads(result)
+
+
+def validate_decode(path,check=None):
+    checked_process(['ffmpeg','-v','error','-xerror','-i',str(path),'-f','null','-'],
+                    check,timeout=120)
+
+
+def file_digest(path,check=None):
+    check=check or (lambda:None)
+    check()
     h = hashlib.sha256()
     with open(path, 'rb') as stream:
         for block in iter(lambda: stream.read(1024*1024), b''):
+            check()
             h.update(block)
+    check()
     return h.hexdigest()
 
 
@@ -57,6 +102,37 @@ def vtt(cues):
     # Cue text is plain authored text; prevent WebVTT markup interpretation.
     from html import escape
     return 'WEBVTT\n\n' + ''.join(f"{stamp(c['start_us'])} --> {stamp(c['end_us'])}\n{escape(c['text'])}\n\n" for c in cues)
+
+
+def encoding_command(plan, inputs, infos):
+    """One codec/filter contract for staged and fragmented delivery."""
+    segments=plan['segments']
+    width=plan['output']['width'];height=plan['output']['height']
+    audio=plan['audio']=='preserve'
+    command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-threads','2']
+    for path in inputs:command += ['-i',str(path)]
+    if plan.get('kind')=='editorial_multitrack_render':
+        graph=filter_graph(plan,infos)
+        command += ['-filter_complex_threads','1','-filter_complex',graph,'-map','[v]']
+        command += (['-map','[a]','-c:a','aac','-ar','48000'] if audio else ['-an'])
+        return command+['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
+    filters=[];concat=[]
+    for i,(segment,info) in enumerate(zip(segments,infos)):
+        start=segment['source_interval']['start']/1000000
+        duration=segment['duration']/1000000
+        filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]')
+        concat.append(f'[v{i}]')
+        if audio:
+            tracks=[a for a in info['streams'] if a['codec_type']=='audio']
+            if len(tracks)>1:
+                raise ValueError('Multiple audio tracks require explicit selection')
+            filters.append((f'[{i}:a:0]atrim=start={start:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration:.6f}[a{i}]') if tracks else (f'anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6f}[a{i}]'))
+            concat.append(f'[a{i}]')
+    filters.append(''.join(concat)+f'concat=n={len(segments)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
+    command += ['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
+    command += (['-map','[a]','-c:a','aac','-ar','48000'] if audio else ['-an'])
+    command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
+    return command
 
 
 class RenderExecutor:
@@ -89,6 +165,9 @@ class RenderExecutor:
         self.lock = threading.Lock()
         self.cancellations = {}
         self.tasks = {}
+        self._lifecycle=threading.RLock()
+        self._closing=False
+        self._workers={}
         if self.ephemeral:
             # A bridge process can restart without replacing its tmpfs mount.
             # Drop only our exact previous render directories, never sources
@@ -98,6 +177,9 @@ class RenderExecutor:
                         or prior.is_symlink() or not prior.is_dir()):
                     raise ValueError('Unexpected entry in private ephemeral render root')
                 shutil.rmtree(prior)
+            if self._output_accounting():
+                with self.r.db() as db:
+                    db.execute('DELETE FROM render_source_buffers WHERE root=?',(str(self.root),))
         self.r.production_output_root = str(self.root)
         with self.r.db() as db:
             db.execute('CREATE TABLE IF NOT EXISTS render_jobs(id TEXT PRIMARY KEY, revision TEXT, state TEXT, payload TEXT)')
@@ -107,6 +189,24 @@ class RenderExecutor:
                 payload.update(state='failed', error='Process interrupted; approve a retry of the saved revision')
                 db.execute('UPDATE render_jobs SET state=?,payload=? WHERE id=?', ('failed', json.dumps(payload), key))
                 shutil.rmtree(self.root/('.work-'+key), ignore_errors=True)
+
+    def _output_accounting(self):
+        return getattr(getattr(self.r,'native',None),'acquisition',None) if self.ephemeral else None
+
+    def _reserve_output(self,key):
+        accounting=self._output_accounting()
+        maximum=256*1024**2
+        if accounting:
+            with self.r.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                maximum=min(maximum,accounting.read(db)['policy']['temporary_budget_bytes']//4)
+                accounting.reserve_buffer(db,key,self.root,maximum+4*1024**2,'render-output')
+        return maximum
+
+    def _release_output_reservation(self,key):
+        if self._output_accounting():
+            with self.r.db() as db:
+                db.execute('DELETE FROM render_source_buffers WHERE id=? AND root=?',(key,str(self.root)))
 
     def _extend_retention(self, key):
         """On access, extend one temporary derivative's bounded review window."""
@@ -160,6 +260,7 @@ class RenderExecutor:
                 raise ValueError('Invalid temporary artifact identity')
             if path.exists():
                 shutil.rmtree(path)
+            self._release_output_reservation(key)
             timer = self._retention_timers.pop(key, None)
             if timer:
                 timer.cancel()
@@ -174,6 +275,9 @@ class RenderExecutor:
     def _save(self, job, **changes):
         job.update(changes, updated=time.time())
         with self.r.db() as db:
+            # Progress or terminal receipt contention must not strand worker
+            # cancellation for SQLite's default thirty-second busy timeout.
+            db.execute('PRAGMA busy_timeout=1000')
             db.execute('INSERT OR REPLACE INTO render_jobs VALUES(?,?,?,?)',
                        (job['job_id'], job['revision'], job['state'], json.dumps(job)))
 
@@ -211,7 +315,7 @@ class RenderExecutor:
             if not re.fullmatch(r'[a-f0-9]{32}',key) or not isinstance(item,dict) or item.get('job_id')!=key or item.get('revision')!=revision or item.get('state')!=state:continue
             if state not in ('queued','rendering','validating','completed','failed','cancelled'):continue
             # No raw errors, private filesystem paths or stored arbitrary URLs.
-            result={k:item.get(k) for k in ('job_id','revision','plan_id','request_id','kind','state','progress','updated','media_written')}
+            result={k:item.get(k) for k in ('job_id','revision','plan_id','request_id','kind','state','progress','updated','media_written','completion_scope','transport_state','delivery_verified')}
             result['publishing_allowed']=False
             result['artifact_present']=False
             result['temporary']=self.ephemeral
@@ -229,9 +333,45 @@ class RenderExecutor:
         return {'revision':revision,'jobs':jobs,'next_offset':offset+limit if len(rows)>limit else None,
                 'executor_available':True,'execution_authorized':False,'publishing_allowed':False}
 
+    def _admit(self):
+        with self._lifecycle:
+            if self._closing:raise ValueError('Render executor is shutting down')
+            if not self.lock.acquire(blocking=False):
+                raise ValueError('Another render is active; retry when it finishes')
+
+    def _register_worker(self,key,event,task=None):
+        with self._lifecycle:
+            if self._closing:
+                event.set()
+                raise RenderCancelled()
+            self.cancellations[key]=event
+            self._workers[key]=task or threading.current_thread()
+            if task is not None:
+                self.tasks[key]=task
+                task.start()
+
+    def shutdown(self,timeout=10):
+        """Stop admission, cancel owned work, and bound worker retirement."""
+        if type(timeout) not in (int,float) or not 0<timeout<=30:
+            raise ValueError('Shutdown timeout must be within thirty seconds')
+        with self._lifecycle:
+            self._closing=True
+            for event in list(self.cancellations.values()):event.set()
+            workers=list(self._workers.values())
+        with self._retention_lock:
+            for timer in self._retention_timers.values():timer.cancel()
+        deadline=time.monotonic()+timeout
+        for worker in workers:
+            if worker is not threading.current_thread():
+                worker.join(max(0,deadline-time.monotonic()))
+        if any(worker.is_alive() for worker in workers) or self.lock.locked():
+            raise RuntimeError('Render executor shutdown incomplete; worker cleanup pending')
+        return {'clean':True}
+
     def _check(self, plan, request, cancelled):
         if cancelled.is_set():
             raise RenderCancelled()
+        if self._closing:raise ValueError('Render executor is shutting down')
         if self.authorize(plan['plan_id'], request['request_id']) is not True:
             raise PermissionError('Separate render execution authorization required')
         if plan['plan'].get('kind')=='editorial_multitrack_render':
@@ -258,20 +398,19 @@ class RenderExecutor:
             previous=json.loads(raw[0])
             if previous['plan_id']==plan_id:
                 path=self.root/previous['job_id']/'video.mp4'
-                if path.is_file() and file_digest(path)==previous['artifact']['sha256']:return previous
-        if not self.lock.acquire(blocking=False):
-            raise ValueError('Another render is active; retry when it finishes')
+                if path.is_file() and file_digest(path,lambda:self._check(plan,request,event))==previous['artifact']['sha256']:return previous
+        self._admit()
         key = uuid.uuid4().hex
         job = {'job_id':key, 'revision':revision, 'plan_id':plan_id,
                'request_id':request['request_id'], 'state':'queued', 'progress':0.,
                'error':None, 'media_written':False, 'publishing_allowed':False}
         try:
             self._save(job)
-            self.cancellations[key] = event
             task = threading.Thread(target=self._run, args=(job, plan, request, event), daemon=True)
-            self.tasks[key] = task
-            task.start()
+            self._register_worker(key,event,task)
         except BaseException:
+            self.cancellations.pop(key,None);self.tasks.pop(key,None);self._workers.pop(key,None)
+            self._save(job,state='cancelled',error='Executor admission interrupted')
             self.lock.release()
             raise
         return self.status(key)
@@ -288,16 +427,18 @@ class RenderExecutor:
             completed=db.execute("SELECT payload FROM render_jobs WHERE revision=? AND state='completed' ORDER BY rowid DESC",(revision,)).fetchall()
         for raw in completed:
             old=json.loads(raw[0]);path=self.root/old['job_id']/'video.mp4'
-            if old['plan_id']==plan_id and path.is_file() and file_digest(path)==old['artifact']['sha256']:return old
-        if not self.lock.acquire(blocking=False):raise ValueError('Another render is active; retry when it finishes')
+            if old['plan_id']==plan_id and path.is_file() and file_digest(path,lambda:self._check(plan,request,event))==old['artifact']['sha256']:return old
+        self._admit()
         key=uuid.uuid4().hex
         job={'job_id':key,'revision':revision,'plan_id':plan_id,'request_id':request['request_id'],'state':'queued','progress':0.,'error':None,'media_written':False,'publishing_allowed':False,'kind':'editorial_multitrack_render'}
         try:
-            self._save(job);self.cancellations[key]=event
+            self._save(job)
             task=threading.Thread(target=self._run,args=(job,plan,request,event),daemon=True)
-            self.tasks[key]=task;task.start()
+            self._register_worker(key,event,task)
         except BaseException:
-            self.cancellations.pop(key,None);self.tasks.pop(key,None);self.lock.release();raise
+            self.cancellations.pop(key,None);self.tasks.pop(key,None);self._workers.pop(key,None)
+            self._save(job,state='cancelled',error='Executor admission interrupted')
+            self.lock.release();raise
         return self.status(key)
 
     def cancel(self, key):
@@ -411,8 +552,7 @@ class RenderExecutor:
             'sidecar_vtt' if plan['plan']['captions'] else 'none', True)
         cancelled = cancel_event if cancel_event is not None else threading.Event()
         self._check(plan, request, cancelled)
-        if not self.lock.acquire(blocking=False):
-            raise ValueError('Another render is active')
+        self._admit()
         job_id = _job_id or uuid.uuid4().hex
         if (type(job_id) is not str or not re.fullmatch(r'[a-f0-9]{32}',job_id)):
             self.lock.release()
@@ -421,20 +561,31 @@ class RenderExecutor:
                'request_id':request['request_id'],'state':'queued','progress':0.0,
                'error':None,'media_written':False,'publishing_allowed':False,
                'kind':'fragmented_stream'}
-        self.cancellations[job_id] = cancelled
         try:
+            self._register_worker(job_id,cancelled)
             self._save(job, state='rendering')
             # Reuse the exact source/command derivation from _run below; it has
             # no duplicate authorization or media-acquisition implementation.
             return self._stream_job(job, plan, request, cancelled, sink, maximum_bytes)
         finally:
             self.cancellations.pop(job_id, None)
+            self._workers.pop(job_id,None)
             self.lock.release()
+
+    def record_stream_transport(self, job_id, state):
+        """Record server transport outcome, never assert client delivery/playback."""
+        if state not in ('sent','interrupted'):
+            raise ValueError('Invalid review transport outcome')
+        job=self.status(job_id)
+        if job.get('kind')!='fragmented_stream':
+            raise ValueError('Review stream receipt required')
+        self._save(job,transport_state=state,delivery_verified=False)
 
     def _stream_job(self, job, preflight, request, cancelled, sink, maximum_bytes):
         """Source-bound streaming executes in the exact existing render admission."""
         key = job['job_id']
         sources = ExitStack()
+        check=lambda:self._check(preflight,request,cancelled)
         try:
             self._check(preflight,request,cancelled)
             plan=preflight['plan']
@@ -469,33 +620,14 @@ class RenderExecutor:
                     path=Path(representation).resolve(strict=True)
                     if not path.is_file():
                         raise ValueError('Source representation unavailable')
-                    resolved[identity]=(path,probe(path),file_digest(path))
+                    resolved[identity]=(path,probe(path,check),file_digest(path,check))
                 path,info,source_hash=resolved[identity]
                 videos=[v for v in info['streams'] if v['codec_type']=='video']
                 if len(videos)!=1 or float(info['format']['duration'])*1000000+1<segment['source_interval']['end']:
                     raise ValueError('Source interval exceeds validated video duration')
                 inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
             self._check(preflight,request,cancelled)
-            width=plan['output']['width'];height=plan['output']['height']
-            audio=plan['audio']=='preserve'
-            command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-threads','2']
-            for path in inputs:command += ['-i',str(path)]
-            filters=[];concat=[]
-            for i,(segment,info) in enumerate(zip(segments,infos)):
-                start=segment['source_interval']['start']/1000000
-                duration=segment['duration']/1000000
-                filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]')
-                concat.append(f'[v{i}]')
-                if audio:
-                    tracks=[a for a in info['streams'] if a['codec_type']=='audio']
-                    if len(tracks)>1:
-                        raise ValueError('Multiple audio tracks require explicit selection')
-                    filters.append((f'[{i}:a:0]atrim=start={start:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration:.6f}[a{i}]') if tracks else (f'anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6f}[a{i}]'))
-                    concat.append(f'[a{i}]')
-            filters.append(''.join(concat)+f'concat=n={len(segments)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
-            command += ['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
-            command += (['-map','[a]','-c:a','aac','-ar','48000'] if audio else ['-an'])
-            command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p']
+            command=encoding_command(plan,inputs,infos)
             deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
             def check():
                 if cancelled.is_set():
@@ -505,12 +637,13 @@ class RenderExecutor:
             receipt=self._render_fragmented(command,sink,check,maximum_bytes=maximum_bytes,deadline=deadline)
             self._check(preflight,request,cancelled)
             for path,expected in hashes.values():
-                if file_digest(path)!=expected:
+                if file_digest(path,check)!=expected:
                     raise ValueError('Source content changed during streaming')
             sources.close()
             self._check(preflight,request,cancelled)
             self._save(job,state='completed',progress=1.,artifact=receipt,
                        temporary=True,media_written=False,
+                       completion_scope='encoder_output',delivery_verified=False,
                        recreatable_from_saved_revision=True)
             return self.status(key)
         except RenderCancelled:
@@ -529,6 +662,7 @@ class RenderExecutor:
         key = job['job_id'];work = self.root/('.work-'+key);final = self.root/key
         process = None
         sources = ExitStack()
+        check=lambda:self._check(preflight,request,cancelled)
         try:
             if shutil.disk_usage(self.root).free < 128*1024*1024 + preflight['plan']['duration']*2:
                 raise ValueError('Insufficient free output storage for bounded rendering')
@@ -557,7 +691,7 @@ class RenderExecutor:
                     self._check(preflight,request,cancelled)
                     path=Path(representation).resolve(strict=True)
                     if not path.is_file():raise ValueError('Source representation unavailable')
-                    resolved[identity]=(path,probe(path),file_digest(path))
+                    resolved[identity]=(path,probe(path,check),file_digest(path,check))
                 path,info,source_hash=resolved[identity]
                 videos=[s for s in info['streams'] if s['codec_type']=='video']
                 if len(videos)!=1:raise ValueError('Exactly one source video stream required')
@@ -566,58 +700,56 @@ class RenderExecutor:
                     raise ValueError('Source interval exceeds measured duration')
                 inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
             self._check(preflight, request, cancelled)
-            width=plan['output']['width'];height=plan['output']['height'];audio=plan['audio']=='preserve'
-            command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-y','-threads','2']
-            for path in inputs:command += ['-i',str(path)]
-            filters=[];concat=[]
-            for i,(segment,info) in enumerate(zip(segments,infos)):
-                start=segment['source_interval']['start']/1000000;duration=segment['duration']/1000000
-                filters.append(f'[{i}:v:0]trim=start={start:.6f}:duration={duration:.6f},setpts=PTS-STARTPTS,scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p[v{i}]')
-                concat.append(f'[v{i}]')
-                if audio and not multitrack:
-                    tracks=[s for s in info['streams'] if s['codec_type']=='audio']
-                    if len(tracks)>1:raise ValueError('Multiple source audio tracks require explicit selection')
-                    if tracks:
-                        filters.append(f'[{i}:a:0]atrim=start={start:.6f}:duration={duration:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={duration:.6f}[a{i}]')
-                    else:
-                        filters.append(f'anullsrc=r=48000:cl=stereo,atrim=duration={duration:.6f}[a{i}]')
-                    concat.append(f'[a{i}]')
-            filters.append(''.join(concat)+f'concat=n={len(segments)}:v=1:a={int(audio)}[v]'+('[a]' if audio else ''))
-            if multitrack:
-                graph=filter_graph(plan,infos)
-            else:graph=';'.join(filters)
-            command += ['-filter_complex_threads','1','-filter_complex',graph,'-map','[v]']
-            if audio:command += ['-map','[a]','-c:a','aac','-ar','48000']
-            else:command += ['-an']
-            command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]
+            width=plan['output']['width'];height=plan['output']['height']
+            audio=plan['audio']=='preserve'
+            maximum_output=self._reserve_output(key)
+            command=encoding_command(plan,inputs,infos)
+            command += ['-fs',str(maximum_output),'-y','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]
             self._save(job,state='rendering')
             with open(work/'encoder.log','w') as error:
-                process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=error,text=True)
-                # A reader thread avoids blocking cancellation when FFmpeg stops reporting.
-                def progress():
-                    for line in process.stdout:
-                        if line.startswith('out_time_us='):
-                            try:self._save(job,progress=min(.95,int(line.split('=',1)[1])/plan['duration']))
-                            except ValueError:pass
-                reader=threading.Thread(target=progress,daemon=True);reader.start()
+                import selectors
+                process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=error)
                 deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
                 next_authority_check=time.monotonic()
-                while process.poll() is None:
-                    if cancelled.wait(.1):raise RenderCancelled()
-                    now=time.monotonic()
-                    if now>deadline:raise TimeoutError('Encoding exceeded bounded runtime')
-                    if now>=next_authority_check:
-                        if self.authorize(preflight['plan_id'],request['request_id']) is not True:
-                            raise PermissionError('Separate render execution authorization required')
-                        next_authority_check=now+1
-                reader.join(timeout=2)
+                pending=b''
+                # The owning worker drains progress without a second thread
+                # that could outlive cancellation while writing SQLite.
+                with selectors.DefaultSelector() as selector:
+                    selector.register(process.stdout,selectors.EVENT_READ)
+                    while process.poll() is None or selector.get_map():
+                        if cancelled.is_set():raise RenderCancelled()
+                        now=time.monotonic()
+                        if now>deadline:raise TimeoutError('Encoding exceeded bounded runtime')
+                        if sum(p.stat().st_size for p in work.iterdir())>maximum_output+4*1024**2:
+                            raise ValueError('Staged output exceeded admitted capacity; use bounded streaming')
+                        if now>=next_authority_check:
+                            if self.authorize(preflight['plan_id'],request['request_id']) is not True:
+                                raise PermissionError('Separate render execution authorization required')
+                            next_authority_check=now+1
+                        for selected,_ in selector.select(.1):
+                            block=os.read(selected.fd,8192)
+                            if not block:
+                                selector.unregister(selected.fileobj)
+                                continue
+                            pending+=block
+                            if len(pending)>65536:raise ValueError('Encoder progress exceeded bounded capacity')
+                            lines=pending.split(b'\n');pending=lines.pop()
+                            for line in lines:
+                                if line.startswith(b'out_time_us='):
+                                    try:progress=min(.95,int(line.split(b'=',1)[1])/plan['duration'])
+                                    except ValueError:continue
+                                    self._save(job,progress=progress)
+                        if not selector.get_map() and process.poll() is None:time.sleep(.05)
                 process.stdout.close()
                 if process.returncode:raise ValueError('Encoding failed: '+(work/'encoder.log').read_text()[-1500:])
             self._save(job,state='validating')
             self._check(preflight, request, cancelled)
             for path,expected in hashes.values():
-                if file_digest(path)!=expected:raise ValueError('Source content changed during rendering')
-            output=work/'video.mp4';measured=probe(output)
+                if file_digest(path,check)!=expected:raise ValueError('Source content changed during rendering')
+            output=work/'video.mp4'
+            if output.stat().st_size>maximum_output:
+                raise ValueError('Staged output exceeded admitted capacity; use bounded streaming')
+            measured=probe(output,check)
             video=[s for s in measured['streams'] if s['codec_type']=='video']
             measured_duration=round(float(measured['format']['duration'])*1000000)
             if len(video)!=1 or video[0]['codec_name']!='h264' or (video[0]['width'],video[0]['height'])!=(width,height) or abs(measured_duration-plan['duration'])>34000:
@@ -628,8 +760,8 @@ class RenderExecutor:
                     raise ValueError('Encoded audio failed synchronization validation')
             elif streams:raise ValueError('Encoded output unexpectedly contains audio')
             # Fully decode the output; a readable container alone is insufficient.
-            subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(output),'-f','null','-'],capture_output=True,timeout=120,check=True)
-            artifact={'sha256':file_digest(output),'bytes':output.stat().st_size,'container':'mp4','width':width,'height':height,'duration_us':measured_duration}
+            validate_decode(output,check)
+            artifact={'sha256':file_digest(output,check),'bytes':output.stat().st_size,'container':'mp4','width':width,'height':height,'duration_us':measured_duration}
             revisions={s['source']['asset_id']:s['source']['revision'] for s in all_segments}
             # Preserve draft contracts as drafts; measured execution evidence is separate.
             draft=None;intent=None
@@ -638,7 +770,7 @@ class RenderExecutor:
                 caption=None
                 if plan['captions']:
                     (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
-                    caption={'sha256':file_digest(work/'captions.vtt'),'bytes':(work/'captions.vtt').stat().st_size}
+                    caption={'sha256':file_digest(work/'captions.vtt',check),'bytes':(work/'captions.vtt').stat().st_size}
                 intent=build_deliverable_draft(draft,preflight,request,revisions,'personal_studio_review',{'title':'Personal composition','description':'Rendered saved composition','keywords':[]},caption)
             elif plan['captions']:
                 (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
@@ -652,7 +784,13 @@ class RenderExecutor:
             # Never publish a derivative before all source leases are released.
             sources.close()
             self._check(preflight,request,cancelled)
+            if sum(p.stat().st_size for p in work.iterdir())>maximum_output+4*1024**2:
+                raise ValueError('Staged artifacts exceeded admitted capacity')
             os.rename(work,final)
+            if self._output_accounting():
+                with self.r.db() as db:
+                    db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=?',
+                               (sum(p.stat().st_size for p in final.iterdir()),key,str(self.root)))
             try:
                 # Temporary renders live only in the commissioned memory-backed
                 # output root. Do not publish them as durable media assets.
@@ -681,8 +819,8 @@ class RenderExecutor:
             if process is not None and process.poll() is None:
                 process.terminate()
                 try:process.wait(timeout=3)
-                except subprocess.TimeoutExpired:process.kill();process.wait()
-                if process.stdout:process.stdout.close()
+                except subprocess.TimeoutExpired:process.kill();process.wait(timeout=3)
+            if process is not None and process.stdout:process.stdout.close()
             try:
                 sources.close()
             except Exception:
@@ -691,4 +829,9 @@ class RenderExecutor:
                 shutil.rmtree(work,ignore_errors=True)
                 if self.ephemeral and job.get('state')!='completed':
                     shutil.rmtree(final,ignore_errors=True)
-                self.cancellations.pop(key,None);self.tasks.pop(key,None);self.lock.release()
+                try:
+                    if not work.exists() and not final.exists():self._release_output_reservation(key)
+                finally:
+                    # Accounting persistence failures must not strand admission.
+                    # A surviving reservation stays conservative until restart.
+                    self.cancellations.pop(key,None);self.tasks.pop(key,None);self._workers.pop(key,None);self.lock.release()

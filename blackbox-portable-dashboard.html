@@ -2248,6 +2248,72 @@ function stopPlaybackWatch(){if(activePlaybackWatch)activePlaybackWatch()}
 function clearPlaybackPanels(){stopPlaybackWatch();for(const clear of playbackPanelCleanups)clear()}
 document.addEventListener('visibilitychange',()=>{if(document.hidden)clearPlaybackPanels()});
 
+// BEGIN bounded composition stream
+function compositionStreamPlayer(video,report){
+ const MAX_BYTES=64*1024*1024,INIT_BYTES=1024*1024,APPEND_BYTES=64*1024;
+ let controller=null,reader=null,media=null,objectURL=null,generation=0;
+ function stop(message='Review cancelled · regenerate this saved revision to restart.'){
+  generation++;controller?.abort();controller=null;void reader?.cancel().catch(()=>{});reader=null;
+  video.pause();video.removeAttribute('src');video.load();video.hidden=true;
+  if(objectURL)URL.revokeObjectURL(objectURL);objectURL=null;media=null;
+  if(message)report(message,false)
+ }
+ async function start({url,revision,planId}){
+  stop('');const token=generation,abort=new AbortController();controller=abort;
+  const current=()=>token===generation&&!abort.signal.aborted;
+  let idleTimer=null,received=0,started=performance.now(),firstFrame=false,source=null;
+  const touch=()=>{clearTimeout(idleTimer);idleTimer=setTimeout(()=>abort.abort(),120000)};
+  const wait=(target,event,action)=>new Promise((resolve,reject)=>{
+   const done=()=>{clean();resolve()},fail=()=>{clean();reject(Error('Media decoding interrupted'))},cancel=()=>{clean();reject(new DOMException('Cancelled','AbortError'))};
+   const clean=()=>{target.removeEventListener(event,done);target.removeEventListener('error',fail);abort.signal.removeEventListener('abort',cancel)};
+   target.addEventListener(event,done,{once:true});target.addEventListener('error',fail,{once:true});abort.signal.addEventListener('abort',cancel,{once:true});
+   try{if(abort.signal.aborted)cancel();else action?.()}catch(e){clean();reject(e)}
+  });
+  const delay=()=>new Promise((resolve,reject)=>{const cancel=()=>{clearTimeout(timer);reject(new DOMException('Cancelled','AbortError'))};const timer=setTimeout(()=>{abort.signal.removeEventListener('abort',cancel);resolve()},100);abort.signal.addEventListener('abort',cancel,{once:true})});
+  const status=()=>report('Streaming revision '+revision.slice(0,12)+' · '+(received/1048576).toFixed(1)+' MiB received'+(firstFrame?' · first frame '+firstFrame+' ms':' · waiting for first frame'),true);
+  const decoded=()=>{if(current()&&!firstFrame){firstFrame=Math.round(performance.now()-started);status()}};
+  const progressed=()=>touch();video.addEventListener('loadeddata',decoded);video.addEventListener('timeupdate',progressed);
+  try{
+   if(!/^[a-f0-9]{64}$/.test(revision)||!/^[a-f0-9]{64}$/.test(planId))throw Error('Exact saved revision and plan required');
+   if(typeof MediaSource==='undefined')throw Error('Streaming review is unavailable in this browser. Use the separately authorized temporary render below.');
+   touch();report('Preparing authorized review for revision '+revision.slice(0,12)+'…',true);
+   const response=await fetch(url,{method:'POST',credentials:'same-origin',signal:abort.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:planId,confirmed:true,maximum_bytes:MAX_BYTES})});
+   if(!response.ok){const payload=await response.json().catch(()=>({}));throw Error(typeof payload.detail==='string'?payload.detail:'Review rejected ('+response.status+')')}
+   if(!response.headers.get('Content-Type')?.startsWith('video/mp4')||response.headers.get('X-Composition-Delivery')!=='temporary-review-only'||!response.body)throw Error('Review stream response could not be verified');
+   let byob=false;try{reader=response.body.getReader({mode:'byob'});byob=true}catch{reader=response.body.getReader()}media=new MediaSource();objectURL=URL.createObjectURL(media);video.hidden=false;video.src=objectURL;
+   await wait(media,'sourceopen');let init=new Uint8Array(0);
+   function mimeFor(bytes){
+    const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);let moov=null;
+    for(let at=0;at+8<=bytes.length;){const size=view.getUint32(at);if(size<8)throw Error('Unsupported MP4 initialization');if(at+size>bytes.length)return null;if(String.fromCharCode(...bytes.subarray(at+4,at+8))==='moov'){moov=bytes.subarray(at,at+size);break}at+=size}
+    if(!moov)return null;let codec=null,audio=false;
+    for(let i=4;i+8<moov.length;i++){const type=String.fromCharCode(...moov.subarray(i,i+4));if(type==='avcC'&&moov[i+4]===1)codec='avc1.'+[moov[i+5],moov[i+6],moov[i+7]].map(v=>v.toString(16).padStart(2,'0')).join('');if(type==='mp4a')audio=true}
+    if(!codec)throw Error('Review stream has no supported H.264 configuration');return 'video/mp4; codecs="'+codec+(audio?', mp4a.40.2':'')+'"'
+   }
+   async function append(bytes){
+    for(let offset=0;offset<bytes.length;offset+=APPEND_BYTES){
+     if(!current())throw new DOMException('Cancelled','AbortError');
+     while(source.buffered.length&&source.buffered.end(source.buffered.length-1)-video.currentTime>20){await delay();if(video.error)throw Error('Review playback failed')}
+     if(video.currentTime>15&&source.buffered.length&&source.buffered.start(0)<video.currentTime-10)await wait(source,'updateend',()=>source.remove(0,video.currentTime-10));
+     await wait(source,'updateend',()=>source.appendBuffer(bytes.subarray(offset,offset+APPEND_BYTES)));
+     if(video.paused&&video.currentTime===0)void video.play().catch(()=>{if(current())report('Review ready · press Play to begin. Network buffering remains bounded.',true)})
+    }
+   }
+   while(current()){
+    const item=await (byob?reader.read(new Uint8Array(APPEND_BYTES)):reader.read());if(item.done)break;touch();received+=item.value.byteLength;if(received>MAX_BYTES)throw Error('Review exceeded its 64 MiB delivery limit');
+    for(let offset=0;offset<item.value.length;offset+=APPEND_BYTES){const piece=item.value.subarray(offset,offset+APPEND_BYTES);
+     if(!source){if(init.length+piece.length>INIT_BYTES)throw Error('Review initialization exceeded its bounded budget');const next=new Uint8Array(init.length+piece.length);next.set(init);next.set(piece,init.length);init=next;const mime=mimeFor(init);if(!mime)continue;if(!MediaSource.isTypeSupported(mime))throw Error('This browser cannot decode the review codec. Use temporary rendering below.');source=media.addSourceBuffer(mime);await append(init);init=null}
+     else await append(piece)
+    }status()
+   }
+   if(!current())return;if(!source||!received)throw Error('Review stream was empty');media.endOfStream();clearTimeout(idleTimer);controller=null;reader=null;
+   report('Review stream received · revision '+revision.slice(0,12)+' · '+(received/1048576).toFixed(1)+' MiB · server validation receipt is separate.',false)
+  }catch(error){if(token===generation){const timedOut=abort.signal.aborted;stop('');report(timedOut?'Review timed out · regenerate to retry.':'Review interrupted · '+error.message+' · regenerate after resolving the source or grant.',false)}}
+  finally{clearTimeout(idleTimer);video.removeEventListener('loadeddata',decoded);video.removeEventListener('timeupdate',progressed)}
+ }
+ return {start,stop}
+}
+// END bounded composition stream
+
 function nativePlaybackControls(composition,visible){
  const block=document.createElement('div');block.className='media-body';block.style.minWidth='0';
  const heading=document.createElement('strong');heading.textContent='Native continuous review · Mac Library Agent';
@@ -2705,10 +2771,26 @@ async function loadCompositionDrafts(){
   const grantPanel=document.createElement('div');grantPanel.hidden=true;
   const grantConsent=document.createElement('input');grantConsent.type='checkbox';const grantLabel=document.createElement('label');grantLabel.append(grantConsent,document.createTextNode(' Permit temporary transfer of the full current Photos sources for this saved render, within the existing acquisition policy. No publication or original modification.'));
   const grantAvailable=()=>!grantRequired||!!grantPlan&&Date.now()<grantExpiry;
-  const syncRenderControls=()=>{startOutput.disabled=composition.source_stale||renderBusy||!grantAvailable();authorizeOutput.disabled=composition.source_stale||renderBusy;revokeOutput.disabled=!grantId};
+  const syncRenderControls=()=>{streamStart.disabled=composition.source_stale||renderBusy||streamBusy||!grantAvailable();startOutput.disabled=composition.source_stale||renderBusy||streamBusy||!grantAvailable();authorizeOutput.disabled=composition.source_stale||renderBusy;revokeOutput.disabled=!grantId};
+  let streamBusy=false;
+  const streamBlock=document.createElement('section'),streamHeading=document.createElement('strong'),streamStatus=document.createElement('p'),streamVideo=document.createElement('video');
+  streamBlock.className='media-body';streamBlock.style.minWidth='0';streamBlock.setAttribute('aria-label','Saved revision streaming review');streamHeading.style.display='block';streamHeading.textContent='Stream this saved revision';streamStatus.setAttribute('role','status');streamStatus.textContent='Bounded live review · no permanent video copy. Seeking is limited to buffered footage.';
+  streamVideo.controls=true;streamVideo.playsInline=true;streamVideo.hidden=true;streamVideo.preload='none';streamVideo.style.cssText='width:100%;max-height:420px;background:#000;border-radius:12px';
+  const stream=compositionStreamPlayer(streamVideo,(message,busy)=>{streamBusy=busy;streamStatus.textContent=message;streamCancel.disabled=!busy;syncRenderControls()});
+  const streamStart=button('Stream saved revision',async()=>{
+   if(!consent.checked){streamStatus.textContent='Confirm this exact saved revision before streaming.';return}
+   if(!grantAvailable()){streamStatus.textContent='Authorize this exact Photos source transfer first.';return}
+   streamBusy=true;syncRenderControls();
+   try{const plan=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-plan');if(grantRequired&&plan.plan_id!==grantPlan)throw Error('Saved plan changed; authorize source transfer again');if(!panel.isConnected||!renderPanel.open)return;consent.checked=false;await stream.start({url:bridgeConfig().url+'/api/media/compositions/'+composition.revision_id+'/stream-review',revision:composition.revision_id,planId:plan.plan_id});grantPlan=null;grantExpiry=0}
+   catch(error){streamStatus.textContent='Review unavailable · '+error.message}
+   finally{streamBusy=false;syncRenderControls()}
+  });streamStart.disabled=true;
+  const streamCancel=button('Cancel streaming review',()=>stream.stop());streamCancel.disabled=true;
+  const stopStream=()=>{stream.stop('');streamBusy=false;syncRenderControls()};playbackPanelCleanups.add(stopStream);panel.addEventListener('toggle',()=>{if(!panel.open)stopStream()});renderPanel.addEventListener('toggle',()=>{if(!renderPanel.open)stopStream()});
+  streamBlock.append(streamHeading,streamStart,streamCancel,streamStatus,streamVideo);
   const validRenderId=id=>typeof id==='string'&&/^[a-f0-9]{32}$/.test(id);
   const resetRenderMedia=()=>{clearTimeout(renderTimer);renderVideo.pause();renderVideo.removeAttribute('src');renderVideo.load();renderVideo.hidden=true;files.replaceChildren()};
-  history.addEventListener('change',()=>{if(historyStates.has(history.value)){renderGeneration++;resetRenderMedia();renderJob=history.value;void showOutput()}});
+  history.addEventListener('change',()=>{if(historyStates.has(history.value)){stopStream();renderGeneration++;resetRenderMedia();renderJob=history.value;void showOutput()}});
   const cancelOutput=button('Cancel render',async()=>{if(validRenderId(renderJob)){const selected=renderJob,generation=renderGeneration;try{await requestBridge('/api/media/renders/'+selected,{method:'DELETE'});if(renderJob===selected&&generation===renderGeneration)await showOutput()}catch(e){if(generation===renderGeneration)renderState.textContent='Cancellation status unknown: '+e.message+'. Reopen this panel to check again.'}}});cancelOutput.disabled=true;
   const files=document.createElement('div');files.className='row';files.style.flexWrap='wrap';
   const releaseOutput=button('Discard temporary video',async()=>{
@@ -2728,6 +2810,7 @@ async function loadCompositionDrafts(){
     if(['queued','rendering','validating'].includes(job.state)){renderBusy=true;cancelOutput.disabled=false;syncRenderControls();renderTimer=setTimeout(showOutput,1000);return}
     renderBusy=false;cancelOutput.disabled=true;syncRenderControls();files.replaceChildren();
     if(job.state==='completed'){
+     if(job.kind==='fragmented_stream'){resetRenderMedia();renderState.textContent=(job.transport_state==='sent'?'Review encoding finished · stream sent':'Review encoding finished · delivery interrupted or unverified')+' · browser receipt and remote delivery are not verified. Use Stream saved revision to regenerate this exact edit.';return}
      if(job.temporary===true&&job.artifact_present===false){resetRenderMedia();renderState.textContent='Temporary copy released · Saved composition can be rendered again';return}
      if(missingArtifacts.has(job.job_id)){renderState.textContent='Completed job · artifact no longer available';return}
      const safePath=url=>typeof url==='string'&&/^\/api\/media\/renders\/[a-f0-9]{32}\/files\/(video|captions|metadata)(\?download=true)?$/.test(url)&&url.startsWith('/api/media/renders/'+renderJob+'/files/');
@@ -2750,7 +2833,7 @@ async function loadCompositionDrafts(){
     renderState.textContent='Source transfer authorized for this exact saved plan. Confirm render separately.';
    }catch(e){renderState.textContent=e.message}finally{syncRenderControls()}
   });
-  const revokeOutput=button('Revoke source-transfer grant',async()=>{if(!grantId)return;const selected=grantId;try{await requestBridge('/api/media/render-grants/'+selected,{method:'DELETE'});if(grantId===selected){grantId=null;grantPlan=null;grantExpiry=0;renderState.textContent='Render source grant revoked';syncRenderControls()}}catch(e){renderState.textContent='Revocation status unknown: '+e.message}});revokeOutput.disabled=true;
+  const revokeOutput=button('Revoke source-transfer grant',async()=>{if(!grantId)return;const selected=grantId;try{await requestBridge('/api/media/render-grants/'+selected,{method:'DELETE'});if(grantId===selected){grantId=null;grantPlan=null;grantExpiry=0;stream.stop('Source transfer revoked · authorize again before regenerating.');renderState.textContent='Render source grant revoked';syncRenderControls()}}catch(e){renderState.textContent='Revocation status unknown: '+e.message}});revokeOutput.disabled=true;
   grantPanel.append(grantLabel,authorizeOutput,revokeOutput);
   const startOutput=button('Render saved composition',async()=>{
    if(!consent.checked){renderState.textContent='Confirm this saved revision first.';return}
@@ -2761,7 +2844,7 @@ async function loadCompositionDrafts(){
   });startOutput.disabled=composition.source_stale;
   renderPanel.addEventListener('toggle',async()=>{
    releaseOutput.disabled=true;
-   const generation=++renderGeneration;resetRenderMedia();renderJob=null;historyStates.clear();missingArtifacts.clear();history.replaceChildren();history.hidden=true;grantPanel.hidden=true;cancelOutput.disabled=true;startOutput.disabled=true;renderBusy=false;
+   const generation=++renderGeneration;resetRenderMedia();renderJob=null;historyStates.clear();missingArtifacts.clear();history.replaceChildren();history.hidden=true;grantPanel.hidden=true;cancelOutput.disabled=true;startOutput.disabled=true;streamStart.disabled=true;renderBusy=false;
    if(!renderPanel.open)return;
    try{
     const result=await requestBridge('/api/media/compositions/'+composition.revision_id+'/renders?limit=50');
@@ -2771,14 +2854,14 @@ async function loadCompositionDrafts(){
     grantRequired=result.source_transfer_grant_required===true;grantPanel.hidden=!grantRequired;
     for(const job of result.jobs){
      if(!validRenderId(job.job_id)||job.revision!==composition.revision_id||!['queued','rendering','validating','completed','failed','cancelled'].includes(job.state)||historyStates.has(job.job_id))continue;
-     historyStates.set(job.job_id,job.state);if(job.state==='completed'&&!job.artifact_present)missingArtifacts.add(job.job_id);const option=document.createElement('option');option.value=job.job_id;option.textContent=job.state+' · '+job.job_id.slice(0,8)+(job.state==='completed'&&!job.artifact_present?' · artifact missing':'');history.append(option)
+     historyStates.set(job.job_id,job.state);if(job.state==='completed'&&!job.artifact_present&&job.kind!=='fragmented_stream')missingArtifacts.add(job.job_id);const option=document.createElement('option');option.value=job.job_id;option.textContent=(job.kind==='fragmented_stream'?'Streaming review · '+(job.transport_state==='sent'?'sent':'delivery unverified'):job.state)+' · '+job.job_id.slice(0,8)+(job.state==='completed'&&!job.artifact_present&&job.kind!=='fragmented_stream'?' · artifact missing':'');history.append(option)
     }
     history.hidden=!historyStates.size;syncRenderControls();
     renderJob=[...historyStates].find(([,state])=>['queued','rendering','validating'].includes(state))?.[0]||historyStates.keys().next().value||null;
     if(renderJob){history.value=renderJob;await showOutput()}else renderState.textContent='No saved render jobs for this revision.';
    }catch(e){if(generation===renderGeneration&&renderPanel.open)renderState.textContent='Render history unavailable: '+e.message}
   });
-  renderPanel.append(renderTitle,history,grantPanel,consentLabel,startOutput,cancelOutput,renderState,renderVideo,files);
+  renderPanel.append(renderTitle,history,grantPanel,consentLabel,streamBlock,startOutput,cancelOutput,renderState,renderVideo,files);
   renderPanel.insertBefore(releaseOutput,renderState);
   panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,renderPanel,planPanel,limits,status);target.append(panel)
  }

@@ -481,8 +481,13 @@ def install(app, require_auth):
                 await asyncio.gather(context_task,return_exceptions=True)
                 index_task.cancel()
                 await asyncio.gather(index_task,return_exceptions=True)
-                await assets.close()
-                await portal.stop()
+                try:
+                    rendering=getattr(native.production,'rendering',None)
+                    if rendering is not None:
+                        await asyncio.to_thread(rendering.shutdown)
+                finally:
+                    await assets.close()
+                    await portal.stop()
     app.router.lifespan_context = lifespan
     app.mount('/mcp-read', AuthenticatedMCP(read_mcp.streamable_http_app(), require_read_token))
     app.mount('/mcp', AuthenticatedMCP(mcp.streamable_http_app(), lambda req: require_auth(req, False)))

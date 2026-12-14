@@ -267,7 +267,8 @@ def test_caption_reservation_drains_existing_lane_and_releases(prepared,monkeypa
     asyncio.run(exercise())
     assert seen==[True]
 
-def test_reserved_caption_evidence_rechecked_before_host_request(prepared,monkeypatch):
+@pytest.mark.parametrize('change',['prepared_withdrawn','covered'])
+def test_reserved_caption_evidence_rechecked_before_host_request(prepared,monkeypatch,change):
     n,agent,asset,rows=prepared
     monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
     monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
@@ -281,12 +282,19 @@ def test_reserved_caption_evidence_rechecked_before_host_request(prepared,monkey
     worker.activate(True,result['qualification_digest'])
     selection=worker.select()
     assert len(selection[0])==3
-    with n.prepared.db() as db:
-        db.execute("UPDATE prepared SET state='pending' WHERE owner=? AND asset=?",(agent,asset))
+    if change=='prepared_withdrawn':
+        with n.prepared.db() as db:
+            db.execute("UPDATE prepared SET state='pending' WHERE owner=? AND asset=?",(agent,asset))
+    else:
+        publish_reviewed(n,rows,approvals(rows),confirmed=True)
     assert worker.run(selection) is False
-    assert worker.metrics['errors']==1
+    assert worker.metrics['errors']==0
+    assert worker.metrics['reserved_cohort_deferrals']==1
+    assert worker.metrics['reserved_frames_discarded']==3
+    assert worker.metrics['reserved_frames_discarded_by_reason']=={
+        'source_or_derivative_changed' if change=='prepared_withdrawn' else 'already_covered':3}
     with n.r.db() as db:
-        assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==0
+        assert db.execute("select count(*) from retrieval_records where level='L3'").fetchone()[0]==(3 if change=='covered' else 0)
 
 def test_caption_gap_scan_crosses_covered_page_and_revision_boundary(prepared,monkeypatch):
     n,agent,asset,rows=prepared
@@ -304,6 +312,30 @@ def test_caption_gap_scan_crosses_covered_page_and_revision_boundary(prepared,mo
     assert [x['id'] for x in selected]==[x['id'] for x in rows]
     assert len(encoded)==3
     assert all(x['revision']=='r1' for x in selected)
+
+
+@pytest.mark.parametrize('change',['malformed_cohort','activation_changed'])
+def test_reserved_caption_identity_failures_remain_errors(prepared,monkeypatch,change):
+    n,_,_,rows=prepared
+    monkeypatch.setenv('MEDIA_PREPARED_CAPTION_INFERENCE','1')
+    monkeypatch.setenv('MEDIA_SERIAL_BACKGROUND_MODELS','1')
+    worker=n.indexer.prepared_captions
+    result=qualified_response(rows)
+    def call(path,body=None):
+        if path=='/health':return {'state':'ready','memory_pressure':'normal'}
+        if path=='/capabilities':return {'captioning':{k:v for k,v in result.items() if k not in ('captions','frame_sha256')}|{'max_frames':24,'physical_batch':12}}
+        raise AssertionError('Invalid identity must not reach inference')
+    monkeypatch.setattr(n.perception,'call',call)
+    worker.activate(True,result['qualification_digest'])
+    candidates,frames=worker.select()
+    if change=='malformed_cohort':frames=frames[:-1]
+    else:
+        with n.r.db() as db:
+            db.execute("UPDATE retrieval_metadata SET value=? WHERE key='prepared_caption_inference_v1'",('f'*64,))
+    assert not worker.run((candidates,frames))
+    assert worker.metrics['errors']==1
+    assert worker.metrics['last_error']=={'phase':'reserved_evidence','type':'ValueError'}
+    assert not worker.metrics.get('reserved_cohort_deferrals')
 
 def test_reserved_caption_cohort_keeps_valid_frames_after_partial_coverage(prepared,monkeypatch):
     n,agent,asset,rows=prepared

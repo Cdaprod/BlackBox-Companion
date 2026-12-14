@@ -1,0 +1,118 @@
+"""Actual fragmented audiovisual decoding and bounded review lifecycle in Chromium.
+
+Generated controlled media verifies browser mechanics, not Photos commissioning.
+"""
+import os
+import subprocess
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_bounded_fragmented_review_decode_cancel_and_retry(tmp_path):
+    media = tmp_path / 'review.mp4'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=15:d=60',
+                    '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=60',
+                    '-c:v', 'libx264', '-preset', 'veryfast', '-g', '15', '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac', '-movflags', '+empty_moov+default_base_moof+frag_keyframe', str(media)], check=True)
+    html = (ROOT / 'blackbox-portable-dashboard.html').read_text()
+    helper = html.split('// BEGIN bounded composition stream')[1].split('// END bounded composition stream')[0]
+    revision, plan = '1' * 64, '2' * 64
+    for width in (390, 1440):
+        calls, errors = [], []
+        with sync_playwright() as p:
+            browser = p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'), headless=True)
+            page = browser.new_page(viewport={'width': width, 'height': 844})
+            page.on('pageerror', lambda e: errors.append(str(e)))
+            def route(r):
+                calls.append(r.request.post_data_json)
+                r.fulfill(body=media.read_bytes(), content_type='video/mp4', headers={'X-Composition-Delivery': 'temporary-review-only', 'Access-Control-Allow-Origin': '*', 'Access-Control-Expose-Headers':'X-Composition-Delivery'})
+            page.route('https://companion.test/review', route)
+            page.set_content('<video muted controls playsinline></video><p role="status"></p><button id="start">Regenerate</button><button id="stop">Cancel</button>')
+            page.add_script_tag(content=helper+'''\nconst v=document.querySelector('video'),status=document.querySelector('p');
+const stream=compositionStreamPlayer(v,(message,busy)=>{status.textContent=message;status.dataset.busy=String(busy)});
+document.querySelector('#start').onclick=()=>stream.start({url:'https://companion.test/review',revision:'%s',planId:'%s'});
+document.querySelector('#stop').onclick=()=>stream.stop();''' % (revision, plan))
+            page.get_by_role('button', name='Regenerate').click()
+            page.wait_for_function("() => {let v=document.querySelector('video');return (v.readyState>=2 && v.currentTime>0)||document.querySelector('p').textContent.includes('interrupted')}", timeout=10000)
+            assert not 'interrupted' in page.locator('p').inner_text(), page.locator('p').inner_text()
+            expect(page.get_by_role('status')).to_contain_text('first frame')
+            # Full network response may be available, but MSE never accumulates the full minute.
+            measured = page.locator('video').evaluate('(v)=>({time:v.currentTime,end:v.buffered.end(v.buffered.length-1),width:v.videoWidth})')
+            assert measured['width'] == 160
+            assert measured['end'] - measured['time'] < 23
+            page.get_by_role('button', name='Cancel').click()
+            expect(page.get_by_role('status')).to_contain_text('cancelled')
+            assert page.locator('video').get_attribute('src') is None
+            page.get_by_role('button', name='Regenerate').click()
+            try:
+                page.wait_for_function("() => {let v=document.querySelector('video');return (v.readyState>=2 && v.currentTime>0)||document.querySelector('p').textContent.includes('interrupted')}", timeout=10000)
+            except Exception:
+                print('DEBUG',page.locator('p').inner_text(),errors,calls,page.locator('video').evaluate('(v)=>({ready:v.readyState,src:v.src,error:v.error?.message})'))
+                raise
+            assert not 'interrupted' in page.locator('p').inner_text(), page.locator('p').inner_text()
+            page.get_by_role('button', name='Cancel').click()
+            assert len(calls) == 2
+            assert all(x == dict(plan_id=plan, confirmed=True, maximum_bytes=67108864) for x in calls)
+            assert not errors, errors
+            browser.close()
+
+
+def test_saved_revision_inspector_stream_consent_and_failure_recovery():
+    """The real inspector consumes the exact plan; a rejected stream stays a failure."""
+    from urllib.parse import urlsplit
+    revision, plan = 'a' * 64, 'b' * 64
+    composition = dict(name='Streaming review fixture', composition_id='c' * 64, revision_id=revision,
+                       source_stale=False, source_names={'d' * 64: 'First.mov', 'e' * 64: 'Second.mov'},
+                       content=dict(duration=2000000, audio='preserve', captions=[],
+                                    output=dict(container='mp4', width=1920, height=1080, fit='contain', crop_confirmed=False),
+                                    timeline=[dict(selection_id=k * 64, source=dict(asset_id=a * 64, revision='r1'),
+                                                   source_interval=dict(start=0, end=1000000), timeline_start=i * 1000000,
+                                                   duration=1000000) for i, (a, k) in enumerate([('d', 'f'), ('e', '1')])]))
+    defaults = {'/auth/operator/check': {}, '/auth/status': {'state': 'disconnected', 'enabled': False},
+                '/api/media/interval-suggestions': {'suggestions': []}, '/api/media/relationships': {'relationships': []},
+                '/api/media/narratives': {'narratives': []}, '/api/media/production-opportunities': {'opportunities': []},
+                '/api/media/discoveries': {'discoveries': []}, '/api/media/compositions': {'compositions': [composition]},
+                '/api/media/index/status': {'analyzed_assets': 2, 'discovered_assets': 2, 'progressive': {'policy': {'enabled': True}}}}
+    calls = []
+    stream_job=dict(job_id='9'*32, revision=revision, state='completed', progress=1, kind='fragmented_stream', transport_state='sent', artifact_present=False, delivery_verified=False)
+    with sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'), headless=True)
+        page = browser.new_page(viewport={'width': 390, 'height': 844})
+        def route(r):
+            path = urlsplit(r.request.url).path
+            if path == '/': return r.fulfill(body=(ROOT / 'blackbox-portable-dashboard.html').read_text(), content_type='text/html')
+            if path.endswith('.js'): return r.fulfill(body='', content_type='application/javascript')
+            if path.endswith('/renders'): return r.fulfill(json=dict(revision=revision, jobs=[stream_job], executor_available=True, source_transfer_grant_required=False))
+            if path == '/api/media/renders/'+'9'*32: return r.fulfill(json=stream_job)
+            if path.endswith('/render-plan'): return r.fulfill(json={'plan_id': plan})
+            if path.endswith('/stream-review'):
+                calls.append((path, r.request.post_data_json))
+                return r.fulfill(status=403, json={'detail': 'Execution grant revoked'})
+            return r.fulfill(json=defaults.get(path, {'state': 'pending', 'frames': []}))
+        page.route('**/*', route)
+        page.goto('https://companion.test/')
+        page.locator('#open-media-library').click()
+        page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
+        panel = page.locator('#assets-compositions > details')
+        panel.locator(':scope > summary').click()
+        render = panel.locator('details').filter(has=page.get_by_text('Render & deliver', exact=True))
+        render.locator('summary').click()
+        expect(render.get_by_role('status').last).to_contain_text('Review encoding finished · stream sent')
+        expect(render.get_by_label('Saved render history')).to_contain_text('Streaming review · sent')
+        assert 'artifact missing' not in render.inner_text()
+        stream = render.get_by_role('region', name='Saved revision streaming review')
+        stream.get_by_role('button', name='Stream saved revision').click()
+        expect(stream.get_by_role('status')).to_contain_text('Confirm this exact saved revision')
+        assert not calls
+        render.get_by_label('Render this saved revision using its separate execution grant.').check()
+        stream.get_by_role('button', name='Stream saved revision').click()
+        expect(stream.get_by_role('status')).to_contain_text('Execution grant revoked')
+        expect(stream.get_by_role('button', name='Stream saved revision')).to_be_enabled()
+        expect(stream.get_by_role('button', name='Cancel streaming review')).to_be_disabled()
+        assert calls == [('/api/media/compositions/' + revision + '/stream-review', dict(plan_id=plan, confirmed=True, maximum_bytes=67108864))]
+        assert stream.locator('video').get_attribute('src') is None
+        assert page.locator('body').evaluate('(x)=>x.scrollWidth<=innerWidth')
+        page.screenshot(path='/tmp/companion-stream-review-390.png', full_page=True)
+        browser.close()

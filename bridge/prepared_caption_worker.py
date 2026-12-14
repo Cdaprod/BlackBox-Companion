@@ -227,7 +227,11 @@ class PreparedCaptionWorker:
             # Reject source/evidence changes before sending frames to the host.
             phase='reserved_evidence'
             if len(candidates)!=len(frames):raise ValueError('Reserved cohort mismatch')
-            valid=[];encoded=[];discarded=0
+            valid=[];encoded=[];discarded=0;discard_reasons={}
+            def discard(reason):
+                nonlocal discarded
+                discarded+=1
+                discard_reasons[reason]=discard_reasons.get(reason,0)+1
             with n.r.db() as db:
                 if active_qualification(db)!=caps['qualification_digest']:
                     raise ValueError('Caption activation changed')
@@ -243,17 +247,24 @@ class PreparedCaptionWorker:
                     except (ValueError,TypeError,KeyError,AttributeError):
                         current=False
                     if not current:
-                        discarded+=1;continue
+                        discard('source_or_derivative_changed');continue
                     covered=caption_timestamp_covered(db,c.owner,c.asset,c.revision,c.seconds)
                     if not covered and timestamp_conflict(db,c.asset,c.revision,c.seconds):
                         self.metrics["unadmitted_timestamp_conflicts"]=self.metrics.get("unadmitted_timestamp_conflicts",0)+1
-                        discarded+=1;continue
+                        discard('timestamp_conflict');continue
                     if covered:
-                        discarded+=1;continue
+                        discard('already_covered');continue
                     valid.append(item);encoded.append(frame)
             if discarded:
                 self.metrics['reserved_frames_discarded']=self.metrics.get('reserved_frames_discarded',0)+discarded
-            if not valid:raise ValueError('Reserved evidence changed or already covered')
+                reasons=self.metrics.setdefault('reserved_frames_discarded_by_reason',{})
+                for reason,count in discard_reasons.items():reasons[reason]=reasons.get(reason,0)+count
+            if not valid:
+                # A reservation can wait behind valid native work that fills
+                # its gap or replaces its cache. This is ordinary reconciliation,
+                # not an inference failure; retain the bounded ten-second yield.
+                self.metrics['reserved_cohort_deferrals']=self.metrics.get('reserved_cohort_deferrals',0)+1
+                return False
             candidates,frames=valid,encoded
             # No global drain. The caller reserves the ordinary background lane.
             # Legacy host models must have naturally expired; never unload one.

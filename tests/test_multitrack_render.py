@@ -127,3 +127,27 @@ def test_authenticated_track_render_routes_preserve_execution_gate(studio,monkey
         completed=wait(executor,created.json()['job_id'])
         assert completed['state']=='completed',completed
         assert client.get(completed['metadata_url'],headers=owner).json()['lineage']['draft_id']==d['draft_id']
+
+
+def test_fragmented_and_staged_share_independent_dialogue_graph(studio):
+    """The stream transport must preserve the same silent B-roll/dialogue edit."""
+    import io
+    import time
+    from bridge.render_executor import encoding_command
+    native,_,executor,_,_,paths=studio
+    plan=build_track_render_plan(draft(paths),dict(container='mp4',width=320,height=180,fit='contain'))['plan']
+    segments=plan['segments']+plan['dialogue_segments']
+    inputs=[paths[s['source']['asset_id']] for s in segments]
+    from bridge.render_executor import probe
+    command=encoding_command(plan,inputs,[probe(p) for p in inputs])
+    output=io.BytesIO()
+    executor._render_fragmented(command,output.write,lambda:None,maximum_bytes=1024*1024,deadline=time.monotonic()+30)
+    data=output.getvalue()
+    subprocess.run(['ffmpeg','-v','error','-xerror','-i','pipe:0','-f','null','-'],input=data,capture_output=True,check=True)
+    # Decode through stdin, so the assertion does not create an output artifact.
+    pcm=subprocess.check_output(['ffmpeg','-v','error','-i','pipe:0','-ss','0.65','-t','0.5','-vn','-ac','1','-ar','48000','-f','s16le','-'],input=data)
+    samples=struct.unpack('<'+'h'*(len(pcm)//2),pcm)
+    assert math.sqrt(sum(x*x for x in samples)/len(samples))>1000
+    crossings=sum((a>=0)!=(b>=0) for a,b in zip(samples,samples[1:]))
+    assert 420<crossings*48000/(2*len(samples))<460
+    assert not list(executor.root.iterdir())

@@ -4,6 +4,8 @@ Limits account for Companion-owned temporary files and admitted source bytes.
 PhotoKit's private cache and physical wire traffic are not observable budgets.
 """
 import json,secrets,time
+import re,shutil
+from pathlib import Path
 from pydantic import BaseModel,ConfigDict,Field
 from fastapi import HTTPException,Request
 from fastapi.responses import JSONResponse
@@ -75,12 +77,59 @@ class AcquisitionPolicy:
         p=self.read(db)['policy']
         if not p['enabled'] or p['paused'] or self.n.maintenance:return False
         active=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(now,)).fetchone()
+        # Native staging and the bridge transfer buffer coexist until native
+        # cleanup is acknowledged. They are distinct copies, not an overlap.
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
         if active[0]>=p['max_concurrent'] or active[1]+retained+p['max_source_bytes']>p['temporary_budget_bytes']:return False
         # Failed or expired transfers may have consumed bytes; never treat them as free.
         used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
         hourly=db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]
         return used+p['max_source_bytes']<=p['daily_source_bytes'] and hourly<p['max_per_hour']
+
+    def reserve_buffer(self,db,key,root,maximum_bytes,owner,acquisition=None,*,headroom_bytes=64*1024**2):
+        """Reserve unwritten bytes on the existing processing-buffer ledger.
+
+        Caller holds BEGIN IMMEDIATE through insertion. Files already allocated
+        reduce filesystem free space; only outstanding unwritten bytes are
+        subtracted again. This is storage accounting, not FFmpeg resident memory
+        or an assertion about PhotoKit's private cache.
+        """
+        root=Path(root)
+        if (not re.fullmatch(r'(?:[a-f0-9]{32}|[a-f0-9]{48})',key)
+                or type(maximum_bytes) is not int or maximum_bytes<=0
+                or type(headroom_bytes) is not int or headroom_bytes<0
+                or not root.is_absolute() or root.is_symlink() or not root.is_dir()):
+            raise ValueError('Invalid processing buffer reservation')
+        root=root.resolve(strict=True)
+        device=root.stat().st_dev
+        outstanding=0
+        for existing,location,reserved in db.execute('SELECT id,root,reserved FROM render_source_buffers'):
+            location=Path(location)
+            if (not re.fullmatch(r'(?:[a-f0-9]{32}|[a-f0-9]{48})',existing)
+                    or location.is_symlink() or not location.is_dir()):
+                raise ValueError('Invalid existing processing buffer')
+            if location.stat().st_dev!=device:continue
+            actual=0
+            for directory in (location/existing,location/('.work-'+existing)):
+                if directory.is_symlink():raise ValueError('Processing buffer replaced by symlink')
+                if not directory.exists():continue
+                for file in directory.iterdir():
+                    if file.is_symlink() or not file.is_file():
+                        raise ValueError('Unexpected processing buffer entry')
+                    actual+=file.stat().st_size
+            outstanding+=max(0,reserved-actual)
+        if shutil.disk_usage(root).free<maximum_bytes+outstanding+headroom_bytes:
+            raise ValueError('Insufficient shared processing storage capacity')
+        policy=self.read(db)['policy']
+        active=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(time.time(),)).fetchone()[0]
+        retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
+        if acquisition:
+            row=db.execute("SELECT reserved FROM acquisition_leases WHERE id=? AND owner=? AND state='active' AND expires>?",(acquisition,owner,time.time())).fetchone()
+            if not row:raise ValueError('Active source reservation required')
+        if active+retained+maximum_bytes>policy['temporary_budget_bytes']:
+            raise ValueError('Shared processing budget exhausted')
+        db.execute('INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
+                   (key,str(root),maximum_bytes,owner,acquisition))
     def reserve(self,db,owner,asset,revision,purpose):
         row=self.read(db);p=row['policy'];now=time.time()
         db.execute("UPDATE acquisition_leases SET state='expired' WHERE state='active' AND expires<=?",(now,))
@@ -237,9 +286,13 @@ class AcquisitionPolicy:
         with self.r.db() as db:
             row=self.read(db);now=time.time()
             active=[dict(lease_id=k,purpose=p,reserved_bytes=b,expires_at=e) for k,p,b,e in db.execute("SELECT id,purpose,reserved,expires FROM acquisition_leases WHERE state='active' AND expires>? ORDER BY created LIMIT 4",(now,))]
+            buffers=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
             states=dict(db.execute('SELECT state,count(*) FROM acquisition_leases GROUP BY state'))
             used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
-        return {**row,'active':active,'states':states,'daily_accounted_source_bytes':used,'measurement':'App-received source bytes; failed/expired attempts charged full reservation. PhotoKit private cache and wire bytes are not observable.','external_uploads_allowed':False,'original_modification_allowed':False,'publication_allowed':False}
+        return {**row,'active':active,'states':states,'daily_accounted_source_bytes':used,
+            'processing_buffer_reserved_bytes':buffers,
+            'temporary_accounted_bytes':sum(item['reserved_bytes'] for item in active)+buffers,
+            'measurement':'App-received source bytes; failed/expired attempts charged full reservation. Native staging and bridge processing copies are separately reserved until native cleanup is acknowledged. PhotoKit private cache and wire bytes are not observable.','external_uploads_allowed':False,'original_modification_allowed':False,'publication_allowed':False}
 
 class Receipt(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
