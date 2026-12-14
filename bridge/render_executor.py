@@ -35,6 +35,11 @@ class RenderCancelled(Exception):
     pass
 
 
+class ReleaseBusy(ValueError):
+    """Retryable receipt contention, not a successful release."""
+    pass
+
+
 def checked_process(command,check=None,*,timeout,maximum_output=0):
     """Bounded cancellable inspection, with no stderr or media-file retention."""
     import selectors
@@ -268,7 +273,9 @@ class RenderExecutor:
             if self._artifact_leases.get(key):
                 self._extend_retention(key)
                 return
-            self.release_temporary(key)
+            try:self.release_temporary(key)
+            except ReleaseBusy:
+                self._extend_retention(key)
 
     @contextmanager
     def artifact_lease(self, key, role):
@@ -288,30 +295,44 @@ class RenderExecutor:
                     self._extend_retention(key)
 
     def release_temporary(self, key):
-        """Delete generated media, never the saved recipe or source library."""
+        """Release bytes and persist the receipt under one admitted writer."""
+        import sqlite3
         if not self.ephemeral:
             raise ValueError('Only temporary renders may be released')
+        if type(key) is not str or not re.fullmatch(r'[a-f0-9]{32}', key):
+            raise ValueError('Invalid temporary artifact identity')
         with self._retention_lock:
             if self._artifact_leases.get(key):
                 raise ValueError('Temporary artifact is in use')
-            job = self.status(key)
-            if job['state'] not in ('completed', 'failed', 'cancelled'):
-                raise ValueError('Active render cannot be released; cancel first')
             path = self.root / key
-            if not re.fullmatch(r'[a-f0-9]{32}', key) or path.is_symlink():
-                raise ValueError('Invalid temporary artifact identity')
-            if path.exists():
-                shutil.rmtree(path)
-            self._release_output_reservation(key)
-            timer = self._retention_timers.pop(key, None)
-            if timer:
-                timer.cancel()
-            if job.get('media_written') or job.get('artifact_present', True):
-                for attr in ('playback_url', 'download_url', 'captions_url', 'metadata_url'):
-                    job.pop(attr, None)
-                self._save(job, media_written=False, artifact_present=False,
-                           released_at=time.time())
-            return {'job_id':key, 'released':True, 'recipe_retained':True,
+            if path.is_symlink():raise ValueError('Invalid temporary artifact identity')
+            try:
+                with self.r.db() as db:
+                    db.execute('PRAGMA busy_timeout=1000')
+                    # Admit the writer BEFORE touching generated files. Use
+                    # the raw durable receipt, not status()'s missing-file view.
+                    db.execute('BEGIN IMMEDIATE')
+                    row=db.execute('SELECT state,payload FROM render_jobs WHERE id=?',(key,)).fetchone()
+                    if not row:raise ValueError('Render job not found')
+                    state,raw=row;job=json.loads(raw)
+                    if state not in ('completed','failed','cancelled'):
+                        raise ValueError('Active render cannot be released; cancel first')
+                    if job.get('job_id')!=key or job.get('state')!=state:
+                        raise ValueError('Invalid render receipt identity')
+                    if path.exists():shutil.rmtree(path)
+                    if self._output_accounting():
+                        db.execute('DELETE FROM render_source_buffers WHERE id=? AND root=?',(key,str(self.root)))
+                    for attr in ('playback_url','download_url','captions_url','metadata_url'):
+                        job.pop(attr,None)
+                    job.update(media_written=False,artifact_present=False)
+                    if 'released_at' not in job:job.update(released_at=time.time(),updated=time.time())
+                    db.execute('UPDATE render_jobs SET payload=? WHERE id=?',(json.dumps(job),key))
+            except sqlite3.OperationalError as error:
+                if getattr(error,'sqlite_errorcode',0)&255 not in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED):raise
+                raise ReleaseBusy('Render receipt busy; retry release') from None
+            timer=self._retention_timers.pop(key,None)
+            if timer:timer.cancel()
+            return {'job_id':key,'released':True,'recipe_retained':True,
                     'requires_new_render_authorization':True}
 
     def _save(self, job, **changes):

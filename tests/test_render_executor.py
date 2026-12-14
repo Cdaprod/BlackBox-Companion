@@ -768,3 +768,35 @@ def test_waveform_review_uses_exact_leased_intervals_and_persists_receipt(studio
             db.execute("UPDATE media_assets SET revision='stale' WHERE id=?",(next(iter(mapped)),))
         assert client.get(path+'/render-plan',headers=headers,params={'revision':saved['revision_id']}).status_code==409
 
+def test_release_writer_contention_preserves_bytes_and_retries_idempotently(studio):
+    native,composition,service,app,_,_=studio
+    service.ephemeral=True
+    key='e'*32
+    path=service.root/key;path.mkdir()
+    (path/'video.mp4').write_bytes(b'fixture')
+    receipt=dict(job_id=key,revision=composition['revision_id'],state='completed',
+                 artifact={'sha256':'a'*64},media_written=True,artifact_present=True,
+                 playback_url='/fixture')
+    service._save(receipt)
+    with TestClient(app) as client:
+        endpoint='/api/media/renders/'+key+'/release'
+        headers={'x-test':'owner'}
+        with native.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            response=client.post(endpoint,headers=headers)
+            assert response.status_code==409,response.text
+            assert (path/'video.mp4').is_file()
+            raw=json.loads(db.execute('SELECT payload FROM render_jobs WHERE id=?',(key,)).fetchone()[0])
+            assert raw['media_written'] and 'released_at' not in raw
+        # Simulate a prior process which removed bytes but failed to save.
+        (path/'video.mp4').unlink();path.rmdir()
+        assert client.post(endpoint,headers=headers).status_code==200
+        with native.r.db() as db:
+            raw=json.loads(db.execute('SELECT payload FROM render_jobs WHERE id=?',(key,)).fetchone()[0])
+        assert not raw['media_written'] and not raw['artifact_present']
+        assert 'playback_url' not in raw and raw['artifact']==receipt['artifact']
+        assert raw['released_at']>0
+        assert client.post(endpoint,headers=headers).status_code==200
+        with native.r.db() as db:
+            again=json.loads(db.execute('SELECT payload FROM render_jobs WHERE id=?',(key,)).fetchone()[0])
+        assert raw==again
