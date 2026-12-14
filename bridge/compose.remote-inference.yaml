@@ -1,0 +1,62 @@
+# Optional controller overlay: existing compose.yaml stays the default.
+# Set COMPANION_DESKTOP_HOST to the private HTTPS DNS name (no scheme/path),
+# e.g. the desktop's Tailscale Serve MagicDNS name. Do not use a public endpoint.
+# The desktop must expose Ollama through a TLS endpoint restricted to this host.
+# Use the same exact model revision on both hosts; this health check only tests
+# the configured model name. Set the optional regex to match its digest instead
+# when you want the router to reject a different model revision.
+# Apply with the existing guarded deployment, including both Compose files.
+# Remove the overlay to return to the original direct local Ollama endpoint.
+services:
+  blackbox-bridge:
+    environment:
+      OLLAMA_URL: http://inference-router:11434
+    depends_on:
+      inference-router:
+        condition: service_started
+  inference-router:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment:
+      COMPANION_DESKTOP_HOST: ${COMPANION_DESKTOP_HOST:?Set the desktop private HTTPS hostname}
+      COMPANION_MODEL_HEALTH_REGEX: ${COMPANION_MODEL_HEALTH_REGEX:-qwen3-vl:2b-instruct}
+    configs:
+      - source: companion-inference-router
+        target: /etc/caddy/Caddyfile
+    security_opt:
+      - no-new-privileges:true
+configs:
+  companion-inference-router:
+    content: |
+      {
+        admin off
+        auto_https off
+      }
+      # Terminate the remote HTTPS client here so the outer load balancer
+      # can use one HTTP transport for both the remote and local upstream.
+      http://:11435 {
+        bind 127.0.0.1
+        reverse_proxy https://{$$COMPANION_DESKTOP_HOST} {
+          header_up Host {upstream_hostport}
+          transport http {
+            dial_timeout 3s
+          }
+          flush_interval -1
+        }
+      }
+      http://:11434 {
+        reverse_proxy 127.0.0.1:11435 ollama:11434 {
+          lb_policy first
+          health_uri /api/tags
+          health_interval 5s
+          health_timeout 4s
+          health_status 200
+          health_body "{$$COMPANION_MODEL_HEALTH_REGEX}"
+          fail_duration 15s
+          max_fails 1
+          unhealthy_status 502 503 504
+          # No retry of a possibly executed POST; later requests use local.
+          lb_try_duration 0s
+          flush_interval -1
+        }
+      }
