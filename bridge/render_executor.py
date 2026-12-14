@@ -414,7 +414,7 @@ class RenderExecutor:
         if not self.lock.acquire(blocking=False):
             raise ValueError('Another render is active')
         job_id = _job_id or uuid.uuid4().hex
-        if not re.fullmatch(r'[a-f0-9]{32}',job_id):
+        if (type(job_id) is not str or not re.fullmatch(r'[a-f0-9]{32}',job_id)):
             self.lock.release()
             raise ValueError('Invalid authorized render identity')
         job = {'job_id':job_id,'revision':revision,'plan_id':plan_id,

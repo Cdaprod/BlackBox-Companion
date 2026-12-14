@@ -558,3 +558,27 @@ def test_stream_saved_revocation_fails_closed(studio):
         row=db.execute("SELECT payload FROM render_jobs ORDER BY rowid DESC LIMIT 1").fetchone()
     assert json.loads(row[0])['state']=='failed'
     assert not list(service.root.iterdir())
+
+def test_private_review_stream_route_enforces_auth_and_writes_no_output(studio):
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    path=f'/api/media/compositions/{revision}/stream-review'
+    before={key:file_digest(value) for key,value in paths.items()}
+    body={'plan_id':plan['plan_id'],'confirmed':True,'maximum_bytes':1048576}
+    with TestClient(app) as client:
+        assert client.post(path,json=body).status_code==401
+        assert client.post(path,headers={'x-test':'owner'},json={**body,'confirmed':False}).status_code==403
+        with client.stream('POST',path,headers={'x-test':'owner'},json=body) as response:
+            assert response.status_code==200,response.text
+            assert response.headers['x-publishing-allowed']=='false'
+            raw=b''.join(response.iter_bytes())
+        assert b'moof' in raw and b'mdat' in raw and b'moov' in raw
+        assert raw
+    assert not list(service.root.iterdir())
+    assert before=={key:file_digest(value) for key,value in paths.items()}
+    with native.r.db() as db:
+        rows=[json.loads(row[0]) for row in db.execute("SELECT payload FROM render_jobs")]
+    streamed=[row for row in rows if row.get('kind')=='fragmented_stream']
+    assert len(streamed)==1 and streamed[0]['state']=='completed'
+    assert streamed[0]['artifact']['sha256']==hashlib.sha256(raw).hexdigest()

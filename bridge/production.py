@@ -144,6 +144,9 @@ class ExecuteRender(BaseModel):
 class ExecuteTrackRender(ExecuteRender):
     revision:str=Field(pattern='^[a-f0-9]{64}$')
 
+class ExecuteStream(ExecuteRender):
+    maximum_bytes:int=Field(default=67108864,ge=1,le=268435456,strict=True)
+
 class RenderRequest(BaseModel):
     model_config=ConfigDict(extra='forbid')
     plan_id:str=Field(pattern='^[a-f0-9]{64}$')
@@ -1903,6 +1906,72 @@ def install(app,production,require_auth):
         try:return executor().submit(revision,body.plan_id,body.confirmed)
         except PermissionError as error:raise HTTPException(403,str(error))
         except ValueError as error:raise HTTPException(409,str(error))
+
+    @app.post('/api/media/compositions/{revision}/stream-review')
+    async def stream_review(req:Request,revision:str,body:ExecuteStream):
+        require_auth(req)
+        import asyncio
+        import threading
+        from queue import Queue, Full, Empty
+        from fastapi.responses import StreamingResponse
+        try:from .render_executor import RenderCancelled
+        except ImportError:from render_executor import RenderCancelled
+        service=executor()
+        if body.confirmed is not True:
+            raise HTTPException(403,'Explicit review confirmation required')
+        try:
+            plan=production.render_plan(revision)
+            if plan['plan_id']!=body.plan_id:
+                raise ValueError('Saved render plan changed')
+        except ValueError as error:raise HTTPException(409,str(error))
+        queue=Queue(maxsize=1)
+        stop=threading.Event()
+        def put(kind,value=None):
+            while not stop.is_set():
+                try:
+                    queue.put((kind,value),timeout=.1)
+                    return True
+                except Full:pass
+            return False
+        def producer():
+            try:
+                def sink(chunk):
+                    if not put('chunk',chunk):raise RenderCancelled()
+                service.stream_saved(revision,body.plan_id,True,sink,
+                                     maximum_bytes=body.maximum_bytes)
+                put('end')
+            except Exception as error:
+                put('error',error)
+        worker=threading.Thread(target=producer,daemon=True)
+        worker.start()
+        async def receive():
+            while True:
+                if await req.is_disconnected():
+                    raise RenderCancelled()
+                try:return queue.get_nowait()
+                except Empty:await asyncio.sleep(.02)
+        try:
+            kind,value=await receive()
+            if kind=='error':
+                raise HTTPException(403 if isinstance(value,PermissionError) else 409,
+                                    'Review stream could not start')
+            if kind!='chunk':raise HTTPException(409,'Empty review stream')
+        except BaseException:
+            stop.set()
+            raise
+        async def iterator():
+            try:
+                yield value
+                while True:
+                    kind,chunk=await receive()
+                    if kind=='end':return
+                    if kind=='error':raise RuntimeError('Review stream interrupted')
+                    yield chunk
+            finally:stop.set()
+        return StreamingResponse(iterator(),media_type='video/mp4',
+                                 headers={'Cache-Control':'private, no-store',
+                                          'X-Composition-Delivery':'temporary-review-only',
+                                          'X-Publishing-Allowed':'false'})
 
     @app.get('/api/media/editorial/track-drafts/{draft_id}/render-plan')
     def track_render_plan(req:Request,draft_id:str,revision:str):
