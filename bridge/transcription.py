@@ -548,10 +548,10 @@ def event_audio_evidence(db,sources):
     """Private, bounded event context from authorized existing audio observations.
     Signal changes and coarse overlap are review candidates, never verified continuity.
     """
-    try:from .audio_alignment import align_bins
-    except ImportError:from audio_alignment import align_bins
-    try:from .music_passage_review import music_review_intervals
-    except ImportError:from music_passage_review import music_review_intervals
+    try:from .audio_alignment import event_overlap_candidates
+    except ImportError:from audio_alignment import event_overlap_candidates
+    try:from .music_passage_review import music_review_intervals,music_overlap_reviews
+    except ImportError:from music_passage_review import music_review_intervals,music_overlap_reviews
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_chunks'").fetchone():
         return {'state':'not_commissioned','observed_sources':0,'boundaries':[],'overlaps':[],'music_passages':[],'continuity_verified':False}
     records={};labels={};boundaries=[];overlaps=[];music_passages=[]
@@ -582,18 +582,10 @@ def event_audio_evidence(db,sources):
                 boundaries.append({'asset_id':key[0],'revision':key[1],'time_us':b.start_us,
                     'basis':'measured_spectral_or_energy_change','spectral_change':round(change,3),
                     'energy_change':round(energy,3),'verified_performance_boundary':False})
-    ordered_sources=sorted(sources[:200],key=lambda x:x['capture_time_ms'])
-    for first,second in zip(ordered_sources,ordered_sources[1:]):
-        ka=(first['asset_id'],first['revision']);kb=(second['asset_id'],second['revision'])
-        if ka not in records or kb not in records:continue
-        offset=round((second['capture_time_ms']-first['capture_time_ms'])*1000)
-        if offset<0 or offset>=first['duration_seconds']*1_000_000+2_000_000:continue
-        match=align_bins(records[ka],records[kb],offset)
-        if match:
-            overlaps.append({'first_asset_id':ka[0],'first_revision':ka[1],
-                'second_asset_id':kb[0],'second_revision':kb[1],**match})
+    overlaps,overlap_scope=event_overlap_candidates(sources,records)
     return {'state':'observed' if records else 'awaiting_audio','observed_sources':len(records),'sound_label_counts':labels,
-            'boundaries':boundaries[:80],'overlaps':overlaps[:40],'music_passages':music_passages[:80],
+            'boundaries':boundaries[:80],'overlaps':overlaps,'overlap_scope':overlap_scope,'music_passages':music_passages[:80],
+            'music_overlap_reviews':music_overlap_reviews(music_passages,overlaps),
             'music_passage_scope':'native_music_labels_only_not_complete_performance',
             'continuity_verified':False,
             'scope_truncated':len(sources)>200,'max_chunks_per_source':20}

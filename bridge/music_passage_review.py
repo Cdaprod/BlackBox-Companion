@@ -33,3 +33,44 @@ def music_review_intervals(labels,asset,revision,duration_us,limit=16):
          "source_original_preserved":True,"render_authorized":False}
         for start,end,confidence,count in merged[:limit]
     ]
+
+
+def music_overlap_reviews(passages, overlaps, limit=40):
+    """Return paired listening windows supported by both label and overlap evidence.
+
+    These are source-time review anchors, not an executable splice plan.
+    Never bridge an unobserved interval or assert sample-accurate alignment.
+    """
+    if type(limit) is not int or not 1<=limit<=40:return []
+    by_source={}
+    for passage in passages[:80]:
+        if passage.get('basis')!='native_music_sound_classification':continue
+        start,end=passage.get('start_us'),passage.get('end_us')
+        if type(start) is not int or type(end) is not int or not 0<=start<end:continue
+        by_source.setdefault((passage['asset_id'],passage['revision']),[]).append((start,end))
+    result=[];seen=set()
+    for match in overlaps[:40]:
+        if match.get('basis')!='time_constrained_nonstationary_spectral_candidate':continue
+        a=(match['first_asset_id'],match['first_revision'])
+        b=(match['second_asset_id'],match['second_revision'])
+        x,y=match['first_interval_us'],match['second_interval_us']
+        if a==b or len(x)!=2 or len(y)!=2 or any(type(t) is not int for t in [*x,*y]):continue
+        if not (0<=x[0]<x[1] and 0<=y[0]<y[1]) or x[1]-x[0]!=y[1]-y[0]:continue
+        offset=x[0]-y[0]
+        for left in by_source.get(a,[]):
+            for right in by_source.get(b,[]):
+                start=max(x[0],left[0],right[0]+offset)
+                end=min(x[1],left[1],right[1]+offset)
+                if end-start<4_000_000:continue
+                identity=(a,b,start,end,offset)
+                if identity in seen:continue
+                seen.add(identity)
+                result.append({'first_asset_id':a[0],'first_revision':a[1],
+                    'second_asset_id':b[0],'second_revision':b[1],
+                    'first_interval_us':[start,end],'second_interval_us':[start-offset,end-offset],
+                    'basis':'paired_music_overlap_listening_candidate',
+                    'similarity':match['similarity'],'requires_review':True,
+                    'alignment_verified':False,'complete_passage_verified':False,
+                    'render_authorized':False,'source_original_preserved':True})
+                if len(result)>=limit:return result
+    return result

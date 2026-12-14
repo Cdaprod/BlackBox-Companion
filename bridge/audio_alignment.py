@@ -133,3 +133,51 @@ def align_bins(left, right, approximate_offset_us, max_lag_seconds=2):
         "alignment_verified":False,
         "uncertainty":"Signal match requires independent listening and source-time verification",
     }
+
+
+def event_overlap_candidates(sources, records, *, max_pairs=400, limit=40):
+    """Compare overlapping observed recordings, not merely chronological neighbors.
+
+    Capture time is only a search constraint. Restrict each comparison to
+    observed bins near the common capture window, and bound total work.
+    """
+    if type(max_pairs) is not int or not 1<=max_pairs<=400 or type(limit) is not int or not 1<=limit<=40:
+        raise ValueError('Invalid overlap budget')
+    usable=[];seen=set()
+    for source in sources[:200]:
+        key=(source.get('asset_id'),source.get('revision'))
+        stamp=source.get('capture_time_ms');duration=source.get('duration_seconds')
+        if (key in seen or key not in records or type(stamp) is not int or
+                type(duration) not in (int,float) or not math.isfinite(duration) or duration<=0):
+            continue
+        seen.add(key);usable.append((stamp,key,duration))
+    usable.sort()
+    pairs=[];examined=0
+    for i,(stamp,ka,duration) in enumerate(usable):
+        for later,kb,other_duration in usable[i+1:]:
+            offset=(later-stamp)*1000
+            if offset>=duration*1_000_000+2_000_000:break
+            if ka[0]==kb[0]:continue
+            examined+=1
+            # Crop using source-relative intervals, not guessed shared content.
+            left=[];right=[]
+            for row in records[ka]:
+                v=_fields(row)
+                if v and v[3]>offset-2_000_000 and v[0]<offset+other_duration*1_000_000+2_000_000:left.append(row)
+            for row in records[kb]:
+                v=_fields(row)
+                if v and v[0]+offset<duration*1_000_000+2_000_000:right.append(row)
+            if len(left)>=4 and len(right)>=4:
+                pairs.append((offset,ka,kb,left,right))
+            if examined>=max_pairs:break
+        if examined>=max_pairs:break
+    matches=[];truncated=len(sources)>200 or examined>=max_pairs
+    for offset,ka,kb,left,right in pairs:
+        if len(left)>200 or len(right)>200:truncated=True
+        # Retain the original bounded matcher, report incomplete scan scope.
+        match=align_bins(left[:200],right[:200],offset)
+        if match:
+            matches.append({'first_asset_id':ka[0],'first_revision':ka[1],
+                'second_asset_id':kb[0],'second_revision':kb[1],**match})
+    matches.sort(key=lambda m:(-m['similarity'],-m['matched_bins'],m['first_asset_id'],m['second_asset_id']))
+    return matches[:limit],{'compared_pairs':len(pairs),'truncated':truncated or len(matches)>limit}

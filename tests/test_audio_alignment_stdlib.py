@@ -1,6 +1,6 @@
 """Standard-library tests for bounded candidate acoustic alignment."""
 import unittest
-from bridge.audio_alignment import align_bins
+from bridge.audio_alignment import align_bins,event_overlap_candidates
 
 
 def observation(index,band,rms=.2,chroma=None):
@@ -87,6 +87,31 @@ class AlignmentTests(unittest.TestCase):
             self.assertIsNone(align_bins(seq,seq,offset))
         self.assertIsNone(align_bins(None,seq,0))
         self.assertIsNone(align_bins(seq,seq,0,max_lag_seconds=True))
+
+    def test_nonadjacent_observed_recordings_are_compared(self):
+        seq=[0,3,7,2,5,1,6,4]
+        sources=[{'asset_id':key,'revision':'r1','capture_time_ms':stamp,'duration_seconds':duration}
+                 for key,stamp,duration in [('a',1000,8),('unobserved',2000,2),('c',3000,6)]]
+        records={('a','r1'):[observation(i,b) for i,b in enumerate(seq)],
+                 ('c','r1'):[observation(i,b) for i,b in enumerate(seq[2:])]}
+        matches,scope=event_overlap_candidates(sources,records)
+        self.assertEqual(scope,{'compared_pairs':1,'truncated':False})
+        self.assertEqual(len(matches),1)
+        self.assertEqual(matches[0]['first_asset_id'],'a')
+        self.assertEqual(matches[0]['second_asset_id'],'c')
+        self.assertEqual(matches[0]['first_interval_us'],[2_000_000,8_000_000])
+        self.assertFalse(matches[0]['alignment_verified'])
+
+    def test_pair_budget_and_malformed_capture_time(self):
+        sources=[{'asset_id':str(i),'revision':'r1','capture_time_ms':1000,'duration_seconds':7}
+                 for i in range(4)]
+        records={(s['asset_id'],'r1'):[observation(i,b) for i,b in enumerate([0,3,7,2,5,1,6])]
+                 for s in sources}
+        sources.append({'asset_id':'invalid','revision':'r1','capture_time_ms':None,'duration_seconds':7})
+        matches,scope=event_overlap_candidates(sources,records,max_pairs=2)
+        self.assertEqual(scope,{'compared_pairs':2,'truncated':True})
+        self.assertEqual(len(matches),2)
+        self.assertTrue(all(not m['verified'] for m in matches))
 
     def test_valid_chroma_can_refine_without_claiming_continuity(self):
         seq=[0,3,7,2,5,1,6]

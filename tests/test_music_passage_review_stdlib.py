@@ -2,9 +2,9 @@
 import unittest
 from types import SimpleNamespace
 try:
-    from bridge.music_passage_review import music_review_intervals
+    from bridge.music_passage_review import music_review_intervals,music_overlap_reviews
 except ImportError:
-    from music_passage_review import music_review_intervals
+    from music_passage_review import music_review_intervals,music_overlap_reviews
 
 
 def label(kind,start,end,confidence=.91):
@@ -40,6 +40,23 @@ class MusicReview(unittest.TestCase):
         r=music_review_intervals(labels,'a','r1',65_000_000,limit=8)
         self.assertEqual(len(r),8)
         self.assertEqual(r[0]['asset_id'],'a')
+    def test_pair_review_intersects_both_music_windows_and_exact_overlap(self):
+        passages=music_review_intervals([label('music',3_000_000,10_000_000)],'a','r1',12_000_000)
+        passages+=music_review_intervals([label('music',1_000_000,5_000_000)],'b','r2',8_000_000)
+        match={'first_asset_id':'a','first_revision':'r1','second_asset_id':'b','second_revision':'r2',
+               'first_interval_us':[2_000_000,9_000_000],'second_interval_us':[0,7_000_000],
+               'basis':'time_constrained_nonstationary_spectral_candidate','similarity':.97}
+        reviews=music_overlap_reviews(passages,[match,match])
+        self.assertEqual(len(reviews),1)
+        self.assertEqual(reviews[0]['first_interval_us'],[3_000_000,7_000_000])
+        self.assertEqual(reviews[0]['second_interval_us'],[1_000_000,5_000_000])
+        self.assertFalse(reviews[0]['alignment_verified'])
+        self.assertFalse(reviews[0]['render_authorized'])
+        self.assertFalse(reviews[0]['complete_passage_verified'])
+        self.assertEqual(music_overlap_reviews(passages,[dict(match,second_revision='stale')]),[])
+        self.assertEqual(music_overlap_reviews(passages,[dict(match,second_interval_us=[0,6_000_000])]),[])
+        self.assertEqual(music_overlap_reviews(passages[:1],[match]),[])
+
     def test_invalid_limits_yield_no_evidence(self):
         self.assertEqual(music_review_intervals([label('music',0,1)],'a','r1',0),[])
         self.assertEqual(music_review_intervals([label('music',0,1)],'a','r1',10,limit=True),[])
