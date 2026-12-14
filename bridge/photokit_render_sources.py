@@ -440,7 +440,7 @@ class PhotoKitRenderExecutor(RenderExecutor):
             raise ValueError('Saved track render plan changed')
         return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit_tracks(draft_id,revision,plan_id,confirmed,output))
 
-    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456):
+    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, cancel_event=None):
         """No source may stream without the owner-issued exact PhotoKit grant."""
         plan=self.production.render_plan(revision)
         if plan['plan_id']!=plan_id:
@@ -459,7 +459,7 @@ class PhotoKitRenderExecutor(RenderExecutor):
         try:
             return super().stream_saved(revision,plan_id,confirmed,sink,
                                         maximum_bytes=maximum_bytes,
-                                        _job_id=job_id)
+                                        _job_id=job_id,cancel_event=cancel_event)
         finally:
             self.sources.retire(plan_id,request_for(plan))
 

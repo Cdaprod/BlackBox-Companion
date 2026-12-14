@@ -390,7 +390,7 @@ class RenderExecutor:
                     process.wait()
             process.stdout.close()
 
-    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, _job_id=None):
+    def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, _job_id=None, cancel_event=None):
         """Deliver a saved, operator-confirmed revision through the existing FFmpeg graph.
 
         The one-job mutex protects production renders, and the same scoped
@@ -409,7 +409,7 @@ class RenderExecutor:
             raise ValueError('Saved render plan changed')
         request = build_render_request(plan, plan_id, PROFILE,
             'sidecar_vtt' if plan['plan']['captions'] else 'none', True)
-        cancelled = threading.Event()
+        cancelled = cancel_event if cancel_event is not None else threading.Event()
         self._check(plan, request, cancelled)
         if not self.lock.acquire(blocking=False):
             raise ValueError('Another render is active')

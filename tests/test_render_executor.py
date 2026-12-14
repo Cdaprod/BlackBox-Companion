@@ -582,3 +582,28 @@ def test_private_review_stream_route_enforces_auth_and_writes_no_output(studio):
     streamed=[row for row in rows if row.get('kind')=='fragmented_stream']
     assert len(streamed)==1 and streamed[0]['state']=='completed'
     assert streamed[0]['artifact']['sha256']==hashlib.sha256(raw).hexdigest()
+
+def test_stream_external_cancel_during_scoped_acquisition(studio):
+    import threading
+    from contextlib import contextmanager
+    from bridge.render_executor import RenderCancelled
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    stop=threading.Event()
+    released=[]
+    @contextmanager
+    def acquire(scope,check):
+        try:
+            stop.set()
+            check()
+            yield next(iter(paths.values()))
+        finally:
+            released.append(True)
+    service.resolve_scoped=acquire
+    with pytest.raises(RenderCancelled):
+        service.stream_saved(revision,plan['plan_id'],True,lambda chunk:None,
+                             cancel_event=stop)
+    assert released==[True]
+    assert not service.lock.locked()
+    assert not list(service.root.iterdir())

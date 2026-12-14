@@ -1938,7 +1938,7 @@ def install(app,production,require_auth):
                 def sink(chunk):
                     if not put('chunk',chunk):raise RenderCancelled()
                 service.stream_saved(revision,body.plan_id,True,sink,
-                                     maximum_bytes=body.maximum_bytes)
+                                     maximum_bytes=body.maximum_bytes,cancel_event=stop)
                 put('end')
             except Exception as error:
                 put('error',error)
