@@ -12,7 +12,9 @@ SCHEMA="""CREATE TABLE IF NOT EXISTS recovery_route_stats(
 route TEXT PRIMARY KEY,attempts INTEGER NOT NULL,successes INTEGER NOT NULL,
 failures INTEGER NOT NULL,deferrals INTEGER NOT NULL,published INTEGER NOT NULL,
 mean_seconds REAL NOT NULL,mean_yield REAL NOT NULL,streak INTEGER NOT NULL,
-last_attempt REAL NOT NULL,next_attempt REAL NOT NULL);"""
+last_attempt REAL NOT NULL,next_attempt REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS recovery_route_idle(
+route TEXT PRIMARY KEY,streak INTEGER NOT NULL,elapsed_seconds REAL NOT NULL);"""
 
 @dataclass(frozen=True)
 class Route:
@@ -54,9 +56,12 @@ def shortest_paths(edges,start):
     return best
 
 def stats(db):
-    return {r[0]:dict(zip(('attempts','successes','failures','deferrals','published',
+    result={r[0]:dict(zip(('attempts','successes','failures','deferrals','published',
         'mean_seconds','mean_yield','streak','last_attempt','next_attempt'),r[1:]))
         for r in db.execute('SELECT * FROM recovery_route_stats')}
+    for route,streak,elapsed in db.execute('SELECT route,streak,elapsed_seconds FROM recovery_route_idle'):
+        if route in result:result[route].update(idle_streak=streak,idle_seconds=elapsed)
+    return result
 
 def choose(available,history,now):
     """Rank feasible routes by expected cost; overdue routes receive one turn.
@@ -109,11 +114,18 @@ def record(db,name,published,elapsed,failed,now=None):
     if success:mean_yield=.75*mean_yield+.25*published
     if failure:
         delay=min(300,10*2**min(streak-1,5))
-    elif deferred:delay=30 if name in ('repair','summary') else 10
+    elif deferred:
+        # A completed probe with no publication is not an inference failure.
+        # Repeated empty probes nevertheless occupy the shared scheduler.
+        idle=h.get('idle_streak',0)+1
+        delay=min(120,(30 if name in ('repair','summary') else 10)*2**min(idle-1,4))
     else:delay=1
     db.execute("""INSERT OR REPLACE INTO recovery_route_stats VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (name,h.get('attempts',0)+1,h.get('successes',0)+int(success),h.get('failures',0)+int(failure),
          h.get('deferrals',0)+int(deferred),h.get('published',0)+published,mean_seconds,mean_yield,streak,now,now+delay))
+    db.execute('INSERT OR REPLACE INTO recovery_route_idle VALUES(?,?,?)',
+        (name,h.get('idle_streak',0)+1 if deferred else 0,
+         h.get('idle_seconds',0.)+(elapsed if deferred else 0.)))
 
 def asset_plan(coverage,*,duration,local_observed=False,failures=0,network_required=False,
                cached_frames=False,caption_enabled=False,cloud_authorized=False):

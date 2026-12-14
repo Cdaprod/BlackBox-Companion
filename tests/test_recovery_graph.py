@@ -77,3 +77,39 @@ def test_frontier_cache_offer_uses_actual_route_cost_without_discounting_native_
     assert g.frontier_priority(cached_cloud,cache_offer=True)<g.frontier_priority(local_fresh,cache_offer=True)
     assert g.frontier_priority(cached_cloud,cache_offer=False)>g.frontier_priority(local_fresh,cache_offer=False)
     assert g.frontier_priority(local_fresh,cache_offer=True)==local_fresh['local_cost']
+
+
+def test_repeated_idle_probes_back_off_without_failure_or_starvation():
+    db=sqlite3.connect(':memory:');db.executescript(g.SCHEMA)
+    now=1000
+    for expected in (10,20,40,80,120,120):
+        g.record(db,'caption',0,2.5,False,now)
+        h=g.stats(db)['caption']
+        assert h['next_attempt']==now+expected
+        assert h['failures']==0 and h['streak']==0
+        assert g.choose({'caption'},g.stats(db),now+expected-1) is None
+        assert g.choose({'caption'},g.stats(db),now+expected)['route']=='caption'
+        now+=expected
+    assert h['idle_streak']==6 and h['idle_seconds']==15
+    g.record(db,'caption',3,1,False,now)
+    h=g.stats(db)['caption']
+    assert h['idle_streak']==0 and h['idle_seconds']==15 and h['published']==3
+    g.record(db,'caption',0,2,False,now+1)
+    assert g.stats(db)['caption']['next_attempt']==now+11
+
+
+def test_idle_migration_preserves_historical_stats_and_restart(tmp_path):
+    path=tmp_path/'recovery.sqlite'
+    with sqlite3.connect(path) as db:
+        db.executescript(g.SCHEMA.split('CREATE TABLE IF NOT EXISTS recovery_route_idle')[0])
+        db.execute('INSERT INTO recovery_route_stats VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                   ('repair',30,1,0,29,9,2,6,0,100,130))
+        db.executescript(g.SCHEMA)
+        assert g.stats(db)['repair']['published']==9
+        g.record(db,'repair',0,1,False,130)
+    with sqlite3.connect(path) as db:
+        db.executescript(g.SCHEMA)
+        g.record(db,'repair',0,2,False,160)
+        h=g.stats(db)['repair']
+        assert h['attempts']==32 and h['published']==9
+        assert h['idle_streak']==2 and h['idle_seconds']==3 and h['next_attempt']==220
