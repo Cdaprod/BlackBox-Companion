@@ -74,3 +74,40 @@ def music_overlap_reviews(passages, overlaps, limit=40):
                     'render_authorized':False,'source_original_preserved':True})
                 if len(result)>=limit:return result
     return result
+
+
+def capture_coverage(sources):
+    """Union of source capture windows, not evidence of continuous music.
+
+    Report uncovered wall-clock intervals without filling or treating them
+    as silence. Capture timestamps remain approximate provider metadata.
+    """
+    import math
+    windows=[];invalid=0;seen=set()
+    for s in sources[:200]:
+        key=(s.get('asset_id'),s.get('revision'))
+        stamp=s.get('capture_time_ms');duration=s.get('duration_seconds')
+        if key in seen:continue
+        if (not all(isinstance(k,str) and k for k in key) or type(stamp) is not int or
+                type(duration) not in (int,float) or not math.isfinite(duration) or not 0<duration<=86400):
+            invalid+=1;continue
+        seen.add(key);end=stamp*1000+round(duration*1000000)
+        if end>stamp*1000:windows.append((stamp*1000,end))
+    windows.sort()
+    base=windows[0][0] if windows else 0
+    merged=[];gaps=[];overlap_us=0
+    for start,end in windows:
+        if not merged or start>merged[-1][1]:
+            if merged:gaps.append({'start_us':merged[-1][1]-base,'end_us':start-base,
+                                    'duration_us':start-merged[-1][1]})
+            merged.append([start,end])
+        else:
+            overlap_us+=min(merged[-1][1],end)-start
+            merged[-1][1]=max(merged[-1][1],end)
+    return {'basis':'provider_capture_window_union_not_music_continuity',
+            'recording_count':len(windows),'coverage_span_us':merged[-1][1]-base if merged else 0,
+            'covered_us':sum(end-start for start,end in merged),
+            'gap_count':len(gaps),'uncovered_us':sum(g['duration_us'] for g in gaps),
+            'overlapping_recording_time_us':overlap_us,'gaps':gaps[:80],
+            'scope_truncated':len(sources)>200 or len(gaps)>80,
+            'invalid_source_count':invalid,'continuity_verified':False,'render_authorized':False}

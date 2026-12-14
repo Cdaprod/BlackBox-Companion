@@ -1698,7 +1698,37 @@ function initEventReviews(){
     musicList.append(row)
    }
    music.append(musicList);
-   if(candidates.length)variants.append(music);
+   const coverage=sound.capture_coverage;
+   const validCoverage=coverage&&coverage.basis==='provider_capture_window_union_not_music_continuity'&&
+    coverage.continuity_verified===false&&coverage.render_authorized===false&&
+    Number.isSafeInteger(coverage.gap_count)&&coverage.gap_count>=0&&
+    Number.isSafeInteger(coverage.uncovered_us)&&coverage.uncovered_us>=0;
+   if(validCoverage){
+    const gaps=document.createElement('p');
+    gaps.textContent='Capture coverage · '+coverage.gap_count+' unrecorded gaps · '+duration(coverage.uncovered_us)+' uncovered. Capture timestamps do not establish musical continuity.';
+    music.append(gaps);
+   }
+   const pairs=(Array.isArray(sound.music_overlap_reviews)?sound.music_overlap_reviews:[]).filter(pair=>{
+    if(!pair||pair.basis!=='paired_music_overlap_listening_candidate'||pair.requires_review!==true||
+      pair.alignment_verified!==false||pair.complete_passage_verified!==false||pair.render_authorized!==false||
+      pair.source_original_preserved!==true||pair.first_asset_id===pair.second_asset_id)return false;
+    const valid=(asset,revision,interval)=>Array.isArray(interval)&&interval.length===2&&interval.every(Number.isSafeInteger)&&
+      interval[0]>=0&&interval[1]-interval[0]>=4000000&&event.sources.some(s=>s.asset_id===asset&&s.revision===revision&&interval[1]<=Math.round(s.duration_seconds*1000000));
+    return valid(pair.first_asset_id,pair.first_revision,pair.first_interval_us)&&valid(pair.second_asset_id,pair.second_revision,pair.second_interval_us)&&
+      pair.first_interval_us[1]-pair.first_interval_us[0]===pair.second_interval_us[1]-pair.second_interval_us[0];
+   }).slice(0,40);
+   if(pairs.length){
+    const paired=document.createElement('ol');
+    for(const pair of pairs){
+     const a=event.sources.findIndex(s=>s.asset_id===pair.first_asset_id&&s.revision===pair.first_revision);
+     const b=event.sources.findIndex(s=>s.asset_id===pair.second_asset_id&&s.revision===pair.second_revision);
+     const row=document.createElement('li');
+     row.textContent='Paired listening candidate · Recording '+(a+1)+' '+pair.first_interval_us.map(duration).join('–')+' / Recording '+(b+1)+' '+pair.second_interval_us.map(duration).join('–')+' · Alignment unverified';
+     paired.append(row);
+    }
+    music.append(paired);
+   }
+   if(candidates.length||pairs.length||validCoverage)variants.append(music);
   const collection=document.createElement('details');collection.className='scene-details';
   const summary=document.createElement('summary');summary.textContent='Explore event collection · '+event.sources.length+' source videos';
   const list=document.createElement('ol');for(const source of event.sources){const li=document.createElement('li');li.textContent=new Date(source.capture_time_ms).toLocaleTimeString()+' · '+source.duration_seconds.toFixed(1)+'s · '+source.asset_id.slice(0,10);list.append(li)}

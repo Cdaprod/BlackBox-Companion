@@ -2,9 +2,9 @@
 import unittest
 from types import SimpleNamespace
 try:
-    from bridge.music_passage_review import music_review_intervals,music_overlap_reviews
+    from bridge.music_passage_review import music_review_intervals,music_overlap_reviews,capture_coverage
 except ImportError:
-    from music_passage_review import music_review_intervals,music_overlap_reviews
+    from music_passage_review import music_review_intervals,music_overlap_reviews,capture_coverage
 
 
 def label(kind,start,end,confidence=.91):
@@ -56,6 +56,20 @@ class MusicReview(unittest.TestCase):
         self.assertEqual(music_overlap_reviews(passages,[dict(match,second_revision='stale')]),[])
         self.assertEqual(music_overlap_reviews(passages,[dict(match,second_interval_us=[0,6_000_000])]),[])
         self.assertEqual(music_overlap_reviews(passages[:1],[match]),[])
+
+    def test_capture_coverage_distinguishes_gaps_from_overlapping_recordings(self):
+        sources=[dict(asset_id=str(i),revision='r1',capture_time_ms=t,duration_seconds=d)
+                 for i,(t,d) in enumerate([(1000,5),(4000,4),(10000,2)])]
+        result=capture_coverage(sources+[sources[0]])
+        self.assertEqual(result['recording_count'],3)
+        self.assertEqual(result['coverage_span_us'],11_000_000)
+        self.assertEqual(result['covered_us'],9_000_000)
+        self.assertEqual(result['overlapping_recording_time_us'],2_000_000)
+        self.assertEqual(result['gaps'],[dict(start_us=7_000_000,end_us=9_000_000,duration_us=2_000_000)])
+        self.assertEqual(result['uncovered_us'],2_000_000)
+        self.assertFalse(result['continuity_verified'])
+        self.assertFalse(result['render_authorized'])
+        self.assertEqual(capture_coverage([])['gap_count'],0)
 
     def test_invalid_limits_yield_no_evidence(self):
         self.assertEqual(music_review_intervals([label('music',0,1)],'a','r1',0),[])

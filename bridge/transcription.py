@@ -550,8 +550,8 @@ def event_audio_evidence(db,sources):
     """
     try:from .audio_alignment import event_overlap_candidates
     except ImportError:from audio_alignment import event_overlap_candidates
-    try:from .music_passage_review import music_review_intervals,music_overlap_reviews
-    except ImportError:from music_passage_review import music_review_intervals,music_overlap_reviews
+    try:from .music_passage_review import music_review_intervals,music_overlap_reviews,capture_coverage
+    except ImportError:from music_passage_review import music_review_intervals,music_overlap_reviews,capture_coverage
     if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='audio_chunks'").fetchone():
         return {'state':'not_commissioned','observed_sources':0,'boundaries':[],'overlaps':[],'music_passages':[],'continuity_verified':False}
     records={};labels={};boundaries=[];overlaps=[];music_passages=[]
@@ -586,6 +586,7 @@ def event_audio_evidence(db,sources):
     return {'state':'observed' if records else 'awaiting_audio','observed_sources':len(records),'sound_label_counts':labels,
             'boundaries':boundaries[:80],'overlaps':overlaps,'overlap_scope':overlap_scope,'music_passages':music_passages[:80],
             'music_overlap_reviews':music_overlap_reviews(music_passages,overlaps),
+            'capture_coverage':capture_coverage(sources),
             'music_passage_scope':'native_music_labels_only_not_complete_performance',
             'continuity_verified':False,
             'scope_truncated':len(sources)>200,'max_chunks_per_source':20}
