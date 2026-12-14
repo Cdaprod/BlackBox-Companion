@@ -83,7 +83,7 @@ def alignment_review_segments(plan):
 
 
 def review_waveforms(plan, resolved, check):
-    import numpy as np
+    import struct
     try:from .audio_alignment import waveform_correspondence
     except ImportError:from audio_alignment import waveform_correspondence
     segments=alignment_review_segments(plan);samples=[];bindings=[]
@@ -96,11 +96,12 @@ def review_waveforms(plan, resolved, check):
         raw=checked_process(['ffmpeg','-v','error','-xerror','-ss',f"{interval['start']/1000000:.6f}",
             '-i',str(path),'-t',f'{duration/1000000:.6f}','-map','0:a:0','-vn','-ac','1','-ar','8000',
             '-f','f32le','pipe:1'],check,timeout=20,maximum_output=count*4+4096)
-        pcm=np.frombuffer(raw,dtype='<f4')
-        if len(pcm)<count:return {'state':'incomplete_audio','waveform_correspondence_verified':False}
-        samples.append(pcm[:count]);bindings.append({'source':source,'interval':interval,'source_sha256':sha})
+        if len(raw)<count*4 or len(raw)%4:
+            return {'state':'incomplete_audio','waveform_correspondence_verified':False}
+        pcm=struct.unpack_from('<'+str(count)+'f',raw)
+        samples.append(pcm);bindings.append({'source':source,'interval':interval,'source_sha256':sha})
     check()
-    match=waveform_correspondence(*samples)
+    match=waveform_correspondence(*samples,check=check)
     check()
     return {'state':'matched' if match else 'inconclusive','sources':bindings,
             'waveform_correspondence_verified':bool(match),**(match or {}),

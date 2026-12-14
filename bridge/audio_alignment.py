@@ -183,37 +183,65 @@ def event_overlap_candidates(sources, records, *, max_pairs=400, limit=40):
     return matches[:limit],{'compared_pairs':len(pairs),'truncated':truncated or len(matches)>limit}
 
 
-def waveform_correspondence(first, second, *, sample_rate=8000, max_lag_ms=1000):
+def _fft(values, inverse=False):
+    """In-place radix-2 FFT, bounded by the caller's PCM interval budget."""
+    n=len(values);j=0
+    for i in range(1,n):
+        bit=n>>1
+        while j&bit:j^=bit;bit>>=1
+        j^=bit
+        if i<j:values[i],values[j]=values[j],values[i]
+    size=2
+    while size<=n:
+        half=size//2;angle=(2 if inverse else -2)*math.pi/size
+        roots=[complex(math.cos(angle*k),math.sin(angle*k)) for k in range(half)]
+        for start in range(0,n,size):
+            for k,root in enumerate(roots):
+                i=start+k;j=i+half
+                u=values[i];v=values[j]*root
+                values[i]=u+v;values[j]=u-v
+        size*=2
+    if inverse:
+        for i in range(n):values[i]/=n
+
+
+def waveform_correspondence(first, second, *, sample_rate=8000, max_lag_ms=1000, check=None):
     """Bounded PCM correspondence; positive lag means second occurs later.
 
     Two disjoint anchors must agree on a unique lag. This verifies signal
     correspondence, not musical identity, continuity or permission to splice.
     """
-    import numpy as np
-    if sample_rate!=8000 or type(max_lag_ms) is not int or not 1<=max_lag_ms<=1000:
+    check=check or (lambda:None)
+    if type(sample_rate) is not int or sample_rate!=8000 or type(max_lag_ms) is not int or not 1<=max_lag_ms<=1000:
         raise ValueError('Invalid waveform review budget')
-    a=np.asarray(first,dtype=np.float64);b=np.asarray(second,dtype=np.float64)
-    if a.ndim!=1 or b.ndim!=1 or len(a)!=len(b) or not 4*sample_rate<=len(a)<=12*sample_rate:
+    if len(first)!=len(second) or not 4*sample_rate<=len(first)<=12*sample_rate:
         raise ValueError('Waveform review requires equal bounded 4–12 second intervals')
-    if not np.isfinite(a).all() or not np.isfinite(b).all():raise ValueError('Invalid PCM')
+    a=[float(x) for x in first];b=[float(x) for x in second]
+    if any(not math.isfinite(x) or abs(x)>2 for x in a+b):raise ValueError('Invalid PCM')
     lag=max_lag_ms*sample_rate//1000
     middle=len(a)//2
     results=[]
     for start,end in ((lag,middle),(middle,len(a)-lag)):
-        x=a[start:end];x=x-x.mean()
-        y=b[start-lag:end+lag]
-        energy=np.dot(x,x)
-        if energy/len(x)<1e-6:return None
-        n=len(x);size=1<<(len(y)+n-2).bit_length()
-        corr=np.fft.irfft(np.fft.rfft(y,size)*np.fft.rfft(x[::-1],size),size)[n-1:n+2*lag]
-        sums=np.r_[0.,np.cumsum(y)];sq=np.r_[0.,np.cumsum(y*y)]
-        variance=sq[n:]-sq[:-n]-(sums[n:]-sums[:-n])**2/n
-        score=corr/np.sqrt(energy*np.maximum(variance,1e-20))
-        score[variance/n<1e-6]=-1.
-        best=int(np.argmax(score));peak=float(score[best])
-        alternatives=score.copy();radius=sample_rate//50
-        alternatives[max(0,best-radius):best+radius+1]=-1.
-        runner=float(alternatives.max())
+        check()
+        x=a[start:end];mean=sum(x)/len(x);x=[v-mean for v in x]
+        y=b[start-lag:end+lag];n=len(x);energy=sum(v*v for v in x)
+        if energy/n<1e-6:return None
+        size=1<<(len(y)+n-2).bit_length()
+        u=[complex(v) for v in y]+[0j]*(size-len(y))
+        v=[complex(t) for t in reversed(x)]+[0j]*(size-n)
+        _fft(u);check();_fft(v);check()
+        for i in range(size):u[i]*=v[i]
+        del v
+        _fft(u,True);check()
+        sums=[0.];sq=[0.]
+        for t in y:sums.append(sums[-1]+t);sq.append(sq[-1]+t*t)
+        scores=[]
+        for i in range(2*lag+1):
+            variance=sq[i+n]-sq[i]-(sums[i+n]-sums[i])**2/n
+            scores.append(u[i+n-1].real/math.sqrt(energy*variance) if variance/n>=1e-6 else -1.)
+        best=max(range(len(scores)),key=scores.__getitem__);peak=min(1.,scores[best])
+        radius=sample_rate//50
+        runner=max((score for i,score in enumerate(scores) if abs(i-best)>radius),default=-1.)
         if peak<.80 or peak-runner<.08:return None
         results.append((best-lag,peak,peak-runner))
     if abs(results[0][0]-results[1][0])>sample_rate//200:return None
