@@ -259,41 +259,52 @@ class PhotoKitRenderSources:
         identity = (scope['asset_id'],scope['revision'])
         key = secrets.token_hex(24)
         lease = None
-        with self.lock:
-            check()
-            g = self.grant
-            if (not g or g['revision']!=scope['composition_revision']
-                    or (g['plan_id'],g['request_id'])!=(scope['plan_id'],scope['request_id'])
-                    or g['intervals'].get(identity)!=scope['intervals_us']
-                    or g['job_id']!=scope['job_id']):
-                raise PermissionError('Source outside exact execution grant')
-            with self.r.db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                cap = self.acquisition.read(db)['policy']
-                candidates = [(a,l,d) for a,l,d in self._source(db,identity)
-                              if time.monotonic()-self.workers.get(a,float('-inf'))<120
-                              and type(d) in (int,float) and max(b for _,b in scope['intervals_us'])<=d*1e6+1]
-                if not candidates:
-                    raise ValueError('No current render-capable Photos agent')
-                owner, local, duration = candidates[0]
-                maximum = cap['max_source_bytes']
-                acquisition = self.acquisition.reserve(db,owner,*identity,'render_source')
-                if not acquisition:
-                    raise ValueError('Shared acquisition resource admission unavailable')
-                self.acquisition.reserve_buffer(db,key,self.root,maximum,owner,acquisition['id'])
-            try:
-                directory = self.root/key
-                directory.mkdir(mode=0o700)
-                path = directory/'source.mov'
-                fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
-                os.close(fd)
-                lease = Lease(key,dict(scope),owner,local,acquisition,path,check,
-                              time.monotonic()+min(LEASE_SECONDS,acquisition['expires_in']),duration)
-                self.sessions[key] = lease
-                g['agents'][identity]=(owner,local)
-            except BaseException:
-                self._release(key,owner,acquisition['id'],0,'unused')
-                raise
+        # Wait for an existing acquisition to drain, not for daily quota renewal.
+        # Never sleep while holding the source lock or SQLite writer transaction.
+        deadline = time.monotonic() + LEASE_SECONDS + 5
+        while lease is None:
+            with self.lock:
+                check()
+                g = self.grant
+                if (not g or g['revision']!=scope['composition_revision']
+                        or (g['plan_id'],g['request_id'])!=(scope['plan_id'],scope['request_id'])
+                        or g['intervals'].get(identity)!=scope['intervals_us']
+                        or g['job_id']!=scope['job_id']):
+                    raise PermissionError('Source outside exact execution grant')
+                with self.r.db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    cap = self.acquisition.read(db)['policy']
+                    candidates = [(a,l,d) for a,l,d in self._source(db,identity)
+                                  if time.monotonic()-self.workers.get(a,float('-inf'))<120
+                                  and type(d) in (int,float) and max(b for _,b in scope['intervals_us'])<=d*1e6+1]
+                    if not candidates:
+                        raise ValueError('No current render-capable Photos agent')
+                    owner, local, duration = candidates[0]
+                    maximum = cap['max_source_bytes']
+                    acquisition = self.acquisition.reserve(db,owner,*identity,'render_source')
+                    if not acquisition:
+                        active = db.execute("SELECT 1 FROM acquisition_leases WHERE state='active' AND expires>? LIMIT 1",
+                                            (time.time(),)).fetchone()
+                        if not active or time.monotonic() >= deadline:
+                            raise ValueError('Shared acquisition resource admission unavailable')
+                    else:
+                        self.acquisition.reserve_buffer(db,key,self.root,maximum,owner,acquisition['id'])
+                if acquisition:
+                    try:
+                        directory = self.root/key
+                        directory.mkdir(mode=0o700)
+                        path = directory/'source.mov'
+                        fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+                        os.close(fd)
+                        lease = Lease(key,dict(scope),owner,local,acquisition,path,check,
+                                      time.monotonic()+min(LEASE_SECONDS,acquisition['expires_in']),duration)
+                        self.sessions[key] = lease
+                        g['agents'][identity]=(owner,local)
+                    except BaseException:
+                        self._release(key,owner,acquisition['id'],0,'unused')
+                        raise
+            if lease is None:
+                time.sleep(.25)
         try:
             while True:
                 with self.lock:

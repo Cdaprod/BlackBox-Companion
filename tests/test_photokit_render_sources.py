@@ -218,3 +218,30 @@ def test_source_completion_retains_reservation_atomically(provider):
         assert db.execute('SELECT state FROM acquisition_leases WHERE id=?',(acquisition['id'],)).fetchone()[0]=='completed'
         assert db.execute('SELECT reserved FROM render_source_buffers WHERE id=?',(key,)).fetchone()[0]==len(raw)
     sources.sessions.pop(key)
+
+
+def test_render_waits_for_background_acquisition_without_expanding_policy(provider):
+    native,composition,service,app,paths,sources,owner=provider
+    plan=native.production.render_plan(composition['revision_id'])
+    first=plan['plan']['segments'][0]['source']
+    with native.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        busy=native.acquisition.reserve(db,owner,first['asset_id'],first['revision'],'visual')
+    assert busy
+    before=native.acquisition.status()
+    sources.issue(plan,True)
+    job=service.submit(composition['revision_id'],plan['plan_id'],True)
+    try:
+        time.sleep(.4)
+        assert service.status(job['job_id'])['state'] not in ('failed','cancelled')
+        assert sources.claim(owner)['job'] is None
+    finally:
+        native.acquisition.finish(owner,busy['id'],0,'unused')
+    for _ in range(2):
+        source=claim(sources,owner)
+        deliver(native,sources,owner,source,paths[source['asset_id']])
+    result=wait(service,job['job_id'])
+    assert result['state']=='completed',result
+    assert native.acquisition.status()['policy']==before['policy']
+    service.release_temporary(job['job_id'])
+    assert not list(sources.root.iterdir())
