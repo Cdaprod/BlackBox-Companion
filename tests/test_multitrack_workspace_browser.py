@@ -1,0 +1,82 @@
+"""Browser acceptance of saved multitrack and waveform splice review.
+Controlled audiovisual media verifies browser playback, not Photos commissioning.
+"""
+import os
+import subprocess
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+
+ROOT=Path(__file__).resolve().parents[1]
+
+
+def test_splice_preview_save_grant_play_release(tmp_path):
+    media=tmp_path/'track.mp4'
+    subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=s=160x90:r=30:d=3',
+                    '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=3',
+                    '-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',str(media)],check=True)
+    helper=(ROOT/'blackbox-portable-dashboard.html').read_text().split('// BEGIN saved multitrack playback')[1].split('// END saved multitrack playback')[0]
+    draft_id,revision,plan,job,grant='a'*64,'b'*64,'c'*64,'d'*32,'e'*48
+    receipt={'job_id':'f'*32,'audio_alignment':{'state':'matched','waveform_correspondence_verified':True,
+      'lag_samples':0,'sources':[{'interval':{'start':0,'end':4000000}},{'interval':{'start':0,'end':4000000}}]}}
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+        for width in (390,1440):
+            page=browser.new_page(viewport={'width':width,'height':844})
+            calls=[];errors=[];released=False
+            page.on('pageerror',lambda e:errors.append(str(e)))
+            def route(r):
+                nonlocal released
+                path=r.request.url.split('?',1)[0].removeprefix('https://companion.test')
+                if path=='/':return r.fulfill(body='<main></main>',content_type='text/html')
+                if path.endswith('/files/video'):return r.fulfill(body=media.read_bytes(),content_type='video/mp4')
+                body=r.request.post_data_json if r.request.method=='POST' else None
+                calls.append((path,body))
+                if path.endswith('/splice-review'):
+                    result=dict(draft_id=draft_id,revision_id=revision,state='review_only' if body['confirmed'] else 'proposed',execution_authorized=False,
+                        content=dict(splice_review=dict(receipt_id=receipt['job_id'],cut_us=body['cut_us']),tracks=dict(picture=[dict(start_us=0,end_us=body['cut_us']),dict(start_us=body['cut_us'],end_us=4000000)])))
+                elif path.endswith('/render-plan'):
+                    result=dict(plan_id=plan,plan=dict(composition_revision=revision,draft_id=draft_id),execution_authorized=False)
+                elif path.endswith('/render-grant'):
+                    result=dict(revision=revision,plan_id=plan,grant_id=grant,expires_in=120)
+                elif path.endswith('/release'):
+                    released=True;result=dict(job_id=job,recipe_retained=True)
+                elif path.endswith('/renders') and r.request.method=='GET':
+                    result=dict(revision=revision,jobs=[],executor_available=True,source_transfer_grant_required=True)
+                elif path.endswith('/renders') or path.endswith('/'+job):
+                    result=dict(job_id=job,revision=revision,plan_id=plan,state='completed',temporary=True,artifact_present=not released,playback_url='/api/media/renders/'+job+'/files/video')
+                else:result={}
+                return r.fulfill(json=result)
+            page.route('https://companion.test/**',route)
+            page.goto('https://companion.test/')
+            page.add_script_tag(content="""const playbackPanelCleanups=new Set();function bridgeConfig(){return {url:location.origin}} async function requestBridge(path,opts={}){const r=await fetch(path,opts);if(!r.ok)throw Error('Request failed');return r.json()}"""+helper)
+            page.evaluate('(receipt)=>document.querySelector("main").append(waveformSpliceEditor(receipt))',receipt)
+            expect(page.get_by_role('button',name='Save waveform splice')).to_be_disabled()
+            page.get_by_role('button',name='Preview waveform splice').click()
+            expect(page.get_by_text('Review the exact cut before saving.')).to_be_visible()
+            assert calls[-1][1]==dict(cut_us=2000000,confirmed=False)
+            page.get_by_label('Save this reviewed splice draft').check()
+            page.get_by_label('Splice cut in first source seconds').fill('1.5')
+            expect(page.get_by_role('button',name='Save waveform splice')).to_be_disabled()
+            page.get_by_role('button',name='Preview waveform splice').click()
+            expect(page.get_by_text('Review the exact cut before saving.')).to_be_visible()
+            page.get_by_label('Save this reviewed splice draft').check()
+            page.get_by_role('button',name='Save waveform splice').click()
+            page.get_by_text('Render & play saved tracks',exact=True).click()
+            expect(page.get_by_text('Saved tracks ready · no execution authorized')).to_be_visible()
+            page.get_by_label('Confirm rendering this saved track revision').check()
+            expect(page.get_by_role('button',name='Render saved tracks')).to_be_disabled()
+            page.get_by_label('Permit temporary transfer of exact current Photos sources').check()
+            page.get_by_role('button',name='Authorize track source transfer').click()
+            expect(page.get_by_text('Source transfer authorized · confirm render separately')).to_be_visible()
+            page.get_by_role('button',name='Render saved tracks').click()
+            expect(page.get_by_text('Validated temporary track render · ready for playback')).to_be_visible()
+            page.locator('video').evaluate('(v)=>{v.muted=true;return v.play()}')
+            page.wait_for_function('document.querySelector("video").currentTime>0.25')
+            assert page.locator('video').evaluate('(v)=>v.videoWidth')==160
+            page.get_by_role('button',name='Discard temporary track video').click()
+            expect(page.get_by_text('Temporary copy released · saved tracks can be rendered again')).to_be_visible()
+            assert page.locator('video').get_attribute('src') is None
+            assert [b for path,b in calls if path.endswith('/render-grant') or path.endswith('/renders') and b] == [dict(revision=revision,plan_id=plan,confirmed=True)]*2
+            assert not errors,errors
+            page.close()
+        browser.close()

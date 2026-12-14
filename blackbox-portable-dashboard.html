@@ -1320,11 +1320,102 @@ function initCutChannel(){
 initCutChannel();
 // Typed cross-date groups reuse the current retrieval evidence and relationship ledger.
 let refreshContextualDiscoveries=async()=>{};
+// BEGIN saved multitrack playback
+function savedTrackReview(draft){
+ const panel=document.createElement('details'),title=document.createElement('summary'),status=document.createElement('p'),video=document.createElement('video');
+ title.textContent='Render & play saved tracks';status.setAttribute('role','status');
+ video.controls=true;video.playsInline=true;video.preload='metadata';video.hidden=true;video.style.cssText='width:100%;max-height:420px;background:#000';
+ const make=(name,action)=>{const b=document.createElement('button');b.type='button';b.className='btn';b.textContent=name;b.onclick=action;return b};
+ const consent=name=>{const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';label.append(input,document.createTextNode(' '+name));return [label,input]};
+ const [transferLabel,transfer]=consent('Permit temporary transfer of exact current Photos sources');
+ const [renderLabel,confirm]=consent('Confirm rendering this saved track revision');
+ const revision=draft.revision_id,base='/api/media/editorial/track-drafts/'+encodeURIComponent(draft.draft_id);
+ const post=(path,body)=>requestBridge(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+ const hex=(s,n)=>typeof s==='string'&&s.length===n&&/^[a-f0-9]+$/.test(s);
+ let generation=0,timer=null,expiryTimer=null,plan=null,grant=null,job=null,busy=false,required=true;
+ const live=g=>panel.isConnected&&panel.open&&g===generation;
+ const clearMedia=()=>{video.pause();video.removeAttribute('src');video.load();video.hidden=true};
+ const sync=()=>{authorize.disabled=busy||!plan||!required||!transfer.checked||!!grant;start.disabled=busy||!plan||!confirm.checked||(required&&(!grant||Date.now()>=grant.expires));cancel.disabled=!job||!['queued','rendering','validating'].includes(job.state);release.disabled=busy||!job||job.state!=='completed'||!job.temporary||!job.artifact_present;revoke.disabled=!grant||busy};
+ const revokeId=id=>requestBridge('/api/media/render-grants/'+id,{method:'DELETE'});
+ const stop=()=>{generation++;clearTimeout(timer);clearTimeout(expiryTimer);clearMedia();const old=grant;plan=null;grant=null;job=null;busy=false;transfer.checked=false;confirm.checked=false;sync();if(old)void revokeId(old.id).catch(()=>{})};
+ panel.dispose=()=>{stop();playbackPanelCleanups.delete(stop)};
+ const validatePlan=async()=>{const p=await requestBridge(base+'/render-plan?revision='+encodeURIComponent(revision));if(!hex(p.plan_id,64)||p.plan?.composition_revision!==revision||p.plan?.draft_id!==draft.draft_id||p.execution_authorized!==false)throw Error('Saved track plan identity changed');return p};
+ const refresh=async(g,id)=>{
+  try{
+   const current=await requestBridge('/api/media/renders/'+id);if(!live(g))return;
+   if(current.job_id!==id||current.revision!==revision||current.plan_id!==plan.plan_id)throw Error('Render receipt identity changed');
+   job=current;status.textContent=current.state+(current.error?' · '+current.error:'');
+   busy=['queued','rendering','validating'].includes(current.state);
+   if(busy){timer=setTimeout(()=>refresh(g,id),1000)}
+   else if(current.state==='completed'&&current.artifact_present===true){
+    const path='/api/media/renders/'+id+'/files/video';
+    if(current.playback_url!==path)throw Error('Unverified playback path');
+    video.src=bridgeConfig().url+path;video.hidden=false;
+    status.textContent='Validated temporary track render · ready for playback';
+   }else if(current.state==='completed'){clearMedia();status.textContent='Temporary copy released · saved tracks can be rendered again'}
+   sync();
+  }catch(e){if(live(g)){busy=false;status.textContent=e.message;sync()}}
+ };
+ const authorize=make('Authorize track source transfer',async()=>{
+  const g=generation;if(authorize.disabled)return;busy=true;sync();
+  try{const p=await validatePlan();if(!live(g)||p.plan_id!==plan.plan_id)throw Error('Track plan changed');
+   const result=await post(base+'/render-grant',{revision,plan_id:p.plan_id,confirmed:true});
+   if(result.revision!==revision||result.plan_id!==p.plan_id||!hex(result.grant_id,48)||!Number.isFinite(result.expires_in)||result.expires_in<=0)throw Error('Grant identity changed');
+   if(!live(g)){await revokeId(result.grant_id);return}
+   grant={id:result.grant_id,expires:Date.now()+result.expires_in*1000};transfer.checked=false;expiryTimer=setTimeout(()=>{grant=null;sync()},result.expires_in*1000);status.textContent='Source transfer authorized · confirm render separately';
+  }catch(e){if(live(g))status.textContent=e.message}finally{if(live(g)){busy=false;sync()}}
+ });
+ const revoke=make('Revoke track source grant',async()=>{const g=generation,id=grant?.id;if(!id)return;try{await revokeId(id);if(live(g)){clearTimeout(expiryTimer);grant=null;status.textContent='Source grant revoked';sync()}}catch(e){if(live(g))status.textContent=e.message}});
+ const start=make('Render saved tracks',async()=>{
+  const g=generation;if(start.disabled)return;busy=true;clearMedia();sync();
+  try{const p=await validatePlan();if(!live(g)||p.plan_id!==plan.plan_id)throw Error('Track plan changed');
+   if(required&&(!grant||Date.now()>=grant.expires))throw Error('Authorize source transfer again');
+   const result=await post(base+'/renders',{revision,plan_id:p.plan_id,confirmed:true});if(!live(g))return;
+   clearTimeout(expiryTimer);grant=null;confirm.checked=false;
+   if(!hex(result.job_id,32)||result.revision!==revision||result.plan_id!==p.plan_id)throw Error('Render job identity changed');
+   await refresh(g,result.job_id);
+  }catch(e){if(live(g)){busy=false;status.textContent=e.message;sync()}}
+ });
+ const cancel=make('Cancel track render',async()=>{const g=generation,id=job?.job_id;if(!id)return;try{await requestBridge('/api/media/renders/'+id,{method:'DELETE'});if(live(g)){clearTimeout(timer);await refresh(g,id)}}catch(e){if(live(g))status.textContent=e.message}});
+ const release=make('Discard temporary track video',async()=>{const g=generation,id=job?.job_id;if(!id)return;clearMedia();busy=true;sync();try{const receipt=await post('/api/media/renders/'+id+'/release',{});if(receipt.job_id!==id||receipt.recipe_retained!==true)throw Error('Release receipt unavailable');if(live(g))await refresh(g,id)}catch(e){if(live(g)){busy=false;status.textContent='Release not confirmed · '+e.message;sync()}}});
+ transfer.onchange=confirm.onchange=sync;
+ panel.addEventListener('toggle',async()=>{stop();playbackPanelCleanups.delete(stop);if(!panel.open)return;playbackPanelCleanups.add(stop);const g=generation;busy=true;sync();
+  try{const p=await validatePlan();const result=await requestBridge('/api/media/compositions/'+revision+'/renders?limit=50');if(!live(g))return;
+   if(result.revision!==revision||!result.executor_available)throw Error('Track executor unavailable');
+   plan=p;required=result.source_transfer_grant_required===true;transferLabel.hidden=authorize.hidden=revoke.hidden=!required;
+   const prior=(result.jobs||[]).find(x=>hex(x.job_id,32)&&x.revision===revision&&x.plan_id===p.plan_id);
+   busy=false;status.textContent='Saved tracks ready · no execution authorized';sync();if(prior)await refresh(g,prior.job_id);
+  }catch(e){if(live(g)){busy=false;status.textContent=e.message;sync()}}
+ });
+ panel.append(title,status,transferLabel,authorize,revoke,renderLabel,start,cancel,release,video);sync();return panel
+}
+function waveformSpliceEditor(receipt){
+ const panel=document.createElement('section'),status=document.createElement('p'),cut=document.createElement('input'),consent=document.createElement('input'),label=document.createElement('label'),preview=document.createElement('button'),save=document.createElement('button'),details=document.createElement('p'),output=document.createElement('div');
+ const e=receipt.audio_alignment;
+ if(e?.waveform_correspondence_verified!==true||e.state!=='matched'||!Array.isArray(e.sources)||e.sources.length!==2)return panel;
+ const a=e.sources[0].interval,b=e.sources[1].interval,offset=b.start-a.start+e.lag_samples*125;
+ const low=Math.max(a.start,b.start-offset)+250000,high=Math.min(a.end,b.end-offset)-250000;
+ if(!Number.isSafeInteger(low)||!Number.isSafeInteger(high)||high<low)return panel;
+ cut.type='number';cut.className='input';cut.step='0.000001';cut.min=String(low/1e6);cut.max=String(high/1e6);cut.value=String(Math.round((low+high)/2)/1e6);cut.setAttribute('aria-label','Splice cut in first source seconds');
+ consent.type='checkbox';label.append(consent,document.createTextNode(' Save this reviewed splice draft'));preview.type=save.type='button';preview.className=save.className='btn';preview.textContent='Preview waveform splice';save.textContent='Save waveform splice';save.disabled=true;
+ let proposal=null,generation=0,render=null;
+ const reset=()=>{generation++;proposal=null;consent.checked=false;save.disabled=true;details.textContent='';render?.dispose();output.replaceChildren()};
+ panel.dispose=reset;
+ cut.oninput=reset;consent.onchange=()=>{save.disabled=!proposal||!consent.checked};
+ const request=confirmed=>requestBridge('/api/media/renders/'+receipt.job_id+'/splice-review',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cut_us:Math.round(Number(cut.value)*1e6),confirmed})});
+ preview.onclick=async()=>{reset();const g=generation;try{if(!cut.validity.valid||cut.value==='')throw Error('Cut outside verified interval');const result=await request(false);if(!panel.isConnected||g!==generation)return;
+  if(result.state!=='proposed'||result.content?.splice_review?.receipt_id!==receipt.job_id||result.content.splice_review.cut_us!==Math.round(Number(cut.value)*1e6)||result.execution_authorized!==false)throw Error('Splice proposal identity changed');
+  proposal=result;details.textContent=result.content.tracks.picture.map(x=>(x.start_us/1e6).toFixed(3)+'–'+(x.end_us/1e6).toFixed(3)+'s').join(' → ')+' · bounded audition, musical continuity unverified';status.textContent='Review the exact cut before saving.';
+ }catch(e){if(g===generation)status.textContent=e.message}};
+ save.onclick=async()=>{if(save.disabled)return;const g=generation,expected=proposal.revision_id;save.disabled=true;try{const result=await request(true);if(!panel.isConnected||g!==generation)return;if(result.revision_id!==expected||result.execution_authorized!==false)throw Error('Saved splice differs from proposal');render?.dispose();render=savedTrackReview(result);output.replaceChildren(render);status.textContent='Splice draft saved · separate transfer and render authorization required';consent.checked=false}catch(e){if(g===generation)status.textContent=e.message}};
+ panel.append(document.createTextNode('Verified waveform correspondence · cut within measured source overlap'),cut,preview,details,label,save,status,output);return panel
+}
+// END saved multitrack playback
 function editorialTrackEditor(group,profile,chapterId=null){
  const panel=document.createElement('section');panel.className='scene-deliverable editorial-track-editor';
  const heading=document.createElement('h3');heading.textContent='Picture, dialogue & B-roll';
  const notice=document.createElement('p');notice.setAttribute('role','status');
- const tracks=document.createElement('div');const revisions=document.createElement('div');
+ const tracks=document.createElement('div');const revisions=document.createElement('div');const rendered=document.createElement('div');let trackReview=null;
  const consent=document.createElement('input');consent.type='checkbox';consent.setAttribute('aria-label','I reviewed this multitrack edit');
  const label=document.createElement('label');label.append(consent,document.createTextNode(' I reviewed this multitrack edit'));
  const save=document.createElement('button');save.className='btn primary';save.type='button';save.textContent='Save multitrack revision';save.disabled=true;
@@ -1335,7 +1426,7 @@ function editorialTrackEditor(group,profile,chapterId=null){
  const live=()=>panel.isConnected;
  const seconds=us=>(us/1000000).toFixed(3);
  function review(clip,title){const button=document.createElement('button');button.className='btn small';button.type='button';button.textContent='Review '+title;button.onclick=()=>{try{openCutReview({manifest:{title:'Source review · '+title,beats:[clip]},source_states:['current_reference']})}catch(e){notice.textContent='Source review unavailable: '+e.message}};return button}
- function changed(){consent.checked=false;save.disabled=true}
+ function changed(){consent.checked=false;save.disabled=true;trackReview?.dispose();trackReview=null;rendered.replaceChildren()}
  function valid(){
   if(!plan)return false;
   const intervals=[];
@@ -1368,6 +1459,7 @@ function editorialTrackEditor(group,profile,chapterId=null){
   }
   if(!edits.length)overlay.append(document.createTextNode('No supported independent B-roll candidates.'));tracks.append(overlay);
   const warning=document.createElement('p');warning.textContent='Passages and source trims stay unchanged. Reposition or remove overlays within their supported dialogue passage. Timing and narrative alignment require review. This is an edit plan; synchronized rendering is not asserted.';tracks.append(warning);
+  if(saved){trackReview=savedTrackReview(saved);rendered.replaceChildren(trackReview)}
   notice.textContent=saved?'Loaded immutable revision '+saved.revision_id.slice(0,12)+'. Save creates a new revision.':plan.speech_available?'Speech-backed track plan ready for review.':'Visual-only plan; recognized speech is unavailable.';sync()
  }
  async function load(){loading=true;sync();notice.textContent='Validating current track evidence…';try{
@@ -1387,7 +1479,7 @@ function editorialTrackEditor(group,profile,chapterId=null){
   if(!result.drafts?.length)revisions.textContent='No current multitrack drafts.';
  }catch(e){if(live())notice.textContent='Recall unavailable: '+e.message}finally{recall.disabled=false}};
  const reload=document.createElement('button');reload.type='button';reload.className='btn';reload.textContent='Reload current tracks';reload.onclick=()=>void load();
- panel.append(heading,notice,tracks,label,save,recall,reload,revisions);panel.load=load;return panel
+ panel.append(heading,notice,tracks,label,save,recall,reload,revisions,rendered);panel.load=load;panel.dispose=()=>{trackReview?.dispose();trackReview=null};return panel
 }
 function initContextualDiscoveries(){
  const workbench=$('asset-workbench');if(!workbench)return;
@@ -1499,8 +1591,8 @@ function initContextualDiscoveries(){
       }catch(error){proposalBox.textContent='Composition proposal unavailable: '+error.message}
       finally{planButton.disabled=false;profileSelect.disabled=false}
      };profileSelect.onchange=()=>{proposalBox.remove();proposalBox.replaceChildren()};const trackButton=document.createElement('button');trackButton.type='button';trackButton.className='btn';trackButton.textContent='Edit picture & dialogue tracks';
-     let trackPanel=null;trackButton.onclick=()=>{trackPanel?.remove();trackPanel=editorialTrackEditor(group,profileSelect.value||null);card.append(trackPanel);void trackPanel.load()};
-     const previousProfileChange=profileSelect.onchange;profileSelect.onchange=()=>{previousProfileChange?.();trackPanel?.remove();trackPanel=null};
+     let trackPanel=null;trackButton.onclick=()=>{trackPanel?.dispose();trackPanel?.remove();trackPanel=editorialTrackEditor(group,profileSelect.value||null);card.append(trackPanel);void trackPanel.load()};
+     const previousProfileChange=profileSelect.onchange;profileSelect.onchange=()=>{previousProfileChange?.();trackPanel?.dispose();trackPanel?.remove();trackPanel=null};
      const chapterButton=document.createElement('button');chapterButton.type='button';chapterButton.className='btn';chapterButton.textContent='Review all chapters';
      const chapterBox=document.createElement('section');chapterBox.setAttribute('aria-live','polite');
      chapterButton.onclick=async()=>{chapterButton.disabled=true;if(!chapterBox.isConnected)card.append(chapterBox);chapterBox.textContent='Selecting complete source passages…';
@@ -1512,7 +1604,7 @@ function initContextualDiscoveries(){
         for(const scene of chapter.plan.scenes){const asset=contexts.get(scene.asset_id+':'+scene.revision);if(!asset)continue;scenes.append(mediaAssetCard(asset,scene));beats.push(scene);selected.push(asset)}row.append(scenes);
         if(selected.length)decorateSceneGroup(row,scenes,{basis:chapter.plan.sequence_basis,assets:selected});
         if(beats.length===chapter.plan.scenes.length&&beats.length){const play=document.createElement('button');play.type='button';play.className='btn';play.textContent=report.output_kind==='independent_stock_candidates'?'Review stock candidates':'Play chapter';play.onclick=()=>{try{openCutReview({manifest:{title:chapter.plan.title,beats},source_states:beats.map(()=> 'current_reference')})}catch(e){summary.textContent=e.message}};row.append(play)}
-        if(chapter.plan.draft_available){const edit=document.createElement('button');edit.type='button';edit.className='btn';edit.textContent='Edit chapter tracks';edit.onclick=()=>{trackPanel?.remove();trackPanel=editorialTrackEditor(group,selectedProfile,chapter.chapter_id);row.append(trackPanel);void trackPanel.load()};row.append(edit)}
+        if(chapter.plan.draft_available){const edit=document.createElement('button');edit.type='button';edit.className='btn';edit.textContent='Edit chapter tracks';edit.onclick=()=>{trackPanel?.dispose();trackPanel?.remove();trackPanel=editorialTrackEditor(group,selectedProfile,chapter.chapter_id);row.append(trackPanel);void trackPanel.load()};row.append(edit)}
         chapterBox.append(row)
        }
       }catch(e){chapterBox.textContent='Chapters unavailable: '+e.message}finally{chapterButton.disabled=false}};
@@ -2819,7 +2911,8 @@ async function loadCompositionDrafts(){
   const stopStream=()=>{stream.stop('');streamBusy=false;syncRenderControls()};playbackPanelCleanups.add(stopStream);panel.addEventListener('toggle',()=>{if(!panel.open)stopStream()});renderPanel.addEventListener('toggle',()=>{if(!renderPanel.open)stopStream()});
   streamBlock.append(streamHeading,streamStart,streamCancel,streamStatus,streamVideo);
   const validRenderId=id=>typeof id==='string'&&/^[a-f0-9]{32}$/.test(id);
-  const resetRenderMedia=()=>{clearTimeout(renderTimer);renderVideo.pause();renderVideo.removeAttribute('src');renderVideo.load();renderVideo.hidden=true;files.replaceChildren()};
+  const clearRenderFiles=()=>{for(const child of files.children)child.dispose?.();files.replaceChildren()};
+  const resetRenderMedia=()=>{clearTimeout(renderTimer);renderVideo.pause();renderVideo.removeAttribute('src');renderVideo.load();renderVideo.hidden=true;clearRenderFiles()};
   history.addEventListener('change',()=>{if(historyStates.has(history.value)){stopStream();renderGeneration++;resetRenderMedia();renderJob=history.value;void showOutput()}});
   const cancelOutput=button('Cancel render',async()=>{if(validRenderId(renderJob)){const selected=renderJob,generation=renderGeneration;try{await requestBridge('/api/media/renders/'+selected,{method:'DELETE'});if(renderJob===selected&&generation===renderGeneration)await showOutput()}catch(e){if(generation===renderGeneration)renderState.textContent='Cancellation status unknown: '+e.message+'. Reopen this panel to check again.'}}});cancelOutput.disabled=true;
   const files=document.createElement('div');files.className='row';files.style.flexWrap='wrap';
@@ -2838,9 +2931,9 @@ async function loadCompositionDrafts(){
    try{if(!validRenderId(renderJob))throw Error('Render job identity unavailable');const expectedJob=renderJob;const job=await requestBridge('/api/media/renders/'+renderJob);if(!panel.isConnected||!renderPanel.open||renderJob!==expectedJob||generation!==renderGeneration)return;if(job.job_id!==expectedJob||job.revision!==composition.revision_id)throw Error('Render job identity changed');renderState.textContent=job.state+' · '+Math.round(job.progress*100)+'%'+(job.error?' · '+job.error:'');
     releaseOutput.disabled=true;
     if(['queued','rendering','validating'].includes(job.state)){renderBusy=true;cancelOutput.disabled=false;syncRenderControls();renderTimer=setTimeout(showOutput,1000);return}
-    renderBusy=false;cancelOutput.disabled=true;syncRenderControls();files.replaceChildren();
+    renderBusy=false;cancelOutput.disabled=true;syncRenderControls();clearRenderFiles();
     if(job.state==='completed'){
-     if(job.kind==='fragmented_stream'){resetRenderMedia();renderState.textContent=(job.transport_state==='sent'?'Review encoding finished · stream sent':'Review encoding finished · delivery interrupted or unverified')+' · browser receipt and remote delivery are not verified. Use Stream saved revision to regenerate this exact edit.';return}
+     if(job.kind==='fragmented_stream'){resetRenderMedia();if(job.audio_alignment?.waveform_correspondence_verified===true)files.append(waveformSpliceEditor(job));renderState.textContent=(job.transport_state==='sent'?'Review encoding finished · stream sent':'Review encoding finished · delivery interrupted or unverified')+' · browser receipt and remote delivery are not verified. Use Stream saved revision to regenerate this exact edit.';return}
      if(job.temporary===true&&job.artifact_present===false){resetRenderMedia();renderState.textContent='Temporary copy released · Saved composition can be rendered again';return}
      if(missingArtifacts.has(job.job_id)){renderState.textContent='Completed job · artifact no longer available';return}
      const safePath=url=>typeof url==='string'&&/^\/api\/media\/renders\/[a-f0-9]{32}\/files\/(video|captions|metadata)(\?download=true)?$/.test(url)&&url.startsWith('/api/media/renders/'+renderJob+'/files/');
