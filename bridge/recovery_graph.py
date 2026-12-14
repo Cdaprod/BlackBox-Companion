@@ -14,7 +14,10 @@ failures INTEGER NOT NULL,deferrals INTEGER NOT NULL,published INTEGER NOT NULL,
 mean_seconds REAL NOT NULL,mean_yield REAL NOT NULL,streak INTEGER NOT NULL,
 last_attempt REAL NOT NULL,next_attempt REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS recovery_route_idle(
-route TEXT PRIMARY KEY,streak INTEGER NOT NULL,elapsed_seconds REAL NOT NULL);"""
+route TEXT PRIMARY KEY,streak INTEGER NOT NULL,elapsed_seconds REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS recovery_route_deferrals(
+route TEXT NOT NULL,reason TEXT NOT NULL,count INTEGER NOT NULL,elapsed_seconds REAL NOT NULL,
+PRIMARY KEY(route,reason));"""
 
 @dataclass(frozen=True)
 class Route:
@@ -61,6 +64,8 @@ def stats(db):
         for r in db.execute('SELECT * FROM recovery_route_stats')}
     for route,streak,elapsed in db.execute('SELECT route,streak,elapsed_seconds FROM recovery_route_idle'):
         if route in result:result[route].update(idle_streak=streak,idle_seconds=elapsed)
+    for route,reason,count,elapsed in db.execute('SELECT route,reason,count,elapsed_seconds FROM recovery_route_deferrals'):
+        if route in result:result[route].setdefault('deferral_reasons',{})[reason]={'count':count,'elapsed_seconds':elapsed}
     return result
 
 def choose(available,history,now):
@@ -99,7 +104,7 @@ def choose(available,history,now):
     cost,path=paths[chosen.goal]
     return {'route':chosen.name,'path':list(path),'expected_cost':round(cost,5),'reason':reason}
 
-def record(db,name,published,elapsed,failed,now=None):
+def record(db,name,published,elapsed,failed,now=None,*,deferral_reason='unclassified'):
     if name not in BY_NAME:raise ValueError('Unknown recovery route')
     if type(published) is not int or published<0 or not math.isfinite(elapsed) or elapsed<0:raise ValueError('Invalid recovery result')
     now=time.time() if now is None else now
@@ -107,6 +112,9 @@ def record(db,name,published,elapsed,failed,now=None):
     success=published>0
     failure=bool(failed and not success)
     deferred=not success and not failure
+    if deferral_reason not in ('unclassified','scan_progress','sweep_empty','reservation_blocked','no_candidates','no_publication'):
+        raise ValueError('Unknown recovery deferral reason')
+    idle_deferred=deferred and deferral_reason not in ('scan_progress','reservation_blocked')
     streak=h.get('streak',0)+1 if failure else (0 if success else h.get('streak',0))
     mean_seconds=h.get('mean_seconds',r.seconds)
     mean_yield=h.get('mean_yield',r.yield_count)
@@ -117,15 +125,22 @@ def record(db,name,published,elapsed,failed,now=None):
     elif deferred:
         # A completed probe with no publication is not an inference failure.
         # Repeated empty probes nevertheless occupy the shared scheduler.
-        idle=h.get('idle_streak',0)+1
-        delay=min(120,(30 if name in ('repair','summary') else 10)*2**min(idle-1,4))
+        if deferral_reason=='scan_progress':delay=2
+        elif deferral_reason=='reservation_blocked':delay=10
+        else:
+            idle=h.get('idle_streak',0)+1
+            delay=min(120,(30 if name in ('repair','summary') else 10)*2**min(idle-1,4))
     else:delay=1
     db.execute("""INSERT OR REPLACE INTO recovery_route_stats VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
         (name,h.get('attempts',0)+1,h.get('successes',0)+int(success),h.get('failures',0)+int(failure),
          h.get('deferrals',0)+int(deferred),h.get('published',0)+published,mean_seconds,mean_yield,streak,now,now+delay))
     db.execute('INSERT OR REPLACE INTO recovery_route_idle VALUES(?,?,?)',
-        (name,h.get('idle_streak',0)+1 if deferred else 0,
+        (name,(h.get('idle_streak',0)+int(idle_deferred)) if deferred else 0,
          h.get('idle_seconds',0.)+(elapsed if deferred else 0.)))
+    if deferred:
+        db.execute('''INSERT INTO recovery_route_deferrals VALUES(?,?,1,?)
+            ON CONFLICT(route,reason) DO UPDATE SET count=count+1,elapsed_seconds=elapsed_seconds+excluded.elapsed_seconds''',
+            (name,deferral_reason,elapsed))
 
 def asset_plan(coverage,*,duration,local_observed=False,failures=0,network_required=False,
                cached_frames=False,caption_enabled=False,cloud_authorized=False):

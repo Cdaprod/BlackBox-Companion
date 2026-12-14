@@ -863,8 +863,10 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if selection is None:
             selection=await asyncio.to_thread(worker.select)
         if not selection[0]:
-            worker.metrics['scheduler_state']='no_candidates_in_page'
-            worker.next_attempt=time.monotonic()+20
+            # A bounded page or recent-only scan is not a catalog-wide miss.
+            more=bool(any(worker.cursor) or worker.metrics.get('last_scan',{}).get('recent'))
+            worker.metrics['scheduler_state']='scan_progress' if more else 'sweep_empty'
+            worker.next_attempt=time.monotonic()+(2 if more else 20)
             return False
         started=reserved=False
         try:
@@ -928,8 +930,9 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         worker.metrics['scheduler_state']='selecting'
         selection=await asyncio.to_thread(worker.select)
         if not selection:
-            worker.metrics['scheduler_state']='no_candidates_in_page'
-            worker.next_attempt=time.monotonic()+20
+            more=bool(any(worker.cursor))
+            worker.metrics['scheduler_state']='scan_progress' if more else 'sweep_empty'
+            worker.next_attempt=time.monotonic()+(2 if more else 20)
             return False
         if n.maintenance or n.keyword_busy or not worker.enabled():
             worker.cursor=cursor
@@ -1058,9 +1061,9 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             history=recovery_graph.stats(db)
         return recovery_graph.choose(available,history,now)
 
-    def record_recovery(self,route,published,elapsed,failed):
+    def record_recovery(self,route,published,elapsed,failed,deferral_reason='unclassified'):
         with self.r.db() as db:
-            recovery_graph.record(db,route,published,elapsed,failed)
+            recovery_graph.record(db,route,published,elapsed,failed,deferral_reason=deferral_reason)
             return recovery_graph.stats(db)
 
     async def recovery_step(self,policy):
@@ -1075,6 +1078,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if route in ('summary','repair','speech') and n.inflight:return False
         metrics={'summary':self.summary_backfill_metrics,'caption':self.prepared_captions.metrics,
             'poster':self.prepared_posters.metrics,'description':self.prepared_poster_descriptions.metrics}.get(route)
+        if metrics is not None:metrics['scheduler_state']='admission_pending'
         before=metrics.get('published',0) if metrics is not None else 0
         errors=metrics.get('errors',0) if metrics is not None else 0
         started=time.monotonic();published=0;failed=False
@@ -1093,9 +1097,15 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
         if metrics is not None:
             published=max(0,metrics.get('published',0)-before)
             failed=failed or metrics.get('errors',0)>errors
-        history=await asyncio.to_thread(self.record_recovery,route,int(published or 0),time.monotonic()-started,failed)
+        reason='unclassified'
+        if not published and not failed and metrics is not None:
+            state=metrics.get('scheduler_state')
+            if state in ('scan_progress','sweep_empty','no_candidates'):reason=state
+            elif state in ('reservation_deferred','reservation_yield','reservation_timeout','reservation_busy','resident_model','residency_unavailable','admission_pending'):reason='reservation_blocked'
+            else:reason='no_publication'
+        history=await asyncio.to_thread(self.record_recovery,route,int(published or 0),time.monotonic()-started,failed,reason)
         self.recovery_metrics.update(state='published' if published else ('failed' if failed else 'deferred'),
-            last={**chosen,'published':published or 0,'failed':failed},routes=history)
+            last={**chosen,'published':published or 0,'failed':failed,'deferral_reason':reason if not published and not failed else None},routes=history)
         return bool(published)
 
     async def poster_loop(self):
@@ -1137,6 +1147,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             from prepared_caption_summary import select,publish
         work=await asyncio.to_thread(select,n)
         if not work:
+            self.summary_backfill_metrics['scheduler_state']='no_candidates'
             self._summary_backfill_after=time.monotonic()+60
             return
         if n.maintenance or n.keyword_busy or n.inflight:return
@@ -1147,6 +1158,7 @@ AND (s.asset_id IS NULL OR (s.state='retry_pending' AND s.attempts<3 AND s.next_
             except asyncio.CancelledError:
                 await task
                 raise
+            self.summary_backfill_metrics['scheduler_state']='publication'
             self.summary_backfill_metrics['runs']+=1
             self.summary_backfill_metrics['published']+=written
             self.summary_backfill_metrics['last']={'selected':len(work),'published':written,'at':time.time()}

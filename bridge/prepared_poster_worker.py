@@ -124,7 +124,7 @@ class PreparedPosterWorker:
         if not n.prepared.budget or n.maintenance or not self.enabled():return []
         for _ in range(4):
             with n.prepared.db() as db:
-                rows=db.execute("""SELECT asset,owner,revision,data FROM prepared
+                rows=db.execute("""SELECT asset,owner,revision FROM prepared
                     WHERE kind='poster' AND state='ready' AND bytes>0 AND (asset,owner,revision)>(?,?,?)
                     ORDER BY asset,owner,revision LIMIT 64""",self.cursor).fetchall()
             if not rows:self.cursor=('','','');break
@@ -134,15 +134,21 @@ class PreparedPosterWorker:
                 except ImportError:
                     from native_intelligence_inspection import current_video_coverages
                 grouped={}
-                for asset,owner,revision,_ in rows:grouped.setdefault(owner,[]).append((asset,revision))
+                for asset,owner,revision in rows:grouped.setdefault(owner,[]).append((asset,revision))
                 facts={owner:current_video_coverages(db,owner,refs) for owner,refs in grouped.items()}
-                for asset,owner,revision,raw in rows:
+                for asset,owner,revision in rows:
                     self.cursor=(asset,owner,revision);scanned+=1
                     if asset in seen:continue
                     coverage=facts[owner].get(asset)
                     if not needs_poster(coverage):continue
                     local=source(db,owner,asset,revision,coverage=coverage)
-                    if not local or not valid_jpeg(raw):continue
+                    if not local:continue
+                    # Read payload bytes only after current source/evidence admission.
+                    with n.prepared.db() as cache:
+                        row=cache.execute("""SELECT data FROM prepared WHERE asset=? AND owner=? AND revision=?
+                            AND kind='poster' AND state='ready' AND bytes>0""",(asset,owner,revision)).fetchone()
+                    if not row or not valid_jpeg(row[0]):continue
+                    raw=row[0]
                     sha=hashlib.sha256(raw).hexdigest();key=identity(owner,asset,revision,local,sha)
                     if db.execute('SELECT 1 FROM prepared_poster_lineage WHERE id=?',(key,)).fetchone():continue
                     if db.execute('SELECT 1 FROM context_nodes WHERE node_id=? AND active=0',(key,)).fetchone():continue

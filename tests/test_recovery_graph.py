@@ -113,3 +113,46 @@ def test_idle_migration_preserves_historical_stats_and_restart(tmp_path):
         h=g.stats(db)['repair']
         assert h['attempts']==32 and h['published']==9
         assert h['idle_streak']==2 and h['idle_seconds']==3 and h['next_attempt']==220
+
+def test_partial_scans_and_reservations_are_not_empty_sweeps():
+    db=sqlite3.connect(':memory:');db.executescript(g.SCHEMA)
+    g.record(db,'poster',0,1,False,100,deferral_reason='sweep_empty')
+    for now in (110,112,114):
+        g.record(db,'poster',0,.5,False,now,deferral_reason='scan_progress')
+        h=g.stats(db)['poster']
+        assert h['next_attempt']==now+2 and h['idle_streak']==1
+    g.record(db,'poster',0,3,False,116,deferral_reason='reservation_blocked')
+    h=g.stats(db)['poster']
+    assert h['next_attempt']==126 and h['idle_streak']==1
+    g.record(db,'poster',0,2,False,126,deferral_reason='sweep_empty')
+    h=g.stats(db)['poster']
+    assert h['next_attempt']==146 and h['idle_streak']==2
+    assert h['deferral_reasons']=={
+        'sweep_empty':{'count':2,'elapsed_seconds':3.0},
+        'scan_progress':{'count':3,'elapsed_seconds':1.5},
+        'reservation_blocked':{'count':1,'elapsed_seconds':3.0}}
+    assert h['failures']==0 and h['deferrals']==6
+    g.record(db,'poster',1,1,False,146)
+    assert g.stats(db)['poster']['idle_streak']==0
+
+
+def test_recovery_continues_sparse_poster_cursor_without_empty_backoff(native,monkeypatch):
+    index=native.indexer;worker=index.prepared_posters
+    policy=IndexingPolicy(enabled=True,prepared_media=True,mode='perception')
+    monkeypatch.setattr(worker,'enabled',lambda:True)
+    monkeypatch.setattr(index,'recovery_choice',lambda *_:{'route':'poster'})
+    def sparse():
+        worker.cursor=('a','b','c')
+        return []
+    monkeypatch.setattr(worker,'select',sparse)
+    assert not asyncio.run(index.recovery_step(policy))
+    assert index.recovery_metrics['last']['deferral_reason']=='scan_progress'
+    assert index.recovery_metrics['routes']['poster']['idle_streak']==0
+    worker.next_attempt=0
+    def exhausted():
+        worker.cursor=('','','')
+        return []
+    monkeypatch.setattr(worker,'select',exhausted)
+    assert not asyncio.run(index.recovery_step(policy))
+    assert index.recovery_metrics['last']['deferral_reason']=='sweep_empty'
+    assert index.recovery_metrics['routes']['poster']['idle_streak']==1
