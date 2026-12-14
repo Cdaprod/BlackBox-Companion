@@ -1,0 +1,17 @@
+# Optional registry deployment; the default compose.yaml is unchanged.
+# Set COMPANION_IMAGE_TAG to a qualified release or sha-<full git revision>.
+# Individual *_IMAGE variables may instead specify exact OCI digests.
+# Apply through the existing guarded deployment.
+services:
+  blackbox-bridge:
+    build: !reset null
+    image: ${COMPANION_BRIDGE_IMAGE:-ghcr.io/cdaprod/blackbox-companion-bridge:${COMPANION_IMAGE_TAG:?Set a qualified image tag}}
+    pull_policy: missing
+  caddy:
+    build: !reset null
+    image: ${COMPANION_DASHBOARD_IMAGE:-ghcr.io/cdaprod/blackbox-companion-dashboard:${COMPANION_IMAGE_TAG:?Set a qualified image tag}}
+    pull_policy: missing
+  chatgpt-tunnel:
+    build: !reset null
+    image: ${COMPANION_TUNNEL_IMAGE:-ghcr.io/cdaprod/blackbox-companion-tunnel:${COMPANION_IMAGE_TAG:?Set a qualified image tag}}
+    pull_policy: missing
