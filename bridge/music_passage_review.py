@@ -111,3 +111,59 @@ def capture_coverage(sources):
             'overlapping_recording_time_us':overlap_us,'gaps':gaps[:80],
             'scope_truncated':len(sources)>200 or len(gaps)>80,
             'invalid_source_count':invalid,'continuity_verified':False,'render_authorized':False}
+
+def splice_review_content(receipt, cut_us):
+    """Lower a verified pair into a bounded audition, never a complete performance.
+
+    The cut is in first-source time. The second-source cut follows measured
+    signed lag. Only previously decoded intervals may contribute samples.
+    """
+    import re
+    import math
+    e=receipt.get('audio_alignment') or {}
+    if (receipt.get('state')!='completed' or receipt.get('kind')!='fragmented_stream' or
+            e.get('state')!='matched' or e.get('basis')!='two_anchor_normalized_pcm_correlation' or
+            e.get('waveform_correspondence_verified') is not True or e.get('sample_rate')!=8000):
+        raise ValueError('Completed waveform correspondence receipt required')
+    anchors=e.get('anchor_lags_samples');lag=e.get('lag_samples')
+    if (type(lag) is not int or abs(lag)>8000 or not isinstance(anchors,list) or len(anchors)!=2 or
+            any(type(x) is not int or abs(x)>8000 for x in anchors) or
+            abs(anchors[0]-anchors[1])>40 or lag!=round(sum(anchors)/2)):
+        raise ValueError('Invalid alignment anchors')
+    for key,minimum in [('minimum_correlation',.8),('minimum_peak_margin',.08)]:
+        v=e.get(key)
+        if type(v) not in (int,float) or not math.isfinite(v) or not minimum<=v<=2:
+            raise ValueError('Insufficient waveform evidence')
+    bindings=e.get('sources')
+    if not isinstance(bindings,list) or len(bindings)!=2:raise ValueError('Two exact source bindings required')
+    spans=[]
+    for binding in bindings:
+        source=binding['source'];interval=binding['interval']
+        a,b=interval['start'],interval['end']
+        if (not all(isinstance(source.get(k),str) and source[k] for k in ('asset_id','revision')) or
+                not re.fullmatch(r'[a-f0-9]{64}',binding.get('source_sha256','')) or
+                type(a) is not int or type(b) is not int or not 0<=a<b or
+                not 4_000_000<=b-a<=12_000_000):
+            raise ValueError('Invalid source binding')
+        spans.append((a,b))
+    if bindings[0]['source']['asset_id']==bindings[1]['source']['asset_id'] or spans[0][1]-spans[0][0]!=spans[1][1]-spans[1][0]:
+        raise ValueError('Distinct equal-length source bindings required')
+    (a,b),(c,d)=spans
+    offset=c-a+lag*125
+    left=max(a,c-offset)+250_000;right=min(b,d-offset)-250_000
+    if type(cut_us) is not int or not left<=cut_us<=right:
+        raise ValueError('Cut must remain within reviewed overlap with boundary margin')
+    second_cut=cut_us+offset
+    tracks=[];cursor=0
+    for binding,start,end in ((bindings[0],a,cut_us),(bindings[1],second_cut,d)):
+        item={**binding['source'],'start_us':start,'end_us':end,'duration_us':end-start,
+              'timeline_start_us':cursor,'evidence_id':receipt['job_id'],
+              'expected_source_sha256':binding['source_sha256']}
+        tracks.append(item);cursor+=end-start
+    return {'schema_version':1,'kind':'editorial_multitrack_draft','rate':1000000,
+            'duration_us':cursor,'tracks':{'picture':tracks,'dialogue':[dict(x) for x in tracks],'broll':[]},
+            'audio_policy':'waveform_bound_splice_audition','splice_review':{'receipt_id':receipt['job_id'],
+                'cut_us':cut_us,'second_cut_us':second_cut,'lag_samples':lag,
+                'sample_rate':8000,'waveform_evidence':e},
+            'requires_review':True,'alignment_verified':True,'complete_passage_verified':False,
+            'execution_authorized':False,'render_authorized':False,'publishing_allowed':False}

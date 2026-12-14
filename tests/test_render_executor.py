@@ -718,3 +718,53 @@ def test_waveform_review_uses_exact_leased_intervals_and_persists_receipt(studio
     assert {x['source_sha256'] for x in evidence['sources']}=={file_digest(x) for x in mapped.values()}
     assert receipt['artifact']['sha256']==hashlib.sha256(response.content).hexdigest()
     assert not receipt['media_written'] and not receipt['publishing_allowed']
+    endpoint='/api/media/renders/'+receipt['job_id']+'/splice-review'
+    headers={'x-test':'owner'}
+    cut=3_000_000
+    with TestClient(app) as client:
+        assert client.post(endpoint,json={'cut_us':cut}).status_code==401
+        assert client.post(endpoint,headers=headers,json={'cut_us':7_000_000}).status_code==409
+        proposed=client.post(endpoint,headers=headers,json={'cut_us':cut}).json()
+        assert proposed['state']=='proposed' and not proposed['saved']
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM editorial_track_drafts WHERE id=?',(proposed['draft_id'],)).fetchone()[0]==0
+        saved=client.post(endpoint,headers=headers,json={'cut_us':cut,'confirmed':True}).json()
+        assert saved['revision_id']==proposed['revision_id']
+        assert not saved['content']['complete_passage_verified']
+        assert saved['content']['splice_review']['second_cut_us']==cut+lag*125
+        path='/api/media/editorial/track-drafts/'+saved['draft_id']
+        plan=client.get(path+'/render-plan',headers=headers,params={'revision':saved['revision_id']}).json()
+        assert plan['plan']['audio_policy']=='waveform_bound_splice_audition'
+        assert plan['plan']['duration']==6_000_000-lag*125
+        assert not plan['execution_authorized']
+        assert all('expected_source_sha256' in s for s in plan['plan']['segments'])
+        body={'revision':saved['revision_id'],'plan_id':plan['plan_id'],'confirmed':True}
+        @contextmanager
+        def splice_resolve(scope,check):
+            assert scope['plan_id']==plan['plan_id']
+            leases.append(scope['asset_id'])
+            try:yield mapped[scope['asset_id']]
+            finally:leases.remove(scope['asset_id'])
+        service.resolve_scoped=splice_resolve
+        allowed['value']=False
+        assert client.post(path+'/renders',headers=headers,json=body).status_code==403
+        allowed['value']=True
+        service.ephemeral=True
+        response=client.post(path+'/renders',headers=headers,json=body)
+        assert response.status_code==200,response.text
+        job=wait(service,response.json()['job_id'])
+        assert job['state']=='completed',job
+        assert not leases
+        output=service.output(job['job_id'],'video')
+        subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(output),'-f','null','-'],check=True)
+        service.release_temporary(job['job_id'])
+        # Same source revision with changed bytes must fail before encoding.
+        original=mapped[next(iter(mapped))]
+        with original.open('ab') as stream:stream.write(b'changed')
+        job=wait(service,client.post(path+'/renders',headers=headers,json=body).json()['job_id'])
+        assert job['state']=='failed' and 'differs from verified' in job['error']
+        assert not leases
+        with native.r.db() as db:
+            db.execute("UPDATE media_assets SET revision='stale' WHERE id=?",(next(iter(mapped)),))
+        assert client.get(path+'/render-plan',headers=headers,params={'revision':saved['revision_id']}).status_code==409
+

@@ -669,6 +669,8 @@ class RenderExecutor:
                         raise ValueError('Source representation unavailable')
                     resolved[identity]=(path,probe(path,check),file_digest(path,check))
                 path,info,source_hash=resolved[identity]
+                if segment.get('expected_source_sha256',source_hash)!=source_hash:
+                    raise ValueError('Source content differs from verified alignment receipt')
                 videos=[v for v in info['streams'] if v['codec_type']=='video']
                 if len(videos)!=1 or float(info['format']['duration'])*1000000+1<segment['source_interval']['end']:
                     raise ValueError('Source interval exceeds validated video duration')
@@ -742,6 +744,8 @@ class RenderExecutor:
                     if not path.is_file():raise ValueError('Source representation unavailable')
                     resolved[identity]=(path,probe(path,check),file_digest(path,check))
                 path,info,source_hash=resolved[identity]
+                if segment.get('expected_source_sha256',source_hash)!=source_hash:
+                    raise ValueError('Source content differs from verified alignment receipt')
                 videos=[s for s in info['streams'] if s['codec_type']=='video']
                 if len(videos)!=1:raise ValueError('Exactly one source video stream required')
                 duration=float(info['format']['duration'])

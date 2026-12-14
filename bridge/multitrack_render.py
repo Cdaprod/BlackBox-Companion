@@ -41,7 +41,7 @@ def build_track_render_plan(draft,output=None):
             raise ValueError('B-roll outside its supported dialogue passage')
     def segment(source,left,right):
         start=source['start_us']+left-source['timeline_start_us']
-        return {'source':{k:source[k] for k in ('asset_id','revision')},'source_interval':{'start':start,'end':start+right-left},'timeline_start':left,'duration':right-left,'evidence_id':source['evidence_id']}
+        return {'source':{k:source[k] for k in ('asset_id','revision')},'source_interval':{'start':start,'end':start+right-left},'timeline_start':left,'duration':right-left,'evidence_id':source['evidence_id'],**({'expected_source_sha256':source['expected_source_sha256']} if 'expected_source_sha256' in source else {})}
     picture=[]
     for base in tracks['picture']:
         left=base['timeline_start_us'];right=left+base['duration_us']
@@ -52,7 +52,7 @@ def build_track_render_plan(draft,output=None):
     dialogue=[segment(s,s['timeline_start_us'],s['timeline_start_us']+s['duration_us']) for s in tracks['dialogue']]
     if len(picture)+len(dialogue)>64:raise ValueError('Render exceeds 64 bounded source intervals; split into chapters')
     captions=[{'start_us':s['timeline_start_us'],'end_us':s['timeline_start_us']+s['duration_us'],'text':s.get('receipt_text',''),'provenance':'machine_transcript'} for s in tracks['dialogue'] if s.get('receipt_text')]
-    plan={'schema_version':1,'kind':'editorial_multitrack_render','composition_revision':draft['revision_id'],'draft_id':draft['draft_id'],'duration':duration,'rate':1000000,'output':dict(output),'audio':'preserve' if dialogue else 'remove','captions':captions,'segments':picture,'dialogue_segments':dialogue,'tracks':tracks,'audio_policy':'independent_dialogue_only' if dialogue else 'silent_visual_review'}
+    plan={'schema_version':1,'kind':'editorial_multitrack_render','composition_revision':draft['revision_id'],'draft_id':draft['draft_id'],'duration':duration,'rate':1000000,'output':dict(output),'audio':'preserve' if dialogue else 'remove','captions':captions,'segments':picture,'dialogue_segments':dialogue,'tracks':tracks,'audio_policy':content['audio_policy'] if content.get('splice_review') else ('independent_dialogue_only' if dialogue else 'silent_visual_review'),**({'splice_review':content['splice_review']} if content.get('splice_review') else {})}
     plan_id=digest(plan)
     return {'plan_id':plan_id,'request_id':digest({'kind':'multitrack_render_request','plan_id':plan_id}),'plan':plan,'execution_authorized':False,'publishing_allowed':False}
 

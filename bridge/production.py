@@ -151,6 +151,11 @@ class SaveSeedDiscovery(BaseModel):
     limit:int=Field(default=6,ge=2,le=6,strict=True)
     confirmed:bool=Field(strict=True)
 
+class SpliceReview(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    cut_us:int=Field(ge=0,strict=True)
+    confirmed:bool=Field(default=False,strict=True)
+
 class ExecuteStream(ExecuteRender):
     alignment_review:bool=Field(default=False,strict=True)
     maximum_bytes:int=Field(default=67108864,ge=1,le=268435456,strict=True)
@@ -1438,6 +1443,42 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             'audio_policy':plan['audio_policy'],'requires_review':True,'alignment_verified':False,
             'execution_authorized':False,'render_authorized':False,'publishing_allowed':False}
 
+    @staticmethod
+    def _splice_content(db,key,cut_us):
+        try:from .music_passage_review import splice_review_content
+        except ImportError:from music_passage_review import splice_review_content
+        row=db.execute("SELECT payload FROM render_jobs WHERE id=? AND state='completed'",(key,)).fetchone()
+        if not row:raise ValueError('Completed alignment receipt unavailable')
+        receipt=json.loads(row[0])
+        if receipt.get('job_id')!=key:raise ValueError('Alignment receipt identity mismatch')
+        content=splice_review_content(receipt,cut_us)
+        for item in content['tracks']['picture']:
+            row=db.execute('SELECT revision FROM media_assets WHERE id=?',(item['asset_id'],)).fetchone()
+            if not row or row[0]!=item['revision']:raise ValueError('Splice source revision changed')
+            rows=db.execute("""SELECT json_extract(n.payload,'$.duration') FROM native_assets n
+                JOIN media_agents a ON a.id=n.agent_id AND a.revoked=0
+                WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=?""",
+                (item['asset_id'],item['revision'])).fetchall()
+            if not any(type(d) in (int,float) and d*1000000+1>=item['end_us'] for d, in rows):
+                raise ValueError('Current splice source unavailable')
+        return content
+
+    def splice_review(self,key,cut_us,confirmed=False):
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE' if confirmed else 'BEGIN')
+            content=self._splice_content(db,key,cut_us)
+            draft_id=digest({'kind':'waveform_bound_splice','receipt_id':key,'cut_us':cut_us})
+            revision=digest({'draft_id':draft_id,'parent_revision':None,'content':content})
+            result={'draft_id':draft_id,'revision_id':revision,'parent_revision':None,
+                    'content':content,'state':'review_only','media_written':False,'execution_authorized':False}
+            if confirmed is True:
+                db.execute('INSERT OR IGNORE INTO editorial_track_revisions VALUES(?,?,?,?)',
+                    (revision,draft_id,None,json.dumps(result,sort_keys=True)))
+                db.execute('INSERT OR IGNORE INTO editorial_track_drafts VALUES(?,?,?,?)',
+                    (draft_id,key,revision,time.time()))
+                return self._read_track_revision(db,draft_id,revision)
+            return {**result,'state':'proposed','saved':False}
+
     def save_track_draft(self,key,body):
         if body.confirmed is not True:raise ValueError('Explicit review and save confirmation required')
         if bool(body.draft_id)!=bool(body.expected_revision):raise ValueError('Edits require draft ID and expected revision')
@@ -1472,6 +1513,12 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if item['draft_id']!=draft_id or item['revision_id']!=revision or item['parent_revision']!=row[0] or digest({
             'draft_id':draft_id,'parent_revision':row[0],'content':content})!=revision:
             raise ValueError('Draft integrity check failed')
+        if content.get('audio_policy')=='waveform_bound_splice_audition':
+            review=content['splice_review']
+            if Production._splice_content(db,review['receipt_id'],review['cut_us'])!=content:
+                raise ValueError('Splice source evidence changed')
+            return {'draft_id':draft_id,'revision_id':revision,'parent_revision':row[0],'content':content,
+                    'state':'review_only','media_written':False,'execution_authorized':False}
         plan=Production._track_plan(db,content['relationship_id'],content['profile'],content.get('chapter_id'))
         if plan['track_plan_id']!=content['track_plan_id']:raise ValueError('Draft source evidence changed')
         edits=[OverlayEdit(evidence_id=x['evidence_id'],timeline_start_us=x['timeline_start_us']) for x in content['tracks']['broll']]
@@ -2073,6 +2120,12 @@ def install(app,production,require_auth):
         require_auth(req)
         try:return executor().status(key)
         except ValueError as error:raise HTTPException(404,str(error))
+
+    @app.post('/api/media/renders/{key}/splice-review')
+    def splice_review(req:Request,key:str,body:SpliceReview):
+        require_auth(req)
+        try:return production.splice_review(key,body.cut_us,body.confirmed)
+        except (ValueError,KeyError,TypeError) as error:raise HTTPException(409,str(error))
 
     @app.delete('/api/media/renders/{key}')
     def cancel_render(req:Request,key:str):
