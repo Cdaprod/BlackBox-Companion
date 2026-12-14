@@ -211,3 +211,23 @@ def test_expanded_broll_keeps_old_draft_and_supports_changed_revision(native):
     assert production.get_track_draft(changed['draft_id'],changed['revision_id'])==changed
     assert production.get_track_draft(old['draft_id'],old['revision_id'])==old
     assert production.contextual_tracks(key,**selector)==legacy
+
+    # The existing orchestration must expose the qualified expanded plan,
+    # while honoring decisions for visual sources outside the selected chapter.
+    from bridge.creator_memory import CreatorMemory,Decision
+    memory=CreatorMemory(native.r)
+    profiled=production.contextual_chapters(key,'personal_story')
+    selected=next(c for c in profiled['chapters'] if any(s['evidence_modality']=='speech' for s in c['plan']['scenes']))
+    profiled_tracks=production.contextual_tracks(key,'personal_story',selected['chapter_id'],expanded_broll=True)
+    overlay=profiled_tracks['tracks']['broll_candidates'][0]
+    def brief_chapter():
+        project=next(x for x in memory.review_brief('personal_story')['projects']
+                     if x['relationship_id']==key)
+        return next(c for c in project['chapters'] if c['chapter_id']==selected['chapter_id'])
+    assert brief_chapter()['tracks']['tracks']['broll_candidates']
+    memory.decide(Decision(source=dict(kind='asset',id=overlay['asset_id'],
+        revision=overlay['revision']),choice='reuse_avoid',confirmed=True))
+    gated=brief_chapter()
+    assert gated['state']=='requires_reselection'
+    assert overlay['evidence_id'] in gated['avoided_evidence_ids']
+    assert not gated.get('tracks')

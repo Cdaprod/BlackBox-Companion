@@ -222,6 +222,16 @@ class CreatorMemory:
                         continue
                     stock=report['output_kind']=='independent_stock_candidates'
                     tracks=None if stock else p.contextual_tracks(key,profile,chapter['chapter_id'])
+                    if tracks and tracks['speech_available']:
+                        expanded=p.contextual_tracks(key,profile,chapter['chapter_id'],expanded_broll=True)
+                        if expanded['tracks']['broll_candidates']:
+                            tracks=expanded
+                        avoided=[s['evidence_id'] for s in tracks['tracks']['broll_candidates']
+                                 if (d:=decision_for('asset',s['asset_id'],s['revision']))
+                                 and d['choice'] in ('rejected','reuse_avoid')]
+                        if avoided:
+                            chapters.append({'chapter_id':chapter['chapter_id'],'state':'requires_reselection','avoided_evidence_ids':avoided})
+                            continue
                     chapters.append({'chapter_id':chapter['chapter_id'],'plan':chapter['plan'],'tracks':tracks,
                         'state':'independent_stock_review' if stock else 'speech_backed_review' if tracks['speech_available'] else 'awaiting_speech_for_dialogue_edit',
                         'blockers':['Rights and technical quality require source review'] if stock else ['Narrative meaning and A/V continuity require review']+([] if tracks['speech_available'] else ['Authorized recognized speech is missing'])})
