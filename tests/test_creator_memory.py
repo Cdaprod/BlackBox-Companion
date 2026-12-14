@@ -187,3 +187,24 @@ def test_bounded_review_orchestration_reuses_current_tracks_and_honors_decisions
     for limit in (0,4,True):
         with pytest.raises(ValueError):memory.review_brief('personal_story',limit)
     with pytest.raises(ValueError):memory.review_brief('unknown')
+
+
+def test_review_brief_retains_old_source_decisions_beyond_recall_window(native):
+    from test_editorial_chapters import seed
+    key,assets=seed(native,count=16)
+    memory=CreatorMemory(native.r)
+    avoided=dict(kind='asset',id=assets[0],revision='r1')
+    unrelated=dict(kind='asset',id=assets[-1],revision='r1')
+    memory.decide(Decision(source=avoided,choice='reuse_avoid',confirmed=True))
+    parent=None
+    for i in range(101):
+        parent=memory.decide(Decision(source=unrelated,choice='accepted',note=str(i),
+            expected_decision_id=parent,confirmed=True))['decision_id']
+    assert all(d['source']!=avoided for d in memory.recall(100)['decisions'])
+    assert memory.review_brief('personal_story')['projects'][0]['chapters'][0]['state']=='requires_reselection'
+    revision=native.production.contextual_proposal(key)['plan_id']
+    memory.decide(Decision(source=dict(kind='project',id=key,revision=revision),choice='rejected',confirmed=True))
+    for i in range(101,202):
+        parent=memory.decide(Decision(source=unrelated,choice='accepted',note=str(i),
+            expected_decision_id=parent,confirmed=True))['decision_id']
+    assert memory.review_brief('personal_story')['projects']==[]

@@ -73,6 +73,13 @@ class CreatorMemory:
         else:p.get_track_draft(ref.id,ref.revision)
         return True
 
+    def _latest_decision(self,db,ref):
+        row=db.execute("SELECT id,payload FROM creator_decisions WHERE json_extract(payload,'$.source.kind')=? AND json_extract(payload,'$.source.id')=? AND json_extract(payload,'$.source.revision')=? ORDER BY rowid DESC LIMIT 1",(ref.kind,ref.id,ref.revision)).fetchone()
+        if not row:return None
+        content=json.loads(row[1])
+        if digest(content)!=row[0]:raise ValueError('Stored decision integrity check failed')
+        return dict(decision_id=row[0],**content)
+
     def decide(self,body):
         if body.confirmed is not True:raise ValueError('Explicit editorial decision confirmation required')
         if (body.choice=='used_in_publication')!=bool(body.publication_id):raise ValueError('Publication linkage required only for recorded prior usage')
@@ -83,13 +90,10 @@ class CreatorMemory:
             content=body.model_dump(exclude={'confirmed','expected_decision_id'})
             if body.publication_id:content['usage_link_verification']='operator_recorded_assertion_not_provider_lineage'
             ref=body.source
-            previous=db.execute("SELECT id,payload FROM creator_decisions WHERE json_extract(payload,'$.source.kind')=? AND json_extract(payload,'$.source.id')=? AND json_extract(payload,'$.source.revision')=? ORDER BY rowid DESC LIMIT 1",(ref.kind,ref.id,ref.revision)).fetchone()
-            if previous:
-                old=json.loads(previous[1])
-                if digest(old)!=previous[0]:raise ValueError('Stored decision integrity check failed')
-                if {k:v for k,v in old.items() if k!='parent_decision_id'}==content:
-                    return {'decision_id':previous[0],**old,'publication_authorized':False}
-            parent=previous[0] if previous else None
+            previous=self._latest_decision(db,ref)
+            if previous and {k:v for k,v in previous.items() if k not in ('parent_decision_id','decision_id')}==content:
+                return {**previous,'publication_authorized':False}
+            parent=previous['decision_id'] if previous else None
             if body.expected_decision_id!=parent:raise ValueError('Decision changed; reload current decision before editing')
             content['parent_decision_id']=parent;key=digest(content)
             db.execute('INSERT OR IGNORE INTO creator_decisions VALUES(?,?,?)',(key,json.dumps(content,sort_keys=True),now()))
@@ -192,22 +196,27 @@ class CreatorMemory:
         p=self.r.native.production
         memory=self.recall(100)
         latest={}
-        for decision in memory['decisions']:
-            ref=decision.get('source')
-            if decision['source_state']=='current' and ref:
-                latest.setdefault((ref['kind'],ref['id'],ref['revision']),decision)
+        def decision_for(kind,key,revision):
+            # Recall is a bounded display history, never the decision policy.
+            identity=(kind,key,revision)
+            if identity not in latest:
+                ref=SourceReference(kind=kind,id=key,revision=revision)
+                with self.r.db() as db:decision=self._latest_decision(db,ref)
+                if decision:self._current(ref)
+                latest[identity]=decision
+            return latest[identity]
         projects=[]
         for item in p.editorial_library(limit)['projects']:
             key=item['relationship_id']
             try:
                 proposal=p.contextual_proposal(key)
-                decision=latest.get(('project',key,proposal['plan_id']))
+                decision=decision_for('project',key,proposal['plan_id'])
                 if decision and decision['choice']=='rejected':continue
                 report=p.contextual_chapters(key,profile)
                 chapters=[]
                 for chapter in report['chapters'][:3]:
                     scenes=chapter['plan']['scenes']
-                    avoided=[s['evidence_id'] for s in scenes if (d:=latest.get(('asset',s['asset_id'],s['revision']))) and d['choice'] in ('rejected','reuse_avoid')]
+                    avoided=[s['evidence_id'] for s in scenes if (d:=decision_for('asset',s['asset_id'],s['revision'])) and d['choice'] in ('rejected','reuse_avoid')]
                     if avoided:
                         chapters.append({'chapter_id':chapter['chapter_id'],'state':'requires_reselection','avoided_evidence_ids':avoided})
                         continue
