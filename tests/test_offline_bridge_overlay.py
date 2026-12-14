@@ -58,5 +58,25 @@ class OverlayTests(unittest.TestCase):
                 module.verify_config(base, dict(candidate, **{key: value}))
 
 
+    def test_linux_commit_omits_legacy_args_escaped_only_with_exact_argv(self):
+        import copy
+        base = {"Os": "linux", "Architecture": "arm64", "RootFS": {"Layers": ["x"]},
+                "Config": {"Env": ["X=1"], "ArgsEscaped": True,
+                           "Entrypoint": ["/usr/bin/tini", "--"],
+                           "Cmd": ["supervisord", "-c", "/app/supervisord.conf"]}}
+        candidate = copy.deepcopy(base)
+        candidate["RootFS"]["Layers"].append("y")
+        del candidate["Config"]["ArgsEscaped"]
+        module.verify_config(base, candidate)
+        for key, value in (("Entrypoint", ["/bin/sh"]), ("Cmd", ["other"]),
+                           ("Env", ["X=2"])):
+            bad = copy.deepcopy(candidate)
+            bad["Config"][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                module.verify_config(base, bad)
+        with self.assertRaises(ValueError):
+            module.verify_config(dict(base, Os="windows"), dict(candidate, Os="windows"))
+
+
 if __name__ == "__main__":
     unittest.main()

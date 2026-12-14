@@ -84,8 +84,13 @@ def verify_config(base, candidate):
         if candidate.get(field) != base.get(field):
             raise ValueError("Platform changed: " + field)
     a, b = dict(base["Config"]), dict(candidate["Config"])
-    # Docker commit can omit this Windows-only command escaping flag on Linux.
-    if base["Os"] == "linux" and not a.get("ArgsEscaped") and not b.get("ArgsEscaped"):
+    # Docker commit can omit legacy Windows command escaping metadata on Linux.
+    # A true flag is safe to normalize only for explicit, identical argv arrays.
+    explicit_argv = all(isinstance(a.get(k), list) and a[k]
+                        and all(isinstance(arg, str) for arg in a[k])
+                        and a[k] == b.get(k) for k in ("Entrypoint", "Cmd"))
+    if base["Os"] == "linux" and (not a.get("ArgsEscaped") and not b.get("ArgsEscaped")
+                                  or explicit_argv and a.get("ArgsEscaped") is True and "ArgsEscaped" not in b):
         a.pop("ArgsEscaped", None)
         b.pop("ArgsEscaped", None)
     if a != b:
