@@ -62,6 +62,12 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
     revision=composition['revision_id'];plan=native.production.render_plan(revision)
     with TestClient(app) as client:
         headers={'x-test':'owner'}
+        route='/api/media/destination-delivery'
+        assert client.get(route).status_code==401
+        status=client.get(route,headers=headers).json()
+        assert status['commissioned'] is False
+        assert status['publication_authorized'] is False
+        assert status['supported_staging']==['configured_ftps_staging']
         endpoint=f'/api/media/compositions/{revision}/renders'
         assert client.post(endpoint,json={'plan_id':plan['plan_id'],'confirmed':True}).status_code==401
         response=client.post(endpoint,headers=headers,json={'plan_id':plan['plan_id'],'confirmed':True})

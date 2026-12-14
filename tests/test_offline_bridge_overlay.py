@@ -25,7 +25,7 @@ class OverlayTests(unittest.TestCase):
     def test_current_overlay_includes_both_source_groups_and_policy(self):
         dockerfile = (Path(__file__).resolve().parents[1] / "bridge/Dockerfile.runtime-overlay").read_bytes()
         files = module.overlay_files(dockerfile)
-        for expected in ("progressive.py", "recovery_graph.py", "policies/creator-profiles-v1.json"):
+        for expected in ("progressive.py", "recovery_graph.py", "destination_delivery.py", "policies/creator-profiles-v1.json"):
             self.assertIn(expected, files)
         self.assertEqual(len(files), len(set(files)))
 

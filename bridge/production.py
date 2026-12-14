@@ -1900,6 +1900,17 @@ def install(app,production,require_auth):
         require_auth(req)
         return {'executor_available':getattr(production,'rendering',None) is not None,'execution_requires_separate_grant':True,'publishing_allowed':False}
 
+    @app.get('/api/media/destination-delivery')
+    def destination_delivery_status(req:Request):
+        require_auth(req)
+        service=getattr(production,'destination_deliveries',None)
+        if service is None:
+            return {'configured':False,'commissioned':False,
+                    'publication_authorized':False,'resumable_upload':False,
+                    'supported_staging':['configured_ftps_staging'],
+                    'unsupported_destinations':['blackbox','youtube','facebook']}
+        return {**service.adapter.capabilities(),'publication_authorized':False}
+
     @app.post('/api/media/compositions/{revision}/renders')
     def start_render(req:Request,revision:str,body:ExecuteRender):
         require_auth(req)
