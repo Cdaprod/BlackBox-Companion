@@ -53,7 +53,56 @@ def test_seed_vector_matches_remain_source_bound_and_timed_only_by_evidence(stud
     assert len(timed['scene_intervals'])==2
     assert {item['interval_basis'] for item in timed['scene_intervals']}=={'sampled_frame_review_context'}
     assert not timed['render_authorized'] and not timed['event_verified']
+    assert timed['candidate_id']!=discovery['candidate_id']
+    endpoint=f'/api/media/assets/{origin}/seed-discovery'
+    body={'revision':'r1','candidate_id':timed['candidate_id'],'confirmed':True}
+    with TestClient(app) as client:
+        headers={'x-test':'owner'}
+        assert client.post(endpoint,json=body).status_code==401
+        assert client.post(endpoint,json={**body,'confirmed':False},headers=headers).status_code==403
+        assert client.post(endpoint,json={**body,'candidate_id':discovery['candidate_id']},headers=headers).status_code==409
+        response=client.post(endpoint,json=body,headers=headers)
+        assert response.status_code==200,response.text
+        saved=response.json()
+        assert saved['saved'] and not saved['publishing_allowed'] and not saved['media_acquired']
+        key=saved['relationship_id']
+        assert client.post(endpoint,json=body,headers=headers).json()['relationship_id']==key
+        chapters=client.get(f'/api/media/relationships/collections/{key}/chapters',headers=headers)
+        assert chapters.status_code==200,chapters.text
+        assert not chapters.json()['execution_authorized']
     with native.r.db() as db:
         db.execute("UPDATE media_assets SET revision='r2' WHERE id=?",(other,))
     stale=native.production.seed_discovery(origin,'r1')
     assert stale['sources']==[] and stale['state']=='no_current_neighbors'
+    with TestClient(app) as client:
+        assert client.post(endpoint,json=body,headers={'x-test':'owner'}).status_code==409
+
+
+def test_seed_group_uses_six_distinct_recordings_in_canonical_chapters(studio):
+    import json
+    from bridge.native_agents import Discovery
+    from bridge.progressive import IndexingPolicy
+    native,composition,service,app,allowed,paths=studio
+    assets=list(paths)
+    agent=native.pair('Additional synthetic recordings')['agent_id']
+    for i in range(4):
+        record=dict(local_identifier='extra-'+str(i),revision='r1',
+                    filename='extra.mov',duration=8,width=320,height=180)
+        assets.append(native.discover(agent,Discovery(assets=[record]))['assets'][0]['asset_id'])
+    space=json.dumps({'model':'fixture','dimensions':3},sort_keys=True)
+    with native.r.db() as db:
+        for i,asset in enumerate(assets):
+            native.retrieval._write(db,f'{i:064x}:visual:0',asset,'r1',space,'L3','apple_photos',
+                {'value':'Sampled visual frame','level':'L3','coverage':'sampled_frames',
+                 'start_seconds':1,'end_seconds':1},[1.,0.,0.])
+        db.execute('UPDATE retrieval_records SET synced=1 WHERE vector IS NOT NULL')
+    assert native.production.hydrate_related(IndexingPolicy(enabled=True,asset_ids=assets))
+    with native.r.db() as db:
+        origin=json.loads(db.execute("SELECT payload FROM media_relationships WHERE id LIKE 'visual-neighbors:%'").fetchone()[0])['asset_id']
+    result=native.production.seed_discovery(origin,'r1')
+    assert result['source_count']==6
+    saved=native.production.save_seed_discovery(origin,'r1',result['candidate_id'],confirmed=True)
+    chapters=native.production.contextual_chapters(saved['relationship_id'])
+    assert chapters['scene_count']==6 and chapters['planned_sources']==6
+    assert not chapters['execution_authorized']
+    assert not saved['media_acquired']

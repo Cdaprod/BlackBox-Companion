@@ -144,6 +144,40 @@ function mount(){
    const asset={...a,...data},card=mediaAssetCard(asset);detail.replaceChildren(card);card.mediaVisible=true;enqueueMediaCard?.(card);
    // All providers use the shared media card inspector and verified playback path.
    const context=el('button','btn small','Context & privacy');context.onclick=()=>assetContextEditor(asset,card).catch(e=>summary.textContent=e.message);card.mediaBody.append(context);detail.scrollIntoView({block:'nearest',behavior:'smooth'})
+    if(asset.media_type==='video'){
+     const related=el('button','btn small','Find related footage'),panel=el('section');
+     panel.setAttribute('aria-live','polite');
+     const current=()=>active&&generation===epoch&&selected===a.asset_id&&detail.contains(card);
+     const endpoint='/api/media/assets/'+encodeURIComponent(a.asset_id)+'/seed-discovery';
+     related.onclick=async()=>{
+      related.disabled=true;panel.replaceChildren(el('p','muted','Checking current visual evidence…'));
+      try{
+       const found=await requestBridge(endpoint+'?revision='+encodeURIComponent(a.revision));
+       if(!current())return;
+       if(found.seed_asset_id!==a.asset_id||found.seed_revision!==a.revision)throw Error('Seed source changed; refresh');
+       panel.replaceChildren(el('p','muted',found.sources?.length?found.sources.length+' related recordings · '+found.scene_intervals.length+' review windows. Similarity is not proof of a shared event.':'No current related recordings. Existing evidence may still be processing.'));
+       for(const source of found.sources||[]){
+        const date=Number.isFinite(source.capture_time_ms)?new Date(source.capture_time_ms).toLocaleDateString():'Capture date unknown';
+        panel.append(el('p','muted',date+' · '+(source.scene_intervals?.length||0)+' review windows · '+(source.evidence?.[0]?.excerpt||'Visual candidate')));
+       }
+       if(found.candidate_id&&found.sources?.length>=2){
+        const save=el('button','btn small','Save reviewed group');
+        save.onclick=async()=>{
+         save.disabled=true;
+         try{
+          const saved=await requestBridge(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:a.revision,candidate_id:found.candidate_id,confirmed:true})});
+          if(!current())return;
+          const chapters=await requestBridge('/api/media/relationships/collections/'+encodeURIComponent(saved.relationship_id)+'/chapters');
+          if(current())panel.append(el('p','muted','Saved to Projects · '+chapters.chapter_count+' chapters · '+chapters.scene_count+' review scenes. No render or upload authorized.'));
+         }catch(e){if(current()){panel.append(el('p','muted',e.message));save.disabled=false}}
+        };
+        panel.append(save);
+       }
+      }catch(e){if(current())panel.replaceChildren(el('p','muted',e.message))}
+      finally{if(current())related.disabled=false}
+     };
+     card.mediaBody.append(related,panel);
+    }
   }catch(e){status.textContent=e.message}
  }
  function clear(){epoch++;for(const c of pending.values())c.abort();pending.clear();pages.clear();retry.clear();for(const k of [...images.keys()])evict(k);total=0;selected='';focus=0;viewport.scrollTop=0;resetMediaCollection(detail)}

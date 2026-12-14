@@ -144,6 +144,13 @@ class ExecuteRender(BaseModel):
 class ExecuteTrackRender(ExecuteRender):
     revision:str=Field(pattern='^[a-f0-9]{64}$')
 
+class SaveSeedDiscovery(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    revision:str=Field(min_length=1,max_length=128)
+    candidate_id:str=Field(pattern=r'^[a-f0-9]{64}$')
+    limit:int=Field(default=6,ge=2,le=6,strict=True)
+    confirmed:bool=Field(strict=True)
+
 class ExecuteStream(ExecuteRender):
     maximum_bytes:int=Field(default=67108864,ge=1,le=268435456,strict=True)
 
@@ -1039,7 +1046,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         values=[n for n in record['neighbors'] if valid(n['asset_id'],n['revision'],n['node_id'])]
         return {'state':'sampled','neighbors':values,'coverage':record['coverage']}
 
-    def seed_discovery(self, asset_id, revision, limit=6):
+    def seed_discovery(self, asset_id, revision, limit=6, *, _db=None):
         """Read-only source-anchored discovery using existing evidence admission.
 
         Similarity is an operator review candidate, never proof of a shared event.
@@ -1052,8 +1059,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             return {'seed_asset_id':asset_id,'seed_revision':revision,'state':state,
                     'sources':[],'scene_intervals':[],'requires_review':True,
                     'event_verified':False,'render_authorized':False,'media_acquired':False}
-        with self.r.db() as db:
-            db.execute('BEGIN')
+        from contextlib import nullcontext
+        with (self.r.db() if _db is None else nullcontext(_db)) as db:
+            if _db is None:db.execute('BEGIN')
             neighbors=self.visual_neighbors(db,asset_id,revision)
             if neighbors['state']!='sampled':return pending(neighbors['state'])
             row=db.execute("SELECT payload FROM media_relationships WHERE id=?",
@@ -1083,7 +1091,14 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 try:from .discovery_plans import contextual_delivery
                 except ImportError:from discovery_plans import contextual_delivery
                 delivery=contextual_delivery(selected)
-                return {'kind':'seed_anchored_visual_candidate',
+                try:from .discovery_plans import contextual_fingerprint
+                except ImportError:from discovery_plans import contextual_fingerprint
+                fingerprints=[contextual_fingerprint(db,s['asset_id'],s['revision'],e['record_id'],e['channel'])
+                              for s in selected for e in s['evidence']]
+                if not all(fingerprints):return pending('evidence_unavailable')
+                candidate_id=digest({'seed_asset_id':asset_id,'seed_revision':revision,'limit':limit,
+                                     'sources':selected,'fingerprints':fingerprints})
+                return {'kind':'seed_anchored_visual_candidate','candidate_id':candidate_id,
                         'seed_asset_id':asset_id,'seed_revision':revision,
                         'seed_evidence_id':seed,
                         'state':'reviewable' if delivery['scene_intervals'] else 'membership_only',
@@ -1095,6 +1110,21 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                         'coverage':'Bounded vector neighborhood, not complete library search'}
             except (KeyError,TypeError,ValueError,sqlite3.Error):
                 return pending('evidence_unavailable')
+
+    def save_seed_discovery(self,asset_id,revision,candidate_id,limit=6,*,confirmed=False):
+        """Persist only the exact reviewed candidate in the canonical relationship ledger."""
+        if confirmed is not True:raise PermissionError('Explicit seed candidate review required')
+        if type(candidate_id) is not str or not re.fullmatch(r'[a-f0-9]{64}',candidate_id):
+            raise ValueError('Exact seed candidate identity required')
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            result=self.seed_discovery(asset_id,revision,limit,_db=db)
+            if result.get('candidate_id')!=candidate_id:
+                raise ValueError('Seed candidate changed; review again')
+            key=self.relationship_ledger.save_context(db,{**result,'discovery_type':'story'},
+                                                     'Visual seed '+asset_id)
+            if not key:raise ValueError('At least two current sources required')
+            return {**result,'relationship_id':key,'saved':True,'publishing_allowed':False}
 
     def relationships(self,candidate_rows=None):
         # Read-only reconciliation of the rebuildable suggestion cache.
@@ -2083,6 +2113,13 @@ def install(app,production,require_auth):
         try:return production.seed_discovery(asset_id,revision,limit)
         except ValueError as error:raise HTTPException(422,str(error)) from None
 
+
+    @app.post('/api/media/assets/{asset_id}/seed-discovery')
+    def save_seed_discovery(req:Request,asset_id:str,body:SaveSeedDiscovery):
+        require_auth(req)
+        try:return production.save_seed_discovery(asset_id,body.revision,body.candidate_id,body.limit,confirmed=body.confirmed)
+        except PermissionError as error:raise HTTPException(403,str(error))
+        except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships')
     def relationships(req:Request):
