@@ -26,7 +26,8 @@ def review():
         def record_stream_transport(self,job_id,state):
             assert job_id=='b'*32
             self.transport=state
-        def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes, cancel_event):
+        def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes, cancel_event, alignment_review):
+            assert alignment_review is False
             with self.lock:
                 self.entered.set()
                 try:
