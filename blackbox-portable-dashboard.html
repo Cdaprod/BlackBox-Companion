@@ -1980,7 +1980,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   resolution.textContent=w+' × '+h+' px'+(Math.max(w,h)<640?' · limited-resolution preview':' · source preview');
  });
  let frames=[],selected=0,motion=null,hoverDelay=null,holdDelay=null,playing=false,suppressTap=false,inspector=null;
- let inline=null,inlineEpoch=0,inlineApproval=null,inlineStatus=null;
+ let inline=null,inlineEpoch=0,inlineApproval=null,inlineStatus=null,unbindAuthorized=null;
  // Only actual video events enter this contract. Cached sample cursors are separate.
  function bindPlayback(video,stream,surface){
   const controller=new AbortController(),source=options.source;
@@ -1991,7 +1991,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
    const time=Number.isFinite(video.currentTime)?offset+video.currentTime:offset;
    card.dispatchEvent(new CustomEvent('companion:playback',{bubbles:true,detail:Object.freeze({
     schema_version:1,asset_id:source.asset_id,revision:source.revision,surface,state,
-    source_seconds:time,start_seconds:offset,end_seconds:Number.isFinite(end)?end:null
+    source_seconds:time,start_seconds:offset,end_seconds:Number.isFinite(end)?end:(Number.isFinite(video.duration)?video.duration:null)
    })}))
   }
   for(const [event,state] of Object.entries({loadedmetadata:'ready',playing:'playing',pause:'paused',
@@ -2256,14 +2256,16 @@ function attachImmersiveMedia(card,visual,image,options={}){
  // Never promote arbitrary URLs to playable video; only an explicitly verified
  // same-origin streaming endpoint may be supplied by the commissioned backend.
  card.setAuthorizedStream=(url,verified)=>{
+  endInline();unbindAuthorized?.();unbindAuthorized=null;
   if(verified!==true||typeof url!=='string'||!/^\/api\/media\/streams\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_=&%-]+)?$/.test(url)){
    playable.removeAttribute('src');delete playable.dataset.authorized;
    return false
   }
+  unbindAuthorized=bindPlayback(playable,{temporary:false},'inline');
   playable.src=url;playable.dataset.authorized='true';return true
  };
  card.stopImmersive=()=>{endInline();stop()};
- card.clearImmersive=()=>{inspector?.close();endInline();stop();frames=[];selected=0;playable.removeAttribute('src');playable.load()};
+ card.clearImmersive=()=>{inspector?.close();endInline();unbindAuthorized?.();unbindAuthorized=null;stop();frames=[];selected=0;playable.removeAttribute('src');playable.load()};
  card.inspectImmersive=openInspector;
  card.setAttribute('aria-label',label+' · immersive media card');
  return card
