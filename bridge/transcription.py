@@ -543,6 +543,35 @@ def install_native_audio(app,native,require_auth):
     @app.get('/api/media/audio/status')
     def audio_status(req:Request):
         require_auth(req);return broker.status()
+    @app.get('/api/media/assets/{asset_id}/audio-envelope')
+    def audio_envelope(req:Request,asset_id:str,revision:str,start_us:int=0,end_us:int=30_000_000):
+        require_auth(req)
+        if not 0<=start_us<end_us or end_us-start_us>30_000_000:
+            raise HTTPException(422,'Select at most 30 seconds')
+        return source_audio_envelope(native,asset_id,revision,start_us,end_us)
+
+def source_audio_envelope(native,asset,revision,start,end):
+    """Read measured RMS bins only for the current, still authorized source."""
+    with native.r.db() as db:
+        if not db.execute('SELECT 1 FROM media_assets WHERE id=? AND revision=?',(asset,revision)).fetchone():
+            raise HTTPException(409,'Source revision changed')
+        rows=db.execute("""SELECT c.payload FROM audio_chunks c
+            JOIN audio_grants p ON p.owner=c.owner AND p.enabled=1 AND p.epoch=c.epoch
+            JOIN media_agents g ON g.id=c.owner AND g.revoked=0
+            JOIN native_assets n ON n.agent_id=c.owner AND n.asset_id=c.asset
+              AND json_extract(n.payload,'$.revision')=c.revision
+            WHERE c.asset=? AND c.revision=? AND c.state='completed'
+              AND c.start_us<? AND c.end_us>? ORDER BY c.start_us LIMIT 4""",
+            (asset,revision,end,start)).fetchall()
+    bins={}
+    for (raw,) in rows:
+        try:receipt=AudioReceipt.model_validate_json(raw)
+        except ValueError:continue
+        for b in receipt.bins:
+            if start<=b.start_us<b.end_us<=end:
+                bins.setdefault(b.start_us,{'start_us':b.start_us,'end_us':b.end_us,'rms':b.rms})
+    return {'asset_id':asset,'revision':revision,'start_us':start,'end_us':end,
+            'basis':'measured_rms','bins':[bins[t] for t in sorted(bins)[:1000]]}
 
 def event_audio_evidence(db,sources):
     """Private, bounded event context from authorized existing audio observations.

@@ -24,6 +24,13 @@ def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
             path=urlsplit(r.request.url).path
             if path=='/':return r.fulfill(body=(ROOT/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
             if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
+            if path=='/api/media/assets/'+asset+'/transcript':
+                return r.fulfill(json={'asset_id':asset,'revision':'r1','segments':[
+                    {'start_us':1500000,'end_us':2500000,'text':'Timed fixture speech','provenance':'machine_transcript'},
+                    {'start_us':3000000,'end_us':4000000,'text':'Other speech','provenance':'machine_transcript'}]})
+            if path=='/api/media/assets/'+asset+'/audio-envelope':
+                return r.fulfill(json={'asset_id':asset,'revision':'r1','basis':'measured_rms',
+                    'bins':[{'start_us':1500000,'end_us':2000000,'rms':.3}]})
             if path.endswith('/video'):
                 data=media.read_bytes()
                 return r.fulfill(body=data,content_type='video/mp4',headers={'Accept-Ranges':'bytes','Content-Length':str(len(data))})
@@ -40,11 +47,16 @@ def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
             source:'apple_photos',media_type:'video',filename:'Fixture.mov',duration:5,context:{}});c.id='inline-fixture';
             window.playbackEvents=[];c.addEventListener('companion:playback',e=>window.playbackEvents.push(e.detail));document.body.append(c)}""",asset)
         card=page.locator('#inline-fixture')
+        card.get_by_role('button',name='Show timed speech').click()
+        expect(card.get_by_role('button',name='Timed speech loaded')).to_be_visible()
+        card.get_by_role('button',name='Show audio envelope').click()
+        expect(card.locator('.audio-envelope svg line')).to_have_count(1)
         card.get_by_role('button',name='Play original video: Fixture.mov').click()
         video=card.locator('video')
         page.wait_for_function("()=>document.querySelector('#inline-fixture video').readyState>=2")
         video.evaluate('(v)=>{v.currentTime=2;v.pause()}')
         page.wait_for_function("()=>document.querySelector('#inline-fixture video').currentTime>=1.75",timeout=5000)
+        expect(card.locator('.timed-speech-label')).to_contain_text('Timed fixture speech')
         card.get_by_role('button',name='Open media inspector for Fixture.mov').click()
         modal=page.get_by_role('dialog',name='Expanded media preview: Fixture.mov')
         page.wait_for_function("()=>document.querySelector('dialog video')?.currentTime>=1.75",timeout=5000)

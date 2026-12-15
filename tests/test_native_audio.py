@@ -46,8 +46,16 @@ def test_native_audio_opt_in_idle_lease_and_revocation(native):
         assert c.post(url,headers=headers,json=sample).status_code==409
         result=c.get('/api/media/audio/status',headers={'x-owner':'yes'}).json()
         assert result['states']['completed']['chunks']==1 and not result['vectorization_required']
+        envelope='/api/media/assets/'+asset+'/audio-envelope'
+        params={'revision':'r1','start_us':0,'end_us':2_000_000}
+        assert c.get(envelope,params=params,headers=headers).status_code==401
+        measured=c.get(envelope,params=params,headers={'x-owner':'yes'}).json()
+        assert measured['basis']=='measured_rms' and measured['bins']==[{'start_us':0,'end_us':1_000_000,'rms':.3}]
+        assert c.get(envelope,params={**params,'revision':'old'},headers={'x-owner':'yes'}).status_code==409
+        assert c.get(envelope,params={**params,'end_us':31_000_000},headers={'x-owner':'yes'}).status_code==422
         assert c.post(base+'/grant',headers=headers,json={'enabled':False}).status_code==200
         assert c.get('/api/media/audio/status',headers={'x-owner':'yes'}).json()['states']=={}
+        assert c.get(envelope,params=params,headers={'x-owner':'yes'}).json()['bins']==[]
         assert c.post(base+'/claim',headers=headers).json()['reason']=='authorization_required'
 
 def test_audio_revision_and_stopped_work(native):

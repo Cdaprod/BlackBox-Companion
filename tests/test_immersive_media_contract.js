@@ -30,8 +30,9 @@ class E{
 }
 const document={hidden:false,body:new E('body'),createElement(tag){return new E(tag)}};
 const create=new Function('document','setTimeout','clearTimeout','setInterval','clearInterval',
+ 'sharedSampleOwner','activeInlineMedia','spatialSceneState','mediaHostVisible',
  'function attachImmersiveMedia'+helper.split('function attachImmersiveMedia')[1]+';return attachImmersiveMedia')(
- document,setTimeoutFake,clearTimeoutFake,setIntervalFake,clearIntervalFake);
+ document,setTimeoutFake,clearTimeoutFake,setIntervalFake,clearIntervalFake,null,null,()=>{},()=>true);
 const card=new E('article'),visual=new E('div'),image=new E('img');
 card.append(visual);
 create(card,visual,image,{variant:'timeline',label:'IMG_8626.MOV'});
@@ -60,6 +61,14 @@ assert.equal(card.setAuthorizedStream('/api/media/streams/approved_123',true),tr
 card.clearImmersive();
 assert.equal(card.dataset.previewMotion,'idle');
 assert.equal(card.selectPreviewFrame(1),false);
+card.setPreviewFrames([{seconds:1,jpeg:'AAA='},{seconds:2,jpeg:'BBB='}]);
+let finished=0,cancelled=0;
+assert.equal(card.startSharedSamples(()=>finished++,()=>cancelled++),true);
+assert.equal(image.dataset.sourceSeconds,'1');
+intervals[0].fn();assert.equal(image.dataset.sourceSeconds,'2');
+intervals[0].fn();assert.equal(finished,1);assert.equal(cancelled,0);assert.equal(intervals.length,0);
+assert.equal(card.startSharedSamples(()=>finished++,()=>cancelled++),true);
+card.stopImmersive();assert.equal(cancelled,1);assert.equal(intervals.length,0);
 assert.match(html,/\.immersive-card>\.media-visual\{position:absolute/);
 assert.match(html,/\.immersive-card>\.media-body\{max-height:52%/);
 assert.match(html,/prefers-reduced-motion/);
