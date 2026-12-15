@@ -51,6 +51,9 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
        '/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[dict(name='Fixture sequence',evidence_basis='Shared concepts',sequence_basis='Proposed order',opportunity_id='fixture-plan',scene_intervals=[beat,second_beat],assets=[second,asset])]),
        '/api/media/index/status':dict(analyzed_assets=1,discovered_assets=1,progressive=dict(policy=dict(enabled=True))),
        '/api/media/card-context':dict(assets=[asset,second]),'/api/media/cuts/feed':dict(cuts=[cut],next_offset=None)}
+    payloads['/api/media/cuts/shelf']=dict(cuts=[dict(cut,destination_match=dict(kind='cross_profile',
+        original_profile='blackbox_stock',selected_profile='cdaprod_youtube_shorts',profile_version='1',
+        matched_topics=['cnc'],within_preferred_duration=True))],next_offset=None)
     event_plan=dict(chapters=[dict(index=1,beats=[second_beat],duration_us=7000000)],duration_us=7000000,source_count=1)
     payloads['/api/media/discoveries/event-reviews']=dict(events=[dict(event_id='fixture-event',start_ms=1796947200000,
         sources=[dict(asset_id=second['asset_id'],capture_time_ms=1796947200000,duration_seconds=90)],
@@ -112,9 +115,8 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
             second_card.scroll_into_view_if_needed()
             expect(second_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
             second_card.get_by_role('button',name='Play original video: second.mov').click()
-            expect(page.locator('dialog .inspector-playback-status')).to_contain_text('unavailable')
+            expect(second_card.get_by_role('status')).to_contain_text('unavailable')
             assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
-            page.locator('dialog').get_by_role('button',name='Close',exact=True).click()
             page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
             plan=page.locator('#discovery-plans .scene-strip').first
             expect(plan.locator('.scene-preview')).to_have_count(2)
@@ -127,18 +129,21 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
             plan_card.scroll_into_view_if_needed()
             expect(plan_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
             plan_card.get_by_role('button',name='Play original video: second.mov').click()
-            expect(page.locator('dialog .inspector-playback-status')).to_contain_text('unavailable')
+            expect(plan_card.get_by_role('status')).to_contain_text('unavailable')
             assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
-            page.locator('dialog').get_by_role('button',name='Close',exact=True).click()
             page.locator('#view-assets .asset-nav a[href="#asset-discoveries"]').click()
             page.locator('#event-reviews').get_by_role('button',name='Discover events',exact=True).click()
             event_card=page.locator('#event-reviews .scene-preview').first
             event_card.scroll_into_view_if_needed()
             expect(event_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
             event_card.get_by_role('button',name='Play original video: second.mov').click()
-            expect(page.locator('dialog .inspector-playback-status')).to_contain_text('unavailable')
+            expect(event_card.get_by_role('status')).to_contain_text('unavailable')
             assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
-            page.locator('dialog').get_by_role('button',name='Close',exact=True).click()
+            channel=page.locator('#cut-channel')
+            channel.get_by_label('Creator destination').select_option('cdaprod_youtube_shorts')
+            channel.get_by_role('button',name='My Keeps').click()
+            expect(channel.get_by_text('Saved for blackbox_stock · adaptation required',exact=False)).to_be_visible()
+            assert any(path=='/api/media/cuts/shelf' for _,path in calls)
             page.close()
         browser.close()
     assert not errors,errors

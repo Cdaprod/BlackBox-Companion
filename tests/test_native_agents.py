@@ -1659,12 +1659,19 @@ def test_private_destination_review_never_designates_or_publishes(native):
     production=native.production
     cut=next(c for c in production.cut_feed()['cuts'] if c['manifest']['producer']=='destination_review')
     assert len(cut['manifest']['beats'])==1 and cut['manifest']['duration_us']==10_000_000
+    assert cut['destination_match']['kind']=='profile_bound'
+    assert cut['destination_match']['within_preferred_duration']
     with pytest.raises(ValueError):production.keep_cut('destination_review',asset,'0'*64,'blackbox_stock')
     kept=production.keep_cut('destination_review',asset,cut['cut_id'],'blackbox_stock')
     assert kept['manifest']==cut['manifest'] and not kept['render_authorized']
     assert production.keep_cut('destination_review',asset,cut['cut_id'],'blackbox_stock')==kept
     assert not any(c['cut_id']==cut['cut_id'] for c in production.cut_feed()['cuts'])
     assert production.cut_shelf()['cuts']==[kept]
+    recalled=production.cut_shelf(profile='cdaprod_youtube_shorts')['cuts'][0]
+    assert recalled['manifest']==kept['manifest'] and recalled['cut_id']==kept['cut_id']
+    assert recalled['destination_match']['kind']=='cross_profile'
+    assert recalled['destination_match']['original_profile']=='blackbox_stock'
+    with pytest.raises(ValueError):production.cut_shelf(profile='unknown')
     assert native.retrieval.scope(asset)['visibility']=='private'
     with native.r.db() as db:db.execute("INSERT INTO context_nodes VALUES('private-review-fixture',0)")
     assert not frontier.review_queue('blackbox_stock')['items']

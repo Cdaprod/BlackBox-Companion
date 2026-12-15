@@ -634,6 +634,21 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         cuts.sort(key=lambda c:-c['ranking']['preference_score'])
         return cuts,count
 
+    @staticmethod
+    def _destination_match(manifest,profile):
+        """Describe profile context without changing or clearing a saved recipe."""
+        config=EDITORIAL_PROFILES.get(profile)
+        if not config:raise ValueError('Unknown creator profile')
+        original=manifest.get('profile')
+        text=' '.join(str(b.get('description','')) for b in manifest.get('beats',[])).casefold()
+        topics=[t for t in config['topics'] if re.search(r'(?<!\w)'+re.escape(t.casefold())+r'(?!\w)',text)]
+        kind='profile_bound' if original==profile else 'cross_profile' if original else 'unassigned'
+        seconds=manifest.get('duration_us',0)/1_000_000
+        low,high=config['preferred_seconds'] if manifest.get('producer')=='destination_review' else config['preferred_output_seconds']
+        return {'selected_profile':profile,'profile_version':config['version'],'original_profile':original,
+                'kind':kind,'matched_topics':topics,'within_preferred_duration':low<=seconds<=high,
+                'requires_destination_review':True,'rights_clearance':'unknown','publication_authorized':False}
+
     def _replacement_candidates(self,db,manifest,beat_index,limit=8):
         if not 0<=beat_index<len(manifest['beats']):raise ValueError('Beat index unavailable')
         if manifest['settings']:raise ValueError('Use production workflow for composition timing')
@@ -809,6 +824,10 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 if db.execute('SELECT 1 FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone():continue
                 result.append(available)
             result,feedback=self._rank_cuts(db,result,profile)
+            for cut in result:cut['destination_match']=self._destination_match(cut['manifest'],profile)
+            # Keep the preference ordering within each destination context.
+            result.sort(key=lambda c:({'profile_bound':0,'unassigned':1,'cross_profile':2}[c['destination_match']['kind']],
+                                      -len(c['destination_match']['matched_topics'])))
         return {'cuts':result,'next_offset':page['next_offset'],'feedback_examples':feedback,'basis':'Live evidence projections; kept exact manifests omitted; explicit preference reranking within each page.'}
 
     def keep_cut(self,kind,key,expected_id,profile=None):
@@ -850,8 +869,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             kept_at=db.execute('SELECT kept_at FROM cut_keeps WHERE id=?',(cut['cut_id'],)).fetchone()[0]
         return {**available,'kept_at':kept_at}
 
-    def cut_shelf(self,limit=30,offset=0):
+    def cut_shelf(self,limit=30,offset=0,profile=None):
         if not 1<=limit<=50 or not 0<=offset<=1_000_000:raise ValueError('Invalid Shelf page')
+        if profile is not None and profile not in EDITORIAL_PROFILES:raise ValueError('Unknown creator profile')
         with self.r.db() as db:
             db.execute('BEGIN')
             rows=db.execute('SELECT id,payload,kept_at FROM cut_keeps ORDER BY kept_at DESC,id LIMIT ? OFFSET ?',
@@ -860,7 +880,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             for key,raw,kept_at in rows[:limit]:
                 manifest=json.loads(raw)
                 if digest(manifest)!=key:raise ValueError('Stored Cut identity mismatch')
-                items.append({**self._cut_availability(db,{'cut_id':key,'manifest':manifest}),'kept_at':kept_at})
+                item={**self._cut_availability(db,{'cut_id':key,'manifest':manifest}),'kept_at':kept_at}
+                if profile is not None:item['destination_match']=self._destination_match(manifest,profile)
+                items.append(item)
         return {'cuts':items,'next_offset':offset+limit if len(rows)>limit else None}
 
     def interval_context(self,asset_id,revision,start,end):
@@ -2604,9 +2626,9 @@ def install(app,production,require_auth):
         try:return production.cut_feed(profile,offset)
         except ValueError as error:raise HTTPException(400,str(error))
     @app.get('/api/media/cuts/shelf')
-    def cut_shelf(req:Request,limit:int=30,offset:int=0):
+    def cut_shelf(req:Request,limit:int=30,offset:int=0,profile:str|None=None):
         require_auth(req)
-        try:return production.cut_shelf(limit,offset)
+        try:return production.cut_shelf(limit,offset,profile)
         except ValueError as error:raise HTTPException(400,str(error))
     @app.post('/api/media/cuts/keep')
     def keep_cut(req:Request,body:CutKeep):

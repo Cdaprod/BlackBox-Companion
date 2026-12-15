@@ -146,6 +146,8 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 .immersive-card>.media-visual{position:absolute;inset:0;z-index:0;width:100%;height:100%;max-height:none;aspect-ratio:auto!important;border-radius:0;display:block;background:radial-gradient(circle at 50% 24%,#2b4f5e,#091620 75%);overflow:hidden;pointer-events:none}
 .immersive-card>.media-visual img,.immersive-card>.media-visual video{position:absolute;inset:0;width:100%;height:100%;max-width:none;max-height:none;object-fit:cover;object-position:center;display:block}
 .immersive-card[data-preview-motion="video"]>.media-visual video{pointer-events:auto;z-index:2;object-fit:contain}
+.inline-playback-status,.inline-playback-next{position:absolute;z-index:6;top:54px;left:10px;max-width:calc(100% - 20px);background:#102431;color:#eef9ff;padding:5px 8px;border-radius:6px}
+.inline-playback-next{top:88px}
 .immersive-card>.media-visual img[hidden],.immersive-card>.media-visual video[hidden]{display:none!important}
 .immersive-card>.media-visual::after{z-index:1;background:linear-gradient(180deg,#071019b8 0%,transparent 26%,#09172442 45%,#071019ea 83%,#071019 100%);pointer-events:none}
 .immersive-card>.media-visual>.media-caption{bottom:auto;top:0;padding:13px 16px;background:transparent;z-index:3;font-size:12px;color:#edfbff}
@@ -1206,7 +1208,7 @@ function initCutChannel(){
  const feed=button('Discover Cuts',()=>load('feed')),shelf=button('My Keeps',()=>load('shelf'));
  const more=button('Next page',()=>load(mode,true));more.hidden=true;
  section.append(title,intro,profile,feed,shelf,more,status,target);overview.append(section);
- profile.onchange=()=>{generation++;offset=0;resetMediaCollection(target);more.hidden=true;void load('feed')};
+ profile.onchange=()=>{generation++;offset=0;resetMediaCollection(target);more.hidden=true;void load(mode)};
  function renderCut(cut,view,contexts){
   const m=cut.manifest;const card=document.createElement('article');card.className='relationship-opportunity cut-proposal';
   const name=document.createElement('strong');name.textContent=m.producer==='destination_review'?semanticMediaTitle({description:m.beats[0]?.description||m.director_note},m.title):m.title;
@@ -1317,13 +1319,21 @@ function initCutChannel(){
    }
   }
   const gate=document.createElement('small');gate.textContent='Source references only · no rights clearance or execution authorization.';
+  const match=cut.destination_match;
+  if(match){
+   const label=document.createElement('small');
+   const context=match.kind==='profile_bound'?'Prepared for this destination':match.kind==='cross_profile'?'Saved for '+match.original_profile+' · adaptation required':'No destination assigned';
+   label.textContent=context+' · '+(match.matched_topics.length?'Topic cues: '+match.matched_topics.join(', '):'No matching topic cues')+
+    ' · '+(match.within_preferred_duration?'Within preferred duration':'Review duration preference')+' · profile v'+match.profile_version;
+   card.append(label)
+  }
   card.append(gate,msg);return card
  }
  async function load(view,next=false){
   const request=++generation;if(!next){offset=0;mode=view}
-  profile.hidden=view==='shelf';more.hidden=true;status.textContent='Loading '+(view==='feed'?'current proposals':'saved recipes')+'…';
+  profile.hidden=false;more.hidden=true;status.textContent='Loading '+(view==='feed'?'current proposals':'saved recipes')+'…';
   try{
-   const path=view==='feed'?'/api/media/cuts/feed?profile='+encodeURIComponent(profile.value)+'&offset='+offset:'/api/media/cuts/shelf?offset='+offset;
+   const path=(view==='feed'?'/api/media/cuts/feed':'/api/media/cuts/shelf')+'?profile='+encodeURIComponent(profile.value)+'&offset='+offset;
    const result=await requestBridge(path);if(request!==generation)return;
    const cuts=result.cuts||[],contexts=new Map(),ids=[...new Set(cuts.flatMap(c=>c.manifest.beats.filter((b,i)=>c.source_states[i]==='current_reference').map(b=>b.asset_id)))];
    for(let i=0;i<ids.length;i+=16){
@@ -2243,10 +2253,10 @@ function attachImmersiveMedia(card,visual,image,options={}){
  }
  inspect.addEventListener('click',openInspector);
   if(options.openStream||options.resolveStream){
-   inlineStatus=document.createElement('small');inlineStatus.setAttribute('role','status');inlineStatus.hidden=true;card.querySelector('.media-body')?.append(inlineStatus);
-   nextInline=document.createElement('button');nextInline.type='button';nextInline.className='btn small';nextInline.textContent='Play next window';nextInline.hidden=true;
+   inlineStatus=document.createElement('small');inlineStatus.className='inline-playback-status';inlineStatus.setAttribute('role','status');inlineStatus.hidden=true;card.append(inlineStatus);
+   nextInline=document.createElement('button');nextInline.type='button';nextInline.className='btn small inline-playback-next';nextInline.textContent='Play next window';nextInline.hidden=true;
    nextInline.onclick=()=>{const at=inline?.stream?.end;if(!Number.isFinite(at))return;endInline();void playInline({windowStart:at})};
-   card.querySelector('.media-body')?.append(nextInline);
+   card.append(nextInline);
    const playButton=document.createElement('button');playButton.type='button';playButton.textContent='▶';
    playButton.title='Play original video';playButton.setAttribute('aria-label','Play original video: '+label);
    playButton.addEventListener('click',()=>{if(inline)endInline();else void playInline()});tools.prepend(playButton);
