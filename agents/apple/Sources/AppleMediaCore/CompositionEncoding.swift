@@ -9,7 +9,21 @@ import CryptoKit
 /// execution authority. Only a separately authorized render worker may call
 /// this with an exact, continuously revalidated render grant.
 @MainActor public enum CompositionEncoding {
-    enum Failure: Error { case invalid, inactive, capacity, export, format }
+    enum Failure: String, Error {
+        case invalid, inactive, capacity, export, format, adjusted_source, original_unavailable,
+             source_hash_changed, output_duration, output_geometry, output_frame_rate, output_video_codec,
+             output_audio_count, output_audio_codec, output_audio_rate
+    }
+    public static func failureCode(_ error:Error)->String {
+        if let own=error as? Failure{return own.rawValue}
+        if let playback=error as? PlaybackError{return "playback_"+String(describing:playback)}
+        if error is CancellationError{return "cancelled"}
+        let value=error as NSError
+        if ["AVFoundationErrorDomain","NSOSStatusErrorDomain","NSCocoaErrorDomain","PHPhotosErrorDomain"].contains(value.domain) {
+            return "native_error_"+String(value.code)
+        }
+        return "native_unavailable"
+    }
 
     /// Local original export requires an independently admitted render lease.
     /// The native worker supplies the server check; a PlaybackJob alone has no authority.
@@ -43,10 +57,10 @@ import CryptoKit
             try await check()
             guard let photo=AssetDiscovery.asset(localIdentifier:source.localIdentifier),
                   !PHAssetResource.assetResources(for:photo).contains(where:{$0.type == .adjustmentData || $0.type == .fullSizeVideo})
-            else { throw Failure.format }
+            else { throw Failure.adjusted_source }
             let (asset,access)=try await MediaAccess.localOriginal(photo,seconds:12)
             guard access == .originalItemResolved,let original=asset as? AVURLAsset
-            else {throw Failure.format}
+            else {throw Failure.original_unavailable}
             originals[source.assetID]=original
             hashes[source.assetID]=try await hash(original.url)
         }
@@ -57,7 +71,7 @@ import CryptoKit
         let value=try await withOutput(prepared,maximumBytes:maximumBytes,seconds:120,authorize:check,consume:{url in
             for (id,original) in originals {
                 try await check()
-                guard try await hash(original.url)==hashes[id] else {throw Failure.format}
+                guard try await hash(original.url)==hashes[id] else {throw Failure.source_hash_changed}
             }
             return try await consume(url)
         })
@@ -148,7 +162,7 @@ import CryptoKit
             monitor.cancel()
             if let failure = await monitor.value { throw failure }
             try await check()
-            guard exporter.status == .completed else { throw Failure.export }
+            guard exporter.status == .completed else { throw exporter.error ?? Failure.export }
             let size = try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard size > 0, size <= maximumBytes else { throw Failure.capacity }
             try await verify(output, prepared: prepared)
@@ -170,25 +184,26 @@ import CryptoKit
         let duration = try await asset.load(.duration).seconds
         let videos = try await asset.loadTracks(withMediaType: .video)
         guard videos.count == 1, let video = videos.first,
-              duration.isFinite, abs(duration-Double(job.duration)/1_000_000) <= 0.05 else { throw Failure.format }
+              duration.isFinite, abs(duration-Double(job.duration)/1_000_000) <= 0.05 else { throw Failure.output_duration }
         let size = try await video.load(.naturalSize)
         let transform = try await video.load(.preferredTransform)
         let fps = try await video.load(.nominalFrameRate)
         let descriptions = try await video.load(.formatDescriptions)
-        guard size.width == CGFloat(job.width), size.height == CGFloat(job.height),
-              transform.isIdentity, abs(fps-30) <= 0.1, !descriptions.isEmpty,
-              descriptions.allSatisfy({ CMFormatDescriptionGetMediaSubType($0) == kCMVideoCodecType_H264 })
-        else { throw Failure.format }
+        guard size.width == CGFloat(job.width), size.height == CGFloat(job.height),transform.isIdentity
+        else {throw Failure.output_geometry}
+        guard abs(fps-30)<=0.1 else {throw Failure.output_frame_rate}
+        guard !descriptions.isEmpty,descriptions.allSatisfy({CMFormatDescriptionGetMediaSubType($0)==kCMVideoCodecType_H264})
+        else {throw Failure.output_video_codec}
         let audios = try await asset.loadTracks(withMediaType: .audio)
         let inputAudio = try await prepared.composition.loadTracks(withMediaType: .audio)
         let expected = job.preserveAudio && !inputAudio.isEmpty
-        guard audios.count == (expected ? 1 : 0) else { throw Failure.format }
+        guard audios.count == (expected ? 1 : 0) else { throw Failure.output_audio_count }
         if let audio = audios.first {
             let formats = try await audio.load(.formatDescriptions)
-            guard !formats.isEmpty, formats.allSatisfy({
-                CMFormatDescriptionGetMediaSubType($0) == kAudioFormatMPEG4AAC &&
-                CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate == 48_000
-            }) else { throw Failure.format }
+            guard !formats.isEmpty,formats.allSatisfy({CMFormatDescriptionGetMediaSubType($0)==kAudioFormatMPEG4AAC})
+            else {throw Failure.output_audio_codec}
+            guard formats.allSatisfy({CMAudioFormatDescriptionGetStreamBasicDescription($0)?.pointee.mSampleRate==48_000})
+            else {throw Failure.output_audio_rate}
         }
     }
 }

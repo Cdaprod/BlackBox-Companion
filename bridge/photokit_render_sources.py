@@ -65,6 +65,11 @@ class Chunk(BaseModel):
     data: str = Field(min_length=1, max_length=699052)
 
 
+class FailureReceipt(BaseModel):
+    model_config = ConfigDict(extra='forbid',strict=True)
+    reason: str = Field(default='unavailable',max_length=100,pattern=r'^[a-z0-9_:-]+$')
+
+
 class Complete(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     bytes: int = Field(gt=0)
@@ -109,6 +114,7 @@ class Lease:
     native_output: bool = False
     maximum: int = 0
     source_hashes: dict = field(default_factory=dict)
+    failure_reason: str = 'unavailable'
 
 
 class PhotoKitRenderSources:
@@ -404,7 +410,7 @@ class PhotoKitRenderSources:
                     check()
                     if lease.state=='ready':break
                     if lease.state=='failed' or time.monotonic()>=lease.expires:
-                        raise ValueError('Native encoded output unavailable or expired')
+                        raise ValueError('Native encoded output '+(lease.failure_reason if lease.state=='failed' else 'expired'))
                 time.sleep(.2)
             if path.stat().st_size!=lease.received or file_digest(path,check)!=lease.checksum.hexdigest():
                 raise ValueError('Native encoded output receipt changed')
@@ -519,9 +525,10 @@ class PhotoKitRenderSources:
             lease.state='ready'
             return {'state':'ready','bytes':body.bytes}
 
-    def fail(self, owner, key):
+    def fail(self, owner, key, reason='unavailable'):
         with self.lock:
             lease = self._active(owner,key)
+            lease.failure_reason=reason
             lease.state='failed'
             return {'state':'failed'}
 
@@ -638,6 +645,6 @@ def install(app, native, require_auth, output, root):
         return sources.complete(native.authenticate(req),key,body)
 
     @app.post('/api/media/agent/render-sources/{key}/fail')
-    def fail(req:Request,key:str):
-        return sources.fail(native.authenticate(req),key)
+    def fail(req:Request,key:str,body:FailureReceipt|None=None):
+        return sources.fail(native.authenticate(req),key,body.reason if body else 'unavailable')
     return sources
