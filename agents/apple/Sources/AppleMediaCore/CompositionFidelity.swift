@@ -78,22 +78,41 @@ import AudioToolbox
         let eb=sqrt(pairs.reduce(0.0){$0+Double($1.1*$1.1)}/Double(pairs.count))
         if ea<0.002 {return ["state":eb<0.002 ? "silent":"mismatch"]}
         let ratio=Int(min(10,eb/ea)*1e6)
-        // Decimated 4kHz comparison, ±80ms. Search both directions and
-        // require an unambiguous peak relative to offsets beyond 40ms.
-        var scores:[(Int,Double)]=[]
-        for lag in -320...320 {
-            let shift=lag*4
+        // Search broadly at quarter-rate, then refine candidate peaks using
+        // every 16kHz sample. A sub-millisecond phase shift is not missing
+        // content; keep the actual measured lag and the same acceptance limits.
+        func score(_ shift:Int,_ step:Int)->Double {
             var xy=0.0,xx=0.0,yy=0.0
-            for i in stride(from:1280,to:a.count-1280,by:4) {
+            for i in stride(from:1280,to:a.count-1280,by:step) {
                 let x=Double(a[i]),y=Double(b[i+shift])
                 if x.isFinite && y.isFinite {xy+=x*y;xx+=x*x;yy+=y*y}
             }
-            scores.append((lag,xx>0 && yy>0 ? xy/sqrt(xx*yy):0))
+            return xx>0 && yy>0 ? xy/sqrt(xx*yy):0
         }
-        guard let peak=scores.max(by:{abs($0.1-$1.1)<0.000001 ? abs($0.0)>abs($1.0):$0.1<$1.1}) else {return ["state":"insufficient"]}
-        let alternative=scores.filter{abs($0.0-peak.0)>160}.map{$0.1}.max() ?? 0
+        func better(_ x:(Int,Double),_ y:(Int,Double))->Bool {
+            abs(x.1-y.1)<0.000001 ? abs(x.0)<abs(y.0) : x.1>y.1
+        }
+        let coarse=stride(from:-1280,through:1280,by:4).map{($0,score($0,4))}
+        var centers=[0]
+        for candidate in coarse.sorted(by:better) {
+            if centers.allSatisfy({abs($0-candidate.0)>8}) {centers.append(candidate.0)}
+            if centers.count>=12 {break}
+        }
+        var fine:[Int:Double]=[:]
+        func refine(_ center:Int) {
+            for lag in max(-1280,center-4)...min(1280,center+4) where fine[lag]==nil {
+                fine[lag]=score(lag,1)
+            }
+        }
+        for center in centers {refine(center)}
+        guard let first=fine.map({($0.key,$0.value)}).sorted(by:better).first else {return ["state":"insufficient"]}
+        // Refine the strongest distant coarse alternatives as well, so an
+        // ambiguous periodic signal cannot gain confidence from coarse spacing.
+        for candidate in coarse.filter({abs($0.0-first.0)>640}).sorted(by:better).prefix(8) {refine(candidate.0)}
+        guard let peak=fine.map({($0.key,$0.value)}).sorted(by:better).first else {return ["state":"insufficient"]}
+        let alternative=fine.filter{abs($0.key-peak.0)>640}.map{$0.value}.max() ?? 0
         let corr=Int(max(-1,min(1,peak.1))*1e6),margin=Int(max(0,min(2,peak.1-alternative))*1e6)
-        let lag=peak.0*250
+        let lag=Int((Double(peak.0)*1e6/Double(rate)).rounded())
         let state = corr<900_000 || abs(lag)>40_000 || ratio<500_000 || ratio>2_000_000 ? "mismatch" :
             (margin<10_000 ? "ambiguous":"matched")
         return ["state":state,"correlation_ppm":corr,"lag_us":lag,"rms_ratio_ppm":ratio,"peak_margin_ppm":margin]
