@@ -52,6 +52,20 @@ def test_conflicting_sources_and_bounds():
     assert capture_timestamp({'filename':'2024-02-30T10:00:00Z · clip.mov'}) is None
     with pytest.raises(ValueError):NativeAsset(local_identifier='x',revision='r1',filename='x',duration=1,width=1,height=1,creation_date_ms=True)
 
+def test_capture_gap_uses_end_of_long_recording_and_prior_coverage():
+    db=db_fixture()
+    for asset,stamp in [('long','2024-12-25T10:00:00Z'),('overlap','2024-12-25T10:05:00Z'),
+                        ('resume','2024-12-25T10:42:00Z'),('later','2024-12-25T11:20:00Z')]:
+        add(db,asset,stamp)
+    db.execute("UPDATE native_assets SET payload=json_set(payload,'$.duration',2400) WHERE asset_id='long'")
+    result=capture_sessions(db,ms('2024-12-25T00:00:00Z'),ms('2024-12-26T00:00:00Z'),gap_minutes=5)
+    assert [[s['asset_id'] for s in g['sources']] for g in result['sessions']]==[['long','overlap','resume']]
+    from bridge.discovery_plans import geographic_groups
+    sources=[dict(asset_id=str(i),revision='r1',capture_time_ms=i*60000,duration_seconds=d,
+                  _location=(0,0,10)) for i,d in [(0,2400),(5,10),(42,10),(80,10)]]
+    groups=geographic_groups(sources)['sessions']
+    assert [[s['asset_id'] for s in g['sources']] for g in groups]==[['0','5','42']]
+
 
 def test_context_fuses_distinct_current_assets_across_years():
     from bridge.discovery_plans import contextual_candidates

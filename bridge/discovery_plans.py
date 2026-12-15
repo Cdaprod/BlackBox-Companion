@@ -450,7 +450,7 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=Fal
             if _geo:entry['_location']=consistent_location([v[3] for v in values])
             dated.append(entry)
     dated.sort(key=lambda v:(v['capture_time_ms'],v['asset_id']))
-    groups=[];current=[]
+    groups=[];current=[];coverage_end=None
     def flush():
         if len(current)<2:return
         evidence=[{k:v[k] for k in ('asset_id','revision','capture_time_ms','time_basis')} for v in current]
@@ -460,10 +460,12 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=Fal
                        'requires_review':True,'render_authorized':False})
     for item in dated:
         stamp=item['capture_time_ms']
-        if current and (stamp-current[-1]['capture_time_ms']>gap_minutes*60000
+        if current and (stamp-coverage_end>gap_minutes*60000
                         or stamp-current[0]['capture_time_ms']>12*3600000 or len(current)>=MAX_SESSION_MEMBERS):
-            flush();current=[]
+            flush();current=[];coverage_end=None
         current.append(item)
+        end=stamp+round(item['duration_seconds']*1000)
+        coverage_end=end if coverage_end is None else max(coverage_end,end)
     flush()
     geographic=geographic_groups(dated) if _geo else None
     for item in dated:item.pop('_location',None)
@@ -1266,7 +1268,7 @@ def geographic_groups(dated):
             # bounded candidate generator, not exhaustive DBSCAN.
             for idx in reversed(bucket):
                 group=groups[idx]
-                if len(group['sources'])>=MAX_SESSION_MEMBERS or stamp-group['end_ms']>GEO_GAP_MS or stamp-group['start_ms']>12*3600000:continue
+                if len(group['sources'])>=MAX_SESSION_MEMBERS or stamp-group['_coverage_end_ms']>GEO_GAP_MS or stamp-group['start_ms']>12*3600000:continue
                 distance=geographic_distance(point,group['_anchor'])
                 # Rounded coordinates add up to about 16 m pairwise uncertainty.
                 margin=16+(loc[2] or 0)+(group['_accuracy'] or 0)
@@ -1276,11 +1278,12 @@ def geographic_groups(dated):
         source['location_fingerprint']=identity(loc)
         source['location_accuracy_known']=loc[2] is not None
         if best is None:
-            groups.append({'start_ms':stamp,'end_ms':stamp,'_anchor':point,'_accuracy':loc[2],'sources':[source]})
+            groups.append({'start_ms':stamp,'end_ms':stamp,'_coverage_end_ms':stamp+round(item['duration_seconds']*1000),'_anchor':point,'_accuracy':loc[2],'sources':[source]})
             cells[cell].append(len(groups)-1)
             if len(cells[cell])>64:cells[cell].popleft()
         else:
             groups[best]['sources'].append(source);groups[best]['end_ms']=stamp
+            groups[best]['_coverage_end_ms']=max(groups[best]['_coverage_end_ms'],stamp+round(item['duration_seconds']*1000))
     result=[]
     for group in groups:
         if len(group['sources'])<2:continue
