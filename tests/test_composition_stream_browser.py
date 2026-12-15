@@ -10,6 +10,52 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_cached_related_scene_sequence_stops_without_media_requests(tmp_path):
+    import base64
+    from urllib.parse import urlsplit
+    image=tmp_path/'sample.jpg'
+    subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','color=c=blue:s=96x54',
+                    '-frames:v','1',str(image)],check=True)
+    jpeg=base64.b64encode(image.read_bytes()).decode()
+    assets=[dict(asset_id=str(i)*64,revision='r1',filename=f'Scene {i}.mov',source='apple_photos',
+                 media_type='video',duration=10,context={}) for i in (1,2,3)]
+    calls=[]
+    with sync_playwright() as p:
+        browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+        page=browser.new_page(viewport={'width':390,'height':844},reduced_motion='reduce')
+        def route(r):
+            path=urlsplit(r.request.url).path;calls.append((r.request.method,path))
+            if path=='/':return r.fulfill(body=(ROOT/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
+            if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
+            if path=='/api/media/relationships':return r.fulfill(json={'relationships':[dict(
+                relationship_id='fixture',shared_concepts=['tools'],assets=assets,
+                sources=[dict(selection_id=str(i)) for i in (1,2,3)])]})
+            if path.endswith('/thumbnail'):return r.fulfill(json={'state':'pending','retry_after':30})
+            if path.endswith('/preview-frames'):return r.fulfill(json={'frames':[dict(seconds=t,jpeg=jpeg) for t in (1,3,5)]})
+            return r.fulfill(json={'state':'disconnected','relationships':[],'suggestions':[],
+                                  'narratives':[],'discoveries':[],'compositions':[],'opportunities':[]})
+        page.route('**/*',route)
+        page.goto('https://companion.test/')
+        page.locator('#open-media-library').click()
+        strip=page.locator('#assets-related .scene-strip').first
+        strip.scroll_into_view_if_needed()
+        cards=strip.locator('.immersive-card')
+        assert cards.count()==3
+        for i in range(3):
+            cards.nth(i).scroll_into_view_if_needed()
+            page.wait_for_function("i=>document.querySelectorAll('#assets-related .immersive-card .shared-filmstrip').length>i",arg=i)
+        review=page.locator('#assets-related').get_by_role('button',name='Review sampled scenes')
+        review.scroll_into_view_if_needed()
+        before=len(calls);review.click()
+        expect(page.locator('#assets-related').get_by_role('button',name='Stop sampled review')).to_be_visible()
+        page.locator('#assets-related').get_by_role('button',name='Stop sampled review').click()
+        expect(review).to_be_visible()
+        review.click()
+        expect(page.locator('#assets-related .spatial-sequence-tools small').first).to_contain_text('Sample review complete',timeout=10000)
+        assert not any(method=='POST' or '/video' in path or '/streams' in path for method,path in calls[before:])
+        browser.close()
+
+
 def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
     from urllib.parse import urlsplit
     media=tmp_path/'source.mp4'
