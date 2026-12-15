@@ -499,22 +499,23 @@ import Darwin
               ContinuousClock.now>=nextRenderSourcePoll else {return false}
         busy=true;defer {busy=false}
         do {
+            await RenderSourceWorker.recoverManagedCopies(client)
             let reply:[String:Any]
             do {
-                reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable],timeout:5)
+                reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable,"native_managed":localReviewAvailable],timeout:5)
             } catch CompanionClient.ClientError.response(422) {
                 // Older bridge schema rejected the request before claiming work.
                 // Preserve rollback compatibility; do not retry ambiguous transport failures.
                 reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable],timeout:5)
             }
             guard let job=reply["job"] as? [String:Any] else {return false}
+            let local=["native_local","native_managed"].contains(job["mode"] as? String ?? "")
             do {
-                let local=job["mode"] as? String == "native_local"
                 try await RenderSourceWorker.process(job,client:client,permitted:{self.photosAuthorized && !self.updateRequested &&
                     !self.previewLoading && (!local || self.localReviewAvailable)})
             } catch {
                 if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({"0123456789abcdef".contains($0)}) {
-                    let reason=job["mode"] as? String == "native_local" ? RenderSourceWorker.failureCode(error) : "unavailable"
+                    let reason=local ? RenderSourceWorker.failureCode(error) : "unavailable"
                     _=try? await client.post("api/media/agent/render-sources/"+key+"/fail",["reason":reason],timeout:5)
                 }
             }

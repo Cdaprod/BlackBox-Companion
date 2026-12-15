@@ -632,3 +632,142 @@ def test_independent_short_dialogue_fidelity_uses_exact_bounded_window():
     forged=copy.deepcopy(evidence);forged['segments'][1]['duration_us']=250000
     forged['segments'][1]['audio'].update(duration_us=125000,offset_us=62500)
     with pytest.raises(ValueError,match='too short'):bound_fidelity(FidelityEvidence.model_validate(forged),short,'c'*64)
+
+
+def test_managed_native_exact_approval_and_rejection(provider):
+    native,composition,service,app,paths,sources,owner=provider
+    rev=composition['revision_id'];plan=native.production.render_plan(rev)
+    identities={(s['source']['asset_id'],s['source']['revision']) for s in plan['plan']['segments']}
+    approved=[dict(asset_id=a,revision=r) for a,r in sorted(identities)]
+    endpoint=f'/api/media/compositions/{rev}/render-grant'
+    body=dict(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',
+              managed_sources=approved,managed_confirmed=True,
+              managed_max_source_bytes=8*1024**2,managed_total_bytes=16*1024**2)
+    with TestClient(app) as client:
+        headers={'x-test':'owner'}
+        sources.claim(owner,native_local=True,native_managed=True)
+        assert client.post(endpoint,headers=headers,json={**body,'managed_confirmed':False}).status_code in (403,409)
+        assert client.post(endpoint,headers=headers,json={**body,'managed_total_bytes':1}).status_code in (403,409)
+        stale=[{**approved[0],'revision':'stale'}]
+        assert client.post(endpoint,headers=headers,json={**body,'managed_sources':stale}).status_code in (403,409)
+        assert sources.grant is None
+        response=client.post(endpoint,headers=headers,json=body)
+        assert response.status_code==200,response.text
+        assert response.json()['network_allowed'] is True
+        sources.revoke(response.json()['grant_id'])
+
+
+def test_managed_native_two_sequential_leases_and_output(provider,tmp_path):
+    import json,subprocess
+    from bridge.render_executor import encoding_command
+    from bridge.photokit_render_sources import ManagedSourceApproval
+    native,composition,service,app,paths,sources,owner=provider
+    rev=composition['revision_id'];plan=native.production.render_plan(rev)
+    identities={(s['source']['asset_id'],s['source']['revision']) for s in plan['plan']['segments']}
+    approved=[dict(asset_id=a,revision=r) for a,r in sorted(identities)]
+    body=dict(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',
+              managed_sources=approved,managed_confirmed=True,
+              managed_max_source_bytes=8*1024**2,managed_total_bytes=16*1024**2)
+    inputs=[paths[s['source']['asset_id']] for s in plan['plan']['segments']]
+    output=tmp_path/'managed-fixture.mp4'
+    subprocess.run(encoding_command(plan['plan'],inputs,[probe(p) for p in inputs])+['-y',str(output)],check=True,capture_output=True)
+    with TestClient(app) as client:
+        headers={'x-test':'owner'}
+        sources.claim(owner,native_local=True,native_managed=True)
+        endpoint=f'/api/media/compositions/{rev}'
+        grant=client.post(endpoint+'/render-grant',headers=headers,json=body)
+        assert grant.status_code==200,grant.text
+        response=client.post(endpoint+'/renders',headers=headers,json=dict(plan_id=plan['plan_id'],confirmed=True,mode='native_managed'))
+        assert response.status_code==200,response.text
+        key=response.json()['job_id'];deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            work=sources.claim(owner,native_local=True,native_managed=True)['job']
+            if work:break
+            time.sleep(.05)
+        assert work['mode']=='native_managed'
+        session=work['session_id'];leases=[]
+        for item in approved:
+            identity=ManagedSourceApproval(**item)
+            lease=sources.reserve_managed(owner,session,identity)
+            leases.append(lease['id'])
+            assert native.acquisition.active(owner,lease['id'])
+            with pytest.raises((ValueError,PermissionError)):
+                sources.reserve_managed(owner,session,identity)
+            native.acquisition.finish(owner,lease['id'],100,'retained')
+        raw=output.read_bytes()
+        for offset in range(0,len(raw),CHUNK):
+            part=raw[offset:offset+CHUNK]
+            sources.chunk(owner,session,Chunk(offset=offset,data=base64.b64encode(part).decode()))
+        evidence=fidelity_fixture(work['playback']['manifest'])
+        receipt=Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True,
+                         source_hashes={a:file_digest(p) for a,p in paths.items()},fidelity=evidence)
+        assert sources.complete(owner,session,receipt)['state']=='ready'
+        result=wait(service,key)
+        assert result['state']=='completed',result
+        video=service.output(key,'video')
+        with video.open('r+b') as file:
+            original=file.read(1);file.seek(0);file.write(bytes([original[0]^255]))
+        try:
+            assert client.get(f'/api/media/renders/{key}/files/video',headers=headers).status_code==409
+        finally:
+            with video.open('r+b') as file:file.write(original)
+        assert client.get(f'/api/media/renders/{key}/files/video',headers=headers).status_code==200
+        for lease in leases:native.acquisition.finish(owner,lease,100,'completed')
+        with native.r.db() as db:
+            assert db.execute("SELECT count(*) FROM acquisition_leases WHERE purpose='native_render' AND state='retained'").fetchone()[0]==0
+        service.release_temporary(key)
+
+
+@pytest.mark.parametrize('failure',['budget','revoke','cancel','partial'])
+def test_managed_native_fails_closed_and_releases(provider,failure,monkeypatch):
+    from bridge.photokit_render_sources import ManagedSourceApproval
+    native,composition,service,app,paths,sources,owner=provider
+    rev=composition['revision_id'];plan=native.production.render_plan(rev)
+    pairs=sorted({(s['source']['asset_id'],s['source']['revision']) for s in plan['plan']['segments']})
+    approved=[dict(asset_id=a,revision=r) for a,r in pairs]
+    from bridge.photokit_render_sources import CompositionConfirm
+    body=CompositionConfirm(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',
+        managed_sources=approved,managed_confirmed=True,managed_max_source_bytes=8*1024**2,
+        managed_total_bytes=16*1024**2)
+    sources.claim(owner,native_local=True,native_managed=True)
+    grant=sources.issue(plan,True,'native_managed',body)
+    job=service.submit(rev,plan['plan_id'],True,mode='native_managed')
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        work=sources.claim(owner,native_local=True,native_managed=True)['job']
+        if work:break
+        time.sleep(.05)
+    assert work
+    session=work['session_id'];identity=ManagedSourceApproval(**approved[0])
+    if failure=='budget':
+        with native.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            busy=native.acquisition.reserve(db,owner,*pairs[1],'fixture')
+        assert busy
+        with pytest.raises(ValueError,match='admission'):
+            sources.reserve_managed(owner,session,identity)
+        native.acquisition.finish(owner,busy['id'],0,'unused')
+        sources.fail(owner,session,'unavailable')
+    elif failure=='partial':
+        lease=sources.reserve_managed(owner,session,identity)
+        native.acquisition.finish(owner,lease['id'],100,'retained')
+        with native.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            busy=native.acquisition.reserve(db,owner,*pairs[0],'fixture')
+        assert busy is None  # retained source still belongs to this render
+        monkeypatch.setattr(native.acquisition,'has_capacity',lambda *args:False)
+        with pytest.raises(ValueError,match='admission'):
+            sources.reserve_managed(owner,session,ManagedSourceApproval(**approved[1]))
+        sources.fail(owner,session,'unavailable')
+        native.acquisition.finish(owner,lease['id'],100,'failed')
+    else:
+        lease=sources.reserve_managed(owner,session,identity)
+        native.acquisition.finish(owner,lease['id'],100,'retained')
+        if failure=='revoke':sources.revoke(grant['grant_id'])
+        else:service.cancel(job['job_id'])
+        with pytest.raises(HTTPException):sources.active(owner,session)
+        native.acquisition.finish(owner,lease['id'],100,'cancelled')
+    result=wait(service,job['job_id'])
+    assert result['state'] in ('failed','cancelled'),result
+    with native.r.db() as db:
+        assert db.execute("SELECT count(*) FROM acquisition_leases WHERE purpose='native_render' AND state IN ('active','retained')").fetchone()[0]==0

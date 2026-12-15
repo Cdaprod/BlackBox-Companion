@@ -5,6 +5,26 @@ import Network
 
 /// A bounded local processing copy. Never modifies the Photos resource.
 public enum ManagedAcquisition {
+    /// Remove only the exact private processing directory for this lease.
+    public static func removeRenderCopy(_ id:String) -> Bool {
+        guard id.count==48,id.allSatisfy({"0123456789abcdef".contains($0)}) else {return false}
+        let fm=FileManager.default
+        let root=fm.temporaryDirectory.appendingPathComponent("CompanionAcquisition",isDirectory:true)
+        let dir=root.appendingPathComponent("render-"+id,isDirectory:true)
+        guard fm.fileExists(atPath:dir.path) else {return true}
+        guard let rootInfo=try? root.resourceValues(forKeys:[.isSymbolicLinkKey]),rootInfo.isSymbolicLink != true,
+              let info=try? dir.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey]),
+              info.isDirectory==true,info.isSymbolicLink != true,
+              let attrs=try? fm.attributesOfItem(atPath:dir.path),
+              attrs[.ownerAccountID] as? Int==Int(getuid()),attrs[.posixPermissions] as? Int==0o700,
+              let children=try? fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
+              children.allSatisfy({ item in
+                  item.lastPathComponent=="source.mov" &&
+                  (try? item.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])).map{$0.isRegularFile==true && $0.isSymbolicLink != true}==true
+              }) else {return false}
+        do {for child in children {try fm.removeItem(at:child)};try fm.removeItem(at:dir);return true}
+        catch {return false}
+    }
     public struct Source: Sendable {
         public let url: URL
         public let bytes: Int
@@ -77,8 +97,11 @@ public enum ManagedAcquisition {
                let date=value.contentModificationDate,Date().timeIntervalSince(date)>300 {try? FileManager.default.removeItem(at:old)}
         }
     }
-    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool) async throws -> Source {
+    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil) async throws -> Source {
         guard maximumBytes>=8*1024*1024,maximumBytes<=1024*1024*1024 else {throw Failure.budget}
+        if let renderLease {
+            guard renderLease.count==48,renderLease.allSatisfy({"0123456789abcdef".contains($0)}) else {throw Failure.budget}
+        }
         if unmeteredOnly,!(await unmeteredNetwork()) {throw Failure.networkPolicy}
         try Task.checkCancellation()
         let resources=PHAssetResource.assetResources(for:asset)
@@ -96,7 +119,7 @@ public enum ManagedAcquisition {
         }
         let capacity=try root.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
         guard capacity>Int64(maximumBytes)+512*1024*1024 else {throw Failure.budget}
-        let directory=root.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        let directory=root.appendingPathComponent(renderLease.map{"render-"+$0} ?? UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         let output=directory.appendingPathComponent("source.mov")
         guard FileManager.default.createFile(atPath:output.path,contents:nil,attributes:[.posixPermissions:0o600]) else {throw Failure.write}
@@ -122,6 +145,10 @@ public enum ManagedAcquisition {
             let duration=try await AVURLAsset(url:output).load(.duration).seconds
             guard duration.isFinite,abs(duration-asset.duration)<=0.1 else {throw Failure.unavailable}
             return Source(url:output,bytes:bytes)
-        } catch {try? FileManager.default.removeItem(at:directory);throw error}
+        } catch {
+            if renderLease != nil {try? FileManager.default.removeItem(at:output)}
+            else {try? FileManager.default.removeItem(at:directory)}
+            throw error
+        }
     }
 }

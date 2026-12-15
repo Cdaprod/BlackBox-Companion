@@ -418,6 +418,11 @@ class RenderExecutor:
             path = self.output(key, role)
             self._artifact_leases[key] = self._artifact_leases.get(key, 0) + 1
         try:
+            if role=='video':
+                receipt=self.status(key).get('artifact',{})
+                if (path.stat().st_size!=receipt.get('bytes') or not receipt.get('sha256')
+                        or file_digest(path)!=receipt['sha256']):
+                    raise ValueError('Deliverable checksum does not match its receipt')
             yield path
         finally:
             with self._retention_lock:
@@ -580,7 +585,7 @@ class RenderExecutor:
             raise ValueError('Saved sources or composition changed')
 
     def submit(self, revision, plan_id, confirmed, mode='source_transfer'):
-        if mode not in ('source_transfer','native_local') or (mode=='native_local' and not callable(getattr(self,'receive_native_output',None))):
+        if mode not in ('source_transfer','native_local','native_managed') or (mode in ('native_local','native_managed') and not callable(getattr(self,'receive_native_output',None))):
             raise ValueError('Unsupported render execution mode')
         if confirmed is not True:
             raise ValueError('Explicit render confirmation required')
@@ -616,7 +621,7 @@ class RenderExecutor:
 
     def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None,mode='source_transfer'):
         """Use the existing executor admission, queue, recovery and artifact registry."""
-        if mode not in ('source_transfer','native_local') or (mode=='native_local' and not callable(getattr(self,'receive_native_output',None))):
+        if mode not in ('source_transfer','native_local','native_managed') or (mode in ('native_local','native_managed') and not callable(getattr(self,'receive_native_output',None))):
             raise ValueError('Unsupported track render execution mode')
         if confirmed is not True:raise ValueError('Explicit render confirmation required')
         draft=self.production.get_track_draft(draft_id,revision)
@@ -973,7 +978,8 @@ class RenderExecutor:
             plan = preflight['plan'];segments = plan['segments'];multitrack=plan.get('kind')=='editorial_multitrack_render';all_segments=segments+plan.get('dialogue_segments',[]);inputs=[];hashes={};infos=[];resolved={}
             staged = multitrack and self.ephemeral and self.resolve_scoped is not None and not plan.get('splice_review')
             staged_hashes={};track_fidelity=None
-            native_local=job.get('mode')=='native_local'
+            native_local=job.get('mode') in ('native_local','native_managed')
+            native_access='native_managed_original' if job.get('mode')=='native_managed' else 'native_local_original'
             if native_local:
                 maximum_output=self._reserve_output(key,native_local=True)
                 width=plan['output']['width'];height=plan['output']['height'];audio=plan['audio']=='preserve'
@@ -1093,7 +1099,7 @@ class RenderExecutor:
                 intent=build_deliverable_draft(draft,preflight,request,revisions,'personal_studio_review',{'title':'Personal composition','description':'Rendered saved composition','keywords':[]},caption)
             elif plan['captions']:
                 (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
-            lineage={**({'multitrack_fidelity':job['multitrack_fidelity']} if 'multitrack_fidelity' in job else {}),**({'native_fidelity':job['native_fidelity']} if 'native_fidelity' in job else {}),**({'source_access':'native_local_original','source_hash_verification':'authenticated_native_attestation'} if native_local else {}),'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,**({'tracks':plan['tracks'],'draft_id':plan['draft_id'],'audio_policy':plan['audio_policy']} if multitrack else {}),'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
+            lineage={**({'multitrack_fidelity':job['multitrack_fidelity']} if 'multitrack_fidelity' in job else {}),**({'native_fidelity':job['native_fidelity']} if 'native_fidelity' in job else {}),**({'source_access':native_access,'source_hash_verification':'authenticated_native_attestation'} if native_local else {}),'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,**({'tracks':plan['tracks'],'draft_id':plan['draft_id'],'audio_policy':plan['audio_policy']} if multitrack else {}),'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
             asset_id=digest(lineage)
             manifest={'asset_id':asset_id,'lineage':lineage,'artifact_verified':True,'download_ready':True,'publishing_allowed':False,'rights_cleared':False,'caption_provenance':'machine_transcript' if multitrack else 'operator_authored','preparation_draft':draft,'delivery_intent':intent}
             (work/'deliverable.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -1122,7 +1128,7 @@ class RenderExecutor:
                            artifact_present=True,temporary=self.ephemeral,
                            recreatable_from_saved_revision=self.ephemeral,
                            asset_id=None if self.ephemeral else asset_id,artifact=artifact,
-                           **({'source_content_sha256':lineage['source_content_sha256'],'source_access':'native_local_original','source_hash_verification':'authenticated_native_attestation'} if native_local else {}),
+                           **({'source_content_sha256':lineage['source_content_sha256'],'source_access':native_access,'source_hash_verification':'authenticated_native_attestation'} if native_local else {}),
                            playback_url=f'/api/media/renders/{key}/files/video',download_url=f'/api/media/renders/{key}/files/video?download=true',
                            captions_url=f'/api/media/renders/{key}/files/captions' if plan['captions'] else None,
                            metadata_url=f'/api/media/renders/{key}/files/metadata')

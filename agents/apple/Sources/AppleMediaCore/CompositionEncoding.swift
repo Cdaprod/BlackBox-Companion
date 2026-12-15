@@ -37,6 +37,7 @@ import CryptoKit
     public static func renderLocal<T>(
         _ job: PlaybackJob, maximumBytes: Int,
         authorize: @escaping @MainActor () async throws -> Void,
+        managedOriginal: (@MainActor (PlaybackJob.Source, PHAsset) async throws -> AVURLAsset)? = nil,
         consume: @MainActor (URL) async throws -> T
     ) async throws -> (T,[String:String],[String:Any]) {
         guard CompositionPlayback.currentSources(job) else { throw Failure.inactive }
@@ -66,8 +67,14 @@ import CryptoKit
                   !PHAssetResource.assetResources(for:photo).contains(where:{$0.type == .adjustmentData || $0.type == .fullSizeVideo})
             else { throw Failure.adjusted_source }
             let (asset,access)=try await MediaAccess.localOriginal(photo,seconds:12)
-            guard access == .originalItemResolved,let original=asset as? AVURLAsset
-            else {throw Failure.original_unavailable}
+            let original:AVURLAsset
+            if access == .originalItemResolved,let local=asset as? AVURLAsset {
+                original=local
+            } else if access == .networkRequired,let managedOriginal {
+                try await check()
+                original=try await managedOriginal(source,photo)
+                try await check()
+            } else {throw Failure.original_unavailable}
             originals[source.assetID]=original
             hashes[source.assetID]=try await hash(original.url)
         }

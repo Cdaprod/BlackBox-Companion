@@ -55,6 +55,7 @@ class AcquisitionPolicy:
             epoch=old['epoch']+1;stamp=time.time();raw=p.model_dump_json()
             db.execute('INSERT OR REPLACE INTO acquisition_policy VALUES(1,?,?,?,?)',(epoch,raw,b.provenance,stamp))
             db.execute('INSERT INTO acquisition_authorizations VALUES(?,?,?,?)',(epoch,raw,b.provenance,stamp))
+            db.execute("UPDATE acquisition_leases SET state='retained' WHERE state='active' AND purpose='native_render'")
             db.execute("UPDATE acquisition_leases SET state='revoked' WHERE state='active'")
             db.execute("""UPDATE audio_chunks SET state='retry_pending',lease=NULL,lease_until=0,next_attempt=?,attempts=max(0,attempts-1)
                 WHERE state='claimed' AND lease IN (SELECT a.audio_lease FROM audio_acquisitions a JOIN acquisition_leases l ON l.id=a.acquisition WHERE l.state='revoked')""",(stamp+60,))
@@ -80,6 +81,8 @@ class AcquisitionPolicy:
         # Native staging and the bridge transfer buffer coexist until native
         # cleanup is acknowledged. They are distinct copies, not an overlap.
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
         if active[0]>=p['max_concurrent'] or active[1]+retained+p['max_source_bytes']>p['temporary_budget_bytes']:return False
         # Failed or expired transfers may have consumed bytes; never treat them as free.
         used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
@@ -123,6 +126,7 @@ class AcquisitionPolicy:
         policy=self.read(db)['policy']
         active=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(time.time(),)).fetchone()[0]
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE purpose='native_render' AND (state='retained' OR (state='active' AND expires<=?))",(time.time(),)).fetchone()[0]
         if acquisition:
             row=db.execute("SELECT reserved FROM acquisition_leases WHERE id=? AND owner=? AND state='active' AND expires>?",(acquisition,owner,time.time())).fetchone()
             if not row:raise ValueError('Active source reservation required')
@@ -132,29 +136,44 @@ class AcquisitionPolicy:
                    (key,str(root),maximum_bytes,owner,acquisition))
     def reserve(self,db,owner,asset,revision,purpose):
         row=self.read(db);p=row['policy'];now=time.time()
+        db.execute("UPDATE acquisition_leases SET state='retained' WHERE state='active' AND purpose='native_render' AND expires<=?",(now,))
         db.execute("UPDATE acquisition_leases SET state='expired' WHERE state='active' AND expires<=?",(now,))
         if not p['enabled'] or p['paused'] or self.n.maintenance:return None
         source=db.execute("""SELECT json_extract(n.payload,'$.duration') FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision AND json_extract(n.payload,'$.media_type')='video'""",(revision,owner,asset)).fetchone()
         if not source or not 0<source[0]<=p['max_source_seconds']:return None
-        if db.execute("SELECT 1 FROM acquisition_leases WHERE owner=? AND asset=? AND revision=? AND state='active'",(owner,asset,revision)).fetchone():return None
+        if db.execute("SELECT 1 FROM acquisition_leases WHERE owner=? AND asset=? AND revision=? AND (state='active' OR (state='retained' AND purpose='native_render'))",(owner,asset,revision)).fetchone():return None
         if not self.has_capacity(db,now):return None
         key=secrets.token_hex(24)
         db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,created,expires) VALUES(?,?,?,?,?,?,'active',?,?,?)",(key,owner,asset,revision,purpose,row['epoch'],p['max_source_bytes'],now,now+180))
         return {'id':key,'epoch':row['epoch'],'max_source_bytes':p['max_source_bytes'],'unmetered_only':p['unmetered_only'],'expires_in':180,'network_allowed':True}
     def active_in(self,db,owner,key):
         p=self.read(db)
-        row=db.execute("SELECT asset,revision FROM acquisition_leases WHERE id=? AND owner=? AND epoch=? AND state='active' AND expires>?",(key,owner,p['epoch'],time.time())).fetchone()
+        row=db.execute("SELECT asset,revision FROM acquisition_leases WHERE id=? AND owner=? AND epoch=? AND (state='active' OR (state='retained' AND purpose='native_render')) AND expires>?",(key,owner,p['epoch'],time.time())).fetchone()
         if not row or not p['policy']['enabled'] or p['policy']['paused'] or self.n.maintenance:return False
         return bool(db.execute("SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision",(row[1],owner,row[0])).fetchone())
     def active(self,owner,key):
         with self.r.db() as db:return self.active_in(db,owner,key)
+    def abandoned_native(self,owner):
+        # Native copies are only recoverable by the owning Mac. An hour exceeds
+        # both the acquisition and native encoding deadlines.
+        with self.r.db() as db:
+            return [row[0] for row in db.execute(
+                "SELECT id FROM acquisition_leases WHERE owner=? AND purpose='native_render' "
+                "AND state IN ('active','retained') AND created<? ORDER BY created LIMIT 20",
+                (owner,time.time()-3600))]
     def finish(self,owner,key,actual,state='completed'):
-        if type(actual) is not int or actual<0 or state not in ('completed','failed','cancelled','unused','active'):raise ValueError('Invalid acquisition receipt')
+        if type(actual) is not int or actual<0 or state not in ('completed','failed','cancelled','unused','active','retained'):raise ValueError('Invalid acquisition receipt')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            row=db.execute('SELECT reserved,state,actual FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
+            row=db.execute('SELECT reserved,state,actual,purpose FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
             if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
-            if row[1]=='active':db.execute('UPDATE acquisition_leases SET actual=?,state=? WHERE id=?',(max(actual,row[2]),state,key))
+            if state=='retained' and (row[3]!='native_render' or not self.active_in(db,owner,key)):
+                raise ValueError('Active native render acquisition required')
+            if row[1]=='active' and state=='retained':
+                db.execute("UPDATE acquisition_leases SET actual=?,state='retained',expires=? WHERE id=?",
+                           (max(actual,row[2]),time.time()+600,key))
+            elif row[1]=='active' or (row[1]=='retained' and row[3]=='native_render' and state in ('completed','failed','cancelled')):
+                db.execute('UPDATE acquisition_leases SET actual=?,state=? WHERE id=?',(max(actual,row[2]),state,key))
         return {'recorded':True}
     def shared_windows(self,owner,parent_key,*,reserve=False):
         """Read-only offer for at most two canonical windows on a live visual source.
@@ -316,6 +335,9 @@ def install(app,native,require_auth):
     @app.get('/api/media/agent/acquisition/policy')
     @app.post('/api/media/agent/acquisition/policy')
     def agent_policy(req:Request):native.authenticate(req);return response(broker.status)
+    @app.post('/api/media/agent/acquisition/abandoned-native')
+    def abandoned_native(req:Request):
+        return response(lambda:{'ids':broker.abandoned_native(native.authenticate(req))})
     @app.post('/api/media/agent/acquisition/control')
     def agent_control(req:Request,b:Control):
         native.authenticate(req)

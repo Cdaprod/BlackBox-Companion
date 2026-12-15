@@ -46,8 +46,17 @@ class Confirm(BaseModel):
     confirmed: bool
 
 
+class ManagedSourceApproval(BaseModel):
+    model_config = ConfigDict(extra='forbid',strict=True)
+    asset_id: str = Field(pattern=r'^[a-f0-9]{64}$')
+    revision: str = Field(min_length=1,max_length=200)
+
 class CompositionConfirm(Confirm):
-    mode: Literal['source_transfer','native_local'] = 'source_transfer'
+    mode: Literal['source_transfer','native_local','native_managed'] = 'source_transfer'
+    managed_sources: list[ManagedSourceApproval] = Field(default_factory=list,max_length=2)
+    managed_confirmed: bool = False
+    managed_max_source_bytes: int = Field(default=0,ge=0,le=256*1024**2)
+    managed_total_bytes: int = Field(default=0,ge=0,le=512*1024**2)
 
 
 class TrackConfirm(CompositionConfirm):
@@ -58,6 +67,7 @@ class NativeClaim(BaseModel):
     model_config = ConfigDict(extra='forbid',strict=True)
     native_local: bool = False
     native_multitrack: bool = False
+    native_managed: bool = False
 
 
 class Chunk(BaseModel):
@@ -280,6 +290,7 @@ class PhotoKitRenderSources:
         self.workers = {}
         self.native_workers = {}
         self.multitrack_workers = {}
+        self.managed_workers = {}
         self.grant = None
         root = Path(root)
         if not root.is_absolute() or root.is_symlink():
@@ -355,13 +366,13 @@ class PhotoKitRenderSources:
             'segments':[interval(s) for s in segments],'dialogue_segments':[interval(s) for s in dialogue],'captions':[]}
         return {'manifest':manifest,'manifest_id':digest(manifest)}
 
-    def issue(self, plan, confirmed, mode='source_transfer'):
+    def issue(self, plan, confirmed, mode='source_transfer', approval=None):
         if confirmed is not True:
             raise PermissionError('Explicit render source transfer authorization required')
-        if mode not in ('source_transfer','native_local'):
+        if mode not in ('source_transfer','native_local','native_managed'):
             raise ValueError('Unsupported render execution mode')
         multitrack=plan['plan'].get('kind')=='editorial_multitrack_render'
-        if mode=='native_local' and not multitrack and plan['plan'].get('destination')!='personal':
+        if mode in ('native_local','native_managed') and not multitrack and plan['plan'].get('destination')!='personal':
             raise ValueError('Native local encoding requires a personal composition')
         intervals = intervals_for(plan)
         with self.lock, self.r.db() as db:
@@ -374,6 +385,22 @@ class PhotoKitRenderSources:
             cap = self.acquisition.read(db)
             if not self.acquisition.enabled(db) or self.native.maintenance:
                 raise PermissionError('Shared acquisition capability unavailable')
+            native_mode=mode in ('native_local','native_managed')
+            approved=set()
+            if mode=='native_managed':
+                if not approval or not approval.managed_confirmed:
+                    raise PermissionError('Separate exact managed acquisition confirmation required')
+                if not cap['policy']['unmetered_only']:
+                    raise PermissionError('Managed native acquisition requires unmetered policy')
+                approved={(s.asset_id,s.revision) for s in approval.managed_sources}
+                maximum=approval.managed_max_source_bytes
+                total=approval.managed_total_bytes
+                if (not approved or len(approved)!=len(approval.managed_sources)
+                        or not approved.issubset(intervals) or maximum<cap['policy']['max_source_bytes']
+                        or total<cap['policy']['max_source_bytes']*len(approved)):
+                    raise ValueError('Managed source scope or budget is invalid')
+            elif approval and (approval.managed_sources or approval.managed_confirmed):
+                raise ValueError('Managed acquisition requires its own execution mode')
             common = None
             locations = {}
             for identity, spans in intervals.items():
@@ -382,28 +409,30 @@ class PhotoKitRenderSources:
                 eligible = {a:l for a,l,duration in rows if type(duration) in (int,float)
                             and max(b for _,b in spans)<=duration*1e6+1
                             and duration<=cap['policy']['max_source_seconds']
-                            and (mode!='native_local' or time.monotonic()-self.native_workers.get(a,float('-inf'))<120)
-                            and (mode!='native_local' or not multitrack or time.monotonic()-self.multitrack_workers.get(a,float('-inf'))<120)}
+                            and (not native_mode or time.monotonic()-self.native_workers.get(a,float('-inf'))<120)
+                            and (mode!='native_managed' or time.monotonic()-self.managed_workers.get(a,float('-inf'))<120)
+                            and (not native_mode or not multitrack or time.monotonic()-self.multitrack_workers.get(a,float('-inf'))<120)}
                 if not eligible:
                     raise ValueError('Current eligible Photos source unavailable')
                 common = set(eligible) if common is None else common & set(eligible)
                 locations[identity]=eligible
-            if mode=='native_local' and not common:
+            if native_mode and not common:
                 raise ValueError('No common native encoder for all exact sources')
-            if mode=='native_local':
+            if native_mode:
                 self._native_report(db,plan)
-            owner=sorted(common)[0] if mode=='native_local' else None
+            owner=sorted(common)[0] if native_mode else None
             bound={identity:(owner,locations[identity][owner]) for identity in intervals} if owner else {}
             grant = {'id': secrets.token_hex(24), 'plan_id': plan['plan_id'],
                      'request_id': request_for(plan), 'revision': plan['plan']['composition_revision'],
                      'intervals': intervals, 'agents': bound, 'epoch': cap['epoch'],
-                     'mode':mode, 'native_owner':owner,'native_plan':plan if mode=='native_local' else None,
+                     'mode':mode, 'native_owner':owner,'native_plan':plan if native_mode else None,
+                     'managed_approved':approved,'managed_attempts':{},
                      'expires': time.monotonic()+GRANT_SECONDS, 'state': 'issued', 'job_id': None}
             self.grant = grant
             return {'grant_id': grant['id'], 'plan_id': grant['plan_id'], 'request_id': grant['request_id'],
                     'revision': grant['revision'], 'expires_in': GRANT_SECONDS,
                     'source_count': len(intervals), 'temporary_processing_copy': mode=='source_transfer',
-                    'mode':mode, 'network_allowed':mode=='source_transfer',
+                    'mode':mode, 'network_allowed':mode in ('source_transfer','native_managed'),
                     'publication_allowed': False, 'original_modification_allowed': False}
 
     def _valid(self, plan_id, request_id, state):
@@ -416,10 +445,13 @@ class PhotoKitRenderSources:
             cap = self.acquisition.read(db)
             if cap['epoch'] != g['epoch'] or not self.acquisition.enabled(db):
                 return False
-            if g['mode']=='native_local':
+            if g['mode'] in ('native_local','native_managed'):
                 try:
                     self._native_report(db,g['native_plan'])
                 except ValueError:return False
+            for acquisition in g.get('managed_attempts',{}).values():
+                if not self.acquisition.active_in(db,g['native_owner'],acquisition):
+                    return False
             for identity, spans in g['intervals'].items():
                 bound = g['agents'].get(identity)
                 rows = self._source(db, identity, *bound) if bound else self._source(db, identity)
@@ -427,6 +459,25 @@ class PhotoKitRenderSources:
                            and d<=cap['policy']['max_source_seconds'] for _,_,d in rows):
                     return False
         return True
+
+    def reserve_managed(self, owner, key, identity):
+        """Reserve once for an explicitly approved source of this executing job."""
+        with self.lock:
+            lease=self._active(owner,key)
+            g=self.grant
+            pair=(identity.asset_id,identity.revision)
+            if (not lease.native_output or not g or g['mode']!='native_managed'
+                    or g['native_owner']!=owner or pair not in g['managed_approved']
+                    or pair in g['managed_attempts']):
+                raise PermissionError('Exact unused managed source approval required')
+            with self.r.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                if not self._source(db,pair,*g['agents'][pair]):
+                    raise ValueError('Managed source revision changed')
+                reservation=self.acquisition.reserve(db,owner,*pair,'native_render')
+                if not reservation:raise ValueError('Shared acquisition admission unavailable')
+            g['managed_attempts'][pair]=reservation['id']
+            return reservation
 
     def authorize(self, plan_id, request_id):
         with self.lock:
@@ -565,7 +616,7 @@ class PhotoKitRenderSources:
         with self.lock:
             check()
             g=self.grant
-            if (not g or g['mode']!='native_local' or g['job_id']!=job['job_id']
+            if (not g or g['mode'] not in ('native_local','native_managed') or g['job_id']!=job['job_id']
                     or (g['plan_id'],g['request_id'])!=(plan['plan_id'],request['request_id'])):
                 raise PermissionError('Exact native render execution grant required')
             owner=g['native_owner']
@@ -614,17 +665,20 @@ class PhotoKitRenderSources:
             raise HTTPException(410,'Render source lease inactive') from None
         return lease
 
-    def claim(self, owner, native_local=False,native_multitrack=False):
+    def claim(self, owner, native_local=False,native_multitrack=False,native_managed=False):
         with self.lock:
             now = time.monotonic()
             self.workers = {a:t for a,t in self.workers.items() if now-t<120}
             self.workers[owner] = now
             self.native_workers = {a:t for a,t in self.native_workers.items() if now-t<120}
             if native_local:self.native_workers[owner]=now
+            self.managed_workers={a:t for a,t in self.managed_workers.items() if now-t<120}
+            if native_local and native_managed:self.managed_workers[owner]=now
             self.multitrack_workers={a:t for a,t in self.multitrack_workers.items() if now-t<120}
             if native_local and native_multitrack:self.multitrack_workers[owner]=now
             for key, lease in self.sessions.items():
                 if (lease.owner!=owner or lease.state!='queued' or (lease.native_output and not native_local)
+                        or (lease.native_output and self.grant and self.grant['mode']=='native_managed' and not native_managed)
                         or ('render' in lease.scope and not native_multitrack)):
                     continue
                 try:
@@ -633,7 +687,7 @@ class PhotoKitRenderSources:
                     continue
                 lease.state='claimed'
                 if lease.native_output:
-                    return {'job':{**lease.scope,'session_id':key,'mode':'native_local',
+                    return {'job':{**lease.scope,'session_id':key,'mode':self.grant['mode'],
                                    'execution_grant':self.grant['id'],'max_bytes':lease.maximum}}
                 return {'job': {**lease.scope,'session_id':key,'local_identifier':lease.local,
                     'acquisition':lease.acquisition,'execution_grant':self.grant['id']}}
@@ -804,7 +858,7 @@ def install(app, native, require_auth, output, root):
             plan = native.production.render_plan(revision)
             if plan['plan_id']!=body.plan_id:
                 raise ValueError('Saved render plan changed')
-            return sources.issue(plan,body.confirmed,body.mode)
+            return sources.issue(plan,body.confirmed,body.mode,body)
         return guarded(issue)
 
     @app.post('/api/media/editorial/track-drafts/{draft_id}/render-grant')
@@ -814,7 +868,7 @@ def install(app, native, require_auth, output, root):
             plan = build_track_render_plan(native.production.get_track_draft(draft_id,body.revision))
             if plan['plan_id']!=body.plan_id:
                 raise ValueError('Saved track render plan changed')
-            return sources.issue(plan,body.confirmed,body.mode)
+            return sources.issue(plan,body.confirmed,body.mode,body)
         return guarded(issue)
 
     @app.delete('/api/media/render-grants/{key}')
@@ -824,7 +878,11 @@ def install(app, native, require_auth, output, root):
 
     @app.post('/api/media/agent/render-sources/claim')
     def claim(req:Request,body:NativeClaim|None=None):
-        return sources.claim(native.authenticate(req),bool(body and body.native_local),bool(body and body.native_multitrack))
+        return sources.claim(native.authenticate(req),bool(body and body.native_local),bool(body and body.native_multitrack),bool(body and body.native_managed))
+
+    @app.post('/api/media/agent/render-sources/{key}/managed')
+    def managed(req:Request,key:str,body:ManagedSourceApproval):
+        return guarded(lambda:sources.reserve_managed(native.authenticate(req),key,body))
 
     @app.post('/api/media/agent/render-sources/{key}/active')
     def active(req:Request,key:str):

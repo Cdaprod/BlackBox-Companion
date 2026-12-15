@@ -143,7 +143,7 @@ class ExecuteRender(BaseModel):
     confirmed:bool=Field(strict=True)
 
 class ExecuteCompositionRender(ExecuteRender):
-    mode:Literal['source_transfer','native_local']='source_transfer'
+    mode:Literal['source_transfer','native_local','native_managed']='source_transfer'
 
 class ExecuteTrackRender(ExecuteCompositionRender):
     revision:str=Field(pattern='^[a-f0-9]{64}$')
@@ -2022,7 +2022,7 @@ def install(app,production,require_auth):
     @app.post('/api/media/compositions/{revision}/renders')
     def start_render(req:Request,revision:str,body:ExecuteCompositionRender):
         require_auth(req)
-        try:return executor().submit(revision,body.plan_id,body.confirmed,mode=body.mode) if body.mode=='native_local' else executor().submit(revision,body.plan_id,body.confirmed)
+        try:return executor().submit(revision,body.plan_id,body.confirmed,mode=body.mode) if body.mode!='source_transfer' else executor().submit(revision,body.plan_id,body.confirmed)
         except PermissionError as error:raise HTTPException(403,str(error))
         except ValueError as error:raise HTTPException(409,str(error))
 
@@ -2131,7 +2131,7 @@ def install(app,production,require_auth):
     @app.post('/api/media/editorial/track-drafts/{draft_id}/renders')
     def start_track_render(req:Request,draft_id:str,body:ExecuteTrackRender):
         require_auth(req)
-        try:return executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed,mode=body.mode) if body.mode=='native_local' else executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed)
+        try:return executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed,mode=body.mode) if body.mode!='source_transfer' else executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed)
         except PermissionError as error:raise HTTPException(403,str(error))
         except ValueError as error:raise HTTPException(409,str(error))
 
@@ -2180,10 +2180,11 @@ def install(app,production,require_auth):
             async def __call__(self, scope, receive, send):
                 with ExitStack() as stack:
                     try:
-                        stack.enter_context(service.artifact_lease(key,role))
-                    except (ValueError,FileNotFoundError):
+                        from starlette.concurrency import run_in_threadpool
+                        await run_in_threadpool(stack.enter_context,service.artifact_lease(key,role))
+                    except (ValueError,FileNotFoundError) as error:
                         from starlette.responses import Response
-                        await Response(status_code=404)(scope,receive,send)
+                        await Response(status_code=409 if 'checksum' in str(error) else 404)(scope,receive,send)
                         return
                     await super().__call__(scope,receive,send)
         try:

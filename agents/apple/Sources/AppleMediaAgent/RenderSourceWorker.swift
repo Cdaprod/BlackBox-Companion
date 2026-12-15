@@ -2,11 +2,23 @@ import Foundation
 import Photos
 import AVFoundation
 import CryptoKit
+import Photos
 import AppleMediaCore
 
 /// Bounded current-quality processing copy under an exact render lease.
 /// Never transcodes a preview or mutates the Photos library.
 @MainActor enum RenderSourceWorker {
+    private static var nextRecovery=ContinuousClock.now
+    static func recoverManagedCopies(_ client:CompanionClient) async {
+        guard ContinuousClock.now>=nextRecovery else {return}
+        nextRecovery=ContinuousClock.now.advanced(by:.seconds(3600))
+        guard let reply=try? await client.post("api/media/agent/acquisition/abandoned-native",timeout:5),
+              let ids=reply["ids"] as? [String] else {return}
+        for id in ids where ManagedAcquisition.removeRenderCopy(id) {
+            _=try? await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                ["actual_bytes":0,"state":"cancelled"],timeout:5)
+        }
+    }
     enum Failure: Error { case invalid, inactive, unavailable, cleanup }
     static func failureCode(_ error:Error)->String {
         if let own=error as? Failure{return "worker_"+String(describing:own)}
@@ -25,7 +37,7 @@ import AppleMediaCore
             guard let s=value as? String, s.count==count else {return false}
             return s.allSatisfy { "0123456789abcdef".contains($0) }
         }
-        if job["mode"] as? String == "native_local" {
+        if ["native_local","native_managed"].contains(job["mode"] as? String ?? "") {
             try await encodeLocal(job,client:client,permitted:permitted)
             return
         }
@@ -137,7 +149,58 @@ import AppleMediaCore
             }
             throw Failure.inactive
         }
-        let (receipt,hashes,fidelity)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,consume:{url in
+        var copies:[(ManagedAcquisition.Source,String)]=[]
+        func cleanup(_ state:String) async {
+            for (source,id) in copies {
+                if ManagedAcquisition.removeRenderCopy(id) {
+                    _=try? await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                        ["actual_bytes":source.bytes,"state":state],timeout:5)
+                }
+            }
+            copies.removeAll()
+        }
+        let resolver: (@MainActor (PlaybackJob.Source,PHAsset) async throws -> AVURLAsset)?
+        if raw["mode"] as? String == "native_managed" {
+            resolver={source,photo in
+                try await active()
+                let reply=try await client.post(route+"/managed",
+                    ["asset_id":source.assetID,"revision":source.revision],timeout:10)
+                guard let id=reply["id"] as? String,hex(id,48),
+                      let limit=reply["max_source_bytes"] as? Int,
+                      (8*1024*1024...256*1024*1024).contains(limit),
+                      let unmetered=reply["unmetered_only"] as? Bool,
+                      reply["network_allowed"] as? Bool==true else {throw Failure.invalid}
+                let worker=Task {try await ManagedAcquisition.acquire(photo,maximumBytes:limit,unmeteredOnly:unmetered,renderLease:id)}
+                let watchdog=Task {
+                    while !Task.isCancelled {
+                        do {
+                            try await Task.sleep(nanoseconds:1_000_000_000)
+                            try await active()
+                            guard try await client.post("api/media/agent/acquisition/"+id+"/active",timeout:5)["active"] as? Bool==true
+                            else {throw Failure.inactive}
+                        } catch {if !Task.isCancelled {worker.cancel()};return}
+                    }
+                }
+                defer {watchdog.cancel()}
+                let copy:ManagedAcquisition.Source
+                do {
+                    copy=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+                } catch {
+                    if ManagedAcquisition.removeRenderCopy(id) {
+                        _=try? await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                            ["actual_bytes":0,"state":"failed"],timeout:5)
+                    }
+                    throw error
+                }
+                copies.append((copy,id))
+                try await active()
+                _=try await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                    ["actual_bytes":copy.bytes,"state":"retained"],timeout:5)
+                return AVURLAsset(url:copy.url)
+            }
+        } else {resolver=nil}
+        do {
+        let (receipt,hashes,fidelity)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,managedOriginal:resolver,consume:{url in
             let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
             guard size>0,size<=maximum else {throw Failure.invalid}
             let file=try FileHandle(forReadingFrom:url);defer {try? file.close()}
@@ -154,9 +217,17 @@ import AppleMediaCore
             guard (try file.read(upToCount:1) ?? Data()).isEmpty else {throw Failure.invalid}
             return (offset,digest.finalize().map{String(format:"%02x",$0)}.joined())
         })
+        for (_,id) in copies {
+            guard ManagedAcquisition.removeRenderCopy(id) else {throw Failure.cleanup}
+        }
         try await active()
         let result=try await client.post(route+"/complete",
             ["bytes":receipt.0,"sha256":receipt.1,"native_copy_removed":true,"source_hashes":hashes,"fidelity":fidelity],timeout:10)
         guard result["state"] as? String=="ready",result["bytes"] as? Int==receipt.0 else {throw Failure.inactive}
+        await cleanup("completed")
+        } catch {
+            await cleanup("failed")
+            throw error
+        }
     }
 }
