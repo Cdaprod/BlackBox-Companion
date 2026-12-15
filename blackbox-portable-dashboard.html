@@ -351,6 +351,10 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 #view-assets[data-asset-mode] #assets-results,#view-assets[data-asset-mode] #assets-suggestions,#view-assets[data-asset-mode] #assets-narratives{grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr))}
 #view-assets[data-asset-mode] .asset-shelf .immersive-card>.media-body{max-height:none;overflow:hidden}
 @media(max-width:620px){#view-assets[data-asset-mode] #assets-results,#view-assets[data-asset-mode] #assets-suggestions,#view-assets[data-asset-mode] #assets-narratives{grid-template-columns:minmax(0,1fr)}#view-assets[data-asset-mode] .scene-deliverable .scene-strip{height:205px}#view-assets .scene-preview>.scene-index{font-size:10px;top:9px}#view-assets .scene-preview>.scene-copy{bottom:10px;left:10%;right:10%}#view-assets .scene-copy>strong{font-size:12px}#view-assets .scene-preview>.immersive-tools>button[data-scene-play]{width:44px;height:44px;min-width:44px;min-height:44px}}
+/* Suggested intervals: preserve media prominence without hiding controls. */
+#view-assets[data-asset-mode] #assets-suggestions>.immersive-card{height:clamp(360px,38vw,480px);min-height:360px;aspect-ratio:auto}
+#view-assets[data-asset-mode] #assets-suggestions>.immersive-card>.media-body{max-height:46%;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px;gap:5px}
+#view-assets[data-asset-mode] #assets-suggestions>.immersive-card>.media-visual::after{background:linear-gradient(180deg,#07101966 0%,transparent 16%,transparent 57%,#071019ba 81%,#071019 100%)}
 </style>
 </head>
 <body>

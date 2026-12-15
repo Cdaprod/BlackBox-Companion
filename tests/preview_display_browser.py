@@ -2,6 +2,8 @@
 import base64
 import io
 import json
+import os
+import sys
 from pathlib import Path
 from urllib.parse import urlparse
 from PIL import Image
@@ -13,9 +15,11 @@ def jpeg(width,height):
     Image.new('RGB',(width,height),(80,150,100)).save(b,'JPEG')
     return base64.b64encode(b.getvalue()).decode()
 
+geometry_only='--geometry-only' in sys.argv
 with sync_playwright() as pw:
-    browser=pw.chromium.launch(args=['--no-sandbox'])
-    for width,dpr in [(390,3),(1440,1)]:
+    browser=pw.chromium.launch(args=['--no-sandbox'],channel=os.getenv('COMPANION_BROWSER_CHANNEL') or None)
+    sizes=[(320,2),(390,3),(430,3),(768,1),(1440,1)] if geometry_only else [(390,3),(1440,1)]
+    for width,dpr in sizes:
         page=browser.new_page(viewport={'width':width,'height':900},device_scale_factor=dpr)
         errors=[]; requests=[]
         page.on('pageerror',lambda e:errors.append(str(e)))
@@ -37,6 +41,39 @@ with sync_playwright() as pw:
         page.route('**/*',route)
         page.goto('https://companion.test/')
         page.locator('#open-media-library').click()
+        if geometry_only:
+            cards=page.locator('#assets-suggestions article')
+            cards.first.wait_for(state='visible')
+            for mode in ('discoveries','asset-library'):
+                page.locator('#view-assets').evaluate('(el,mode)=>el.dataset.assetMode=mode',mode)
+                for i in range(2):
+                    card=cards.nth(i)
+                    card.scroll_into_view_if_needed()
+                    image=card.locator('.media-visual img').first
+                    image.wait_for(state='visible')
+                    image.evaluate('el=>el.decode()')
+                    # Long title fixture tests overlay bounds independently of source resolution.
+                    card.locator('.media-body > strong').evaluate("el=>el.textContent='Long descriptive editorial title '.repeat(7)")
+                    geometry=card.evaluate("""el=>{
+                        const c=el.getBoundingClientRect(),v=el.querySelector('.media-visual').getBoundingClientRect(),
+                              b=el.querySelector('.media-body').getBoundingClientRect();
+                        return {cardWidth:c.width,cardHeight:c.height,mediaWidth:v.width,
+                                mediaHeight:v.height,overlayHeight:b.height,
+                                clearHeight:Math.max(0,b.top-v.top),
+                                overflow:document.documentElement.scrollWidth>innerWidth};
+                    }""")
+                    assert geometry['mediaWidth']>=.90*geometry['cardWidth'],geometry
+                    assert geometry['clearHeight']>=.50*geometry['mediaHeight'],geometry
+                    assert not geometry['overflow'],geometry
+                    if width==390:assert geometry['mediaWidth']>=280,geometry
+                    card.locator('.composition-add').scroll_into_view_if_needed()
+                    assert card.locator('.composition-add').is_visible()
+                    print(json.dumps(dict(viewport=width,mode=mode,**geometry)),flush=True)
+                if width<=620:
+                    assert abs(cards.nth(0).bounding_box()['x']-cards.nth(1).bounding_box()['x'])<=1
+            assert not errors,errors
+            page.close()
+            continue
         def verify_card(card,expected_width,sampled=False):
             card.scroll_into_view_if_needed()
             image=card.locator('.media-visual img').first
