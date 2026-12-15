@@ -50,7 +50,9 @@ class InspectionTests(unittest.TestCase):
         claim = self.service.claim('agent')['job']
         self.assertEqual(claim['local_identifier'], 'private-local')
         self.assertFalse(claim['network_allowed'])
-        self.assertIsNone(self.service.claim('agent')['job'])
+        recovered = self.service.claim('agent')['job']
+        self.assertEqual(recovered['inspection_id'], key)
+        self.assertEqual(recovered['local_identifier'], claim['local_identifier'])
         with self.assertRaises(ValueError): self.service.finish('other',key,result())
         self.service.finish('agent',key,result())
         view = self.service.status('r',key)
@@ -61,6 +63,14 @@ class InspectionTests(unittest.TestCase):
         self.now += 300
         self.assertEqual(self.service.status('r',key)['state'],'evidence_expired')
         self.assertIsNone(self.service.status('r',key)['evidence'])
+
+    def test_failure_receipt_is_scoped_and_does_not_reclaim(self):
+        key=self.create()['inspection_id']; self.service.claim('agent')
+        with self.assertRaises(ValueError): self.service.fail('other',key,'inspection','timeout',100)
+        with self.assertRaises(ValueError): self.service.fail('agent',key,'inspection','timeout',-1)
+        self.service.fail('agent',key,'inspection','timeout',100)
+        self.assertEqual(self.service.status('r',key)['failure'],{'stage':'inspection','reason':'timeout','elapsed_ms':100})
+        self.assertIsNone(self.service.claim('agent')['job'])
 
     def test_consent_and_scope(self):
         for revision, request, asset, confirmed in [('r','q','a',False),('r','q','a',1),('r','q','b',True),('r','bad','a',True)]:

@@ -135,6 +135,7 @@ class CapabilityInspections:
         return {'inspection_id': row['id'], 'request_id': row['request_id'], 'asset_id': row['asset_id'],
                 'source_revision': row['source_revision'], 'state': state,
                 'evidence': json.loads(row['result']) if state == 'completed' else None,
+                'failure':json.loads(row['result']) if state=='failed' and row['result'] else None,
                 'observed_at': row['observed'], 'expires_at': row['expires'],
                 'evidence_valid_for_seconds': max(0, int(300 - (now - row['observed']))) if state == 'completed' else 0,
                 'render_authorized': False, 'media_written': False,
@@ -199,8 +200,10 @@ class CapabilityInspections:
         now = self.clock()
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            for row in db.execute("SELECT * FROM capability_inspections WHERE agent=? AND state='queued' AND expires>? ORDER BY expires", (agent, now)).fetchall():
-                if self._view(db, row)['state'] != 'queued':
+            # A claim response may be lost after the transaction commits. The
+            # same owner can recover that exact live read-only inspection.
+            for row in db.execute("SELECT * FROM capability_inspections WHERE agent=? AND state IN ('claimed','queued') AND expires>? ORDER BY CASE state WHEN 'claimed' THEN 0 ELSE 1 END,expires", (agent, now)).fetchall():
+                if self._view(db, row)['state'] not in ('queued','claimed'):
                     continue
                 db.execute("UPDATE capability_inspections SET state='claimed' WHERE id=?", (row['id'],))
                 job={'inspection_id': row['id'], 'local_identifier': row['local_id'], 'revision': row['source_revision'], 'network_allowed': False, 'deadline_seconds': int(row['expires']-now)}
@@ -210,6 +213,21 @@ class CapabilityInspections:
                     if interval is not None:job['technical_interval']=interval
                 return {'job':job}
             return {'job': None}
+
+    def fail(self, agent, key, stage, reason, elapsed_ms):
+        if (stage not in ('parse','authority','source','inspection','serialization','submission','cancelled')
+                or reason not in ('timeout','cancelled','transport','invalid','unavailable')
+                or type(elapsed_ms) is not int or not 0<=elapsed_ms<=180000):
+            raise ValueError('Invalid inspection failure receipt')
+        with self.r.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row=self._row(db,key)
+            if row['agent']!=agent or row['state']!='claimed':
+                raise ValueError('Inspection not assigned')
+            receipt={'stage':stage,'reason':reason,'elapsed_ms':elapsed_ms}
+            db.execute("UPDATE capability_inspections SET state='failed',result=?,observed=? WHERE id=?",
+                       (json.dumps(receipt),self.clock(),key))
+            return {'state':'failed'}
 
     def active(self, agent, key):
         # Cancellation check discloses neither the request nor another agent's source.

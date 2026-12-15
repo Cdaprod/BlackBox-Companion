@@ -796,17 +796,21 @@ import Darwin
         busy = true
         defer { busy = false }
         let began = ContinuousClock.now
-        var claimed=false
+        var inspectionID:String?
+        var stage="parse"
         do {
             try Task.checkCancellation()
             let reply: [String: Any]
-            do { reply = try await client.post("api/media/agent/capability-inspections/claim", timeout: 5) }
+            do { reply = try await client.post("api/media/agent/capability-inspections/claim", timeout: 25) }
             catch CompanionClient.ClientError.response(404) { return false }
             if reply["job"] is NSNull { return false }
             if reply["job"] == nil {return false}
             guard let raw = reply["job"] as? [String: Any] else { throw CapabilityError.invalidJob }
-            claimed=true
+            if let key=raw["inspection_id"] as? String,key.count==32,key.allSatisfy({"0123456789abcdef".contains($0)}) {
+                inspectionID=key
+            }
             let job = try CapabilityJob.parse(raw)
+            stage="authority"
             try Task.checkCancellation()
             guard try await capabilityActive(job, client: client) else { throw CapabilityError.inactive }
             try Task.checkCancellation()
@@ -814,10 +818,12 @@ import Darwin
             guard currentAuthorization == .authorized || currentAuthorization == .limited else { throw CapabilityError.inactive }
             let elapsed = began.duration(to: ContinuousClock.now).components
             let elapsedSeconds = Double(elapsed.seconds) + Double(elapsed.attoseconds)/1e18
+            stage="source"
             guard let budget = job.workBudget(elapsed: elapsedSeconds),
                   let asset = AssetDiscovery.asset(localIdentifier: job.localIdentifier),
                   asset.mediaType == .video, AssetDiscovery.revision(asset) == job.revision else { throw CapabilityError.sourceChanged }
             agentStatus = "Inspecting selected local original metadata · no export"
+            stage="inspection"
             let worker = Task { try await MediaAccess.inspectCapabilities(asset, revision: job.revision, seconds: budget, technicalInterval:job.technicalInterval) }
             let monitor = Task {
                 while !Task.isCancelled {
@@ -840,6 +846,8 @@ import Darwin
                 monitor.cancel(); worker.cancel()
             })
             monitor.cancel()
+            guard report.access != .timeout else {throw CapabilityError.timedOut}
+            stage="authority"
             try Task.checkCancellation()
             guard try await capabilityActive(job, client: client) else { throw CapabilityError.inactive }
             try Task.checkCancellation()
@@ -847,14 +855,26 @@ import Darwin
             guard finalAuthorization == .authorized || finalAuthorization == .limited,
                   let current = AssetDiscovery.asset(localIdentifier: job.localIdentifier),
                   AssetDiscovery.revision(current) == job.revision else { throw CapabilityError.sourceChanged }
+            stage="serialization"
             let payload = report.payload()
             guard try JSONSerialization.data(withJSONObject: payload).count <= 4096 else { throw CapabilityError.invalidJob }
-            let result = try await client.post("api/media/agent/capability-inspections/"+job.inspectionID+"/result", payload, timeout: 5)
+            stage="submission"
+            let result = try await client.post("api/media/agent/capability-inspections/"+job.inspectionID+"/result", payload, timeout: 25)
             guard result["state"] as? String == "completed" else { throw CapabilityError.inactive }
             agentStatus = "Local capability evidence recorded · rendering remains unauthorized"
         } catch {
-            guard claimed else {return false}
-            // Never report provider errors, locators, credentials, or partial media.
+            guard let key=inspectionID else {return false}
+            let elapsed=began.duration(to:.now).components
+            let ms=min(180000,max(0,Int(elapsed.seconds)*1000+Int(elapsed.attoseconds/1_000_000_000_000_000)))
+            let reason:String
+            if error is CancellationError {reason="cancelled"}
+            else if let e=error as? CapabilityError,case .timedOut=e {reason="timeout"}
+            else if let e=error as? URLError {reason=e.code == .timedOut ? "timeout" : "transport"}
+            else if error is CompanionClient.ClientError {reason="transport"}
+            else if error is CapabilityError {reason="invalid"}
+            else {reason="unavailable"}
+            _=try? await client.post("api/media/agent/capability-inspections/"+key+"/failure",
+                ["stage":stage,"reason":reason,"elapsed_ms":ms],timeout:8)
             agentStatus = "Capability inspection unavailable, cancelled, or expired"
         }
         return true

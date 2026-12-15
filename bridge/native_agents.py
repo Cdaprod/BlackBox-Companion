@@ -14,6 +14,12 @@ from urllib.error import URLError, HTTPError
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator, AliasChoices
+
+class CapabilityFailureReceipt(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    stage:Literal['parse','authority','source','inspection','serialization','submission','cancelled']
+    reason:Literal['timeout','cancelled','transport','invalid','unavailable']
+    elapsed_ms:int=Field(ge=0,le=180000)
 try:
     from .frame_caption_admission import invalidate_owner as invalidate_prepared_caption_owner, supersede_inferred_frame
     from .prepared_poster_worker import invalidate_owner as invalidate_prepared_poster_owner
@@ -1896,6 +1902,10 @@ def install(app,native,require_auth):
             data.extend(chunk)
         try:return native.production.capabilities.finish(agent,key,json.loads(data))
         except (ValueError,TypeError,KeyError):raise HTTPException(409,'Invalid or inactive capability inspection')
+    @app.post('/api/media/agent/capability-inspections/{key}/failure')
+    def fail_capability(req:Request,key:str,body:CapabilityFailureReceipt):
+        try:return native.production.capabilities.fail(native.authenticate(req),key,body.stage,body.reason,body.elapsed_ms)
+        except ValueError:raise HTTPException(409,'Inspection failure receipt unavailable')
     @app.post('/api/media/agent/playback-sessions/claim')
     def claim_playback(req:Request):
         agent=native.authenticate(req)
