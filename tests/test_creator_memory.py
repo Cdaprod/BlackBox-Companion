@@ -70,6 +70,35 @@ def test_verified_observation_deduplication_and_explicit_source_usage(native):
         memory.decide(Decision(source=ref,choice='rejected',confirmed=True))
 
 
+def test_publication_context_recalls_only_current_explicit_usage(native):
+    memory,owner,ref=setup(native)
+    memory.observe_publications(receipt(),True)
+    key=memory.recall()['publication_observations'][0]['observation_id']
+    assert memory.publication_context(key)['operator_usage_links']==[]
+    used=memory.decide(Decision(source=ref,choice='used_in_publication',publication_id=key,confirmed=True))
+    context=CreatorMemory(native.r).publication_context(key)
+    assert context['operator_usage_links']==[dict(decision_id=used['decision_id'],source=ref,
+        usage_link_verification='operator_recorded_assertion_not_provider_lineage')]
+    assert not context['source_lineage_verified'] and not context['ownership_verified']
+    assert not context['operator_usage_links_truncated']
+    rejected=memory.decide(Decision(source=ref,choice='reuse_avoid',expected_decision_id=used['decision_id'],confirmed=True))
+    assert memory.publication_context(key)['operator_usage_links']==[]
+    restored=memory.decide(Decision(source=ref,choice='used_in_publication',publication_id=key,
+        expected_decision_id=rejected['decision_id'],confirmed=True))
+    assert memory.publication_context(key)['operator_usage_links'][0]['decision_id']==restored['decision_id']
+    with native.r.db() as db:
+        db.execute("UPDATE creator_decisions SET payload=json_set(payload,'$.note','tampered') WHERE id=?",(restored['decision_id'],))
+    assert memory.publication_context(key)['operator_usage_links']==[]
+    # On a separate, valid linked decision, source authorization revocation also hides the link.
+    with native.r.db() as db:
+        db.execute('DELETE FROM creator_decisions WHERE id=?',(restored['decision_id'],))
+    latest=memory.decide(Decision(source=ref,choice='used_in_publication',publication_id=key,
+        expected_decision_id=rejected['decision_id'],confirmed=True))
+    assert memory.publication_context(key)['operator_usage_links'][0]['decision_id']==latest['decision_id']
+    with native.r.db() as db:db.execute('UPDATE media_agents SET revoked=1 WHERE id=?',(owner,))
+    assert memory.publication_context(key)['operator_usage_links']==[]
+
+
 def test_official_feed_collector_checks_channel_and_does_not_fetch_media():
     # Route installation must not overwrite the provider HTTP Request class.
     install(FastAPI(),lambda req:None,lambda:None,lambda:{})

@@ -172,6 +172,27 @@ class CreatorMemory:
             for key in linked:
                 match=db.execute("SELECT id FROM creator_publication_observations WHERE provider='youtube' AND provider_id=?",(key,)).fetchone()
                 if match:related.append(match[0])
+            # Only the newest decision for an exact source revision can establish an operator usage assertion.
+            recorded=db.execute("""SELECT d.id,d.payload FROM creator_decisions d
+                WHERE json_extract(d.payload,'$.publication_id')=?
+                AND json_extract(d.payload,'$.choice')='used_in_publication'
+                AND NOT EXISTS (SELECT 1 FROM creator_decisions newer WHERE newer.rowid>d.rowid
+                    AND json_extract(newer.payload,'$.source.kind')=json_extract(d.payload,'$.source.kind')
+                    AND json_extract(newer.payload,'$.source.id')=json_extract(d.payload,'$.source.id')
+                    AND json_extract(newer.payload,'$.source.revision')=json_extract(d.payload,'$.source.revision'))
+                ORDER BY d.rowid DESC LIMIT 51""",(observation_id,)).fetchall()
+        usage_links=[]
+        for decision_id,raw in recorded[:50]:
+            try:
+                decision=json.loads(raw)
+                if digest(decision)!=decision_id or decision.get('usage_link_verification')!='operator_recorded_assertion_not_provider_lineage':
+                    continue
+                source=SourceReference(**decision['source'])
+                self._current(source)
+            except (ValueError,KeyError,TypeError):
+                continue
+            usage_links.append({'decision_id':decision_id,'source':source.model_dump(),
+                'usage_link_verification':'operator_recorded_assertion_not_provider_lineage'})
         # Sharing someone else's link does not establish authorship or source use.
         query=item.get('caption') if item.get('kind')=='native_reel' else None
         stops={'the','and','with','from','this','that','these','those','there','here','have','were','will','just','some','video','footage','scene','show','shows','showing','looks','like','very','really','your','they','them','then','than','into','could','would','about','what','when','where','until','best'}
@@ -184,6 +205,7 @@ class CreatorMemory:
             shared=query_terms&terms(value) if isinstance(value,str) else set()
             if len(shared)>=2:matches.append({**match,'shared_caption_terms':sorted(shared)})
         return {'observation_id':observation_id,'related_publication_ids':related,
+            'operator_usage_links':usage_links,'operator_usage_links_truncated':len(recorded)>50,
             'source_candidates':matches[:10],'candidate_basis':'at_least_two_current_caption_terms' if query else 'no_original_media_caption',
             'source_lineage_verified':False,'ownership_verified':False,'network_accessed':False}
 
