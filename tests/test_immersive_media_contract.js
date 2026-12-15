@@ -10,7 +10,8 @@ function setIntervalFake(fn,ms){const id=++nextId;intervals.push({id,fn,ms});ret
 function clearIntervalFake(id){intervals=intervals.filter(x=>x.id!==id)}
 const pump=()=>{const run=pending.slice();pending=[];for(const x of run)x.fn()};
 class E{
- constructor(tag){this.tagName=tag;this.children=[];this.listeners={};this.attributes={};this.dataset={};this.style={};this.hidden=false;this.src='';this.isConnected=true;this.paused=true;this.textContent='';this.classList={add:(name)=>{this.className=((this.className||'')+' '+name).trim()}}}
+ constructor(tag){this.tagName=tag;this.children=[];this.listeners={};this.attributes={};this.dataset={};this.style={setProperty(){},removeProperty(){}};this.hidden=false;this.src='';this.isConnected=true;this.paused=true;this.textContent='';this.classList={add:(name)=>{this.className=((this.className||'')+' '+name).trim()}}}
+ replaceChildren(...parts){this.children=[];this.append(...parts)}
  append(...parts){this.children.push(...parts);for(const p of parts)p.parent=this}
  setAttribute(k,v){this.attributes[k]=String(v);if(k==='src')this.src=String(v)}
  getAttribute(k){return this.attributes[k]??null}
@@ -30,7 +31,7 @@ class E{
 }
 const document={hidden:false,body:new E('body'),createElement(tag){return new E(tag)}};
 const create=new Function('document','setTimeout','clearTimeout','setInterval','clearInterval',
- 'function attachImmersiveMedia'+helper.split('function attachImmersiveMedia')[1]+';return attachImmersiveMedia')(
+ html.split('// BEGIN spatial explorer:')[1].split('// END spatial explorer helpers')[0].replace(/^.*\n/,'')+';const mediaHostVisible=()=>true;const matchMedia=()=>({matches:false});function attachImmersiveMedia'+helper.split('function attachImmersiveMedia')[1]+';return attachImmersiveMedia')(
  document,setTimeoutFake,clearTimeoutFake,setIntervalFake,clearIntervalFake);
 const card=new E('article'),visual=new E('div'),image=new E('img');
 card.append(visual);
@@ -42,6 +43,7 @@ assert.equal(card.setPreviewFrames([{seconds:1,jpeg:'AAA='},{seconds:2,jpeg:'BBB
 assert.match(image.src,/AAA=/);
 card.dispatch('pointerenter',{pointerType:'mouse'});pump();
 assert.equal(card.dataset.previewMotion,'sampled');
+intervals[0].fn(); // The first sampled paint retains the current frame; the clock advances it.
 assert.match(image.src,/BBB=/);
 assert.equal(intervals.length,1);
 card.dispatch('pointerleave');

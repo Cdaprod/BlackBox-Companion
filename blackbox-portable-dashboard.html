@@ -408,6 +408,44 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
  #view-assets[data-asset-mode] .scene-strip[data-spatial-focus]>.scene-panel{transition:none!important;transform:none!important}
  #view-assets .scene-panel::after{transition:none}
 }
+
+#view-assets[data-asset-mode] #assets-narratives>.immersive-card{height:clamp(360px,38vw,480px);min-height:360px;aspect-ratio:auto}
+#view-assets[data-asset-mode] #assets-narratives>.immersive-card>.media-body{max-height:46%;overflow-y:auto;padding:10px}
+#view-assets .immersive-card:not(.scene-preview)>.immersive-tools{gap:2px;padding:4px;border:1px solid #ffffff18;border-radius:9px;background:#101920e8}
+#view-assets .immersive-card:not(.scene-preview) .spatial-sample-marks{top:40%;left:14px;right:14px;height:30px}
+#view-assets .immersive-card:not(.scene-preview) .spatial-evidence-track{top:51%;left:14px;right:14px}
+/* Phase III-B: distinct scene objects with separate image, evidence and transport. */
+#view-assets[data-asset-mode] .scene-deliverable{background:#10161d;border-color:#28323b;padding:clamp(12px,2vw,24px);gap:16px}
+#view-assets[data-asset-mode] .scene-deliverable .scene-strip{height:440px;background:radial-gradient(ellipse at 50% 38%,#23393666,transparent 66%),#0c1117;gap:18px;padding:28px 22px 16px;align-items:center;border-radius:12px;perspective:1100px;scroll-snap-type:x mandatory}
+#view-assets[data-asset-mode] .scene-strip>.scene-panel,#view-assets[data-asset-mode] .scene-strip>.scene-panel+.scene-panel,#view-assets[data-asset-mode] .scene-strip>.scene-panel:last-child{flex:0 0 32%;width:32%;height:360px;clip-path:none;margin:0;border-radius:12px;overflow:hidden;background:#151e26;border:1px solid #ffffff16;scroll-snap-align:center;transform:translate3d(0,12px,-65px) scale(.94);opacity:.65;transition:transform 320ms cubic-bezier(.2,.8,.2,1),opacity 240ms ease}
+#view-assets[data-asset-mode] .scene-strip[data-scene-count="1"]>.scene-panel{flex-basis:100%;width:100%}
+#view-assets[data-asset-mode] .scene-strip[data-scene-count="2"]>.scene-panel{flex-basis:48%;width:48%}
+#view-assets[data-asset-mode] .scene-strip>.scene-panel .scene-preview{height:100%;background:#151e26}
+#view-assets[data-asset-mode] .scene-strip .scene-preview>.media-visual{height:calc(100% - 126px);bottom:auto;inset-inline:0;top:0;border-radius:10px 10px 0 0}
+#view-assets[data-asset-mode] .scene-strip .scene-preview>.media-visual::after{background:linear-gradient(180deg,#0002,transparent 45%,#10161de0)}
+#view-assets .scene-preview>.scene-copy{top:calc(100% - 164px);bottom:auto;left:14px;right:14px;gap:3px}
+#view-assets .scene-copy>strong{font-size:15px;line-height:1.3;-webkit-line-clamp:1}
+#view-assets .scene-copy>small{font-size:10px;color:#b6c9ce}
+#view-assets .scene-copy>.scene-progress{height:2px;margin-top:6px}
+#view-assets .scene-preview>.scene-index{left:12px;top:12px;background:#0b1319c9;font-size:10px;letter-spacing:.12em}
+#view-assets .scene-preview>.spatial-sample-marks{top:auto;bottom:64px;left:12px;right:12px;height:38px;border-radius:4px;background:#0b1117}
+#view-assets .scene-preview>.spatial-evidence-track{top:auto;bottom:50px;left:12px;right:12px;height:6px}
+#view-assets .scene-preview .spatial-evidence-label{bottom:10px;font-size:10px;background:#111b24;max-width:100%}
+#view-assets[data-asset-mode] .asset-shelf .scene-preview>.immersive-tools{inset:auto 0 0;display:flex;align-items:center;justify-content:flex-start;gap:6px;height:44px;padding:0 12px;background:#111920;border-top:1px solid #ffffff0c}
+#view-assets[data-asset-mode] .asset-shelf .scene-preview>.immersive-tools>button[data-scene-play],#view-assets[data-asset-mode] .asset-shelf .scene-preview>.immersive-tools>button.spatial-sample-control:not([hidden]){position:static;transform:none;display:inline-flex;width:auto;height:32px;min-height:32px;min-width:44px;border-radius:6px;background:#23343c;padding:4px 10px;font-size:11px!important;pointer-events:auto}
+#view-assets .scene-preview>.immersive-tools>button[data-scene-play]::after{content:none}
+#view-assets .scene-preview>.immersive-tools>button[data-scene-play]{font-size:11px!important}
+#view-assets .scene-preview>.immersive-motion-label{position:absolute;top:auto!important;bottom:106px;left:12px!important;max-width:calc(100% - 24px)!important;padding:2px 0!important;background:transparent;font-size:9px;color:#b8c9cb}
+#view-assets[data-asset-mode] .scene-strip[data-spatial-focus]>.scene-panel[data-spatial-state="active"],#view-assets[data-asset-mode] .scene-strip:not([data-spatial-focus])>.scene-panel:first-child{transform:translate3d(0,-5px,18px) scale(1);opacity:1;z-index:3;border-color:#8bc4b877}
+#view-assets[data-asset-mode] .scene-strip[data-spatial-focus]>.scene-panel[data-spatial-state="previous"]{transform:translate3d(0,14px,-80px) scale(.94);opacity:.58}
+#view-assets .spatial-sequence-tools{padding:4px 0 0;gap:12px}
+#view-assets .spatial-sequence-tools small{font-size:11px;line-height:1.5;color:#94a9b2}
+#view-assets .scene-preview>.scene-index.scene-select{pointer-events:auto;border:0;cursor:pointer;text-align:left;color:inherit;font:inherit}
+@container spatial-sequence (max-width:650px){
+ #view-assets[data-asset-mode] .scene-deliverable .scene-strip{height:390px;padding:20px 14px;gap:12px}
+ #view-assets[data-asset-mode] .scene-strip>.scene-panel,#view-assets[data-asset-mode] .scene-strip>.scene-panel+.scene-panel,#view-assets[data-asset-mode] .scene-strip[data-scene-count="2"]>.scene-panel{flex-basis:82%;width:82%;height:340px}
+}
+@media(prefers-reduced-motion:reduce){#view-assets[data-asset-mode] .scene-strip>.scene-panel{transform:none!important;transition:none!important}}
 </style>
 </head>
 <body>
@@ -1041,11 +1079,17 @@ function decorateSceneGroup(group,strip,{basis='',assets=[]}={}){
   const card=panel.matches('.immersive-card')?panel:panel.querySelector('.immersive-card');
   if(!card)continue;
   card.classList.add('scene-preview');
-  const index=document.createElement('span');index.className='scene-index';index.textContent='SCENE '+String(i+1).padStart(2,'0');
+  card.addEventListener('companion:playback',({detail:d})=>{
+   if(d?.schema_version!==1||!Number.isFinite(d.source_seconds))return;
+   spatialSceneState(card,!['closed','ended','error'].includes(d.state),d.source_seconds,'video');
+   card.spatialEvidenceAt?.(d.source_seconds);
+  });
+  const index=document.createElement('button');index.type='button';index.className='scene-index scene-select';index.setAttribute('aria-label','Emphasize scene '+(i+1));index.onclick=()=>spatialSceneState(card,true,null,'selection');index.textContent='SCENE '+String(i+1).padStart(2,'0');
   const copy=document.createElement('div');copy.className='scene-copy';
   const title=document.createElement('strong'),time=document.createElement('small'),progress=document.createElement('span');
   const sync=()=>{title.textContent=card.mediaBody?.querySelector('strong')?.textContent||semanticMediaTitle(assets[i]?.context,assets[i]?.filename);time.textContent=(card.sourceTimeline?.querySelector('small')?.textContent?.replace(' · no clip selected','')||'Source interval not selected')+(card.intervalBasis==='sampled_frame_review_context'?' · sampled-frame review window':'')};
   progress.className='scene-progress';progress.setAttribute('aria-hidden','true');sync();copy.append(title,time,progress);card.append(index,copy);
+  for(const selector of ['.spatial-sample-marks','.spatial-evidence-track','.immersive-motion-label']){const region=card.querySelector(selector);if(region)card.append(region)}
   const update=card.updateContext;if(update)card.updateContext=data=>{update(data);sync()};
   const play=card.querySelector('.immersive-tools button[aria-label^="Play original video"]');if(play)play.dataset.scenePlay='true';
  }
@@ -2145,7 +2189,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
     ctx.save();ctx.beginPath();ctx.rect(i*width,0,width,height);ctx.clip();ctx.drawImage(sample,i*width+(width-w)/2,(height-h)/2,w,h);ctx.restore()
    }
    if(epoch!==sampleEpoch||spatialSampleOwner!==card)return;
-   sheet.style.setProperty('--sprite-count',String(indices.length));visual.insertBefore(sheet,motionLabel);sprite=sheet;
+   sheet.style.setProperty('--sprite-count',String(indices.length));visual.prepend(sheet);sprite=sheet;
    const film=document.createElement('canvas');film.className='spatial-filmstrip';film.setAttribute('aria-hidden','true');film.width=indices.length*64;film.height=36;
    film.getContext('2d')?.drawImage(sheet,0,0,film.width,film.height);sampleMarks.prepend(film);
   }catch{}finally{if(sprite!==sheet){sheet.width=0;sheet.height=0}}
