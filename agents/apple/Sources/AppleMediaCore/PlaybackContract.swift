@@ -13,7 +13,7 @@ public struct PlaybackJob: Sendable {
     public struct Source: Equatable, Sendable { public let assetID: String; public let revision: String; public let localIdentifier: String }
     public struct Segment: Sendable { public let assetID: String; public let revision: String; public let start: Int64; public let end: Int64; public let offset: Int64; public let duration: Int64 }
     public struct Cue: Sendable { public let start: Int64; public let end: Int64; public let text: String }
-    public let sessionID: String, manifestID: String, compositionRevision: String
+    public let sessionID: String, manifestID: String, compositionRevision: String, planID: String
     public let deadlineSeconds: Int64, duration: Int64, width: Int64, height: Int64
     public let preserveAudio: Bool
     public let sources: [Source], segments: [Segment], captions: [Cue]
@@ -81,7 +81,7 @@ public struct PlaybackJob: Sendable {
                   c["provenance"] as? String == "operator_authored" else { throw PlaybackError.invalidJob }
             captions.append(Cue(start: start, end: end, text: text)); previous = end
         }
-        return Self(sessionID: try hex(job["session_id"], count: 32), manifestID: try hex(job["manifest_id"]), compositionRevision: try hex(m["composition_revision"]), deadlineSeconds: try integer(job["deadline_seconds"], 1...180), duration: duration, width: w, height: h, preserveAudio: audio == "preserve", sources: sources, segments: segments, captions: captions)
+        return Self(sessionID: try hex(job["session_id"], count: 32), manifestID: try hex(job["manifest_id"]), compositionRevision: try hex(m["composition_revision"]), planID: try hex(m["plan_id"]), deadlineSeconds: try integer(job["deadline_seconds"], 1...180), duration: duration, width: w, height: h, preserveAudio: audio == "preserve", sources: sources, segments: segments, captions: captions)
     }
     public func caption(at microseconds: Int64) -> String {
         captions.first { $0.start <= microseconds && microseconds < $0.end }?.text ?? ""

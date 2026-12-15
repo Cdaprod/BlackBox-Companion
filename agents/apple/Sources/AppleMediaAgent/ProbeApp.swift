@@ -195,6 +195,7 @@ import Darwin
 
     init() {
         ManagedAcquisition.cleanupAbandoned()
+        CompositionEncoding.cleanupAbandoned()
         do {
             client = try CompanionClient(configuration:support.appendingPathComponent("apple-agent.json"))
             connectionStatus = "Pairing loaded · awaiting bridge connection"
@@ -498,10 +499,12 @@ import Darwin
               ContinuousClock.now>=nextRenderSourcePoll else {return false}
         busy=true;defer {busy=false}
         do {
-            let reply=try await client.post("api/media/agent/render-sources/claim",timeout:5)
+            let reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable],timeout:5)
             guard let job=reply["job"] as? [String:Any] else {return false}
             do {
-                try await RenderSourceWorker.process(job,client:client,permitted:{self.photosAuthorized && !self.updateRequested && !self.previewLoading})
+                let local=job["mode"] as? String == "native_local"
+                try await RenderSourceWorker.process(job,client:client,permitted:{self.photosAuthorized && !self.updateRequested &&
+                    !self.previewLoading && (!local || self.localReviewAvailable)})
             } catch {
                 if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({"0123456789abcdef".contains($0)}) {
                     _=try? await client.post("api/media/agent/render-sources/"+key+"/fail",timeout:5)

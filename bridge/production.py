@@ -142,6 +142,9 @@ class ExecuteRender(BaseModel):
     plan_id:str=Field(pattern='^[a-f0-9]{64}$')
     confirmed:bool=Field(strict=True)
 
+class ExecuteCompositionRender(ExecuteRender):
+    mode:Literal['source_transfer','native_local']='source_transfer'
+
 class ExecuteTrackRender(ExecuteRender):
     revision:str=Field(pattern='^[a-f0-9]{64}$')
 
@@ -1999,9 +2002,9 @@ def install(app,production,require_auth):
         return {**service.adapter.capabilities(),'publication_authorized':False}
 
     @app.post('/api/media/compositions/{revision}/renders')
-    def start_render(req:Request,revision:str,body:ExecuteRender):
+    def start_render(req:Request,revision:str,body:ExecuteCompositionRender):
         require_auth(req)
-        try:return executor().submit(revision,body.plan_id,body.confirmed)
+        try:return executor().submit(revision,body.plan_id,body.confirmed,mode=body.mode) if body.mode=='native_local' else executor().submit(revision,body.plan_id,body.confirmed)
         except PermissionError as error:raise HTTPException(403,str(error))
         except ValueError as error:raise HTTPException(409,str(error))
 

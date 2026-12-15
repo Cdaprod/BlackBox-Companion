@@ -101,6 +101,107 @@ def test_exact_grant_and_two_source_render(provider):
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
 
 
+def test_native_local_grant_output_receipt_and_no_acquisition(provider,tmp_path):
+    import json,subprocess
+    from bridge.render_executor import encoding_command
+    native,composition,service,app,paths,sources,owner=provider
+    rev=composition['revision_id'];plan=native.production.render_plan(rev);pid=plan['plan_id']
+    endpoint=f'/api/media/compositions/{rev}'
+    body={'plan_id':pid,'confirmed':True,'mode':'native_local'}
+    headers={'x-test':'owner'}
+    before={asset:file_digest(path) for asset,path in paths.items()}
+    # Produce a real fixture derivative without involving Photos or the bridge resolver.
+    inputs=[paths[s['source']['asset_id']] for s in plan['plan']['segments']]
+    output=tmp_path/'native-fixture.mp4'
+    subprocess.run(encoding_command(plan['plan'],inputs,[probe(p) for p in inputs])+['-y',str(output)],check=True,capture_output=True)
+    with TestClient(app) as client:
+        assert client.post(endpoint+'/render-grant',headers=headers,json=body).status_code==409
+        sources.claim(owner,native_local=True)
+        assert client.post(endpoint+'/render-grant',json=body).status_code==401
+        grant=client.post(endpoint+'/render-grant',headers=headers,json=body)
+        assert grant.status_code==200,grant.text
+        assert grant.json()['mode']=='native_local' and grant.json()['network_allowed'] is False
+        assert grant.json()['temporary_processing_copy'] is False
+        assert client.post(endpoint+'/renders',headers=headers,json={'plan_id':pid,'confirmed':True}).status_code==403
+        with pytest.raises(PermissionError):service.stream_saved(rev,pid,True,lambda _:None)
+        job=client.post(endpoint+'/renders',headers=headers,json=body)
+        assert job.status_code==200,job.text
+        key=job.json()['job_id'];deadline=time.monotonic()+10
+        while time.monotonic()<deadline:
+            assert sources.claim(owner)['job'] is None
+            work=sources.claim(owner,native_local=True)['job']
+            if work:break
+            time.sleep(.05)
+        assert work and work['mode']=='native_local' and work['job_id']==key
+        assert work['execution_grant']==grant.json()['grant_id']
+        assert work['playback']['manifest']['plan_id']==pid
+        assert work['playback']['manifest']['network_allowed'] is False
+        assert set(s['asset_id'] for s in work['playback']['sources'])==set(paths)
+        assert 'acquisition' not in work
+        with pytest.raises(HTTPException) as denied:sources.active('other-agent',work['session_id'])
+        assert denied.value.status_code==404
+        raw=output.read_bytes()
+        for offset in range(0,len(raw),CHUNK):
+            part=raw[offset:offset+CHUNK]
+            assert sources.chunk(owner,work['session_id'],Chunk(offset=offset,data=base64.b64encode(part).decode()))['offset']==offset+len(part)
+        receipt=Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True,source_hashes=before)
+        assert sources.complete(owner,work['session_id'],receipt)['state']=='ready'
+        result=wait(service,key)
+        assert result['state']=='completed',result
+        assert result['source_content_sha256']==before and result['mode']=='native_local'
+        assert result['source_hash_verification']=='authenticated_native_attestation'
+        assert result['artifact']['sha256']==file_digest(output)
+        manifest=json.loads(service.output(key,'metadata').read_text())
+        assert manifest['lineage']['source_access']=='native_local_original'
+        assert not result['publishing_allowed'] and not manifest['publishing_allowed']
+        assert 'Synthetic red' in service.output(key,'captions').read_text()
+        assert client.post(endpoint+'/renders',headers=headers,json=body).status_code==403
+    assert not sources.sessions and not list(sources.root.iterdir())
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==1
+    service.release_temporary(key)
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+    assert before=={asset:file_digest(path) for asset,path in paths.items()}
+
+
+@pytest.mark.parametrize('action',['cancel','revoke','bad_provenance','policy'])
+def test_native_local_output_failure_releases_reservation(provider,action):
+    native,composition,service,app,paths,sources,owner=provider
+    rev=composition['revision_id'];plan=native.production.render_plan(rev)
+    sources.claim(owner,native_local=True)
+    grant=sources.issue(plan,True,'native_local')
+    job=service.submit(rev,plan['plan_id'],True,mode='native_local')
+    deadline=time.monotonic()+10
+    work=None
+    while time.monotonic()<deadline:
+        work=sources.claim(owner,native_local=True)['job']
+        if work:break
+        time.sleep(.05)
+    assert work
+    key=work['session_id'];data=b'partial native output'
+    sources.chunk(owner,key,Chunk(offset=0,data=base64.b64encode(data).decode()))
+    if action=='cancel':service.cancel(job['job_id'])
+    elif action=='revoke':sources.revoke(grant['grant_id'])
+    elif action=='bad_provenance':
+        with pytest.raises(HTTPException) as invalid:
+            sources.complete(owner,key,Complete(bytes=len(data),sha256=hashlib.sha256(data).hexdigest(),native_copy_removed=True,source_hashes={}))
+        assert invalid.value.status_code==409
+    else:
+        policy=native.acquisition.status()
+        native.acquisition.configure(Update(**{**policy['policy'],'paused':True},expected_epoch=policy['epoch'],confirmed=True,provenance='fixture pause'))
+    result=wait(service,job['job_id'])
+    assert result['state'] in ('failed','cancelled'),result
+    deadline=time.monotonic()+3
+    while (sources.sessions or service.lock.locked()) and time.monotonic()<deadline:time.sleep(.05)
+    assert not sources.sessions and not list(sources.root.iterdir()) and not list(service.root.iterdir())
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+
+
+
 @pytest.mark.parametrize('action',['cancel','revoke','bad_receipt','policy'])
 def test_source_fail_closed_and_cleanup(provider,action):
     native,composition,service,app,paths,sources,owner=provider

@@ -240,14 +240,14 @@ class RenderExecutor:
     def _output_accounting(self):
         return getattr(getattr(self.r,'native',None),'acquisition',None) if self.ephemeral else None
 
-    def _reserve_output(self,key):
+    def _reserve_output(self,key,native_local=False):
         accounting=self._output_accounting()
-        maximum=256*1024**2
+        maximum=(64 if native_local else 256)*1024**2
         if accounting:
             with self.r.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 maximum=min(maximum,accounting.read(db)['policy']['temporary_budget_bytes']//4)
-                accounting.reserve_buffer(db,key,self.root,maximum+4*1024**2,'render-output')
+                accounting.reserve_buffer(db,key,self.root,maximum*(2 if native_local else 1)+4*1024**2,'render-output')
         return maximum
 
     def _release_output_reservation(self,key):
@@ -445,7 +445,9 @@ class RenderExecutor:
         if current['plan_id'] != plan['plan_id']:
             raise ValueError('Saved sources or composition changed')
 
-    def submit(self, revision, plan_id, confirmed):
+    def submit(self, revision, plan_id, confirmed, mode='source_transfer'):
+        if mode not in ('source_transfer','native_local') or (mode=='native_local' and not callable(getattr(self,'receive_native_output',None))):
+            raise ValueError('Unsupported render execution mode')
         if confirmed is not True:
             raise ValueError('Explicit render confirmation required')
         plan = self.production.render_plan(revision)
@@ -459,13 +461,13 @@ class RenderExecutor:
             completed=db.execute("SELECT payload FROM render_jobs WHERE revision=? AND state='completed' ORDER BY rowid DESC",(revision,)).fetchall()
         for raw in completed:
             previous=json.loads(raw[0])
-            if previous['plan_id']==plan_id:
+            if previous['plan_id']==plan_id and previous.get('mode','source_transfer')==mode:
                 path=self.root/previous['job_id']/'video.mp4'
                 if path.is_file() and file_digest(path,lambda:self._check(plan,request,event))==previous['artifact']['sha256']:return previous
         self._admit()
         key = uuid.uuid4().hex
         job = {'job_id':key, 'revision':revision, 'plan_id':plan_id,
-               'request_id':request['request_id'], 'state':'queued', 'progress':0.,
+               'request_id':request['request_id'], 'mode':mode, 'state':'queued', 'progress':0.,
                'error':None, 'media_written':False, 'publishing_allowed':False}
         try:
             self._save(job)
@@ -834,84 +836,91 @@ class RenderExecutor:
             plan = preflight['plan'];segments = plan['segments'];multitrack=plan.get('kind')=='editorial_multitrack_render';all_segments=segments+plan.get('dialogue_segments',[]);inputs=[];hashes={};infos=[];resolved={}
             staged = multitrack and self.ephemeral and self.resolve_scoped is not None and not plan.get('splice_review')
             staged_hashes={}
-            if staged:
-                command,hashes,staged_hashes=sources.enter_context(self._stage_scoped_tracks(job,preflight,request,check))
+            native_local=job.get('mode')=='native_local'
+            if native_local:
+                maximum_output=self._reserve_output(key,native_local=True)
+                width=plan['output']['width'];height=plan['output']['height'];audio=plan['audio']=='preserve'
+                self._save(job,state='rendering')
+                hashes=self.receive_native_output(job,preflight,request,work/'video.mp4',maximum_output,check)
             else:
-                for segment in all_segments:
-                    source = segment['source'];identity=(source['asset_id'],source['revision'])
-                    # Resolver owns provider/network policy. Never accept request-supplied paths.
-                    if identity not in resolved:
-                        self._check(preflight,request,cancelled)
-                        if self.resolve_scoped is None:
-                            representation=self.resolve(dict(source))
-                        else:
-                            intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end'])
-                                for s in all_segments if s['source']==source}))
-                            scope=MappingProxyType({'job_id':key,'composition_revision':job['revision'],
-                                'plan_id':preflight['plan_id'],'request_id':request['request_id'],
-                                'asset_id':source['asset_id'],'revision':source['revision'],'intervals_us':intervals})
-                            representation=self.resolve_scoped(scope,lambda:self._check(preflight,request,cancelled))
-                            if isinstance(representation,(str,os.PathLike)) or not isinstance(representation,AbstractContextManager):
-                                raise ValueError('Scoped source resolver must supply a managed lease')
-                        if not isinstance(representation,(str,os.PathLike)) and isinstance(representation,AbstractContextManager):
-                            representation=sources.enter_context(representation)
-                        # Resolution may block; do not read a representation after revocation.
-                        self._check(preflight,request,cancelled)
-                        path=Path(representation).resolve(strict=True)
-                        if not path.is_file():raise ValueError('Source representation unavailable')
-                        resolved[identity]=(path,probe(path,check),file_digest(path,check))
-                    path,info,source_hash=resolved[identity]
-                    if segment.get('expected_source_sha256',source_hash)!=source_hash:
-                        raise ValueError('Source content differs from verified alignment receipt')
-                    videos=[s for s in info['streams'] if s['codec_type']=='video']
-                    if len(videos)!=1:raise ValueError('Exactly one source video stream required')
-                    duration=float(info['format']['duration'])
-                    if duration*1000000+1 < segment['source_interval']['end']:
-                        raise ValueError('Source interval exceeds measured duration')
-                    inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
-            self._check(preflight, request, cancelled)
-            width=plan['output']['width'];height=plan['output']['height']
-            audio=plan['audio']=='preserve'
-            maximum_output=self._reserve_output(key)
-            if not staged:command=encoding_command(plan,inputs,infos)
-            command += ['-fs',str(maximum_output),'-y','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]
-            self._save(job,state='rendering')
-            with open(work/'encoder.log','w') as error:
-                import selectors
-                process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=error)
-                deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
-                next_authority_check=time.monotonic()
-                pending=b''
-                # The owning worker drains progress without a second thread
-                # that could outlive cancellation while writing SQLite.
-                with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout,selectors.EVENT_READ)
-                    while process.poll() is None or selector.get_map():
-                        if cancelled.is_set():raise RenderCancelled()
-                        now=time.monotonic()
-                        if now>deadline:raise TimeoutError('Encoding exceeded bounded runtime')
-                        if sum(p.stat().st_size for p in work.iterdir())>maximum_output+4*1024**2:
-                            raise ValueError('Staged output exceeded admitted capacity; use bounded streaming')
-                        if now>=next_authority_check:
-                            if self.authorize(preflight['plan_id'],request['request_id']) is not True:
-                                raise PermissionError('Separate render execution authorization required')
-                            next_authority_check=now+1
-                        for selected,_ in selector.select(.1):
-                            block=os.read(selected.fd,8192)
-                            if not block:
-                                selector.unregister(selected.fileobj)
-                                continue
-                            pending+=block
-                            if len(pending)>65536:raise ValueError('Encoder progress exceeded bounded capacity')
-                            lines=pending.split(b'\n');pending=lines.pop()
-                            for line in lines:
-                                if line.startswith(b'out_time_us='):
-                                    try:progress=min(.95,int(line.split(b'=',1)[1])/plan['duration'])
-                                    except ValueError:continue
-                                    self._save(job,progress=progress)
-                        if not selector.get_map() and process.poll() is None:time.sleep(.05)
-                process.stdout.close()
-                if process.returncode:raise ValueError('Encoding failed: '+(work/'encoder.log').read_text()[-1500:])
+                if staged:
+                    command,hashes,staged_hashes=sources.enter_context(self._stage_scoped_tracks(job,preflight,request,check))
+                else:
+                    for segment in all_segments:
+                        source = segment['source'];identity=(source['asset_id'],source['revision'])
+                        # Resolver owns provider/network policy. Never accept request-supplied paths.
+                        if identity not in resolved:
+                            self._check(preflight,request,cancelled)
+                            if self.resolve_scoped is None:
+                                representation=self.resolve(dict(source))
+                            else:
+                                intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end'])
+                                    for s in all_segments if s['source']==source}))
+                                scope=MappingProxyType({'job_id':key,'composition_revision':job['revision'],
+                                    'plan_id':preflight['plan_id'],'request_id':request['request_id'],
+                                    'asset_id':source['asset_id'],'revision':source['revision'],'intervals_us':intervals})
+                                representation=self.resolve_scoped(scope,lambda:self._check(preflight,request,cancelled))
+                                if isinstance(representation,(str,os.PathLike)) or not isinstance(representation,AbstractContextManager):
+                                    raise ValueError('Scoped source resolver must supply a managed lease')
+                            if not isinstance(representation,(str,os.PathLike)) and isinstance(representation,AbstractContextManager):
+                                representation=sources.enter_context(representation)
+                            # Resolution may block; do not read a representation after revocation.
+                            self._check(preflight,request,cancelled)
+                            path=Path(representation).resolve(strict=True)
+                            if not path.is_file():raise ValueError('Source representation unavailable')
+                            resolved[identity]=(path,probe(path,check),file_digest(path,check))
+                        path,info,source_hash=resolved[identity]
+                        if segment.get('expected_source_sha256',source_hash)!=source_hash:
+                            raise ValueError('Source content differs from verified alignment receipt')
+                        videos=[s for s in info['streams'] if s['codec_type']=='video']
+                        if len(videos)!=1:raise ValueError('Exactly one source video stream required')
+                        duration=float(info['format']['duration'])
+                        if duration*1000000+1 < segment['source_interval']['end']:
+                            raise ValueError('Source interval exceeds measured duration')
+                        inputs.append(path);infos.append(info);hashes[identity]=(path,source_hash)
+                self._check(preflight, request, cancelled)
+                width=plan['output']['width'];height=plan['output']['height']
+                audio=plan['audio']=='preserve'
+                maximum_output=self._reserve_output(key)
+                if not staged:command=encoding_command(plan,inputs,infos)
+                command += ['-fs',str(maximum_output),'-y','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]
+                self._save(job,state='rendering')
+                with open(work/'encoder.log','w') as error:
+                    import selectors
+                    process=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=error)
+                    deadline=time.monotonic()+max(120,plan['duration']/1000000*10)
+                    next_authority_check=time.monotonic()
+                    pending=b''
+                    # The owning worker drains progress without a second thread
+                    # that could outlive cancellation while writing SQLite.
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout,selectors.EVENT_READ)
+                        while process.poll() is None or selector.get_map():
+                            if cancelled.is_set():raise RenderCancelled()
+                            now=time.monotonic()
+                            if now>deadline:raise TimeoutError('Encoding exceeded bounded runtime')
+                            if sum(p.stat().st_size for p in work.iterdir())>maximum_output+4*1024**2:
+                                raise ValueError('Staged output exceeded admitted capacity; use bounded streaming')
+                            if now>=next_authority_check:
+                                if self.authorize(preflight['plan_id'],request['request_id']) is not True:
+                                    raise PermissionError('Separate render execution authorization required')
+                                next_authority_check=now+1
+                            for selected,_ in selector.select(.1):
+                                block=os.read(selected.fd,8192)
+                                if not block:
+                                    selector.unregister(selected.fileobj)
+                                    continue
+                                pending+=block
+                                if len(pending)>65536:raise ValueError('Encoder progress exceeded bounded capacity')
+                                lines=pending.split(b'\n');pending=lines.pop()
+                                for line in lines:
+                                    if line.startswith(b'out_time_us='):
+                                        try:progress=min(.95,int(line.split(b'=',1)[1])/plan['duration'])
+                                        except ValueError:continue
+                                        self._save(job,progress=progress)
+                            if not selector.get_map() and process.poll() is None:time.sleep(.05)
+                    process.stdout.close()
+                    if process.returncode:raise ValueError('Encoding failed: '+(work/'encoder.log').read_text()[-1500:])
             self._save(job,state='validating')
             self._check(preflight, request, cancelled)
             for path,expected in hashes.values():
@@ -946,7 +955,7 @@ class RenderExecutor:
                 intent=build_deliverable_draft(draft,preflight,request,revisions,'personal_studio_review',{'title':'Personal composition','description':'Rendered saved composition','keywords':[]},caption)
             elif plan['captions']:
                 (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
-            lineage={'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,**({'tracks':plan['tracks'],'draft_id':plan['draft_id'],'audio_policy':plan['audio_policy']} if multitrack else {}),'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
+            lineage={**({'source_access':'native_local_original','source_hash_verification':'authenticated_native_attestation'} if native_local else {}),'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,**({'tracks':plan['tracks'],'draft_id':plan['draft_id'],'audio_policy':plan['audio_policy']} if multitrack else {}),'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
             asset_id=digest(lineage)
             manifest={'asset_id':asset_id,'lineage':lineage,'artifact_verified':True,'download_ready':True,'publishing_allowed':False,'rights_cleared':False,'caption_provenance':'machine_transcript' if multitrack else 'operator_authored','preparation_draft':draft,'delivery_intent':intent}
             (work/'deliverable.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
@@ -975,6 +984,7 @@ class RenderExecutor:
                            artifact_present=True,temporary=self.ephemeral,
                            recreatable_from_saved_revision=self.ephemeral,
                            asset_id=None if self.ephemeral else asset_id,artifact=artifact,
+                           **({'source_content_sha256':lineage['source_content_sha256'],'source_access':'native_local_original','source_hash_verification':'authenticated_native_attestation'} if native_local else {}),
                            playback_url=f'/api/media/renders/{key}/files/video',download_url=f'/api/media/renders/{key}/files/video?download=true',
                            captions_url=f'/api/media/renders/{key}/files/captions' if plan['captions'] else None,
                            metadata_url=f'/api/media/renders/{key}/files/metadata')

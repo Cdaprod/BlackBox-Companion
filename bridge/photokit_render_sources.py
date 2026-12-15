@@ -18,6 +18,7 @@ import time
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal
 
 try:
     from .render_executor import RenderExecutor, probe, file_digest
@@ -45,8 +46,17 @@ class Confirm(BaseModel):
     confirmed: bool
 
 
+class CompositionConfirm(Confirm):
+    mode: Literal['source_transfer','native_local'] = 'source_transfer'
+
+
 class TrackConfirm(Confirm):
     revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class NativeClaim(BaseModel):
+    model_config = ConfigDict(extra='forbid',strict=True)
+    native_local: bool = False
 
 
 class Chunk(BaseModel):
@@ -60,6 +70,7 @@ class Complete(BaseModel):
     bytes: int = Field(gt=0)
     sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
     native_copy_removed: bool
+    source_hashes: dict[str,str] | None = Field(default=None,max_length=12)
 
 
 def request_for(plan):
@@ -95,6 +106,9 @@ class Lease:
     state: str = 'queued'
     received: int = 0
     checksum: object = field(default_factory=hashlib.sha256)
+    native_output: bool = False
+    maximum: int = 0
+    source_hashes: dict = field(default_factory=dict)
 
 
 class PhotoKitRenderSources:
@@ -105,6 +119,7 @@ class PhotoKitRenderSources:
         self.lock = threading.RLock()
         self.sessions = {}
         self.workers = {}
+        self.native_workers = {}
         self.grant = None
         root = Path(root)
         if not root.is_absolute() or root.is_symlink():
@@ -152,33 +167,55 @@ class PhotoKitRenderSources:
             args.append(time.time()-120)
         return db.execute(sql+' ORDER BY g.last_seen DESC', args).fetchall()
 
-    def issue(self, plan, confirmed):
+    def issue(self, plan, confirmed, mode='source_transfer'):
         if confirmed is not True:
             raise PermissionError('Explicit render source transfer authorization required')
+        if mode not in ('source_transfer','native_local'):
+            raise ValueError('Unsupported render execution mode')
+        if mode=='native_local' and plan['plan'].get('destination')!='personal':
+            raise ValueError('Native local encoding requires a personal composition')
         intervals = intervals_for(plan)
         with self.lock, self.r.db() as db:
             if (self.grant and self.grant['state']=='issued'
                     and self.grant['expires']<=time.monotonic()):
                 self.grant=None
-            if self.grant and self.grant['state'] in ('issued','executing'):
+            if self.sessions or (self.grant and
+                    (self.grant['state'] in ('issued','executing') or self.grant['job_id'] is not None)):
                 raise ValueError('Another render execution grant is active')
             cap = self.acquisition.read(db)
             if not self.acquisition.enabled(db) or self.native.maintenance:
                 raise PermissionError('Shared acquisition capability unavailable')
+            common = None
+            locations = {}
             for identity, spans in intervals.items():
                 rows = [(a,l,d) for a,l,d in self._source(db, identity)
                         if time.monotonic()-self.workers.get(a,float('-inf'))<120]
-                if not any(type(duration) in (int,float) and max(b for _,b in spans)<=duration*1e6+1
-                           and duration<=cap['policy']['max_source_seconds'] for _,_,duration in rows):
+                eligible = {a:l for a,l,duration in rows if type(duration) in (int,float)
+                            and max(b for _,b in spans)<=duration*1e6+1
+                            and duration<=cap['policy']['max_source_seconds']
+                            and (mode!='native_local' or time.monotonic()-self.native_workers.get(a,float('-inf'))<120)}
+                if not eligible:
                     raise ValueError('Current eligible Photos source unavailable')
+                common = set(eligible) if common is None else common & set(eligible)
+                locations[identity]=eligible
+            if mode=='native_local' and not common:
+                raise ValueError('No common native encoder for all exact sources')
+            if mode=='native_local':
+                report, _ = self.native.production._playback_snapshot(db,plan['plan']['composition_revision'],time.time())
+                if report['manifest']['plan_id']!=plan['plan_id']:
+                    raise ValueError('Current composition manifest changed')
+            owner=sorted(common)[0] if mode=='native_local' else None
+            bound={identity:(owner,locations[identity][owner]) for identity in intervals} if owner else {}
             grant = {'id': secrets.token_hex(24), 'plan_id': plan['plan_id'],
                      'request_id': request_for(plan), 'revision': plan['plan']['composition_revision'],
-                     'intervals': intervals, 'agents': {}, 'epoch': cap['epoch'],
+                     'intervals': intervals, 'agents': bound, 'epoch': cap['epoch'],
+                     'mode':mode, 'native_owner':owner,
                      'expires': time.monotonic()+GRANT_SECONDS, 'state': 'issued', 'job_id': None}
             self.grant = grant
             return {'grant_id': grant['id'], 'plan_id': grant['plan_id'], 'request_id': grant['request_id'],
                     'revision': grant['revision'], 'expires_in': GRANT_SECONDS,
-                    'source_count': len(intervals), 'temporary_processing_copy': True,
+                    'source_count': len(intervals), 'temporary_processing_copy': mode=='source_transfer',
+                    'mode':mode, 'network_allowed':mode=='source_transfer',
                     'publication_allowed': False, 'original_modification_allowed': False}
 
     def _valid(self, plan_id, request_id, state):
@@ -191,6 +228,11 @@ class PhotoKitRenderSources:
             cap = self.acquisition.read(db)
             if cap['epoch'] != g['epoch'] or not self.acquisition.enabled(db):
                 return False
+            if g['mode']=='native_local':
+                try:
+                    report, _ = self.native.production._playback_snapshot(db,g['revision'],time.time())
+                    if report['manifest']['plan_id']!=g['plan_id']:return False
+                except ValueError:return False
             for identity, spans in g['intervals'].items():
                 bound = g['agents'].get(identity)
                 rows = self._source(db, identity, *bound) if bound else self._source(db, identity)
@@ -203,12 +245,12 @@ class PhotoKitRenderSources:
         with self.lock:
             return self._valid(plan_id, request_id, 'executing')
 
-    def begin(self, plan, confirmed, submit):
+    def begin(self, plan, confirmed, submit, mode='source_transfer'):
         if confirmed is not True:
             raise ValueError('Explicit render confirmation required')
         pair = (plan['plan_id'], request_for(plan))
         with self.lock:
-            if not self._valid(*pair, 'issued'):
+            if not self._valid(*pair, 'issued') or self.grant['mode']!=mode:
                 raise PermissionError('Separate exact render execution grant required')
             grant = self.grant
             grant['state'] = 'executing'
@@ -266,7 +308,7 @@ class PhotoKitRenderSources:
             with self.lock:
                 check()
                 g = self.grant
-                if (not g or g['revision']!=scope['composition_revision']
+                if (not g or g['mode']!='source_transfer' or g['revision']!=scope['composition_revision']
                         or (g['plan_id'],g['request_id'])!=(scope['plan_id'],scope['request_id'])
                         or g['intervals'].get(identity)!=scope['intervals_us']
                         or g['job_id']!=scope['job_id']):
@@ -331,6 +373,46 @@ class PhotoKitRenderSources:
                               'completed' if lease.state=='ready' else 'failed')
                 self.sessions.pop(key,None)
 
+    def receive_native_output(self, job, plan, request, path, maximum, check):
+        """Receive a derivative into the executor's already reserved private work dir."""
+        with self.lock:
+            check()
+            g=self.grant
+            if (not g or g['mode']!='native_local' or g['job_id']!=job['job_id']
+                    or (g['plan_id'],g['request_id'])!=(plan['plan_id'],request['request_id'])):
+                raise PermissionError('Exact native render execution grant required')
+            owner=g['native_owner']
+            with self.r.db() as db:
+                report, _ = self.native.production._playback_snapshot(db,g['revision'],time.time())
+            if report['manifest']['plan_id']!=plan['plan_id']:
+                raise ValueError('Current composition manifest changed')
+            refs=[{'asset_id':asset,'revision':rev,'local_identifier':local}
+                  for (asset,rev),(_,local) in sorted(g['agents'].items())]
+            scope={'job_id':job['job_id'],'composition_revision':g['revision'],
+                   'plan_id':g['plan_id'],'request_id':g['request_id'],
+                   'playback':{'session_id':job['job_id'],'manifest_id':report['manifest_id'],
+                               'manifest':report['manifest'],'sources':refs,'deadline_seconds':180}}
+            key=secrets.token_hex(24)
+            fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+            os.close(fd)
+            lease=Lease(key,scope,owner,'',{},path,check,time.monotonic()+LEASE_SECONDS,
+                        plan['plan']['duration']/1e6,native_output=True,maximum=maximum)
+            self.sessions[key]=lease
+        try:
+            while True:
+                with self.lock:
+                    check()
+                    if lease.state=='ready':break
+                    if lease.state=='failed' or time.monotonic()>=lease.expires:
+                        raise ValueError('Native encoded output unavailable or expired')
+                time.sleep(.2)
+            if path.stat().st_size!=lease.received or file_digest(path,check)!=lease.checksum.hexdigest():
+                raise ValueError('Native encoded output receipt changed')
+            check()
+            return {identity:(None,lease.source_hashes[identity[0]]) for identity in g['intervals']}
+        finally:
+            with self.lock:self.sessions.pop(key,None)
+
     def _active(self, owner, key):
         lease = self.sessions.get(key)
         if not lease or lease.owner!=owner:
@@ -339,25 +421,30 @@ class PhotoKitRenderSources:
             raise HTTPException(410,'Render source lease inactive')
         try:
             lease.check()
-            if lease.state!='ready' and not self.acquisition.active(owner,lease.acquisition['id']):
+            if not lease.native_output and lease.state!='ready' and not self.acquisition.active(owner,lease.acquisition['id']):
                 raise ValueError('Acquisition lease inactive')
         except Exception:
             raise HTTPException(410,'Render source lease inactive') from None
         return lease
 
-    def claim(self, owner):
+    def claim(self, owner, native_local=False):
         with self.lock:
             now = time.monotonic()
             self.workers = {a:t for a,t in self.workers.items() if now-t<120}
             self.workers[owner] = now
+            self.native_workers = {a:t for a,t in self.native_workers.items() if now-t<120}
+            if native_local:self.native_workers[owner]=now
             for key, lease in self.sessions.items():
-                if lease.owner!=owner or lease.state!='queued':
+                if lease.owner!=owner or lease.state!='queued' or (lease.native_output and not native_local):
                     continue
                 try:
                     self._active(owner,key)
                 except HTTPException:
                     continue
                 lease.state='claimed'
+                if lease.native_output:
+                    return {'job':{**lease.scope,'session_id':key,'mode':'native_local',
+                                   'execution_grant':self.grant['id'],'max_bytes':lease.maximum}}
                 return {'job': {**lease.scope,'session_id':key,'local_identifier':lease.local,
                     'acquisition':lease.acquisition,'execution_grant':self.grant['id']}}
             return {'job':None}
@@ -375,7 +462,8 @@ class PhotoKitRenderSources:
                 raw = base64.b64decode(body.data,validate=True)
             except ValueError:
                 raise HTTPException(422,'Invalid source chunk') from None
-            if not raw or len(raw)>CHUNK or lease.received+len(raw)>lease.acquisition['max_source_bytes']:
+            maximum=lease.maximum if lease.native_output else lease.acquisition['max_source_bytes']
+            if not raw or len(raw)>CHUNK or lease.received+len(raw)>maximum:
                 lease.state='failed'
                 raise HTTPException(413,'Render source exceeds bounded reservation')
             try:
@@ -398,6 +486,18 @@ class PhotoKitRenderSources:
                     or body.bytes!=lease.received or body.sha256!=lease.checksum.hexdigest()):
                 lease.state='failed'
                 raise HTTPException(409,'Render source receipt mismatch')
+            if lease.native_output:
+                expected={s['asset_id'] for s in lease.scope['playback']['sources']}
+                hashes=body.source_hashes
+                if not hashes or set(hashes)!=expected or not all(re.fullmatch(r'[a-f0-9]{64}',h) for h in hashes.values()):
+                    lease.state='failed'
+                    raise HTTPException(409,'Native original provenance mismatch')
+                lease.source_hashes=dict(hashes)
+                lease.state='ready'
+                return {'state':'ready','bytes':body.bytes}
+            if body.source_hashes is not None:
+                lease.state='failed'
+                raise HTTPException(409,'Unexpected native provenance for source transfer')
             with self.r.db() as db:
                 db.execute('BEGIN IMMEDIATE')
                 # Native posts an active actual-byte receipt before transfer.
@@ -435,11 +535,11 @@ class PhotoKitRenderExecutor(RenderExecutor):
     def list_jobs(self, revision, limit=20, offset=0):
         return {**super().list_jobs(revision,limit,offset),'source_transfer_grant_required':True}
 
-    def submit(self, revision, plan_id, confirmed):
+    def submit(self, revision, plan_id, confirmed, mode='source_transfer'):
         plan = self.production.render_plan(revision)
         if plan['plan_id']!=plan_id:
             raise ValueError('Saved render plan changed')
-        return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit(revision,plan_id,confirmed))
+        return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit(revision,plan_id,confirmed,mode=mode),mode=mode)
 
     def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None):
         plan = build_track_render_plan(self.production.get_track_draft(draft_id,revision),output)
@@ -462,7 +562,7 @@ class PhotoKitRenderExecutor(RenderExecutor):
             alignment_review_segments(plan['plan'])
         elif alignment_review is not False:raise ValueError('Invalid alignment review option')
         with self.sources.lock:
-            if not self.sources._valid(plan_id,request_for(plan),'issued'):
+            if not self.sources._valid(plan_id,request_for(plan),'issued') or self.sources.grant['mode']!='source_transfer':
                 raise PermissionError('Separate exact render execution grant required')
             grant=self.sources.grant
             grant['state']='executing'
@@ -474,6 +574,9 @@ class PhotoKitRenderExecutor(RenderExecutor):
                                         _job_id=job_id,cancel_event=cancel_event,alignment_review=alignment_review)
         finally:
             self.sources.retire(plan_id,request_for(plan))
+
+    def receive_native_output(self,job,plan,request,path,maximum,check):
+        return self.sources.receive_native_output(job,plan,request,path,maximum,check)
 
     def _run(self, job, plan, request, cancelled):
         try:
@@ -494,13 +597,13 @@ def install(app, native, require_auth, output, root):
             raise HTTPException(409,str(error)) from None
 
     @app.post('/api/media/compositions/{revision}/render-grant')
-    def grant(req:Request,revision:str,body:Confirm):
+    def grant(req:Request,revision:str,body:CompositionConfirm):
         require_auth(req)
         def issue():
             plan = native.production.render_plan(revision)
             if plan['plan_id']!=body.plan_id:
                 raise ValueError('Saved render plan changed')
-            return sources.issue(plan,body.confirmed)
+            return sources.issue(plan,body.confirmed,body.mode)
         return guarded(issue)
 
     @app.post('/api/media/editorial/track-drafts/{draft_id}/render-grant')
@@ -519,8 +622,8 @@ def install(app, native, require_auth, output, root):
         return guarded(lambda:sources.revoke(key))
 
     @app.post('/api/media/agent/render-sources/claim')
-    def claim(req:Request):
-        return sources.claim(native.authenticate(req))
+    def claim(req:Request,body:NativeClaim|None=None):
+        return sources.claim(native.authenticate(req),bool(body and body.native_local))
 
     @app.post('/api/media/agent/render-sources/{key}/active')
     def active(req:Request,key:str):

@@ -14,6 +14,10 @@ import AppleMediaCore
             guard let s=value as? String, s.count==count else {return false}
             return s.allSatisfy { "0123456789abcdef".contains($0) }
         }
+        if job["mode"] as? String == "native_local" {
+            try await encodeLocal(job,client:client,permitted:permitted)
+            return
+        }
         guard let key=job["session_id"] as? String,hex(key,48),
               hex(job["execution_grant"],48),hex(job["job_id"],32),
               hex(job["composition_revision"],64),hex(job["plan_id"],64),
@@ -85,5 +89,49 @@ import AppleMediaCore
             ["bytes":offset,"sha256":hash,"native_copy_removed":true],timeout:10)
         guard result["state"] as? String == "ready",result["bytes"] as? Int == offset
         else {throw Failure.inactive}
+    }
+
+    private static func encodeLocal(_ raw:[String:Any],client:CompanionClient,
+                                    permitted:@escaping @MainActor ()->Bool) async throws {
+        func hex(_ value:Any?,_ length:Int)->Bool {
+            guard let s=value as? String,s.count==length else {return false}
+            return s.allSatisfy{"0123456789abcdef".contains($0)}
+        }
+        guard let key=raw["session_id"] as? String,hex(key,48),
+              hex(raw["execution_grant"],48),hex(raw["request_id"],64),
+              let manifest=raw["playback"] as? [String:Any],
+              let maximum=raw["max_bytes"] as? Int,(1024...64*1024*1024).contains(maximum)
+        else {throw Failure.invalid}
+        let job=try PlaybackJob.parse(manifest)
+        guard job.sessionID==raw["job_id"] as? String,job.planID==raw["plan_id"] as? String,
+              job.compositionRevision==raw["composition_revision"] as? String else {throw Failure.invalid}
+        let route="api/media/agent/render-sources/"+key
+        func active() async throws {
+            try Task.checkCancellation()
+            guard permitted(), CompositionPlayback.currentSources(job),
+                  try await client.post(route+"/active",timeout:5)["active"] as? Bool==true
+            else {throw Failure.inactive}
+        }
+        let (receipt,hashes)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,consume:{url in
+            let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+            guard size>0,size<=maximum else {throw Failure.invalid}
+            let file=try FileHandle(forReadingFrom:url);defer {try? file.close()}
+            var digest=SHA256(),offset=0
+            while offset<size {
+                try await active()
+                guard let data=try file.read(upToCount:min(512*1024,size-offset)),!data.isEmpty
+                else {throw Failure.unavailable}
+                digest.update(data:data)
+                let reply=try await client.post(route+"/chunk",["offset":offset,"data":data.base64EncodedString()],timeout:15)
+                offset+=data.count
+                guard reply["offset"] as? Int==offset else {throw Failure.inactive}
+            }
+            guard (try file.read(upToCount:1) ?? Data()).isEmpty else {throw Failure.invalid}
+            return (offset,digest.finalize().map{String(format:"%02x",$0)}.joined())
+        })
+        try await active()
+        let result=try await client.post(route+"/complete",
+            ["bytes":receipt.0,"sha256":receipt.1,"native_copy_removed":true,"source_hashes":hashes],timeout:10)
+        guard result["state"] as? String=="ready",result["bytes"] as? Int==receipt.0 else {throw Failure.inactive}
     }
 }
