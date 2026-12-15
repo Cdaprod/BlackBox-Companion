@@ -374,6 +374,15 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 #view-assets .spatial-sample-marks>i{position:absolute;top:1px;height:5px;width:3px;background:#b5dfde;border-radius:2px;transform:translateX(-50%)}
 #view-assets .immersive-card[data-preview-motion="sampled"] .spatial-sample-marks::after{content:"";position:absolute;left:var(--sample-playhead,0%);inset-block:0;width:4px;background:white;border-radius:2px}
 #view-assets .scene-preview .spatial-sample-marks{top:35%}
+#view-assets .spatial-sample-marks:has(.spatial-filmstrip){height:22px}
+#view-assets .spatial-filmstrip{display:block;width:100%;height:100%;opacity:.85}
+#view-assets .spatial-sample-marks:has(.spatial-filmstrip)>i{display:none}
+#view-assets .spatial-evidence-track{position:absolute;top:48%;left:12%;right:12%;height:5px;z-index:3;pointer-events:none;background:#071019b0;border-radius:3px}
+#view-assets .spatial-evidence-track[hidden]{display:none!important}
+#view-assets .spatial-evidence-track>i{position:absolute;height:100%;background:#b7a4dd;border-radius:2px}
+#view-assets .spatial-evidence-track>i.spatial-evidence-semantic{background:#84d3e1}
+#view-assets .spatial-evidence-track::after{content:'';position:absolute;left:var(--evidence-playhead,0%);width:2px;height:100%;background:white}
+#view-assets .spatial-evidence-label{position:absolute;bottom:8px;left:0;right:0;max-width:100%;font-size:11px;line-height:1.3;color:#f3f2ff;background:#071019d9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:4px 6px;border-radius:4px}
 #view-assets .spatial-sample-control[hidden]{display:none!important}
 #view-assets .immersive-card .spatial-sample-control{min-width:44px;min-height:44px;touch-action:manipulation}
 #view-assets[data-asset-mode] .asset-shelf .scene-preview>.immersive-tools>button.spatial-sample-control:not([hidden]){position:absolute;display:grid;place-items:center;pointer-events:auto;left:50%;top:69%;transform:translate(-50%,-50%);border-radius:8px;background:#071019e8;color:#e2fffa;padding:4px 8px;font-size:11px}
@@ -1963,7 +1972,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
 }
 
 // BEGIN spatial explorer: one bounded sampled preview owner; actual video remains distinct.
-let spatialSampleOwner=null,spatialVideoOwner=null;
+let spatialSampleOwner=null,spatialVideoOwner=null,spatialAtlasQueue=Promise.resolve();
 function spatialSceneState(card,active,seconds=null,kind='sampled'){
  const panel=card.closest('.scene-panel'),strip=panel?.parentElement;
  if(!panel||!strip?.classList.contains('scene-strip'))return;
@@ -2057,12 +2066,40 @@ function attachImmersiveMedia(card,visual,image,options={}){
  }
 
  const sampleMarks=document.createElement('div');sampleMarks.className='spatial-sample-marks';sampleMarks.setAttribute('aria-hidden','true');sampleMarks.hidden=true;visual.append(sampleMarks);
+ const evidenceTrack=document.createElement('div');evidenceTrack.className='spatial-evidence-track';evidenceTrack.hidden=true;visual.append(evidenceTrack);
+ const evidenceLabel=document.createElement('span');evidenceLabel.className='spatial-evidence-label';evidenceTrack.append(evidenceLabel);
+ let evidenceSpans=[];
+ card.setSpatialEvidence=(kind,items)=>{
+  if(!['speech','semantic'].includes(kind))return;
+  const bounds=card.spatialBounds?.();evidenceSpans=evidenceSpans.filter(item=>item.kind!==kind);
+  if(bounds&&bounds.end>bounds.start&&!card.sourceStale){
+   for(const item of (Array.isArray(items)?items:[]).slice(0,128)){
+    if(!Number.isSafeInteger(item?.start_us)||!Number.isSafeInteger(item?.end_us)||item.end_us<=item.start_us||item.start_us<0||typeof item.text!=='string'||!item.text.trim())continue;
+    if(kind==='speech'&&item.provenance!=='machine_transcript')continue;
+    const start=Math.max(bounds.start,item.start_us/1e6),end=Math.min(bounds.end,item.end_us/1e6);
+    if(end>start)evidenceSpans.push({kind,start,end,text:item.text.trim().slice(0,160)});
+   }
+  }
+  evidenceTrack.replaceChildren(evidenceLabel);evidenceTrack.hidden=!evidenceSpans.length||!card.closest('#view-assets')&&card.isConnected;
+  if(evidenceTrack.hidden)return;
+  for(const item of evidenceSpans){const mark=document.createElement('i');mark.className='spatial-evidence-'+item.kind;mark.style.left=(100*(item.start-bounds.start)/(bounds.end-bounds.start))+'%';mark.style.width=(100*(item.end-item.start)/(bounds.end-bounds.start))+'%';mark.setAttribute('aria-hidden','true');evidenceTrack.append(mark)}
+  evidenceLabel.textContent=evidenceSpans.some(item=>item.kind==='speech')?'Timestamped speech · machine recognition':'Timestamped sampled semantics';
+  evidenceTrack.setAttribute('aria-label',evidenceLabel.textContent);
+ };
+ function spatialEvidenceAt(seconds){
+  if(evidenceTrack.hidden||!Number.isFinite(seconds))return;
+  const bounds=card.spatialBounds?.();if(bounds&&bounds.end>bounds.start)evidenceTrack.style.setProperty('--evidence-playhead',Math.max(0,Math.min(100,100*(seconds-bounds.start)/(bounds.end-bounds.start)))+'%');
+  const active=evidenceSpans.find(item=>item.start<=seconds&&seconds<item.end);
+  const text=active?(active.kind==='speech'?'Speech · ':'Sampled semantics · ')+active.text:evidenceSpans.some(item=>item.kind==='speech')?'Timestamped speech · machine recognition':'Timestamped sampled semantics';
+  if(evidenceLabel.textContent!==text)evidenceLabel.textContent=text;
+ }
+ card.spatialEvidenceAt=spatialEvidenceAt;
  function renderSpatialSamples(){
   sampleMarks.replaceChildren();const bounds=card.spatialBounds?.();sampleMarks.hidden=!card.closest('#view-assets')||frames.length<2||!bounds||bounds.end<=bounds.start;
   if(sampleMarks.hidden)return;
   for(const index of spatialFrameIndices(frames.length,12)){const seconds=frames[index].seconds;if(seconds<bounds.start||seconds>bounds.end)continue;const mark=document.createElement('i');mark.style.left=(100*(seconds-bounds.start)/(bounds.end-bounds.start))+'%';sampleMarks.append(mark)}
  }
- function releaseSprite(){if(sprite){sprite.width=0;sprite.height=0;sprite.remove();sprite=null}}
+ function releaseSprite(){if(sprite){sprite.width=0;sprite.height=0;sprite.remove();sprite=null}const film=sampleMarks.querySelector('canvas');if(film){film.width=0;film.height=0;film.remove()}}
  function stop(completed=false){
   sampleEpoch++;
   const interrupted=sampleInterrupted;sampleInterrupted=null;samplePinned=false;card.spatialSequenceActive=false;
@@ -2072,14 +2109,14 @@ function attachImmersiveMedia(card,visual,image,options={}){
   if(!playable.paused)playable.pause();
   releaseSprite();sampleButton.setAttribute('aria-pressed','false');sampleButton.textContent='Frames';
   playable.hidden=true;image.hidden=!image.hasAttribute('src')||!image.getAttribute('src');
-  card.dataset.previewMotion='idle';sampleMarks.style.removeProperty('--sample-playhead');poster();
+  card.dataset.previewMotion='idle';sampleMarks.style.removeProperty('--sample-playhead');evidenceTrack.style.removeProperty('--evidence-playhead');poster();
   if(spatialVideoOwner!==card)spatialSceneState(card,false);
   if(!completed)interrupted?.()
  }
  card.spatialBounds=()=>options.bounds|| (frames.length>1?{start:frames[0].seconds,end:frames.at(-1).seconds}:null);
  card.spatialSampleReady=()=>frames.length>1&&card.dataset.frameState!=='stale'&&!card.sourceStale;
  async function buildSprite(indices,epoch){
-  if(!card.closest('#view-assets'))return;
+  if(epoch!==sampleEpoch||spatialSampleOwner!==card||!card.closest('#view-assets'))return;
   const width=240,height=Math.max(90,Math.min(360,Math.round(width*(visual.clientHeight||135)/(visual.clientWidth||240))));
   const sheet=document.createElement('canvas');sheet.className='spatial-sprite';sheet.hidden=true;sheet.setAttribute('aria-hidden','true');
   sheet.width=width*indices.length;sheet.height=height;
@@ -2095,6 +2132,8 @@ function attachImmersiveMedia(card,visual,image,options={}){
    }
    if(epoch!==sampleEpoch||spatialSampleOwner!==card)return;
    sheet.style.setProperty('--sprite-count',String(indices.length));visual.insertBefore(sheet,motionLabel);sprite=sheet;
+   const film=document.createElement('canvas');film.className='spatial-filmstrip';film.setAttribute('aria-hidden','true');film.width=indices.length*64;film.height=36;
+   film.getContext('2d')?.drawImage(sheet,0,0,film.width,film.height);sampleMarks.prepend(film);
   }catch{}finally{if(sprite!==sheet){sheet.width=0;sheet.height=0}}
  }
  card.startSpatialSample=(done=null,interrupted=null,once=false,pinned=false)=>{
@@ -2112,10 +2151,10 @@ function attachImmersiveMedia(card,visual,image,options={}){
    image.dataset.sourceSeconds=String(frame.seconds);
    motionLabel.textContent='Sampled frame · '+frame.seconds.toFixed(2)+'s · not continuous video';
    const bounds=card.spatialBounds();if(bounds&&bounds.end>bounds.start)sampleMarks.style.setProperty('--sample-playhead',Math.max(0,Math.min(100,100*(frame.seconds-bounds.start)/(bounds.end-bounds.start)))+'%');
-   spatialSceneState(card,true,frame.seconds,'sampled');return true
+   spatialEvidenceAt(frame.seconds);spatialSceneState(card,true,frame.seconds,'sampled');return true
   };
   if(!paint())return false;
-  void buildSprite(indices,epoch).then(()=>{if(epoch===sampleEpoch&&spatialSampleOwner===card)paint()});
+  spatialAtlasQueue=spatialAtlasQueue.catch(()=>{}).then(()=>buildSprite(indices,epoch)).then(()=>{if(epoch===sampleEpoch&&spatialSampleOwner===card)paint()});
   motion=setInterval(()=>{
    if(once&&position===indices.length-1){stop(true);done?.();return}
    position=(position+1)%indices.length;paint()
@@ -2241,7 +2280,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
       video.addEventListener('play',()=>{spatialSampleOwner?.stopImmersive?.();spatialVideoOwner=card;spatialSceneState(card,true,(stream.temporary?stream.start:0)+video.currentTime,'video');toggle.textContent='Pause video'});
       video.addEventListener('pause',()=>{releaseVideo();toggle.textContent='Play video'});
       video.addEventListener('ended',releaseVideo);video.addEventListener('error',releaseVideo);
-      video.addEventListener('timeupdate',()=>{if(spatialVideoOwner===card&&video)spatialSceneState(card,true,(stream.temporary?stream.start:0)+video.currentTime,'video')});
+      video.addEventListener('timeupdate',()=>{if(spatialVideoOwner===card&&video){const seconds=(stream.temporary?stream.start:0)+video.currentTime;spatialSceneState(card,true,seconds,'video');spatialEvidenceAt(seconds)}});
       bindScrubber(stream);video.src=stream.url;
       playbackStatus.textContent=stream.temporary?'Local video preview · '+stream.start.toFixed(2)+'–'+stream.end.toFixed(2)+'s of '+stream.duration.toFixed(2)+'s · loops · muted autoplay':'Source video · muted autoplay';
       if(!paused)try{await video.play()}catch{playbackStatus.textContent='Tap Play to start source video'}
@@ -2296,7 +2335,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   playable.src=url;playable.dataset.authorized='true';return true
  };
  card.stopImmersive=stop;
- card.clearImmersive=()=>{inspector?.close();stop();frames=[];selected=0;sampleButton.hidden=true;renderSpatialSamples();playable.removeAttribute('src');playable.load()};
+ card.clearImmersive=()=>{inspector?.close();stop();frames=[];selected=0;sampleButton.hidden=true;renderSpatialSamples();evidenceSpans=[];evidenceTrack.hidden=true;evidenceTrack.replaceChildren(evidenceLabel);playable.removeAttribute('src');playable.load()};
  card.inspectImmersive=openInspector;
  card.setAttribute('aria-label',label+' · immersive media card');
  return card
@@ -2451,7 +2490,7 @@ let refreshingMediaContext=false;
 setInterval(async()=>{if(refreshingMediaContext||document.hidden||($('view-assets').classList.contains('hidden')&&$('view-library').classList.contains('hidden')))return;const cards=[...visibleMediaCards].filter(c=>c.isConnected&&c.sourceId).slice(0,16);if(!cards.length)return;refreshingMediaContext=true;try{const data=await requestBridge('/api/media/card-context?asset_ids='+[...new Set(cards.map(c=>c.sourceId))].join(','));for(const asset of data.assets)for(const card of cards)if(card.isConnected&&card.sourceId===asset.asset_id)card.updateContext(asset)}catch{}finally{refreshingMediaContext=false}},15000);
 function semanticMatchCard(match){
  const asset={asset_id:match.asset_id,revision:match.revision,filename:match.filename,source:match.provider,coverage_label:match.observation.coverage==='poster_only'?(match.observation.predicate==='visible_poster_description'?'Poster description match · no known timestamp':'Poster visual match · no known timestamp'):match.observation.coverage==='ordered_sampled_frames'?'Sampled video sequence match · experimental':match.observation.coverage==='metadata_only'?'Source metadata match':'Indexed semantic observation',geometry:match.geometry,duration:match.duration,media_type:'video',context:{description:match.observation.coverage!=='ordered_sampled_frames'&&typeof match.observation.value==='string'?match.observation.value:''},privacy:{visibility:match.visibility}};
- const card=mediaAssetCard(asset);card.dataset.variant='semantic';const contents=card.mediaBody;const total=Number(match.duration),start=Number(match.observation.start_seconds),end=Number(match.observation.end_seconds);if(Number.isFinite(total)&&total>0&&Number.isFinite(start)&&Number.isFinite(end)&&start>=0&&end>start&&end<=total&&['sampled_frames','ordered_sampled_frames'].includes(match.observation.coverage)){const timeline=makeStoryTimeline({start,end,duration:total});if(card.sourceTimeline)card.sourceTimeline.replaceWith(timeline);else contents.prepend(timeline)}
+ const card=mediaAssetCard(asset);card.dataset.variant='semantic';const contents=card.mediaBody;const total=Number(match.duration),start=Number(match.observation.start_seconds),end=Number(match.observation.end_seconds);if(Number.isFinite(total)&&total>0&&Number.isFinite(start)&&Number.isFinite(end)&&start>=0&&end>start&&end<=total&&['sampled_frames','ordered_sampled_frames'].includes(match.observation.coverage)){const timeline=makeStoryTimeline({start,end,duration:total});if(card.sourceTimeline)card.sourceTimeline.replaceWith(timeline);else contents.prepend(timeline);if(typeof match.observation.value==='string')card.setSpatialEvidence?.('semantic',[{start_us:Math.round(start*1e6),end_us:Math.round(end*1e6),text:match.observation.value}])}
  const description=document.createElement('p');description.textContent=match.observation.value;contents.append(description);
  const provenance=document.createElement('small');const state=match.observation.epistemic_state;
  provenance.textContent=(match.observation.coverage==='poster_only'?(match.observation.predicate==='visible_poster_description'?'AI description of cached poster · no timeline evidence':'Cached poster only · no timeline evidence'):state==='operator_confirmed'?'Confirmed by you':state==='inferred'?'AI observation':match.observation.producer?.modality==='sampled_video_sequence'?'Encoded sampled video sequence':match.observation.producer?.modality==='shared_text_visual'?'Encoded visual evidence':'Source metadata')+(['sampled_frames','ordered_sampled_frames'].includes(match.observation.coverage)?' · '+match.observation.start_seconds.toFixed(2)+'–'+match.observation.end_seconds.toFixed(2)+'s':'');contents.append(provenance);
@@ -2489,7 +2528,7 @@ async function loadSavedSelections(){
 let relatedGeneration=0,compositionGeneration=0,relatedRenderedSignature='';
 async function loadNarratives(){
  let target=$('assets-narratives');if(!target)return;
- try{const result=await requestBridge('/api/media/narratives');discoveryCount('discovery-narratives',result.narratives.length);resetMediaCollection(target);for(const item of result.narratives){const card=mediaAssetCard(item.asset);card.dataset.variant='narrative';const excerpt=document.createElement('p');excerpt.textContent=item.excerpt;const basis=document.createElement('p');basis.className='muted';basis.textContent=item.basis+' · Possible standalone narrative or captioned composition';card.mediaBody.append(excerpt,basis);target.append(card)}if(!result.narratives.length)reviewEmpty(target,'No speech-backed stories yet','Review a recording in Find footage and transcribe locally when authorized. Existing footage remains available without transcription.');discoveryShelf('assets-narratives',$('view-assets').dataset.assetMode==='discoveries'?4:1000);return true}catch(e){resetMediaCollection(target);target.textContent=e.message;discoveryCount('discovery-narratives',null);return false}
+ try{const result=await requestBridge('/api/media/narratives');discoveryCount('discovery-narratives',result.narratives.length);resetMediaCollection(target);for(const item of result.narratives){const card=mediaAssetCard(item.asset);card.dataset.variant='narrative';card.setSpatialEvidence?.('speech',item.segments);const excerpt=document.createElement('p');excerpt.textContent=item.excerpt;const basis=document.createElement('p');basis.className='muted';basis.textContent=item.basis+' · Possible standalone narrative or captioned composition';card.mediaBody.append(excerpt,basis);target.append(card)}if(!result.narratives.length)reviewEmpty(target,'No speech-backed stories yet','Review a recording in Find footage and transcribe locally when authorized. Existing footage remains available without transcription.');discoveryShelf('assets-narratives',$('view-assets').dataset.assetMode==='discoveries'?4:1000);return true}catch(e){resetMediaCollection(target);target.textContent=e.message;discoveryCount('discovery-narratives',null);return false}
 }
 async function loadRelatedMedia(){
  const generation=++relatedGeneration;
