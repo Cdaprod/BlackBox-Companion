@@ -6,6 +6,31 @@ from bridge.preview_cache import PreviewCache
 from test_native_agents import native,reference,frames
 from bridge.progressive import IndexingPolicy
 
+def test_autonomous_prepared_cleanup_only_confirmed_superseded_revisions(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    cache=native.prepared
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    assert cache.save(agent,asset,'r1','poster',b'old')
+    assert cache.save(agent,asset,'r1','frames',b'old frames')
+    native.discover(agent,reference('r2'))
+    assert cache.save(agent,asset,'r2','poster',b'current')
+    with cache.db() as db:
+        db.execute("INSERT INTO prepared(owner,asset,revision,kind,state) VALUES(?,?,?,?,?)",
+                   (agent,'temporarily-missing','r1','frames','retry_pending'))
+        db.execute("UPDATE prepared SET state='queued' WHERE asset=? AND revision='r1' AND kind='frames'",(asset,))
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',
+                   (IndexingPolicy(enabled=True,prepared_media=True).model_dump_json(),))
+    cache.queue_posters(agent)
+    with cache.db() as db:
+        rows=db.execute('SELECT asset,revision,kind,state,data FROM prepared').fetchall()
+    assert not any(r[:3]==(asset,'r1','poster') for r in rows)
+    assert (asset,'r1','frames','queued',b'old frames') in rows
+    assert (asset,'r2','poster','ready',b'current') in rows
+    assert ('temporarily-missing','r1','frames','retry_pending',None) in rows
+
 def test_background_poster_and_frame_persistence(native,monkeypatch):
     monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
     native.prepared=PreparedMedia(native)

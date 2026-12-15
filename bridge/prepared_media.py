@@ -46,6 +46,7 @@ class PreparedMedia:
         self.cursor={}
         self._poster_budget_cache={}
         self._visible_poster_admissions=[]
+        self._next_superseded_cleanup=0
         self.path=Path(self.r.inventory.path).parent/'prepared-media.sqlite3'
         if self.budget:
             with self.db() as db:
@@ -414,6 +415,7 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
 
     def queue_posters(self,agent):
         if self.budget and not self.n.maintenance and self.enabled():
+            self.prune_superseded()
             self.recover_legacy_poster(agent,minute_budget=self.poster_recovery_budget(agent))
         for asset,revision,owner,local in self.candidates('poster',agent):
             state=self.n.thumbnails.request(agent=owner,asset_id=asset,revision=revision,local_id=local)
@@ -447,6 +449,8 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
         if row and row[0]=='queued':self.miss(owner,asset,revision,'poster')
 
     async def frame_step(self):
+        if self.budget and not self.n.maintenance and self.enabled():
+            await asyncio.to_thread(self.prune_superseded)
         if os.getenv('MEDIA_PREPARED_LEGACY_RECOVERY','0')=='1':
             await asyncio.to_thread(self.recover_legacy_frames)
         for asset,revision,owner,_ in self.candidates('frames',limit=1):
@@ -478,6 +482,37 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                 self.mark(owner,asset,revision,'frames');self.miss(owner,asset,revision,'frames')
             return True
         return False
+
+    def prune_superseded(self):
+        """Reclaim obsolete derivatives only for positively identified current sources.
+
+        Unknown, unavailable and in-flight sources are not deletion evidence.
+        SQLite reuses released pages; never VACUUM or delete the cache file.
+        """
+        if not self.budget:return 0
+        with self.lock:
+            if time.monotonic()<self._next_superseded_cleanup:return 0
+            with self.db() as cache:
+                with self.r.db() as db:
+                    current={(owner,asset):rev for owner,asset,rev in db.execute("""
+                        SELECT n.agent_id,a.id,a.revision FROM native_assets n
+                        JOIN media_assets a ON a.id=n.asset_id
+                        JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                        WHERE json_extract(n.payload,'$.revision')=a.revision
+                        AND json_extract(n.payload,'$.media_type')='video'""")}
+                cache.execute('BEGIN IMMEDIATE')
+                obsolete=[]
+                for owner,asset,rev,kind in cache.execute("""SELECT owner,asset,revision,kind FROM prepared
+                    WHERE state NOT IN ('starting','queued') ORDER BY owner,asset,revision,kind"""):
+                    latest=current.get((owner,asset))
+                    if latest is not None and latest!=rev:
+                        obsolete.append((owner,asset,rev,kind))
+                        if len(obsolete)>=256:break
+                cache.executemany("""DELETE FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind=?
+                    AND state NOT IN ('starting','queued')""",obsolete)
+            self._next_superseded_cleanup=time.monotonic()+(60 if len(obsolete)==256 else 300)
+            return len(obsolete)
+
 
     def revoke(self,owner):
         self._poster_budget_cache.pop(owner,None)
