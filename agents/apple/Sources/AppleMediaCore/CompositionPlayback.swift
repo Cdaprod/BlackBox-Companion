@@ -23,7 +23,7 @@ public enum CompositionPlayback {
     }
 
     public static func prepare(_ job: PlaybackJob, seconds: Double) async throws -> AVPlayerItem {
-        guard currentSources(job), seconds.isFinite, (2...30).contains(seconds) else { throw PlaybackError.unavailable }
+        guard job.dialogueSegments==nil,currentSources(job), seconds.isFinite, (2...30).contains(seconds) else { throw PlaybackError.unavailable }
         let gate = InspectionGate<AVPlayerItem>()
         return try await gate.wait(seconds: seconds) {
             let task = Task {
@@ -122,7 +122,7 @@ public enum CompositionPlayback {
             let targetRange = CMTimeRange(start: time(segment.offset), duration: time(segment.duration))
             guard covers(source.videoRange, sourceRange) else { throw PlaybackError.unsupported }
             try video.insertTimeRange(sourceRange, of: source.video, at: targetRange.start)
-            if let audio {
+            if let audio,job.dialogueSegments==nil {
                 if let sourceAudio = source.audio {
                     guard let range = source.audioRange, covers(range, sourceRange) else { throw PlaybackError.unsupported }
                     try audio.insertTimeRange(sourceRange, of: sourceAudio, at: targetRange.start)
@@ -137,6 +137,17 @@ public enum CompositionPlayback {
             instruction.backgroundColor = CGColor(gray: 0, alpha: 1)
             instruction.layerInstructions = [layer]
             instructions.append(instruction)
+        }
+        // Render-only independent dialogue: no sound from B-roll picture.
+        if let dialogue=job.dialogueSegments,!dialogue.isEmpty {
+            guard let audio else {throw PlaybackError.unsupported}
+            for segment in dialogue {
+                try Task.checkCancellation()
+                guard let source=loaded[segment.assetID],let track=source.audio,let range=source.audioRange else {throw PlaybackError.unsupported}
+                let interval=CMTimeRange(start:time(segment.start),duration:time(segment.duration))
+                guard covers(range,interval) else {throw PlaybackError.unsupported}
+                try audio.insertTimeRange(interval,of:track,at:time(segment.offset))
+            }
         }
         guard CMTimeCompare(composition.duration, time(job.duration)) == 0, sourcesCurrent() else { throw PlaybackError.unavailable }
         let framing = AVMutableVideoComposition()

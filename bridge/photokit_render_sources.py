@@ -50,13 +50,14 @@ class CompositionConfirm(Confirm):
     mode: Literal['source_transfer','native_local'] = 'source_transfer'
 
 
-class TrackConfirm(Confirm):
+class TrackConfirm(CompositionConfirm):
     revision: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
 class NativeClaim(BaseModel):
     model_config = ConfigDict(extra='forbid',strict=True)
     native_local: bool = False
+    native_multitrack: bool = False
 
 
 class Chunk(BaseModel):
@@ -96,23 +97,31 @@ class FidelitySegment(BaseModel):
     source_start_us:int=Field(ge=0)
     timeline_start_us:int=Field(ge=0)
     duration_us:int=Field(gt=0,le=120000000)
-    frames:list[FidelityFrame]=Field(min_length=3,max_length=3)
-    audio:FidelityAudio
+    role:Literal['picture','dialogue']|None=None
+    frames:list[FidelityFrame]=Field(max_length=3)
+    audio:FidelityAudio|None=None
 
 
 class FidelityEvidence(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
-    schema_version:Literal[1]
-    method:Literal['native_decoded_interval_samples_v1']
-    segments:list[FidelitySegment]=Field(min_length=2,max_length=12)
+    schema_version:Literal[1,2]
+    method:Literal['native_decoded_interval_samples_v1','native_independent_tracks_v2']
+    segments:list[FidelitySegment]=Field(min_length=1,max_length=32)
 
 
 def bound_fidelity(evidence,manifest,artifact_hash):
     """Revalidate sample identity and derive acceptance, not native success flags."""
-    if len(evidence.segments)!=len(manifest['segments']):
+    independent=manifest.get('schema_version')==2
+    if (evidence.schema_version,evidence.method)!=((2,'native_independent_tracks_v2') if independent else (1,'native_decoded_interval_samples_v1')):
+        raise ValueError('Native fidelity contract changed')
+    intervals=[(s,'picture' if independent else None) for s in manifest['segments']]
+    if independent:intervals.extend((s,'dialogue') for s in manifest['dialogue_segments'])
+    if len(evidence.segments)!=len(intervals):
         raise ValueError('Native fidelity segment count changed')
     states=[]
-    for row,seg in zip(evidence.segments,manifest['segments']):
+    for row,(seg,role) in zip(evidence.segments,intervals):
+        if row.role!=role or len(row.frames)!=(0 if role=='dialogue' else 3) or (row.audio is None)!=(role=='picture'):
+            raise ValueError('Native fidelity track role changed')
         if (row.asset_id,row.revision,row.source_start_us,row.timeline_start_us,row.duration_us)!=(
                 seg['source']['asset_id'],seg['source']['revision'],seg['source_start_us'],
                 seg['timeline_start_us'],seg['duration_us']):
@@ -128,6 +137,9 @@ def bound_fidelity(evidence,manifest,artifact_hash):
                 abs((frame.source_actual_us-row.source_start_us)-(frame.output_actual_us-row.timeline_start_us))<=50000
                 else 'mismatch')
         a=row.audio
+        if role=='picture':continue
+        if role=='dialogue' and a.state in ('removed','no_track'):
+            raise ValueError('Native dialogue evidence missing')
         length=min(1200000,row.duration_us//2)
         if (a.duration_us,a.offset_us)!=(length,(row.duration_us-length)//2):
             raise ValueError('Native fidelity audio window changed')
@@ -206,6 +218,7 @@ class PhotoKitRenderSources:
         self.sessions = {}
         self.workers = {}
         self.native_workers = {}
+        self.multitrack_workers = {}
         self.grant = None
         root = Path(root)
         if not root.is_absolute() or root.is_symlink():
@@ -253,12 +266,41 @@ class PhotoKitRenderSources:
             args.append(time.time()-120)
         return db.execute(sql+' ORDER BY g.last_seen DESC', args).fetchall()
 
+    def _native_report(self,db,plan):
+        p=plan['plan'];revision=p['composition_revision']
+        if p.get('kind')!='editorial_multitrack_render':
+            report,_=self.native.production._playback_snapshot(db,revision,time.time())
+            if report['manifest']['plan_id']!=plan['plan_id']:
+                raise ValueError('Current composition manifest changed')
+            return report
+        current=db.execute('SELECT current_revision FROM editorial_track_drafts WHERE id=?',(p['draft_id'],)).fetchone()
+        if not current or current[0]!=revision:
+            raise ValueError('Current track draft revision changed')
+        draft=self.native.production._read_track_revision(db,p['draft_id'],revision)
+        if draft['content'].get('profile')!='personal_story' or p.get('splice_review'):
+            raise ValueError('Native multitrack requires current personal non-splice draft')
+        if build_track_render_plan(draft,p['output'])['plan_id']!=plan['plan_id']:
+            raise ValueError('Current track render plan changed')
+        segments=p['segments'];dialogue=p['dialogue_segments']
+        if not 0<p['duration']<=120000000 or len(segments)+len(dialogue)>32 or len(intervals_for(plan))>12:
+            raise ValueError('Native track render exceeds bounded timeline')
+        def interval(s):
+            return {'source':s['source'],'source_start_us':s['source_interval']['start'],
+                'source_end_us':s['source_interval']['end'],'timeline_start_us':s['timeline_start'],'duration_us':s['duration']}
+        # Captions remain exact plan-bound sidecar data, not native playback cues.
+        manifest={'schema_version':2,'surface':'native_apple_render','network_allowed':False,
+            'composition_revision':revision,'plan_id':plan['plan_id'],'duration_us':p['duration'],'rate':1000000,
+            'canvas':{k:p['output'][k] for k in ('width','height','fit')},'audio':p['audio'],
+            'segments':[interval(s) for s in segments],'dialogue_segments':[interval(s) for s in dialogue],'captions':[]}
+        return {'manifest':manifest,'manifest_id':digest(manifest)}
+
     def issue(self, plan, confirmed, mode='source_transfer'):
         if confirmed is not True:
             raise PermissionError('Explicit render source transfer authorization required')
         if mode not in ('source_transfer','native_local'):
             raise ValueError('Unsupported render execution mode')
-        if mode=='native_local' and plan['plan'].get('destination')!='personal':
+        multitrack=plan['plan'].get('kind')=='editorial_multitrack_render'
+        if mode=='native_local' and not multitrack and plan['plan'].get('destination')!='personal':
             raise ValueError('Native local encoding requires a personal composition')
         intervals = intervals_for(plan)
         with self.lock, self.r.db() as db:
@@ -279,7 +321,8 @@ class PhotoKitRenderSources:
                 eligible = {a:l for a,l,duration in rows if type(duration) in (int,float)
                             and max(b for _,b in spans)<=duration*1e6+1
                             and duration<=cap['policy']['max_source_seconds']
-                            and (mode!='native_local' or time.monotonic()-self.native_workers.get(a,float('-inf'))<120)}
+                            and (mode!='native_local' or time.monotonic()-self.native_workers.get(a,float('-inf'))<120)
+                            and (mode!='native_local' or not multitrack or time.monotonic()-self.multitrack_workers.get(a,float('-inf'))<120)}
                 if not eligible:
                     raise ValueError('Current eligible Photos source unavailable')
                 common = set(eligible) if common is None else common & set(eligible)
@@ -287,15 +330,13 @@ class PhotoKitRenderSources:
             if mode=='native_local' and not common:
                 raise ValueError('No common native encoder for all exact sources')
             if mode=='native_local':
-                report, _ = self.native.production._playback_snapshot(db,plan['plan']['composition_revision'],time.time())
-                if report['manifest']['plan_id']!=plan['plan_id']:
-                    raise ValueError('Current composition manifest changed')
+                self._native_report(db,plan)
             owner=sorted(common)[0] if mode=='native_local' else None
             bound={identity:(owner,locations[identity][owner]) for identity in intervals} if owner else {}
             grant = {'id': secrets.token_hex(24), 'plan_id': plan['plan_id'],
                      'request_id': request_for(plan), 'revision': plan['plan']['composition_revision'],
                      'intervals': intervals, 'agents': bound, 'epoch': cap['epoch'],
-                     'mode':mode, 'native_owner':owner,
+                     'mode':mode, 'native_owner':owner,'native_plan':plan if mode=='native_local' else None,
                      'expires': time.monotonic()+GRANT_SECONDS, 'state': 'issued', 'job_id': None}
             self.grant = grant
             return {'grant_id': grant['id'], 'plan_id': grant['plan_id'], 'request_id': grant['request_id'],
@@ -316,8 +357,7 @@ class PhotoKitRenderSources:
                 return False
             if g['mode']=='native_local':
                 try:
-                    report, _ = self.native.production._playback_snapshot(db,g['revision'],time.time())
-                    if report['manifest']['plan_id']!=g['plan_id']:return False
+                    self._native_report(db,g['native_plan'])
                 except ValueError:return False
             for identity, spans in g['intervals'].items():
                 bound = g['agents'].get(identity)
@@ -469,14 +509,13 @@ class PhotoKitRenderSources:
                 raise PermissionError('Exact native render execution grant required')
             owner=g['native_owner']
             with self.r.db() as db:
-                report, _ = self.native.production._playback_snapshot(db,g['revision'],time.time())
-            if report['manifest']['plan_id']!=plan['plan_id']:
-                raise ValueError('Current composition manifest changed')
+                report=self._native_report(db,plan)
             refs=[{'asset_id':asset,'revision':rev,'local_identifier':local}
                   for (asset,rev),(_,local) in sorted(g['agents'].items())]
+            wire='render' if report['manifest']['schema_version']==2 else 'playback'
             scope={'job_id':job['job_id'],'composition_revision':g['revision'],
                    'plan_id':g['plan_id'],'request_id':g['request_id'],
-                   'playback':{'session_id':job['job_id'],'manifest_id':report['manifest_id'],
+                   wire:{'session_id':job['job_id'],'manifest_id':report['manifest_id'],
                                'manifest':report['manifest'],'sources':refs,'deadline_seconds':180}}
             key=secrets.token_hex(24)
             fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
@@ -514,15 +553,18 @@ class PhotoKitRenderSources:
             raise HTTPException(410,'Render source lease inactive') from None
         return lease
 
-    def claim(self, owner, native_local=False):
+    def claim(self, owner, native_local=False,native_multitrack=False):
         with self.lock:
             now = time.monotonic()
             self.workers = {a:t for a,t in self.workers.items() if now-t<120}
             self.workers[owner] = now
             self.native_workers = {a:t for a,t in self.native_workers.items() if now-t<120}
             if native_local:self.native_workers[owner]=now
+            self.multitrack_workers={a:t for a,t in self.multitrack_workers.items() if now-t<120}
+            if native_local and native_multitrack:self.multitrack_workers[owner]=now
             for key, lease in self.sessions.items():
-                if lease.owner!=owner or lease.state!='queued' or (lease.native_output and not native_local):
+                if (lease.owner!=owner or lease.state!='queued' or (lease.native_output and not native_local)
+                        or ('render' in lease.scope and not native_multitrack)):
                     continue
                 try:
                     self._active(owner,key)
@@ -574,15 +616,19 @@ class PhotoKitRenderSources:
                 lease.state='failed'
                 raise HTTPException(409,'Render source receipt mismatch')
             if lease.native_output:
-                expected={s['asset_id'] for s in lease.scope['playback']['sources']}
+                wire=lease.scope.get('render') or lease.scope['playback']
+                expected={s['asset_id'] for s in wire['sources']}
                 hashes=body.source_hashes
                 if not hashes or set(hashes)!=expected or not all(re.fullmatch(r'[a-f0-9]{64}',h) for h in hashes.values()):
                     lease.state='failed'
                     raise HTTPException(409,'Native original provenance mismatch')
                 lease.source_hashes=dict(hashes)
+                if 'render' in lease.scope and body.fidelity is None:
+                    lease.state='failed'
+                    raise HTTPException(409,'Native independent track fidelity required')
                 if body.fidelity is not None:
                     try:
-                        lease.fidelity=bound_fidelity(body.fidelity,lease.scope['playback']['manifest'],body.sha256)
+                        lease.fidelity=bound_fidelity(body.fidelity,wire['manifest'],body.sha256)
                     except ValueError as exc:
                         lease.state='failed'
                         raise HTTPException(409,str(exc)) from None
@@ -635,11 +681,11 @@ class PhotoKitRenderExecutor(RenderExecutor):
             raise ValueError('Saved render plan changed')
         return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit(revision,plan_id,confirmed,mode=mode),mode=mode)
 
-    def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None):
+    def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None,mode='source_transfer'):
         plan = build_track_render_plan(self.production.get_track_draft(draft_id,revision),output)
         if plan['plan_id']!=plan_id:
             raise ValueError('Saved track render plan changed')
-        return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit_tracks(draft_id,revision,plan_id,confirmed,output))
+        return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit_tracks(draft_id,revision,plan_id,confirmed,output,mode=mode),mode=mode)
 
     def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, cancel_event=None, alignment_review=False):
         """No source may stream without the owner-issued exact PhotoKit grant."""
@@ -707,7 +753,7 @@ def install(app, native, require_auth, output, root):
             plan = build_track_render_plan(native.production.get_track_draft(draft_id,body.revision))
             if plan['plan_id']!=body.plan_id:
                 raise ValueError('Saved track render plan changed')
-            return sources.issue(plan,body.confirmed)
+            return sources.issue(plan,body.confirmed,body.mode)
         return guarded(issue)
 
     @app.delete('/api/media/render-grants/{key}')
@@ -717,7 +763,7 @@ def install(app, native, require_auth, output, root):
 
     @app.post('/api/media/agent/render-sources/claim')
     def claim(req:Request,body:NativeClaim|None=None):
-        return sources.claim(native.authenticate(req),bool(body and body.native_local))
+        return sources.claim(native.authenticate(req),bool(body and body.native_local),bool(body and body.native_multitrack))
 
     @app.post('/api/media/agent/render-sources/{key}/active')
     def active(req:Request,key:str):

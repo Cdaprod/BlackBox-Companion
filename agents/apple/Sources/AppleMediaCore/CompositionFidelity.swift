@@ -126,11 +126,13 @@ import AudioToolbox
         let scale=min(Double(width)/Double(job.width),Double(height)/Double(job.height))
         let w=max(2,Int((Double(job.width)*scale).rounded())),h=max(2,Int((Double(job.height)*scale).rounded()))
         var rows:[[String:Any]]=[]
-        for segment in job.segments {
+        let independent=job.dialogueSegments != nil
+        let intervals=job.segments.map{($0,independent ? "picture":"coupled")}+(job.dialogueSegments ?? []).map{($0,"dialogue")}
+        for (segment,role) in intervals {
             try await check()
             guard let source=originals[segment.assetID] else {throw PlaybackError.unavailable}
             var frames:[[String:Any]]=[]
-            for numerator in [1,2,3] {
+            for numerator in role=="dialogue" ? []:[1,2,3] {
                 let offset=segment.duration*Int64(numerator)/4
                 try await check()
                 let (a,at)=try await picture(source,segment.start+offset,width:w,height:h)
@@ -145,7 +147,7 @@ import AudioToolbox
             }
             let length=min(Int64(1_200_000),segment.duration/2),offset=(segment.duration-length)/2
             var audio:[String:Any]=["state":"insufficient"]
-            if !job.preserveAudio {audio=["state":"removed"]}
+            if role=="picture" || !job.preserveAudio {audio=["state":"removed"]}
             else if length>=240_000 {
                 try await check()
                 let a=try await pcm(source,start:segment.start+offset,duration:length,check:check)
@@ -155,10 +157,12 @@ import AudioToolbox
                 else {audio=["state":"mismatch"]}
             }
             audio["offset_us"]=offset;audio["duration_us"]=length
-            rows.append(["asset_id":segment.assetID,"revision":segment.revision,"source_start_us":segment.start,
-                "timeline_start_us":segment.offset,"duration_us":segment.duration,"frames":frames,"audio":audio])
+            var row:[String:Any]=["asset_id":segment.assetID,"revision":segment.revision,"source_start_us":segment.start,
+                "timeline_start_us":segment.offset,"duration_us":segment.duration,"frames":frames,"audio":audio]
+            if independent {row["role"]=role;if role=="picture" {row.removeValue(forKey:"audio")}}
+            rows.append(row)
         }
         try await check()
-        return ["schema_version":1,"method":"native_decoded_interval_samples_v1","segments":rows]
+        return ["schema_version":independent ? 2:1,"method":independent ? "native_independent_tracks_v2":"native_decoded_interval_samples_v1","segments":rows]
     }
 }

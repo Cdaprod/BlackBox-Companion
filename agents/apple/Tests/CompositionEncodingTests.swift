@@ -118,21 +118,83 @@ final class CompositionEncodingTests: XCTestCase {
         }.max() ?? 0
     }
 
-    private func job(width: Int, height: Int) throws -> PlaybackJob {
+    private func job(width: Int, height: Int, independent:Bool=false) throws -> PlaybackJob {
         let a=String(repeating:"a",count:64), b=String(repeating:"b",count:64), h=String(repeating:"c",count:64)
         func segment(_ id: String,_ start: Int,_ offset: Int) -> [String:Any] {
             ["source":["asset_id":id,"revision":"fixture-r1"],"source_start_us":start,
              "source_end_us":start+600_000,"timeline_start_us":offset,"duration_us":600_000]
         }
-        let manifest: [String:Any] = ["schema_version":1,"composition_revision":h,"plan_id":h,
+        var manifest: [String:Any] = ["schema_version":1,"composition_revision":h,"plan_id":h,
             "duration_us":1_800_000,"rate":1_000_000,"surface":"native_apple_agent","network_allowed":false,
             "canvas":["width":width,"height":height,"fit":"contain"],"audio":"preserve",
             "segments":[segment(a,1_200_000,0),segment(b,200_000,600_000),segment(a,200_000,1_200_000)],
             "captions":[]]
-        return try PlaybackJob.parse(["session_id":String(repeating:"d",count:32),"manifest_id":h,
+        if independent {
+            manifest["schema_version"]=2;manifest["surface"]="native_apple_render"
+            manifest["dialogue_segments"]=[segment(a,200_000,0),segment(a,1_200_000,600_000),segment(a,200_000,1_200_000)]
+        }
+        let raw:[String:Any] = ["session_id":String(repeating:"d",count:32),"manifest_id":h,
             "manifest":manifest,"deadline_seconds":180,"sources":[
                 ["asset_id":a,"revision":"fixture-r1","local_identifier":"a"],
-                ["asset_id":b,"revision":"fixture-r1","local_identifier":"b"]]])
+                ["asset_id":b,"revision":"fixture-r1","local_identifier":"b"]]]
+        if independent {
+            XCTAssertThrowsError(try PlaybackJob.parse(raw))
+            var invalid=raw;var m=manifest;m["network_allowed"]=true;invalid["manifest"]=m
+            XCTAssertThrowsError(try PlaybackJob.parseRender(invalid))
+            m=manifest;m["dialogue_segments"]=[segment(a,200_000,600_000)];invalid["manifest"]=m
+            XCTAssertThrowsError(try PlaybackJob.parseRender(invalid))
+            return try PlaybackJob.parseRender(raw)
+        }
+        return try PlaybackJob.parse(raw)
+    }
+
+    @MainActor func testRenderOnlyIndependentDialogueOverBRoll() async throws {
+        let ffmpeg=try tool("ffmpeg")
+        let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("NativeTrackFixture-"+UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer {try? fm.removeItem(at:root)}
+        let a=root.appendingPathComponent("a.mp4"),b=root.appendingPathComponent("b.mp4")
+        try source(ffmpeg,a,colors:["red","green"],frequencies:[440,660])
+        try source(ffmpeg,b,colors:["blue","yellow"],frequencies:[880,1100])
+        let spec=try job(width:1280,height:720,independent:true)
+        XCTAssertEqual(spec.dialogueSegments?.count,3)
+        let prepared=try await CompositionPlayback.assemble(spec,seconds:20,resolveOriginal:{s,_ in
+            AVURLAsset(url:s.localIdentifier=="a" ? a:b)
+        },sourcesCurrent:{true})
+        var outputURL:URL?
+        try await CompositionEncoding.withOutput(prepared,maximumBytes:8*1024*1024,seconds:60,authorize:{},consume:{output in
+            outputURL=output
+            let originals=["a":AVURLAsset(url:a),"b":AVURLAsset(url:b)]
+            let refs=Dictionary(uniqueKeysWithValues:spec.sources.map{($0.assetID,originals[$0.localIdentifier]!)})
+            let evidence=try await CompositionFidelity.observe(spec,originals:refs,output:output,check:{})
+            XCTAssertEqual(evidence["schema_version"] as? Int,2)
+            XCTAssertEqual(evidence["method"] as? String,"native_independent_tracks_v2")
+            let rows=try XCTUnwrap(evidence["segments"] as? [[String:Any]])
+            XCTAssertEqual(rows.count,6)
+            for (index,row) in rows.enumerated() {
+                let frames=try XCTUnwrap(row["frames"] as? [[String:Any]])
+                if index<3 {
+                    XCTAssertEqual(row["role"] as? String,"picture")
+                    XCTAssertNil(row["audio"]);XCTAssertEqual(frames.count,3)
+                    XCTAssertTrue(frames.allSatisfy{($0["rgb_mae_ppm"] as? Int ?? 1000000)<=80000})
+                } else {
+                    XCTAssertEqual(row["role"] as? String,"dialogue")
+                    XCTAssertTrue(frames.isEmpty)
+                    let audio=try XCTUnwrap(row["audio"] as? [String:Any])
+                    XCTAssertTrue(["matched","ambiguous"].contains(audio["state"] as? String ?? ""))
+                    XCTAssertGreaterThanOrEqual(audio["correlation_ppm"] as? Int ?? 0,900000)
+                }
+            }
+            let picture=try frame(ffmpeg,output,0.9)
+            XCTAssertGreaterThan(picture[2],200)
+            let wanted=try audio(ffmpeg,a,1.4)
+            let actual=try audio(ffmpeg,output,0.8)
+            let unwanted=try audio(ffmpeg,b,0.4)
+            XCTAssertGreaterThan(correlation(wanted,actual),0.95)
+            XCTAssertLessThan(abs(correlation(unwanted,actual)),0.1)
+            _=try command(ffmpeg,["-nostdin","-v","error","-xerror","-i",output.path,"-f","null","-"])
+        })
+        XCTAssertFalse(fm.fileExists(atPath:try XCTUnwrap(outputURL).deletingLastPathComponent().path))
     }
 
     @MainActor func testExactNativeIntervalsInTwoCanvasesAndCleanup() async throws {

@@ -468,3 +468,89 @@ def test_multitrack_picture_fidelity_rejects_wrong_pts_even_for_identical_pixels
     assert _picture_fidelity((pixels,1200000),(pixels,3300000),row,250000)['state']=='mismatch'
     assert _picture_fidelity(None,(pixels,3250000),row,250000)['state']=='insufficient'
     assert _picture_fidelity((pixels,1250000),(bytes(12),3250000),row,250000)['state']=='mismatch'
+
+
+def test_native_independent_tracks_grant_receipt_and_no_source_transfer(provider,tmp_path,monkeypatch):
+    import copy,json,subprocess
+    from bridge.multitrack_render import build_track_render_plan
+    from bridge.render_executor import encoding_command
+    from test_multitrack_render import draft
+    native,composition,service,app,paths,sources,owner=provider
+    d=draft(paths)
+    d.update(draft_id='d'*64,revision_id='e'*64)
+    d['content']['profile']='personal_story'
+    monkeypatch.setattr(native.production,'get_track_draft',lambda *args:d)
+    monkeypatch.setattr(native.production,'_read_track_revision',lambda *args:d)
+    with native.r.db() as db:
+        db.execute('INSERT INTO editorial_track_drafts VALUES(?,?,?,?)',(d['draft_id'],'fixture',d['revision_id'],time.time()))
+    p=build_track_render_plan(d)
+    endpoint='/api/media/editorial/track-drafts/'+d['draft_id']
+    body={'plan_id':p['plan_id'],'revision':d['revision_id'],'confirmed':True,'mode':'native_local'}
+    headers={'x-test':'owner'}
+    before={asset:file_digest(path) for asset,path in paths.items()}
+    segments=p['plan']['segments']+p['plan']['dialogue_segments']
+    inputs=[paths[s['source']['asset_id']] for s in segments]
+    output=tmp_path/'native-track-fixture.mp4'
+    subprocess.run(encoding_command(p['plan'],inputs,[probe(x) for x in inputs])+['-y',str(output)],check=True,capture_output=True)
+    with TestClient(app) as client:
+        sources.claim(owner,native_local=True)
+        assert client.post(endpoint+'/render-grant',headers=headers,json=body).status_code==409
+        sources.claim(owner,native_local=True,native_multitrack=True)
+        assert client.post(endpoint+'/renders',headers=headers,json=body).status_code==403
+        d['content']['profile']='blackbox_stock'
+        assert client.post(endpoint+'/render-grant',headers=headers,json=body).status_code==409
+        d['content']['profile']='personal_story'
+        grant=client.post(endpoint+'/render-grant',headers=headers,json=body)
+        assert grant.status_code==200,grant.text
+        assert not grant.json()['network_allowed'] and not grant.json()['temporary_processing_copy']
+        assert client.post(endpoint+'/renders',headers=headers,json={**body,'mode':'source_transfer'}).status_code==403
+        job=client.post(endpoint+'/renders',headers=headers,json=body)
+        assert job.status_code==200,job.text
+        key=job.json()['job_id'];deadline=time.monotonic()+10;work=None
+        while time.monotonic()<deadline:
+            assert sources.claim(owner,native_local=True)['job'] is None
+            work=sources.claim(owner,native_local=True,native_multitrack=True)['job']
+            if work:break
+            time.sleep(.05)
+        assert work and 'render' in work and 'playback' not in work and 'acquisition' not in work
+        manifest=work['render']['manifest']
+        assert manifest['schema_version']==2 and manifest['surface']=='native_apple_render'
+        assert manifest['plan_id']==p['plan_id'] and manifest['network_allowed'] is False
+        assert len(manifest['segments'])==3 and len(manifest['dialogue_segments'])==1
+        assert manifest['captions']==[]
+        evidence=fidelity_fixture({'segments':manifest['segments']+manifest['dialogue_segments']})
+        evidence.update(schema_version=2,method='native_independent_tracks_v2')
+        for i,row in enumerate(evidence['segments']):
+            if i<len(manifest['segments']):row['role']='picture';row.pop('audio')
+            else:row['role']='dialogue';row['frames']=[]
+        wrong=copy.deepcopy(evidence);wrong['segments'][-1]['role']='picture'
+        with pytest.raises(ValueError,match='track role changed'):
+            bound_fidelity(FidelityEvidence.model_validate(wrong),manifest,'f'*64)
+        wrong=copy.deepcopy(evidence);wrong['segments'][-1]['asset_id']=manifest['segments'][1]['source']['asset_id']
+        with pytest.raises(ValueError,match='source interval changed'):
+            bound_fidelity(FidelityEvidence.model_validate(wrong),manifest,'f'*64)
+        raw=output.read_bytes()
+        for offset in range(0,len(raw),CHUNK):
+            part=raw[offset:offset+CHUNK]
+            sources.chunk(owner,work['session_id'],Chunk(offset=offset,data=base64.b64encode(part).decode()))
+        receipt=Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True,source_hashes=before,fidelity=evidence)
+        assert sources.complete(owner,work['session_id'],receipt)['state']=='ready'
+        result=wait(service,key)
+        assert result['state']=='completed',result
+        assert result['mode']=='native_local' and result['source_content_sha256']==before
+        assert result['native_fidelity']['status']=='sampled_match'
+        assert result['native_fidelity']['artifact_sha256']==result['artifact']['sha256']
+        meta=json.loads(service.output(key,'metadata').read_text())
+        assert meta['lineage']['native_fidelity']==result['native_fidelity']
+        assert meta['lineage']['audio_policy']=='independent_dialogue_only'
+        assert 'Synthetic spoken passage' in service.output(key,'captions').read_text()
+        assert not result['publishing_allowed']
+        service.release_temporary(key)
+        # Current revision is a separate authority fence, even if plan data matches.
+        with native.r.db() as db:db.execute('UPDATE editorial_track_drafts SET current_revision=? WHERE id=?',('f'*64,d['draft_id']))
+        assert client.post(endpoint+'/render-grant',headers=headers,json=body).status_code==409
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+    assert not sources.sessions and not list(sources.root.iterdir()) and not list(service.root.glob('.work-*'))
+    assert before=={asset:file_digest(path) for asset,path in paths.items()}

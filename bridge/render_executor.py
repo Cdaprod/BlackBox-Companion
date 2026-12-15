@@ -614,8 +614,10 @@ class RenderExecutor:
             raise
         return self.status(key)
 
-    def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None):
+    def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None,mode='source_transfer'):
         """Use the existing executor admission, queue, recovery and artifact registry."""
+        if mode not in ('source_transfer','native_local') or (mode=='native_local' and not callable(getattr(self,'receive_native_output',None))):
+            raise ValueError('Unsupported track render execution mode')
         if confirmed is not True:raise ValueError('Explicit render confirmation required')
         draft=self.production.get_track_draft(draft_id,revision)
         plan=build_track_render_plan(draft,output)
@@ -626,10 +628,10 @@ class RenderExecutor:
             completed=db.execute("SELECT payload FROM render_jobs WHERE revision=? AND state='completed' ORDER BY rowid DESC",(revision,)).fetchall()
         for raw in completed:
             old=json.loads(raw[0]);path=self.root/old['job_id']/'video.mp4'
-            if old['plan_id']==plan_id and path.is_file() and file_digest(path,lambda:self._check(plan,request,event))==old['artifact']['sha256']:return old
+            if old['plan_id']==plan_id and old.get('mode','source_transfer')==mode and path.is_file() and file_digest(path,lambda:self._check(plan,request,event))==old['artifact']['sha256']:return old
         self._admit()
         key=uuid.uuid4().hex
-        job={'job_id':key,'revision':revision,'plan_id':plan_id,'request_id':request['request_id'],'state':'queued','progress':0.,'error':None,'media_written':False,'publishing_allowed':False,'kind':'editorial_multitrack_render'}
+        job={'job_id':key,'revision':revision,'plan_id':plan_id,'request_id':request['request_id'],'state':'queued','progress':0.,'error':None,'media_written':False,'publishing_allowed':False,'kind':'editorial_multitrack_render','mode':mode}
         try:
             self._save(job)
             task=threading.Thread(target=self._run,args=(job,plan,request,event),daemon=True)

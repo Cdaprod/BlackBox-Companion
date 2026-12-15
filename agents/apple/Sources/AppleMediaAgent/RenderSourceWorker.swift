@@ -110,10 +110,12 @@ import AppleMediaCore
         }
         guard let key=raw["session_id"] as? String,hex(key,48),
               hex(raw["execution_grant"],48),hex(raw["request_id"],64),
-              let manifest=raw["playback"] as? [String:Any],
+              let manifest=(raw["render"] ?? raw["playback"]) as? [String:Any],
               let maximum=raw["max_bytes"] as? Int,(1024...64*1024*1024).contains(maximum)
         else {throw Failure.invalid}
-        let job=try PlaybackJob.parse(manifest)
+        guard (raw["render"]==nil) != (raw["playback"]==nil) else {throw Failure.invalid}
+        let job=try raw["render"] != nil ? PlaybackJob.parseRender(manifest):PlaybackJob.parse(manifest)
+        guard (job.dialogueSegments != nil)==(raw["render"] != nil) else {throw Failure.invalid}
         guard job.sessionID==raw["job_id"] as? String,job.planID==raw["plan_id"] as? String,
               job.compositionRevision==raw["composition_revision"] as? String else {throw Failure.invalid}
         let route="api/media/agent/render-sources/"+key

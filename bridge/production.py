@@ -145,7 +145,7 @@ class ExecuteRender(BaseModel):
 class ExecuteCompositionRender(ExecuteRender):
     mode:Literal['source_transfer','native_local']='source_transfer'
 
-class ExecuteTrackRender(ExecuteRender):
+class ExecuteTrackRender(ExecuteCompositionRender):
     revision:str=Field(pattern='^[a-f0-9]{64}$')
 
 class SaveSeedDiscovery(BaseModel):
@@ -2113,7 +2113,7 @@ def install(app,production,require_auth):
     @app.post('/api/media/editorial/track-drafts/{draft_id}/renders')
     def start_track_render(req:Request,draft_id:str,body:ExecuteTrackRender):
         require_auth(req)
-        try:return executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed)
+        try:return executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed,mode=body.mode) if body.mode=='native_local' else executor().submit_tracks(draft_id,body.revision,body.plan_id,body.confirmed)
         except PermissionError as error:raise HTTPException(403,str(error))
         except ValueError as error:raise HTTPException(409,str(error))
 
