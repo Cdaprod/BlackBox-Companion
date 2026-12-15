@@ -2243,6 +2243,41 @@ function openCompositionSource(asset,interval){
  }
  panel.select(asset,interval);selectAssetSection('asset-workbench');panel.scrollIntoView({block:'start',behavior:'smooth'});
 }
+function addSeedDiscovery(body,asset,card){
+ const button=document.createElement('button');button.type='button';button.className='btn small';button.textContent='Find related scenes';
+ const panel=document.createElement('section');panel.hidden=true;panel.className='notice';
+ const status=document.createElement('p');status.setAttribute('role','status');
+ const content=document.createElement('div');panel.append(status,content);body.append(button,panel);
+ button.onclick=async()=>{
+  if(card.sourceStale)return;
+  button.disabled=true;panel.hidden=false;content.replaceChildren();status.textContent='Checking current source evidence…';
+  try{
+   const path='/api/media/assets/'+encodeURIComponent(asset.asset_id)+'/seed-discovery';
+   const result=await requestBridge(path+'?revision='+encodeURIComponent(asset.revision)+'&limit=6');
+   if(card.sourceStale||result.seed_asset_id!==asset.asset_id||result.seed_revision!==asset.revision)throw Error('Seed source changed; refresh this view');
+   if(!result.candidate_id){status.textContent='Related scenes unavailable: '+result.state.replaceAll('_',' ');return}
+   const sources=result.sources||[], intervals=result.scene_intervals||[];
+   status.textContent=sources.length+' related recordings · '+intervals.length+' evidence intervals · candidate only';
+   const list=document.createElement('ol');
+   for(const source of sources){
+    const item=document.createElement('li');item.textContent=(source.filename||source.asset_id)+' · '+(source.scene_intervals?.length||0)+' timed intervals';list.append(item)
+   }
+   content.append(list);
+   if(intervals.length){
+    const review=document.createElement('button');review.type='button';review.className='btn';review.textContent='Review related sequence';
+    review.onclick=()=>{try{openCutReview({manifest:{title:'Related scene candidates',beats:intervals},source_states:intervals.map(()=> 'current_reference')})}catch(e){status.textContent=e.message}};
+    content.append(review)
+   }
+   const save=document.createElement('button');save.type='button';save.className='btn';save.textContent='Save reviewed related group';
+   save.onclick=async()=>{if(card.sourceStale)return;save.disabled=true;try{
+    await requestBridge(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:asset.revision,candidate_id:result.candidate_id,limit:6,confirmed:true})});
+    status.textContent='Related group saved for private review.';save.textContent='Group saved'
+   }catch(e){status.textContent=e.message;save.disabled=false}};
+   content.append(save)
+  }catch(e){status.textContent='Related scenes unavailable: '+e.message}
+  finally{button.disabled=false}
+ }
+}
 function mediaAssetCard(asset,selection=null){
  let interval=null;
  if(selection){
@@ -2281,6 +2316,7 @@ function mediaAssetCard(asset,selection=null){
    return {url:expected}
   }:null});
  if(asset.media_type==='video'&&Number.isFinite(Number(asset.duration))&&Number(asset.duration)>0){
+  if(asset.source==='apple_photos'&&!selection)addSeedDiscovery(body,asset,card);
   const add=document.createElement('button');add.type='button';add.className='btn small composition-add';add.textContent='Add to composition';
   add.setAttribute('aria-label','Add '+asset.filename+' to composition');
   add.disabled=!!card.sourceStale;card.compositionAdd=add;add.onclick=()=>{if(!card.sourceStale)openCompositionSource({...asset,...(card.metadataContext||{})},interval)};body.append(add)

@@ -76,6 +76,14 @@ def test_event_workspace_shows_private_review_modes():
             calls.append((r.request.method,path))
             if path=='/':return r.fulfill(body=(root/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
             if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
+            if path.endswith('/seed-discovery'):
+                if r.request.method=='POST':
+                    assert r.request.post_data_json['candidate_id']=='c'*64
+                    return r.fulfill(json=dict(saved=True))
+                interval=dict(asset_id='a'*64,revision='r1',start_us=0,end_us=1000000)
+                return r.fulfill(json=dict(seed_asset_id='a'*64,seed_revision='r1',candidate_id='c'*64,
+                    sources=[dict(asset_id='a'*64,scene_intervals=[interval]),dict(asset_id='b'*64,scene_intervals=[])],
+                    scene_intervals=[interval],state='reviewable'))
             payload={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),
                 '/api/media/discoveries/capture-sessions':dict(sessions=[dict(start_ms=0,end_ms=3_000_000)]),
                 '/api/media/discoveries/event-reviews':dict(events=[event]),'/api/media/card-context':dict(assets=assets),
@@ -110,6 +118,14 @@ def test_event_workspace_shows_private_review_modes():
         expect(card).to_have_count(0)
         page.get_by_role('button',name='Restore hidden candidate').click()
         expect(card).to_have_count(1)
+        page.evaluate("""() => {const c=window.CompanionLibraryHost.mediaAssetCard({asset_id:'a'.repeat(64),revision:'r1',source:'apple_photos',
+            media_type:'video',filename:'Seed.mov',duration:10,context:{}});c.id='seed-fixture';document.body.append(c)}""")
+        seed=page.locator('#seed-fixture')
+        seed.get_by_role('button',name='Find related scenes').click()
+        expect(seed.get_by_text('2 related recordings',exact=False)).to_be_visible()
+        expect(seed.get_by_role('button',name='Review related sequence')).to_be_visible()
+        seed.get_by_role('button',name='Save reviewed related group').click()
+        expect(seed.get_by_text('Related group saved for private review.')).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
         assert not [x for x in calls if x[0]=='POST' and ('browser-previews' in x[1] or '/api/portal/sync' in x[1])]
         assert not errors,errors
