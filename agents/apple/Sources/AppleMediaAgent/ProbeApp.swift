@@ -499,7 +499,14 @@ import Darwin
               ContinuousClock.now>=nextRenderSourcePoll else {return false}
         busy=true;defer {busy=false}
         do {
-            let reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable],timeout:5)
+            let reply:[String:Any]
+            do {
+                reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable],timeout:5)
+            } catch CompanionClient.ClientError.response(422) {
+                // Older bridge schema rejected the request before claiming work.
+                // Preserve rollback compatibility; do not retry ambiguous transport failures.
+                reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable],timeout:5)
+            }
             guard let job=reply["job"] as? [String:Any] else {return false}
             do {
                 let local=job["mode"] as? String == "native_local"
