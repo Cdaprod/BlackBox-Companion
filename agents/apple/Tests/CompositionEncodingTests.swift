@@ -17,6 +17,26 @@ final class CompositionEncodingTests: XCTestCase {
         XCTAssertEqual(CompositionEncoding.failureCode(URLError(.timedOut)),"transport_error_-1001")
     }
 
+    @MainActor func testNormalize44kAudioWithoutVideoReencoding() async throws {
+        let ffmpeg=try tool("ffmpeg"), ffprobe=try tool("ffprobe")
+        let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("NativeAudioFixture-"+UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer {try? fm.removeItem(at:root)}
+        let input=root.appendingPathComponent("original.mp4"),output=root.appendingPathComponent("normalized.mp4")
+        _=try command(ffmpeg,["-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=320x240:r=30:d=2",
+            "-f","lavfi","-i","sine=frequency=440:sample_rate=44100:duration=2",
+            "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-ar","44100","-shortest",input.path])
+        try await CompositionEncoding.normalizeAudio(input,to:output,maximumBytes:8*1024*1024,check:{})
+        func videoHash(_ url:URL)throws->Data {
+            try command(ffmpeg,["-v","error","-i",url.path,"-map","0:v:0","-c","copy","-f","hash","-hash","sha256","pipe:1"])
+        }
+        XCTAssertEqual(try videoHash(input),try videoHash(output))
+        let rate=try command(ffprobe,["-v","error","-select_streams","a:0","-show_entries","stream=sample_rate","-of","default=nw=1:nk=1",output.path])
+        XCTAssertEqual(String(decoding:rate,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines),"48000")
+        XCTAssertGreaterThan(correlation(try audio(ffmpeg,input,0.5),try audio(ffmpeg,output,0.5)),0.95)
+        _=try command(ffmpeg,["-v","error","-xerror","-i",output.path,"-f","null","-"])
+    }
+
     private func command(_ executable: String, _ args: [String]) throws -> Data {
         let process = Process()
         let pipe = Pipe()

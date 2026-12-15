@@ -99,7 +99,7 @@ import CryptoKit
                   let attrs=try? fm.attributesOfItem(atPath:dir.path),attrs[.posixPermissions] as? Int == 0o700,
                   attrs[.ownerAccountID] as? Int == Int(getuid()),
                   let children=try? fm.contentsOfDirectory(at:dir,includingPropertiesForKeys:[.isRegularFileKey,.isSymbolicLinkKey]),
-                  children.allSatisfy({item in item.lastPathComponent=="video.mp4" &&
+                  children.allSatisfy({item in ["video.mp4","normalized.mp4"].contains(item.lastPathComponent) &&
                       (try? item.resourceValues(forKeys:[.isRegularFileKey,.isSymbolicLinkKey])).map{$0.isRegularFile==true && $0.isSymbolicLink==false}==true})
             else {continue}
             try? fm.removeItem(at:dir)
@@ -127,7 +127,7 @@ import CryptoKit
         try await check()
         let fm = FileManager.default
         let free=try fm.temporaryDirectory.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
-        guard free>Int64(maximumBytes)+128*1024*1024 else {throw Failure.capacity}
+        guard free>2*Int64(maximumBytes)+128*1024*1024 else {throw Failure.capacity}
         let directory = fm.temporaryDirectory.appendingPathComponent(
             "CompanionCompositionEncoding-"+UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: directory, withIntermediateDirectories: false,
@@ -172,9 +172,17 @@ import CryptoKit
             guard exporter.status == .completed else { throw exporter.error ?? Failure.export }
             let size = try output.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             guard size > 0, size <= maximumBytes else { throw Failure.capacity }
-            try await verify(output, prepared: prepared)
+            var validated=output
+            do {try await verify(output,prepared:prepared)}
+            catch Failure.output_audio_rate {
+                let normalized=directory.appendingPathComponent("normalized.mp4")
+                try await normalizeAudio(output,to:normalized,maximumBytes:maximumBytes,check:check)
+                try await verify(normalized,prepared:prepared)
+                try fm.removeItem(at:output)
+                validated=normalized
+            }
             try await check()
-            let result = try await consume(output)
+            let result = try await consume(validated)
             try await check()
             try fm.removeItem(at: directory)
             return result
@@ -183,6 +191,94 @@ import CryptoKit
             if fm.fileExists(atPath: directory.path) { try fm.removeItem(at: directory) }
             throw error
         }
+    }
+
+    /// AVAssetExportSession may retain a source's 44.1 kHz rate. Remux
+    /// compressed video unchanged and explicitly encode only the audio at 48 kHz.
+    /// The existing native+bridge reservation covers two simultaneous bounded files;
+    /// the intermediate is removed before any upload.
+    static func normalizeAudio(_ input:URL,to output:URL,maximumBytes:Int,
+                               check:@escaping @MainActor () async throws->Void) async throws {
+        try await check()
+        let asset=AVURLAsset(url:input)
+        let videos=try await asset.loadTracks(withMediaType:.video)
+        let audios=try await asset.loadTracks(withMediaType:.audio)
+        guard videos.count==1, audios.count==1,let video=videos.first,let audio=audios.first,
+              let videoFormat=try await video.load(.formatDescriptions).first,
+              let audioFormat=try await audio.load(.formatDescriptions).first,
+              let audioInfo=CMAudioFormatDescriptionGetStreamBasicDescription(audioFormat)?.pointee,
+              (1...2).contains(audioInfo.mChannelsPerFrame) else {throw Failure.output_audio_count}
+        let reader=try AVAssetReader(asset:asset)
+        let videoOutput=AVAssetReaderTrackOutput(track:video,outputSettings:nil)
+        let audioOutput=AVAssetReaderTrackOutput(track:audio,outputSettings:[
+            AVFormatIDKey:kAudioFormatLinearPCM,AVLinearPCMBitDepthKey:16,
+            AVLinearPCMIsFloatKey:false,AVLinearPCMIsBigEndianKey:false,
+            AVLinearPCMIsNonInterleaved:false])
+        videoOutput.alwaysCopiesSampleData=false
+        audioOutput.alwaysCopiesSampleData=false
+        let writer=try AVAssetWriter(outputURL:output,fileType:.mp4)
+        writer.shouldOptimizeForNetworkUse=true
+        let videoInput=AVAssetWriterInput(mediaType:.video,outputSettings:nil,sourceFormatHint:videoFormat)
+        let audioInput=AVAssetWriterInput(mediaType:.audio,outputSettings:[
+            AVFormatIDKey:kAudioFormatMPEG4AAC,AVSampleRateKey:48_000,
+            AVNumberOfChannelsKey:Int(audioInfo.mChannelsPerFrame),
+            AVEncoderBitRateKey:128_000*Int(audioInfo.mChannelsPerFrame)])
+        guard reader.canAdd(videoOutput),reader.canAdd(audioOutput),
+              writer.canAdd(videoInput),writer.canAdd(audioInput) else {throw Failure.output_audio_rate}
+        reader.add(videoOutput);reader.add(audioOutput)
+        writer.add(videoInput);writer.add(audioInput)
+        try await check()
+        guard reader.startReading(),writer.startWriting() else {throw reader.error ?? writer.error ?? Failure.export}
+        writer.startSession(atSourceTime:.zero)
+        var complete=false
+        defer {if !complete {reader.cancelReading();writer.cancelWriting()}}
+        let streams=[(videoOutput,videoInput),(audioOutput,audioInput)]
+        var finished=[false,false]
+        var nextCheck=ContinuousClock.now
+        while finished.contains(false) {
+            try Task.checkCancellation()
+            if ContinuousClock.now>=nextCheck {
+                try await check()
+                nextCheck=ContinuousClock.now.advanced(by:.milliseconds(500))
+                if let size=try? output.resourceValues(forKeys:[.fileSizeKey]).fileSize,size>maximumBytes {
+                    throw Failure.capacity
+                }
+            }
+            guard writer.status == .writing,reader.status == .reading || reader.status == .completed
+            else {throw writer.error ?? reader.error ?? Failure.export}
+            var progressed=false
+            for i in streams.indices where !finished[i] && streams[i].1.isReadyForMoreMediaData {
+                if let sample=streams[i].0.copyNextSampleBuffer() {
+                    guard streams[i].1.append(sample) else {throw writer.error ?? Failure.export}
+                } else {
+                    streams[i].1.markAsFinished();finished[i]=true
+                }
+                progressed=true
+            }
+            if !progressed {try await Task.sleep(nanoseconds:10_000_000)}
+        }
+        guard reader.status == .completed else {throw reader.error ?? Failure.export}
+        try await check()
+        let watchdog=Task { @MainActor ()->Error? in
+            while !Task.isCancelled {
+                do {try await Task.sleep(nanoseconds:250_000_000)} catch {return nil}
+                do {try await check()} catch {
+                    if monitorCancelled(error,taskCancelled:Task.isCancelled){return nil}
+                    writer.cancelWriting();return error
+                }
+            }
+            return nil
+        }
+        await withTaskCancellationHandler(operation:{
+            await withCheckedContinuation{(done:CheckedContinuation<Void,Never>) in writer.finishWriting{done.resume()}}
+        },onCancel:{writer.cancelWriting()})
+        watchdog.cancel()
+        if let error=await watchdog.value {throw error}
+        try await check()
+        let bytes=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+        guard writer.status == .completed else {throw writer.error ?? Failure.export}
+        guard bytes>0,bytes<=maximumBytes else {throw Failure.capacity}
+        complete=true
     }
 
     private static func verify(_ output: URL, prepared: CompositionPlayback.PreparedComposition) async throws {
