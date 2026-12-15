@@ -10,6 +10,56 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
+    from urllib.parse import urlsplit
+    media=tmp_path/'source.mp4'
+    subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=s=160x90:r=15:d=5',
+                    '-c:v','libx264','-pix_fmt','yuv420p',str(media)],check=True)
+    asset,session='a'*64,'b'*48
+    calls=[]
+    with sync_playwright() as p:
+        browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+        page=browser.new_page(viewport={'width':390,'height':844})
+        def route(r):
+            path=urlsplit(r.request.url).path
+            if path=='/':return r.fulfill(body=(ROOT/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
+            if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
+            if path.endswith('/video'):
+                data=media.read_bytes()
+                return r.fulfill(body=data,content_type='video/mp4',headers={'Accept-Ranges':'bytes','Content-Length':str(len(data))})
+            if path=='/api/media/browser-previews':
+                calls.append(r.request.method)
+                return r.fulfill(json=dict(session_id=session,asset_id=asset,revision='r1',network_allowed=False,
+                    original_export=False,start=0,end=5,source_duration=5,state='ready',
+                    url='/api/media/browser-previews/'+session+'/video'))
+            return r.fulfill(json={})
+        page.route('**/*',route)
+        page.goto('https://companion.test/')
+        page.evaluate("""asset=>{const c=window.CompanionLibraryHost.mediaAssetCard({asset_id:asset,revision:'r1',
+            source:'apple_photos',media_type:'video',filename:'Fixture.mov',duration:5,context:{}});c.id='inline-fixture';
+            window.playbackEvents=[];c.addEventListener('companion:playback',e=>window.playbackEvents.push(e.detail));document.body.append(c)}""",asset)
+        card=page.locator('#inline-fixture')
+        card.get_by_role('button',name='Play original video: Fixture.mov').click()
+        video=card.locator('video')
+        page.wait_for_function("()=>document.querySelector('#inline-fixture video').readyState>=2")
+        video.evaluate('(v)=>{v.currentTime=2;v.pause()}')
+        page.wait_for_function("()=>document.querySelector('#inline-fixture video').currentTime>=1.75",timeout=5000)
+        card.get_by_role('button',name='Open media inspector for Fixture.mov').click()
+        modal=page.get_by_role('dialog',name='Expanded media preview: Fixture.mov')
+        page.wait_for_function("()=>document.querySelector('dialog video')?.currentTime>=1.75",timeout=5000)
+        assert abs(modal.locator('video').evaluate('(v)=>v.currentTime')-2)<.25
+        modal.get_by_role('button',name='Close').click()
+        page.wait_for_function("()=>document.querySelector('#inline-fixture video').currentTime>=1.75",timeout=5000)
+        assert abs(video.evaluate('(v)=>v.currentTime')-2)<.25
+        assert calls==['POST']
+        events=page.evaluate('window.playbackEvents')
+        assert all(e['schema_version']==1 and e['asset_id']==asset and e['revision']=='r1' for e in events)
+        assert any(e['surface']=='inline' and e['state']=='closed' for e in events)
+        assert any(e['surface']=='expanded' and e['state']=='closed' for e in events)
+        assert any(e['state']=='time' and e['source_seconds']>=1.75 for e in events)
+        browser.close()
+
+
 def test_bounded_fragmented_review_decode_cancel_and_retry(tmp_path):
     media = tmp_path / 'review.mp4'
     subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=160x90:r=15:d=60',
