@@ -77,6 +77,7 @@ def test_event_workspace_shows_private_review_modes():
             if path=='/':return r.fulfill(body=(root/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
             if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
             payload={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Fixture'),
+                '/api/media/discoveries/capture-sessions':dict(sessions=[dict(start_ms=0,end_ms=3_000_000)]),
                 '/api/media/discoveries/event-reviews':dict(events=[event]),'/api/media/card-context':dict(assets=assets),
                 '/api/media/interval-suggestions':dict(suggestions=[]),'/api/media/relationships':dict(relationships=[]),
                 '/api/media/narratives':dict(narratives=[]),'/api/media/discoveries':dict(discoveries=[]),
@@ -98,6 +99,17 @@ def test_event_workspace_shows_private_review_modes():
         expect(card.locator('details').filter(has=page.get_by_text('Full event review',exact=False)).get_by_role('button',name='Play chapter')).to_have_count(5)
         card.locator('details').filter(has=page.get_by_text('Full event review',exact=False)).get_by_role('button',name='Explore scenes').first.click()
         expect(card.locator('.event-chapter .scene-strip .scene-panel')).to_have_count(12)
+        page.locator('.asset-nav a[href="#asset-related-section"]').click()
+        expect(page.locator('#asset-related-section #event-reviews')).to_be_visible()
+        page.get_by_role('button',name='Find recent capture groups').click()
+        expect(card).to_have_count(1)
+        card.get_by_text('Explore event collection',exact=False).click()
+        card.get_by_role('checkbox',name='Include recording 1 in review').check()
+        expect(card.get_by_role('button',name='Review selected recordings')).to_be_enabled()
+        card.get_by_role('button',name='Hide this candidate').click()
+        expect(card).to_have_count(0)
+        page.get_by_role('button',name='Restore hidden candidate').click()
+        expect(card).to_have_count(1)
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1')
         assert not [x for x in calls if x[0]=='POST' and ('browser-previews' in x[1] or '/api/portal/sync' in x[1])]
         assert not errors,errors

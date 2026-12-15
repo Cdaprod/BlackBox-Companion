@@ -971,6 +971,8 @@ function discoveryShelf(id,limit=4){
 }
 function selectAssetSection(id){
  const mode=id==='asset-discoveries'?'discoveries':id;
+ const events=$('event-reviews'),eventHome=mode==='asset-related-section'?$('asset-related-section'):$('asset-discoveries');
+ if(events&&eventHome&&events.parentElement!==eventHome)eventHome.append(events);
  $('view-assets').dataset.assetMode=mode;
  $('asset-discoveries').hidden=mode!=='discoveries';$('discovery-interval-filter').hidden=true;
  for(const section of document.querySelectorAll('#view-assets .asset-section'))section.hidden=!discoverySectionVisible(section.id,mode);
@@ -1734,8 +1736,10 @@ function initEventReviews(){
  const yesterday=new Date();yesterday.setDate(yesterday.getDate()-1);day.value=[yesterday.getFullYear(),String(yesterday.getMonth()+1).padStart(2,'0'),String(yesterday.getDate()).padStart(2,'0')].join('-');
  const refresh=document.createElement('button');refresh.type='button';refresh.className='btn';refresh.textContent='Discover events';
  const status=document.createElement('p');status.setAttribute('role','status');status.textContent='Select a capture date to review private event candidates.';
- const target=document.createElement('div');target.className='asset-shelf';toolbar.append(day,refresh);section.append(heading,intro,toolbar,status,target);overview.append(section);
+ const recent=document.createElement('button');recent.type='button';recent.className='btn';recent.textContent='Find recent capture groups';
+ const target=document.createElement('div');target.className='asset-shelf';toolbar.append(day,refresh,recent);section.append(heading,intro,toolbar,status,target);overview.append(section);
  let generation=0;
+ let activeRange=null;
  const duration=us=>{const s=Math.round(us/1000000);return Math.floor(s/60)+'m '+String(s%60).padStart(2,'0')+'s'};
  async function contexts(beats){
   const map=new Map(),ids=[...new Set(beats.map(b=>b.asset_id))];
@@ -1767,8 +1771,8 @@ function initEventReviews(){
   const enrich=document.createElement('button');enrich.type='button';enrich.className='btn';enrich.textContent='Prioritize event understanding';
   enrich.disabled=!event.event_id||(event.highlight_eligible_count??event.described_count)>=event.sources.length;
   enrich.onclick=async()=>{enrich.disabled=true;try{
-   const begin=new Date(day.value+'T00:00:00'),end=new Date(begin);end.setDate(end.getDate()+1);
-   const result=await requestBridge('/api/media/discoveries/event-reviews/'+encodeURIComponent(event.event_id)+'/interest?start_ms='+Number(begin)+'&end_ms='+Number(end),{method:'POST'});
+   if(!activeRange)throw Error('Select a capture range first');
+   const result=await requestBridge('/api/media/discoveries/event-reviews/'+encodeURIComponent(event.event_id)+'/interest?start_ms='+activeRange[0]+'&end_ms='+activeRange[1],{method:'POST'});
    status.textContent=result.priority_recorded+' priority hints recorded. No cloud retrieval authorized by this action. Refresh discoveries to see new evidence.';
   }catch(e){status.textContent=e.message}finally{enrich.disabled=false}};
   const representatives=event.archive.chapters.slice(0,6).map(c=>c.beats[0]);
@@ -1858,17 +1862,50 @@ function initEventReviews(){
   const collection=document.createElement('details');collection.className='scene-details';
   const summary=document.createElement('summary');summary.textContent='Explore event collection · '+event.sources.length+' source videos';
   const list=document.createElement('ol');for(const source of event.sources){const li=document.createElement('li');li.textContent=new Date(source.capture_time_ms).toLocaleTimeString()+' · '+source.duration_seconds.toFixed(1)+'s · '+source.asset_id.slice(0,10);list.append(li)}
-  collection.append(summary,list);variants.append(collection);card.append(variants);target.append(card)
+  const selected=new Set();
+  for(const [index,source] of event.sources.entries()){
+   const label=document.createElement('label'),check=document.createElement('input');check.type='checkbox';
+   check.setAttribute('aria-label','Include recording '+(index+1)+' in review');
+   check.onchange=()=>{if(check.checked)selected.add(source.asset_id);else selected.delete(source.asset_id);review.disabled=!selected.size};
+   label.append(check,document.createTextNode(' Recording '+(index+1)+' · '+source.asset_id.slice(0,10)));list.children[index].append(label)
+  }
+  const review=document.createElement('button');review.type='button';review.className='btn';review.disabled=true;review.textContent='Review selected recordings';
+  review.onclick=()=>{const chapters=event.archive.chapters.map(c=>({...c,beats:c.beats.filter(b=>selected.has(b.asset_id))})).filter(c=>c.beats.length);
+   const beats=chapters.flatMap(c=>c.beats);
+   if(beats.length)openCutReview({manifest:{title:'Selected capture recordings',beats},source_states:beats.map(()=> 'current_reference')},chapters);
+  };
+  const hide=document.createElement('button');hide.type='button';hide.className='btn';hide.textContent='Hide this candidate';
+  hide.onclick=()=>{card.remove();const undo=document.createElement('button');undo.type='button';undo.className='btn';undo.textContent='Restore hidden candidate';undo.onclick=()=>{target.append(card);undo.remove()};target.append(undo)};
+  collection.append(summary,list,review);variants.append(collection,hide);card.append(variants);target.append(card)
  }
- refresh.onclick=async()=>{const token=++generation;refresh.disabled=true;status.textContent='Checking saved capture evidence…';resetMediaCollection(target);
+ async function loadRange(begin,end){const token=++generation;refresh.disabled=true;status.textContent='Checking saved capture evidence…';resetMediaCollection(target);
   try{
-   const begin=new Date(day.value+'T00:00:00'),end=new Date(begin);end.setDate(end.getDate()+1);
-   if(!Number.isFinite(+begin))throw Error('Select a valid date');
+   if(!Number.isFinite(+begin)||!Number.isFinite(+end)||+end<=+begin)throw Error('Select a valid date');
+   activeRange=[Number(begin),Number(end)];
    const result=await requestBridge('/api/media/discoveries/event-reviews?start_ms='+Number(begin)+'&end_ms='+Number(end));
    for(const event of result.events||[]){if(token!==generation)return;await render(event,token)}
    if(token===generation)status.textContent=(result.events||[]).length+' candidate events · private review only'+(result.truncated?' · more sessions exist':'');
   }catch(e){if(token===generation)status.textContent='Event discovery unavailable: '+e.message}
   finally{if(token===generation)refresh.disabled=false}
+ }
+ refresh.onclick=()=>{const begin=new Date(day.value+'T00:00:00'),end=new Date(begin);end.setDate(end.getDate()+1);return loadRange(begin,end)};
+ recent.onclick=async()=>{
+  const token=++generation;recent.disabled=true;status.textContent='Finding recent capture groups…';
+  try{
+   const end=Date.now(),begin=end-366*86400000;
+   let result=await requestBridge('/api/media/discoveries/capture-sessions?start_ms='+begin+'&end_ms='+end+'&limit=1');
+   if(token!==generation)return;
+   if(!result.sessions?.length&&Number.isFinite(result.latest_capture_ms)&&result.latest_capture_ms<begin){
+    const last=result.latest_capture_ms+1;
+    result=await requestBridge('/api/media/discoveries/capture-sessions?start_ms='+(last-366*86400000)+'&end_ms='+last+'&limit=1');
+   }
+   if(token!==generation)return;
+   const group=result.sessions?.[0];
+   if(!group){status.textContent='No capture groups in the available time range. Select a date to review.';return}
+   const date=new Date(group.start_ms);day.value=[date.getFullYear(),String(date.getMonth()+1).padStart(2,'0'),String(date.getDate()).padStart(2,'0')].join('-');
+   await loadRange(group.start_ms,group.end_ms+1);
+  }catch(e){if(token===generation)status.textContent='Capture groups unavailable: '+e.message}
+  finally{recent.disabled=false}
  };
 }
 initEventReviews();
