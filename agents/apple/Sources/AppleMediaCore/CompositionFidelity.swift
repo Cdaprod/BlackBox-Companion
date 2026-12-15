@@ -9,7 +9,7 @@ import AudioToolbox
 @MainActor enum CompositionFidelity {
     private static let rate=16_000
     private static func clock(_ us:Int64)->CMTime {CMTime(value:us,timescale:1_000_000)}
-    private static func picture(_ asset:AVAsset,_ us:Int64,width:Int,height:Int) async throws -> ([UInt8],Int64) {
+    private static func picture(_ asset:AVAsset,_ us:Int64,width:Int,height:Int) async throws -> ([UInt8],Int64,[String:Any]) {
         let generator=AVAssetImageGenerator(asset:asset)
         generator.appliesPreferredTrackTransform=true
         generator.requestedTimeToleranceBefore=clock(33_334)
@@ -30,7 +30,54 @@ import AudioToolbox
             return true
         }
         guard ok else {throw PlaybackError.failed}
-        return (pixels,Int64((actual.seconds*1e6).rounded()))
+        return (pixels,Int64((actual.seconds*1e6).rounded()),["decoded_width":image.width,"decoded_height":image.height,"sample_width":width,"sample_height":height,"content_width_milli":Int((w*1000).rounded()),"content_height_milli":Int((h*1000).rounded()),"comparison_space":"sRGB_8bit_contain"])
+    }
+
+    private static func stream(_ asset:AVAsset) async throws -> [String:Any] {
+        let tracks=try await asset.loadTracks(withMediaType:.video)
+        guard tracks.count==1,let track=tracks.first else {throw PlaybackError.unsupported}
+        let size=try await track.load(.naturalSize)
+        let transform=try await track.load(.preferredTransform)
+        let bounds=CGRect(origin:.zero,size:size).applying(transform).standardized
+        guard size.width.isFinite,size.height.isFinite,bounds.width.isFinite,bounds.height.isFinite,
+              size.width>0,size.height>0,bounds.width>0,bounds.height>0 else {throw PlaybackError.unsupported}
+        let descriptions=try await track.load(.formatDescriptions)
+        guard descriptions.count==1 else {throw PlaybackError.unsupported}
+        let extensions=CMFormatDescriptionGetExtensions(descriptions[0]) as? [String:Any] ?? [:]
+        func tag(_ key:String)->Any {
+            guard let value=extensions[key] else {return NSNull()}
+            let name=String(describing:value)
+            return name.count<=80 ? name:NSNull()
+        }
+        func milli(_ n:CGFloat)->Int {Int((Double(n)*1000).rounded())}
+        return ["natural_width_milli":milli(size.width),"natural_height_milli":milli(size.height),
+            "oriented_width_milli":milli(bounds.width),"oriented_height_milli":milli(bounds.height),
+            "transform_ppm":[transform.a,transform.b,transform.c,transform.d,transform.tx,transform.ty].map{Int((Double($0)*1e6).rounded())},
+            "primaries":tag(kCMFormatDescriptionExtension_ColorPrimaries as String),
+            "transfer":tag(kCMFormatDescriptionExtension_TransferFunction as String),
+            "matrix":tag(kCMFormatDescriptionExtension_YCbCrMatrix as String)]
+    }
+
+    private static func comparePicture(_ a:[UInt8],_ b:[UInt8],width:Int,height:Int)->[String:Any] {
+        precondition(a.count==width*height*4 && b.count==a.count)
+        var difference=0,channels=[0,0,0],source=[0,0,0],output=[0,0,0],border=0,center=0
+        var borderCount=0,centerCount=0
+        for y in 0..<height {for x in 0..<width {
+            let i=(y*width+x)*4
+            let edge=x<width/8 || x>=width-width/8 || y<height/8 || y>=height-height/8
+            for c in 0..<3 {
+                let d=abs(Int(a[i+c])-Int(b[i+c]))
+                difference+=d;channels[c]+=d;source[c]+=Int(a[i+c]);output[c]+=Int(b[i+c])
+                if edge {border+=d;borderCount+=1} else {center+=d;centerCount+=1}
+            }
+        }}
+        let denom=Double(width*height*255)
+        return ["rgb_mae_ppm":Int(Double(difference)*1e6/(denom*3)),
+            "channel_mae_ppm":channels.map{Int(Double($0)*1e6/denom)},
+            "source_mean_rgb":source.map{$0/(width*height)},
+            "output_mean_rgb":output.map{$0/(width*height)},
+            "border_mae_ppm":Int(Double(border)*1e6/Double(max(1,borderCount)*255)),
+            "center_mae_ppm":Int(Double(center)*1e6/Double(max(1,centerCount)*255))]
     }
 
     private static func pcm(_ asset:AVAsset,start:Int64,duration:Int64,
@@ -135,15 +182,24 @@ import AudioToolbox
             for numerator in role=="dialogue" ? []:[1,2,3] {
                 let offset=segment.duration*Int64(numerator)/4
                 try await check()
-                let (a,at)=try await picture(source,segment.start+offset,width:w,height:h)
+                let (b,bt,outputGeometry)=try await picture(encoded,segment.offset+offset,width:w,height:h)
                 try await check()
-                let (b,bt)=try await picture(encoded,segment.offset+offset,width:w,height:h)
-                var error=0
-                for i in stride(from:0,to:a.count,by:4) {
-                    for channel in 0..<3 { error += abs(Int(a[i+channel])-Int(b[i+channel])) }
+                // Pin the original request to this decoded output PTS, not to an
+                // independently rounded output request or a searched best match.
+                let mapped=segment.start+(bt-segment.offset)
+                guard mapped>=segment.start,mapped<segment.start+segment.duration else {throw PlaybackError.unsupported}
+                let (a,at,sourceGeometry)=try await picture(source,mapped,width:w,height:h)
+                var sample:[String:Any]=["offset_us":offset,"source_actual_us":at,"output_actual_us":bt]
+                sample.merge(comparePicture(a,b,width:w,height:h)){_,new in new}
+                // No best-match search: compare precisely the predetermined sample pair.
+                if independent {
+                    sample["source_geometry"]=sourceGeometry
+                    sample["output_geometry"]=outputGeometry
+                    sample["source_mapped_output_us"]=mapped
+                    sample["source_requested_us"]=mapped
+                    sample["output_requested_us"]=segment.offset+offset
                 }
-                let mae=Int(Double(error)*1e6/Double(w*h*3*255))
-                frames.append(["offset_us":offset,"source_actual_us":at,"output_actual_us":bt,"rgb_mae_ppm":mae])
+                frames.append(sample)
             }
             // Preserve the established half-interval window except for short
             // independent dialogue: use more of the exact interval, retaining
@@ -166,7 +222,14 @@ import AudioToolbox
             audio["offset_us"]=offset;audio["duration_us"]=length
             var row:[String:Any]=["asset_id":segment.assetID,"revision":segment.revision,"source_start_us":segment.start,
                 "timeline_start_us":segment.offset,"duration_us":segment.duration,"frames":frames,"audio":audio]
-            if independent {row["role"]=role;if role=="picture" {row.removeValue(forKey:"audio")}}
+            if independent {
+                row["role"]=role
+                if role=="picture" {
+                    row.removeValue(forKey:"audio")
+                    row["source_stream"]=try await stream(source)
+                    row["output_stream"]=try await stream(encoded)
+                }
+            }
             rows.append(row)
         }
         try await check()

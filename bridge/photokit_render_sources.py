@@ -18,7 +18,7 @@ import time
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-from typing import Literal
+from typing import Literal, Any
 
 try:
     from .render_executor import RenderExecutor, probe, file_digest
@@ -77,6 +77,16 @@ class FidelityFrame(BaseModel):
     source_actual_us:int=Field(ge=0)
     output_actual_us:int=Field(ge=0)
     rgb_mae_ppm:int=Field(ge=0,le=1000000)
+    source_requested_us:int|None=Field(default=None,ge=0)
+    output_requested_us:int|None=Field(default=None,ge=0)
+    source_mapped_output_us:int|None=Field(default=None,ge=0)
+    channel_mae_ppm:list[int]|None=Field(default=None,min_length=3,max_length=3)
+    source_mean_rgb:list[int]|None=Field(default=None,min_length=3,max_length=3)
+    output_mean_rgb:list[int]|None=Field(default=None,min_length=3,max_length=3)
+    border_mae_ppm:int|None=Field(default=None,ge=0,le=1000000)
+    center_mae_ppm:int|None=Field(default=None,ge=0,le=1000000)
+    source_geometry:dict[str,Any]|None=None
+    output_geometry:dict[str,Any]|None=None
 
 
 class FidelityAudio(BaseModel):
@@ -100,6 +110,8 @@ class FidelitySegment(BaseModel):
     role:Literal['picture','dialogue']|None=None
     frames:list[FidelityFrame]=Field(max_length=3)
     audio:FidelityAudio|None=None
+    source_stream:dict[str,Any]|None=None
+    output_stream:dict[str,Any]|None=None
 
 
 class FidelityEvidence(BaseModel):
@@ -126,7 +138,46 @@ def bound_fidelity(evidence,manifest,artifact_hash):
                 seg['source']['asset_id'],seg['source']['revision'],seg['source_start_us'],
                 seg['timeline_start_us'],seg['duration_us']):
             raise ValueError('Native fidelity source interval changed')
+        if (row.source_stream is None)!=(row.output_stream is None):
+            raise ValueError('Incomplete bounded stream diagnostic')
         for i,frame in enumerate(row.frames,1):
+            diagnostic_fields=('source_requested_us','output_requested_us','source_mapped_output_us',
+                'channel_mae_ppm','source_mean_rgb','output_mean_rgb','border_mae_ppm',
+                'center_mae_ppm','source_geometry','output_geometry')
+            flags=[getattr(frame,key) is not None for key in diagnostic_fields]
+            if any(flags) or row.source_stream is not None:
+                if not independent or role!='picture' or not all(flags) or row.source_stream is None:
+                    raise ValueError('Incomplete bounded picture diagnostic')
+                mapped=row.source_start_us+frame.output_actual_us-row.timeline_start_us
+                if (frame.output_requested_us!=row.timeline_start_us+frame.offset_us
+                        or frame.source_requested_us!=mapped or frame.source_mapped_output_us!=mapped
+                        or abs(frame.source_actual_us-mapped)>50000):
+                    raise ValueError('Picture diagnostic mapping changed')
+                if (any(type(x) is not int or not 0<=x<=1000000 for x in frame.channel_mae_ppm)
+                        or any(type(x) is not int or not 0<=x<=255 for x in frame.source_mean_rgb+frame.output_mean_rgb)
+                        or abs(sum(frame.channel_mae_ppm)/3-frame.rgb_mae_ppm)>2):
+                    raise ValueError('Invalid bounded picture metrics')
+                geometry_keys={'decoded_width','decoded_height','sample_width','sample_height',
+                    'content_width_milli','content_height_milli','comparison_space'}
+                for geometry in (frame.source_geometry,frame.output_geometry):
+                    if (set(geometry)!=geometry_keys or geometry['comparison_space']!='sRGB_8bit_contain'
+                            or any(type(geometry[k]) is not int or not 1<=geometry[k]<=32768000
+                                   for k in geometry_keys-{'comparison_space'})):
+                        raise ValueError('Invalid bounded picture geometry')
+                if (frame.source_geometry['sample_width']!=frame.output_geometry['sample_width']
+                        or frame.source_geometry['sample_height']!=frame.output_geometry['sample_height']):
+                    raise ValueError('Picture diagnostic sample geometry changed')
+                stream_keys={'natural_width_milli','natural_height_milli','oriented_width_milli',
+                    'oriented_height_milli','transform_ppm','primaries','transfer','matrix'}
+                for stream in (row.source_stream,row.output_stream):
+                    if (set(stream)!=stream_keys
+                            or any(type(stream[k]) is not int or not 1<=stream[k]<=32768000
+                                for k in ('natural_width_milli','natural_height_milli','oriented_width_milli','oriented_height_milli'))
+                            or type(stream['transform_ppm']) is not list or len(stream['transform_ppm'])!=6
+                            or any(type(n) is not int or abs(n)>32768000000 for n in stream['transform_ppm'])
+                            or any(stream[k] is not None and (type(stream[k]) is not str or len(stream[k])>80)
+                                for k in ('primaries','transfer','matrix'))):
+                        raise ValueError('Invalid bounded stream metadata')
             offset=row.duration_us*i//4
             if (frame.offset_us!=offset or abs(frame.source_actual_us-row.source_start_us-offset)>50000
                     or abs(frame.output_actual_us-row.timeline_start_us-offset)>50000

@@ -134,6 +134,57 @@ def test_native_fidelity_bound_to_intervals_and_derived_status():
     with pytest.raises(ValueError,match='outside exact interval'):bind(wrong)
 
 
+
+def test_native_picture_diagnostics_bound_to_output_mapped_times():
+    import copy
+    segment=dict(source=dict(asset_id='a'*64,revision='original-r1'),
+        source_start_us=67280000,timeline_start_us=1668000,duration_us=1320000)
+    manifest={'schema_version':2,'audio':'preserve','segments':[segment],
+        'dialogue_segments':[segment]}
+    evidence=fidelity_fixture({'segments':[segment,segment]})
+    evidence.update(schema_version=2,method='native_independent_tracks_v2')
+    picture,dialogue=evidence['segments']
+    picture['role']='picture';picture.pop('audio')
+    dialogue['role']='dialogue';dialogue['frames']=[]
+    geometry={'decoded_width':192,'decoded_height':108,'sample_width':96,
+        'sample_height':54,'content_width_milli':96000,'content_height_milli':54000,
+        'comparison_space':'sRGB_8bit_contain'}
+    stream={'natural_width_milli':1920000,'natural_height_milli':1080000,
+        'oriented_width_milli':1920000,'oriented_height_milli':1080000,
+        'transform_ppm':[1000000,0,0,1000000,0,0],
+        'primaries':'ITU_R_709_2','transfer':'ITU_R_709_2','matrix':'ITU_R_709_2'}
+    picture.update(source_stream=stream,output_stream=stream)
+    for frame in picture['frames']:
+        mapped=segment['source_start_us']+frame['output_actual_us']-segment['timeline_start_us']
+        frame.update(source_requested_us=mapped,output_requested_us=frame['output_actual_us'],
+            source_mapped_output_us=mapped,channel_mae_ppm=[12000]*3,
+            source_mean_rgb=[100]*3,output_mean_rgb=[101]*3,
+            border_mae_ppm=13000,center_mae_ppm=11000,
+            source_geometry=geometry,output_geometry=geometry)
+    def bind(value):return bound_fidelity(FidelityEvidence.model_validate(value),manifest,'c'*64)
+    assert bind(evidence)['status']=='sampled_match'
+    assert bind(evidence)['segments'][0]['source_stream']['natural_width_milli']==1920000
+    for field,value,reason in (
+        ('source_mapped_output_us',0,'mapping changed'),
+        ('channel_mae_ppm',[0]*3,'picture metrics'),
+        ('output_geometry',None,'bounded picture diagnostic'),
+        ('source_requested_us',0,'mapping changed')):
+        forged=copy.deepcopy(evidence)
+        if value is None:forged['segments'][0]['frames'][0].pop(field)
+        else:forged['segments'][0]['frames'][0][field]=value
+        with pytest.raises(ValueError,match=reason):bind(forged)
+    forged=copy.deepcopy(evidence);forged['segments'][0].pop('source_stream')
+    with pytest.raises(ValueError,match='bounded stream diagnostic'):bind(forged)
+    legacy=copy.deepcopy(evidence)
+    for frame in legacy['segments'][0]['frames']:
+        for field in ('source_requested_us','output_requested_us','source_mapped_output_us',
+                'channel_mae_ppm','source_mean_rgb','output_mean_rgb','border_mae_ppm',
+                'center_mae_ppm','source_geometry','output_geometry'):
+            frame.pop(field)
+    legacy['segments'][0].pop('source_stream');legacy['segments'][0].pop('output_stream')
+    assert bind(legacy)['status']=='sampled_match'
+
+
 def test_native_local_grant_output_receipt_and_no_acquisition(provider,tmp_path):
     import json,subprocess
     from bridge.render_executor import encoding_command
