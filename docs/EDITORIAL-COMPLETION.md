@@ -1,6 +1,16 @@
 # Editorial intelligence completion register
 
-Updated 2026-12-14. Active engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
+Updated 2026-12-15. Active engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
+
+## 2026-12-15 acceptance-first engineering audit
+
+Acceptance remains **10/20 Verified, ten Partial, zero new closures**. The accepted criteria have not been relaxed.
+
+Live read-only inventory found four saved multitrack drafts attached to superseded automatic-refinement groups. An isolated network-disabled container, with the source tree and live DB mounts read-only, loaded the patched source and demonstrated **4/4 archive recalls, 4/4 strict execution denials**, unchanged saved revision identities, and a test-only in-memory source-revision tamper denial. No source transfers, acquisition, new render grants or publication occurred. The owner-only review path marks restored entries source_group_superseded=true; saves and rendering remain current-group guarded. B-roll fidelity is still outstanding. New checked-in fixture awaits a pytest-capable runtime; fixture execution is not claimed.
+
+Deployed local MCP JSON-RPC discovery returned 48 owner tools and 12 restricted read tools. The operator plan_creator_review(personal_story,limit=1) returned a bounded evidence-backed private brief, and get_creator_memory/restricted list_editorial_projects responded. Connected ChatGPT plugin discovery and full agent handoff remain unverified; MCP-01/MCP-02 Partial.
+
+Current creator memory has zero decisions, zero series, 22 publication observations and two provider receipts: MEM-01 Partial. Three same owner/scope approximately one-hour vector-count windows measured 212.6, 235.3 and 261.4 net persisted vectors/hour, latest scoped vectorCount 57,136. PERF-01 Partial without complete sustained resource/useful-output acceptance; UI-01 Partial without physical Mac/iPhone acceptance.
 
 ## Scoped actual B-roll technical inspection — 2026-12-14
 

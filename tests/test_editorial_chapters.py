@@ -231,3 +231,30 @@ def test_expanded_broll_keeps_old_draft_and_supports_changed_revision(native):
     assert gated['state']=='requires_reselection'
     assert overlay['evidence_id'] in gated['avoided_evidence_ids']
     assert not gated.get('tracks')
+
+def test_retired_group_saved_track_is_recallable_but_not_executable(native):
+    """Automatic group supersession must not erase owner-reviewed history."""
+    from bridge.production import TrackDraft
+    key,assets=seed(native,count=4)
+    production=native.production
+    plan=production.contextual_tracks(key)
+    saved=production.save_track_draft(key,TrackDraft(track_plan_id=plan['track_plan_id'],confirmed=True,overlays=[]))
+    assert production.get_track_draft(saved['draft_id'])==saved
+    with native.r.db() as db:
+        db.execute("UPDATE contextual_relationships SET state='superseded' WHERE id=?",(key,))
+    recalled=production.get_track_draft(saved['draft_id'],saved['revision_id'],review_only=True)
+    assert recalled['source_group_superseded'] is True
+    assert recalled['content']==saved['content']
+    assert not recalled['execution_authorized'] and not recalled['media_written']
+    assert production.list_track_drafts(key)['drafts']==[recalled]
+    with pytest.raises(ValueError,match='superseded'):
+        production.get_track_draft(saved['draft_id'],saved['revision_id'])
+    with pytest.raises(ValueError,match='superseded'):
+        production.contextual_tracks(key)
+    with pytest.raises(ValueError,match='superseded'):
+        production.save_track_draft(key,TrackDraft(track_plan_id=plan['track_plan_id'],confirmed=True,overlays=[]))
+    with native.r.db() as db:
+        db.execute('UPDATE media_assets SET revision=? WHERE id=?',('changed-revision',assets[0]))
+    with pytest.raises(ValueError,match='evidence changed'):
+        production.get_track_draft(saved['draft_id'],saved['revision_id'],review_only=True)
+    assert production.list_track_drafts(key)['drafts']==[]

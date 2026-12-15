@@ -1404,12 +1404,12 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             return self._contextual_plan(db,key,profile,chapter_id=chapter_id)
 
     @staticmethod
-    def _track_plan(db,key,profile=None,chapter_id=None,*,expanded_broll=False):
-        plan=Production._contextual_plan(db,key,profile,chapter_id=chapter_id)
+    def _track_plan(db,key,profile=None,chapter_id=None,*,expanded_broll=False,current=True):
+        plan=Production._contextual_plan(db,key,profile,chapter_id=chapter_id,current=current)
         supplemental=None
         if expanded_broll:
             if not chapter_id:raise ValueError('Expanded B-roll requires an exact chapter')
-            report=Production._chapter_report(db,key,profile)
+            report=Production._chapter_report(db,key,profile,current=current)
             supplemental=[s for c in report['chapters'] if c['chapter_id']!=chapter_id
                           for s in c['plan']['scenes'] if s['evidence_modality']=='visual'
                           and s['interval_basis']=='observed_interval']
@@ -1518,7 +1518,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             return result
 
     @staticmethod
-    def _read_track_revision(db,draft_id,revision):
+    def _read_track_revision(db,draft_id,revision,*,review_only=False):
         row=db.execute('SELECT parent_id,payload FROM editorial_track_revisions WHERE id=? AND draft_id=?',(revision,draft_id)).fetchone()
         if not row:raise ValueError('Draft revision unavailable')
         item=json.loads(row[1]);content=item['content']
@@ -1531,12 +1531,21 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 raise ValueError('Splice source evidence changed')
             return {'draft_id':draft_id,'revision_id':revision,'parent_revision':row[0],'content':content,
                     'state':'review_only','media_written':False,'execution_authorized':False}
-        plan=Production._track_plan(db,content['relationship_id'],content['profile'],content.get('chapter_id'),**({'expanded_broll':True} if content.get('expanded_broll') else {}))
+        # Read-only recall may inspect a retired automatic suggestion when its
+        # exact original sources and evidence still validate. Editing, render
+        # admission and execution retain the current-group fence.
+        plan=Production._track_plan(db,content['relationship_id'],content['profile'],content.get('chapter_id'),
+            current=not review_only,**({'expanded_broll':True} if content.get('expanded_broll') else {}))
         if plan['track_plan_id']!=content['track_plan_id']:raise ValueError('Draft source evidence changed')
         edits=[OverlayEdit(evidence_id=x['evidence_id'],timeline_start_us=x['timeline_start_us']) for x in content['tracks']['broll']]
         if Production._track_content(plan,edits)!=content:raise ValueError('Draft track validation failed')
-        return {'draft_id':draft_id,'revision_id':revision,'parent_revision':row[0],'content':content,
+        result={'draft_id':draft_id,'revision_id':revision,'parent_revision':row[0],'content':content,
             'state':'review_only','media_written':False,'execution_authorized':False}
+        if review_only:
+            group=db.execute("SELECT state FROM contextual_relationships WHERE id=? AND kind='contextual_collection_candidate'",
+                (content['relationship_id'],)).fetchone()
+            if group and group[0]=='superseded':result['source_group_superseded']=True
+        return result
 
     def _technical_track_plan(self,db,draft_id,revision):
         row=db.execute('SELECT current_revision FROM editorial_track_drafts WHERE id=?',(draft_id,)).fetchone()
@@ -1547,12 +1556,12 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         if draft['content'].get('profile')!='personal_story':raise ValueError('Personal draft required')
         return build_track_render_plan(draft)
 
-    def get_track_draft(self,draft_id,revision=None):
+    def get_track_draft(self,draft_id,revision=None,*,review_only=False):
         with self.r.db() as db:
             db.execute('BEGIN')
             row=db.execute('SELECT current_revision FROM editorial_track_drafts WHERE id=?',(draft_id,)).fetchone()
             if not row:raise ValueError('Draft unavailable')
-            return self._read_track_revision(db,draft_id,revision or row[0])
+            return self._read_track_revision(db,draft_id,revision or row[0],review_only=review_only)
 
     def list_track_drafts(self,key,limit=20,offset=0):
         if not 1<=limit<=50 or not 0<=offset<=1000000:raise ValueError('Invalid draft page')
@@ -1562,7 +1571,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 (key,limit+1,offset)).fetchall()
             drafts=[]
             for draft,rev in rows[:limit]:
-                try:drafts.append(self._read_track_revision(db,draft,rev))
+                try:drafts.append(self._read_track_revision(db,draft,rev,review_only=True))
                 except ValueError:continue
             return {'drafts':drafts,'next_offset':offset+limit if len(rows)>limit else None,'execution_authorized':False}
 
@@ -2276,7 +2285,7 @@ def install(app,production,require_auth):
     @app.get('/api/media/editorial/track-drafts/{draft_id}')
     def get_track_draft(req:Request,draft_id:str,revision:str|None=None):
         require_auth(req)
-        try:return production.get_track_draft(draft_id,revision)
+        try:return production.get_track_draft(draft_id,revision,review_only=True)
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/relationships/collections/{key}/productions')
