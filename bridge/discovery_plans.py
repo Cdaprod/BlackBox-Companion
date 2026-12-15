@@ -843,6 +843,32 @@ def chapter_review_evidence(scenes, interval_index):
         'continuity_verified':False,'render_authorized':False,'publishing_allowed':False}
 
 
+def group_review_title(chapters):
+    """Suggest only recurring observed terms, never assert a narrative."""
+    stops={'the','and','with','from','this','that','these','those','there','here','have','were',
+           'will','just','some','video','footage','scene','show','shows','showing','looks','like',
+           'very','really','your','they','them','then','than','into','could','would','about',
+           'what','when','where','while','person','people','camera','visible','appears'}
+    terms={}
+    for chapter in chapters:
+        for ref in chapter['review_evidence']['references']:
+            if ref['interval_basis']!='observed_interval' or not ref.get('excerpt'):continue
+            for word in set(re.findall(r'[^\W_]+',ref['excerpt'][:100].casefold())):
+                if len(word)<4 or word in stops or word.isdecimal():continue
+                sources=terms.setdefault(word,{})
+                old=sources.get(ref['asset_id'])
+                if old is None or (ref['evidence_id'],ref['start_us'],ref['end_us'])<(old['evidence_id'],old['start_us'],old['end_us']):
+                    sources[ref['asset_id']]=ref
+    ranked=sorted((word for word,refs in terms.items() if len(refs)>=2),
+                  key=lambda word:(-len(terms[word]),word))[:4]
+    if len(ranked)<2:ranked=[]
+    return {'suggested_title':' · '.join(ranked) if ranked else None,
+        'title_basis':'Recurring terms in observed intervals from independent sources; candidate label only',
+        'term_evidence':{word:[terms[word][asset] for asset in sorted(terms[word])[:2]] for word in ranked},
+        'requires_review':True,'narrative_verified':False,'continuity_verified':False,
+        'render_authorized':False,'publishing_allowed':False}
+
+
 def contextual_chapter_proposal(db,key,profile=None,config=None,*,current=True,max_chapters=50):
     """Partition current canonical scene proposals without splitting source passages.
 
@@ -904,6 +930,7 @@ def contextual_chapter_proposal(db,key,profile=None,config=None,*,current=True,m
         offset+=length;chosen.extend(scenes)
     result={'schema_version':1,'kind':'contextual_editorial_chapters','relationship_id':key,
         'title':full['title'],'profile':profile,'chapters':chapters,'chapter_count':len(chapters),
+        'group_review_title':group_review_title(chapters),
         'scene_count':len(chosen),'source_count':full['source_count'],
         'planned_sources':len({s['asset_id'] for s in chosen}),'eligible_sources':full['eligible_sources'],
         'excluded_scope_sources':full.get('excluded_scope_sources',0),

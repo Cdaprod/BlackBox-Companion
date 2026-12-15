@@ -129,8 +129,28 @@ class DiscoveryTests(unittest.TestCase):
                 self.assertEqual([r['evidence_id'] for r in evidence['references']],['speech-a','speech-b'])
                 self.assertFalse(evidence['narrative_verified'])
                 self.assertFalse(report['execution_authorized'])
+                title=report['group_review_title']
+                self.assertEqual(title['suggested_title'],'assembly · cabinet')
+                self.assertFalse(title['narrative_verified'])
+                self.assertTrue(title['requires_review'])
+                self.assertEqual(set(title['term_evidence']),{'assembly','cabinet'})
+                for refs in title['term_evidence'].values():
+                    self.assertEqual({r['asset_id'] for r in refs},{'a','b'})
+                    self.assertTrue(all(r in evidence['references'] for r in refs))
                 self.assertEqual(report['chapter_plan_id'],identity({k:v for k,v in report.items()
                     if k!='chapter_plan_id'}))
+
+    def test_group_title_requires_independent_timed_sources(self):
+        from bridge.discovery_plans import group_review_title
+        a={'asset_id':'a','revision':'r1','evidence_id':'a1','start_us':0,'end_us':1000000,
+           'evidence_modality':'visual','interval_basis':'observed_interval','excerpt':'Cabinet assembly'}
+        b={**a,'asset_id':'b','evidence_id':'b1','interval_basis':'observed_interval'}
+        chapters=lambda refs:[{'review_evidence':{'references':refs}}]
+        self.assertIsNone(group_review_title(chapters([a,{**a,'evidence_id':'a2'}]))['suggested_title'])
+        self.assertIsNone(group_review_title(chapters([a,{**b,'excerpt':'Garden flowers'}]))['suggested_title'])
+        self.assertIsNone(group_review_title(chapters([a,{**b,'interval_basis':'point_observation'}]))['suggested_title'])
+        self.assertEqual(group_review_title(chapters([a,b])),group_review_title(chapters([b,a])))
+        self.assertEqual(group_review_title(chapters([a,b]))['suggested_title'],'assembly · cabinet')
 
     def test_invalid_relationship_container_is_ignored(self):
         for value in (None,[],42,'invalid'):
