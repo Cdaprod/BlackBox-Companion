@@ -372,9 +372,10 @@ def plan_editorial_chapters(relationship_id: str, profile: str | None = None) ->
     return native.production.contextual_chapters(relationship_id,profile)
 
 @mcp.tool(annotations=read)
-def plan_editorial_tracks(relationship_id: str, profile: str | None = None, chapter_id: str | None = None) -> dict:
-    """Propose independent picture/dialogue and candidate B-roll tracks, private review only. Not executable."""
-    return native.production.contextual_tracks(relationship_id,profile,chapter_id)
+def plan_editorial_tracks(relationship_id: str, profile: str | None = None, chapter_id: str | None = None,
+    expanded_broll: bool = False) -> dict:
+    """Propose private review tracks; expanded B-roll requires an exact chapter. Not executable."""
+    return native.production.contextual_tracks(relationship_id,profile,chapter_id,expanded_broll=expanded_broll)
 
 @mcp.tool(annotations=read)
 def recall_editorial_track_drafts(relationship_id: str, limit: int = 20, offset: int = 0) -> dict:
@@ -384,12 +385,13 @@ def recall_editorial_track_drafts(relationship_id: str, limit: int = 20, offset:
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 def save_editorial_track_draft(relationship_id: str, track_plan_id: str, confirmed: bool = False,
     profile: str | None = None, overlays: list[dict] | None = None, draft_id: str | None = None,
-    expected_revision: str | None = None, chapter_id: str | None = None) -> dict:
-    """Save or edit an exact reviewed multitrack plan; overlay edits never authorize execution."""
+    expected_revision: str | None = None, chapter_id: str | None = None, expanded_broll: bool = False) -> dict:
+    """Save or edit an exact reviewed multitrack plan; match the reviewed expanded B-roll setting."""
     try:from .production import TrackDraft
     except ImportError:from production import TrackDraft
     return native.production.save_track_draft(relationship_id,TrackDraft(track_plan_id=track_plan_id,
-        confirmed=confirmed,profile=profile,overlays=overlays,draft_id=draft_id,expected_revision=expected_revision,chapter_id=chapter_id))
+        confirmed=confirmed,profile=profile,overlays=overlays,draft_id=draft_id,expected_revision=expected_revision,
+        chapter_id=chapter_id,expanded_broll=expanded_broll))
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 def save_editorial_draft(relationship_id: str, plan_id: str, confirmed: bool = False, profile: str | None = None) -> dict:
