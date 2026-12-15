@@ -201,6 +201,32 @@ final class CompositionEncodingTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath:try XCTUnwrap(outputURL).deletingLastPathComponent().path))
     }
 
+    @MainActor func testMixedResolutionIndependentPictureFidelity() async throws {
+        let ffmpeg=try tool("ffmpeg")
+        let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("NativeGeometryFixture-"+UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer {try? fm.removeItem(at:root)}
+        let a=root.appendingPathComponent("a.mp4"),b=root.appendingPathComponent("b.mp4")
+        try source(ffmpeg,a,colors:["red","green"],frequencies:[440,660])
+        _=try command(ffmpeg,["-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=1920x1080:r=30:d=2",
+            "-f","lavfi","-i","sine=frequency=880:sample_rate=48000:duration=2",
+            "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-shortest",b.path])
+        let spec=try job(width:1280,height:720,independent:true)
+        let prepared=try await CompositionPlayback.assemble(spec,seconds:20,resolveOriginal:{s,_ in
+            AVURLAsset(url:s.localIdentifier=="a" ? a:b)
+        },sourcesCurrent:{true})
+        try await CompositionEncoding.withOutput(prepared,maximumBytes:32*1024*1024,seconds:60,authorize:{},consume:{output in
+            let refs=Dictionary(uniqueKeysWithValues:spec.sources.map{($0.assetID,AVURLAsset(url:$0.localIdentifier=="a" ? a:b))})
+            let measured=try await CompositionFidelity.observe(spec,originals:refs,output:output,check:{})
+            let rows=try XCTUnwrap(measured["segments"] as? [[String:Any]])
+            for row in rows.prefix(3) {
+                let frames=try XCTUnwrap(row["frames"] as? [[String:Any]])
+                print("geometry fixture picture errors",frames.compactMap{$0["rgb_mae_ppm"] as? Int})
+                XCTAssertTrue(frames.allSatisfy{($0["rgb_mae_ppm"] as? Int ?? 1000000)<=80000})
+            }
+        })
+    }
+
     @MainActor func testExactNativeIntervalsInTwoCanvasesAndCleanup() async throws {
         let ffmpeg=try tool("ffmpeg"), ffprobe=try tool("ffprobe")
         let fm=FileManager.default, root=fm.temporaryDirectory.appendingPathComponent("NativeEncodingFixture-"+UUID().uuidString)
