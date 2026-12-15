@@ -2108,6 +2108,8 @@ function attachImmersiveMedia(card,visual,image,options={}){
   hoverDelay=null;holdDelay=null;motion=null;playing=false;
   if(spatialSampleOwner===card)spatialSampleOwner=null;
   if(!playable.paused)playable.pause();
+  if(spatialVideoOwner===card&&card.spatialInlineActive){spatialVideoOwner=null;card.spatialInlineActive=false;spatialSceneState(card,false)}
+  if(typeof inlineButton!=='undefined')inlineButton.textContent='Play inline';
   releaseSprite();sampleButton.setAttribute('aria-pressed','false');sampleButton.textContent='Frames';
   playable.hidden=true;image.hidden=!image.hasAttribute('src')||!image.getAttribute('src');
   card.dataset.previewMotion='idle';sampleMarks.style.removeProperty('--sample-playhead');sampleMarks.style.removeProperty('--filmstrip-playhead');evidenceTrack.style.removeProperty('--evidence-playhead');poster();
@@ -2167,9 +2169,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
  function start(){
   if(!card.isConnected||document.hidden||card.dataset.frameState==='stale'||spatialVideoOwner||spatialSampleOwner?.spatialSequenceActive||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
   if(playable.dataset.authorized==='true'&&playable.getAttribute('src')){
-   spatialSampleOwner?.stopImmersive?.();playing=true;card.dataset.previewMotion='video';
-   playable.hidden=false;image.hidden=true;
-   Promise.resolve(playable.play()).catch(()=>stop());
+   startInline();
    return
   }
   card.startSpatialSample()
@@ -2329,15 +2329,26 @@ function attachImmersiveMedia(card,visual,image,options={}){
  };
  // Never promote arbitrary URLs to playable video; only an explicitly verified
  // same-origin streaming endpoint may be supplied by the commissioned backend.
+ const inlineButton=document.createElement('button');inlineButton.type='button';inlineButton.textContent='Play inline';inlineButton.hidden=true;tools.append(inlineButton);
+ function startInline(){
+  if(!card.isConnected||document.hidden||!mediaHostVisible(card)||card.sourceStale||card.dataset.frameState==='stale'||playable.dataset.authorized!=='true'||!playable.getAttribute('src'))return false;
+  if(spatialVideoOwner&&spatialVideoOwner!==card){if(!spatialVideoOwner.spatialInlineActive)return false;spatialVideoOwner.stopImmersive?.()}
+  spatialSampleOwner?.stopImmersive?.();stop();spatialVideoOwner=card;card.spatialInlineActive=true;playing=true;samplePinned=true;card.dataset.previewMotion='video';playable.hidden=false;image.hidden=true;inlineButton.textContent='Stop inline';
+  const epoch=sampleEpoch;Promise.resolve(playable.play()).catch(()=>{if(epoch===sampleEpoch)stop()});return true
+ }
+ inlineButton.onclick=e=>{e.stopPropagation();if(card.spatialInlineActive)stop();else startInline()};
+ playable.addEventListener('timeupdate',()=>{if(card.spatialInlineActive&&spatialVideoOwner===card){spatialSceneState(card,true,playable.currentTime,'video');spatialEvidenceAt(playable.currentTime)}});
+ for(const event of ['ended','error'])playable.addEventListener(event,()=>{if(card.spatialInlineActive)stop()});
  card.setAuthorizedStream=(url,verified)=>{
+  stop();inlineButton.hidden=true;
   if(verified!==true||typeof url!=='string'||!/^\/api\/media\/streams\/[A-Za-z0-9_-]+(?:\?[A-Za-z0-9_=&%-]+)?$/.test(url)){
    playable.removeAttribute('src');delete playable.dataset.authorized;
    return false
   }
-  playable.src=url;playable.dataset.authorized='true';return true
+  playable.src=url;playable.dataset.authorized='true';inlineButton.hidden=false;return true
  };
  card.stopImmersive=stop;
- card.clearImmersive=()=>{inspector?.close();stop();frames=[];selected=0;sampleButton.hidden=true;renderSpatialSamples();evidenceSpans=[];evidenceTrack.hidden=true;evidenceTrack.replaceChildren(evidenceLabel);playable.removeAttribute('src');playable.load()};
+ card.clearImmersive=()=>{inspector?.close();stop();frames=[];selected=0;sampleButton.hidden=true;renderSpatialSamples();evidenceSpans=[];evidenceTrack.hidden=true;evidenceTrack.replaceChildren(evidenceLabel);playable.removeAttribute('src');delete playable.dataset.authorized;inlineButton.hidden=true;playable.load()};
  card.inspectImmersive=openInspector;
  card.setAttribute('aria-label',label+' · immersive media card');
  return card
