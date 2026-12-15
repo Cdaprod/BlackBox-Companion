@@ -377,6 +377,7 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 #view-assets .spatial-sample-marks:has(.spatial-filmstrip){height:22px}
 #view-assets .spatial-filmstrip{display:block;width:100%;height:100%;opacity:.85}
 #view-assets .spatial-sample-marks:has(.spatial-filmstrip)>i{display:none}
+#view-assets .immersive-card[data-preview-motion="sampled"] .spatial-sample-marks:has(.spatial-filmstrip)::after{left:var(--filmstrip-playhead,0%);transform:translateX(-50%)}
 #view-assets .spatial-evidence-track{position:absolute;top:48%;left:12%;right:12%;height:5px;z-index:3;pointer-events:none;background:#071019b0;border-radius:3px}
 #view-assets .spatial-evidence-track[hidden]{display:none!important}
 #view-assets .spatial-evidence-track>i{position:absolute;height:100%;background:#b7a4dd;border-radius:2px}
@@ -2109,7 +2110,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   if(!playable.paused)playable.pause();
   releaseSprite();sampleButton.setAttribute('aria-pressed','false');sampleButton.textContent='Frames';
   playable.hidden=true;image.hidden=!image.hasAttribute('src')||!image.getAttribute('src');
-  card.dataset.previewMotion='idle';sampleMarks.style.removeProperty('--sample-playhead');evidenceTrack.style.removeProperty('--evidence-playhead');poster();
+  card.dataset.previewMotion='idle';sampleMarks.style.removeProperty('--sample-playhead');sampleMarks.style.removeProperty('--filmstrip-playhead');evidenceTrack.style.removeProperty('--evidence-playhead');poster();
   if(spatialVideoOwner!==card)spatialSceneState(card,false);
   if(!completed)interrupted?.()
  }
@@ -2151,6 +2152,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
    image.dataset.sourceSeconds=String(frame.seconds);
    motionLabel.textContent='Sampled frame · '+frame.seconds.toFixed(2)+'s · not continuous video';
    const bounds=card.spatialBounds();if(bounds&&bounds.end>bounds.start)sampleMarks.style.setProperty('--sample-playhead',Math.max(0,Math.min(100,100*(frame.seconds-bounds.start)/(bounds.end-bounds.start)))+'%');
+   sampleMarks.style.setProperty('--filmstrip-playhead',(100*(position+.5)/indices.length)+'%');
    spatialEvidenceAt(frame.seconds);spatialSceneState(card,true,frame.seconds,'sampled');return true
   };
   if(!paint())return false;
