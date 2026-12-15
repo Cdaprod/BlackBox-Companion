@@ -554,3 +554,30 @@ def test_native_independent_tracks_grant_receipt_and_no_source_transfer(provider
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
     assert not sources.sessions and not list(sources.root.iterdir()) and not list(service.root.glob('.work-*'))
     assert before=={asset:file_digest(path) for asset,path in paths.items()}
+
+
+def test_independent_short_dialogue_fidelity_uses_exact_bounded_window():
+    import copy
+    seg=dict(source=dict(asset_id='a'*64,revision='r1'),source_start_us=4500000,
+        source_end_us=4968000,timeline_start_us=1200000,duration_us=468000)
+    manifest={'schema_version':2,'audio':'preserve','segments':[seg],'dialogue_segments':[seg]}
+    evidence=fidelity_fixture({'segments':[seg,seg]})
+    evidence.update(schema_version=2,method='native_independent_tracks_v2')
+    picture,dialogue=evidence['segments']
+    picture['role']='picture';picture.pop('audio')
+    dialogue['role']='dialogue';dialogue['frames']=[]
+    dialogue['audio'].update(duration_us=400000,offset_us=34000)
+    def bind(x):return bound_fidelity(FidelityEvidence.model_validate(x),manifest,'c'*64)
+    assert bind(evidence)['status']=='sampled_match'
+    legacy=copy.deepcopy(evidence)
+    legacy['segments'][1]['audio']={'state':'insufficient','duration_us':234000,'offset_us':117000}
+    assert bind(legacy)['status']=='inconclusive'
+    forged=copy.deepcopy(evidence);forged['segments'][1]['audio'].update(duration_us=234000,offset_us=117000)
+    with pytest.raises(ValueError,match='audio window changed'):bind(forged)
+    forged=copy.deepcopy(evidence);forged['segments'][1]['audio']['offset_us']=0
+    with pytest.raises(ValueError,match='audio window changed'):bind(forged)
+    short=copy.deepcopy(manifest)
+    short['dialogue_segments']=[{**seg,'source_end_us':4750000,'duration_us':250000}]
+    forged=copy.deepcopy(evidence);forged['segments'][1]['duration_us']=250000
+    forged['segments'][1]['audio'].update(duration_us=125000,offset_us=62500)
+    with pytest.raises(ValueError,match='too short'):bound_fidelity(FidelityEvidence.model_validate(forged),short,'c'*64)

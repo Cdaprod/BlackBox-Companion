@@ -120,9 +120,9 @@ final class CompositionEncodingTests: XCTestCase {
 
     private func job(width: Int, height: Int, independent:Bool=false) throws -> PlaybackJob {
         let a=String(repeating:"a",count:64), b=String(repeating:"b",count:64), h=String(repeating:"c",count:64)
-        func segment(_ id: String,_ start: Int,_ offset: Int) -> [String:Any] {
+        func segment(_ id: String,_ start: Int,_ offset: Int,_ duration:Int=600_000) -> [String:Any] {
             ["source":["asset_id":id,"revision":"fixture-r1"],"source_start_us":start,
-             "source_end_us":start+600_000,"timeline_start_us":offset,"duration_us":600_000]
+             "source_end_us":start+duration,"timeline_start_us":offset,"duration_us":duration]
         }
         var manifest: [String:Any] = ["schema_version":1,"composition_revision":h,"plan_id":h,
             "duration_us":1_800_000,"rate":1_000_000,"surface":"native_apple_agent","network_allowed":false,
@@ -131,7 +131,7 @@ final class CompositionEncodingTests: XCTestCase {
             "captions":[]]
         if independent {
             manifest["schema_version"]=2;manifest["surface"]="native_apple_render"
-            manifest["dialogue_segments"]=[segment(a,200_000,0),segment(a,1_200_000,600_000),segment(a,200_000,1_200_000)]
+            manifest["dialogue_segments"]=[segment(a,200_000,0),segment(a,1_200_000,600_000,468_000),segment(a,200_000,1_068_000,732_000)]
         }
         let raw:[String:Any] = ["session_id":String(repeating:"d",count:32),"manifest_id":h,
             "manifest":manifest,"deadline_seconds":180,"sources":[
@@ -183,6 +183,10 @@ final class CompositionEncodingTests: XCTestCase {
                     let audio=try XCTUnwrap(row["audio"] as? [String:Any])
                     XCTAssertTrue(["matched","ambiguous"].contains(audio["state"] as? String ?? ""))
                     XCTAssertGreaterThanOrEqual(audio["correlation_ppm"] as? Int ?? 0,900000)
+                    if index==4 {
+                        XCTAssertEqual(audio["duration_us"] as? Int64,400_000)
+                        XCTAssertEqual(audio["offset_us"] as? Int64,34_000)
+                    }
                 }
             }
             let picture=try frame(ffmpeg,output,0.9)

@@ -145,7 +145,14 @@ import AudioToolbox
                 let mae=Int(Double(error)*1e6/Double(w*h*3*255))
                 frames.append(["offset_us":offset,"source_actual_us":at,"output_actual_us":bt,"rgb_mae_ppm":mae])
             }
-            let length=min(Int64(1_200_000),segment.duration/2),offset=(segment.duration-length)/2
+            // Preserve the established half-interval window except for short
+            // independent dialogue: use more of the exact interval, retaining
+            // at least 20ms at each cut. Never relax the measurement threshold.
+            var length=min(Int64(1_200_000),segment.duration/2)
+            if role=="dialogue",length<240_000,segment.duration>=280_000 {
+                length=min(400_000,segment.duration-40_000)
+            }
+            let offset=(segment.duration-length)/2
             var audio:[String:Any]=["state":"insufficient"]
             if role=="picture" || !job.preserveAudio {audio=["state":"removed"]}
             else if length>=240_000 {

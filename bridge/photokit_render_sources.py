@@ -140,10 +140,20 @@ def bound_fidelity(evidence,manifest,artifact_hash):
         if role=='picture':continue
         if role=='dialogue' and a.state in ('removed','no_track'):
             raise ValueError('Native dialogue evidence missing')
-        length=min(1200000,row.duration_us//2)
-        if (a.duration_us,a.offset_us)!=(length,(row.duration_us-length)//2):
-            raise ValueError('Native fidelity audio window changed')
+        legacy_length=min(1200000,row.duration_us//2)
+        length=legacy_length
+        if role=='dialogue' and length<240000 and row.duration_us>=280000:
+            length=min(400000,row.duration_us-40000)
         metrics=[a.correlation_ppm,a.lag_us,a.rms_ratio_ppm,a.peak_margin_ppm]
+        # Older v2 workers may report their shorter window as insufficient,
+        # but cannot claim a passing measurement from that window.
+        legacy_insufficient=(length!=legacy_length and a.state=='insufficient'
+            and all(x is None for x in metrics)
+            and (a.duration_us,a.offset_us)==(legacy_length,(row.duration_us-legacy_length)//2))
+        if not legacy_insufficient and (a.duration_us,a.offset_us)!=(length,(row.duration_us-length)//2):
+            raise ValueError('Native fidelity audio window changed')
+        if role=='dialogue' and length<240000 and (a.state!='insufficient' or any(x is not None for x in metrics)):
+            raise ValueError('Native dialogue window too short for fidelity')
         if a.state in ('matched','ambiguous') or any(x is not None for x in metrics):
             if any(x is None for x in metrics):
                 raise ValueError('Incomplete native fidelity audio metrics')
