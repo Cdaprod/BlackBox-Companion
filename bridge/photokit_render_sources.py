@@ -70,12 +70,91 @@ class FailureReceipt(BaseModel):
     reason: str = Field(default='unavailable',max_length=100,pattern=r'^[a-z0-9_:-]+$')
 
 
+class FidelityFrame(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    offset_us:int=Field(ge=0)
+    source_actual_us:int=Field(ge=0)
+    output_actual_us:int=Field(ge=0)
+    rgb_mae_ppm:int=Field(ge=0,le=1000000)
+
+
+class FidelityAudio(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    state:Literal['insufficient','silent','mismatch','ambiguous','matched','removed','no_track']
+    offset_us:int=Field(ge=0)
+    duration_us:int=Field(ge=0,le=1200000)
+    correlation_ppm:int|None=Field(default=None,ge=-1000000,le=1000000)
+    lag_us:int|None=Field(default=None,ge=-80000,le=80000)
+    rms_ratio_ppm:int|None=Field(default=None,ge=0,le=10000000)
+    peak_margin_ppm:int|None=Field(default=None,ge=0,le=2000000)
+
+
+class FidelitySegment(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    asset_id:str=Field(pattern=r'^[a-f0-9]{64}$')
+    revision:str=Field(min_length=1,max_length=200)
+    source_start_us:int=Field(ge=0)
+    timeline_start_us:int=Field(ge=0)
+    duration_us:int=Field(gt=0,le=120000000)
+    frames:list[FidelityFrame]=Field(min_length=3,max_length=3)
+    audio:FidelityAudio
+
+
+class FidelityEvidence(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    schema_version:Literal[1]
+    method:Literal['native_decoded_interval_samples_v1']
+    segments:list[FidelitySegment]=Field(min_length=2,max_length=12)
+
+
+def bound_fidelity(evidence,manifest,artifact_hash):
+    """Revalidate sample identity and derive acceptance, not native success flags."""
+    if len(evidence.segments)!=len(manifest['segments']):
+        raise ValueError('Native fidelity segment count changed')
+    states=[]
+    for row,seg in zip(evidence.segments,manifest['segments']):
+        if (row.asset_id,row.revision,row.source_start_us,row.timeline_start_us,row.duration_us)!=(
+                seg['source']['asset_id'],seg['source']['revision'],seg['source_start_us'],
+                seg['timeline_start_us'],seg['duration_us']):
+            raise ValueError('Native fidelity source interval changed')
+        for i,frame in enumerate(row.frames,1):
+            offset=row.duration_us*i//4
+            if (frame.offset_us!=offset or abs(frame.source_actual_us-row.source_start_us-offset)>50000
+                    or abs(frame.output_actual_us-row.timeline_start_us-offset)>50000
+                    or not row.source_start_us<=frame.source_actual_us<row.source_start_us+row.duration_us
+                    or not row.timeline_start_us<=frame.output_actual_us<row.timeline_start_us+row.duration_us):
+                raise ValueError('Native fidelity sample outside exact interval')
+            states.append('matched' if frame.rgb_mae_ppm<=80000 and
+                abs((frame.source_actual_us-row.source_start_us)-(frame.output_actual_us-row.timeline_start_us))<=50000
+                else 'mismatch')
+        a=row.audio
+        length=min(1200000,row.duration_us//2)
+        if (a.duration_us,a.offset_us)!=(length,(row.duration_us-length)//2):
+            raise ValueError('Native fidelity audio window changed')
+        metrics=[a.correlation_ppm,a.lag_us,a.rms_ratio_ppm,a.peak_margin_ppm]
+        if a.state in ('matched','ambiguous') or any(x is not None for x in metrics):
+            if any(x is None for x in metrics):
+                raise ValueError('Incomplete native fidelity audio metrics')
+            state=('mismatch' if a.correlation_ppm<900000 or abs(a.lag_us)>40000
+                   or not 500000<=a.rms_ratio_ppm<=2000000 else
+                   'ambiguous' if a.peak_margin_ppm<10000 else 'matched')
+            if a.state!=state:raise ValueError('Native fidelity audio state mismatch')
+        if (manifest['audio']=='remove') != (a.state=='removed'):
+            raise ValueError('Native fidelity audio policy changed')
+        states.append(a.state)
+    status='mismatch' if 'mismatch' in states else (
+        'sampled_match' if all(x in ('matched','removed','no_track') for x in states) else 'inconclusive')
+    return {**evidence.model_dump(exclude_none=True),'status':status,
+            'artifact_sha256':artifact_hash,'verification':'authenticated_native_measurement'}
+
+
 class Complete(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     bytes: int = Field(gt=0)
     sha256: str = Field(pattern=r'^[a-f0-9]{64}$')
     native_copy_removed: bool
     source_hashes: dict[str,str] | None = Field(default=None,max_length=12)
+    fidelity: FidelityEvidence|None=None
 
 
 def request_for(plan):
@@ -115,6 +194,7 @@ class Lease:
     maximum: int = 0
     source_hashes: dict = field(default_factory=dict)
     failure_reason: str = 'unavailable'
+    fidelity: dict|None=None
 
 
 class PhotoKitRenderSources:
@@ -415,6 +495,7 @@ class PhotoKitRenderSources:
             if path.stat().st_size!=lease.received or file_digest(path,check)!=lease.checksum.hexdigest():
                 raise ValueError('Native encoded output receipt changed')
             check()
+            if lease.fidelity is not None:job['native_fidelity']=lease.fidelity
             return {identity:(None,lease.source_hashes[identity[0]]) for identity in g['intervals']}
         finally:
             with self.lock:self.sessions.pop(key,None)
@@ -499,9 +580,15 @@ class PhotoKitRenderSources:
                     lease.state='failed'
                     raise HTTPException(409,'Native original provenance mismatch')
                 lease.source_hashes=dict(hashes)
+                if body.fidelity is not None:
+                    try:
+                        lease.fidelity=bound_fidelity(body.fidelity,lease.scope['playback']['manifest'],body.sha256)
+                    except ValueError as exc:
+                        lease.state='failed'
+                        raise HTTPException(409,str(exc)) from None
                 lease.state='ready'
                 return {'state':'ready','bytes':body.bytes}
-            if body.source_hashes is not None:
+            if body.source_hashes is not None or body.fidelity is not None:
                 lease.state='failed'
                 raise HTTPException(409,'Unexpected native provenance for source transfer')
             with self.r.db() as db:

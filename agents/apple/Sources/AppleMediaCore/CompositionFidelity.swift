@@ -1,0 +1,145 @@
+import Foundation
+import AVFoundation
+import CoreGraphics
+import CoreMedia
+import AudioToolbox
+
+/// Independent sampled comparison of decoded originals and the final encoded
+/// derivative. Never uses the composition assembler's intermediate pixels.
+@MainActor enum CompositionFidelity {
+    private static let rate=16_000
+    private static func clock(_ us:Int64)->CMTime {CMTime(value:us,timescale:1_000_000)}
+    private static func picture(_ asset:AVAsset,_ us:Int64,width:Int,height:Int) async throws -> ([UInt8],Int64) {
+        let generator=AVAssetImageGenerator(asset:asset)
+        generator.appliesPreferredTrackTransform=true
+        generator.requestedTimeToleranceBefore=clock(33_334)
+        generator.requestedTimeToleranceAfter=clock(33_334)
+        generator.maximumSize=CGSize(width:192,height:192)
+        let (image,actual)=try await generator.image(at:clock(us))
+        guard actual.seconds.isFinite,abs(actual.seconds-Double(us)/1e6)<=0.05 else {throw PlaybackError.unsupported}
+        var pixels=Array(repeating:UInt8(0),count:width*height*4)
+        let scale=min(Double(width)/Double(image.width),Double(height)/Double(image.height))
+        let w=Double(image.width)*scale,h=Double(image.height)*scale
+        let ok=pixels.withUnsafeMutableBytes { bytes -> Bool in
+            guard let ctx=CGContext(data:bytes.baseAddress,width:width,height:height,bitsPerComponent:8,
+                 bytesPerRow:width*4,space:CGColorSpace(name:CGColorSpace.sRGB)!,
+                 bitmapInfo:CGImageAlphaInfo.noneSkipLast.rawValue) else {return false}
+            ctx.setFillColor(CGColor(gray:0,alpha:1));ctx.fill(CGRect(x:0,y:0,width:width,height:height))
+            ctx.interpolationQuality = .medium
+            ctx.draw(image,in:CGRect(x:(Double(width)-w)/2,y:(Double(height)-h)/2,width:w,height:h))
+            return true
+        }
+        guard ok else {throw PlaybackError.failed}
+        return (pixels,Int64((actual.seconds*1e6).rounded()))
+    }
+
+    private static func pcm(_ asset:AVAsset,start:Int64,duration:Int64,
+                            check:@MainActor () async throws->Void) async throws -> [Float]? {
+        let tracks=try await asset.loadTracks(withMediaType:.audio)
+        guard tracks.count<=1 else {throw PlaybackError.unsupported}
+        guard let track=tracks.first else {return nil}
+        let reader=try AVAssetReader(asset:asset)
+        let output=AVAssetReaderTrackOutput(track:track,outputSettings:[
+            AVFormatIDKey:kAudioFormatLinearPCM,AVSampleRateKey:rate,AVNumberOfChannelsKey:1,
+            AVLinearPCMBitDepthKey:16,AVLinearPCMIsFloatKey:false,AVLinearPCMIsBigEndianKey:false,
+            AVLinearPCMIsNonInterleaved:false])
+        output.alwaysCopiesSampleData=false
+        guard reader.canAdd(output) else {throw PlaybackError.unsupported}
+        reader.add(output);reader.timeRange=CMTimeRange(start:clock(start),duration:clock(duration))
+        guard reader.startReading() else {throw PlaybackError.failed}
+        defer {reader.cancelReading()}
+        let origin=Int64((Double(start)*Double(rate)/1e6).rounded())
+        let n=Int(duration*Int64(rate)/1_000_000)
+        var values=Array(repeating:Float.nan,count:n)
+        while let sample=output.copyNextSampleBuffer() {
+            try Task.checkCancellation()
+            guard let block=CMSampleBufferGetDataBuffer(sample) else {throw PlaybackError.failed}
+            let pts=CMSampleBufferGetPresentationTimeStamp(sample).seconds,count=CMSampleBufferGetNumSamples(sample)
+            guard pts.isFinite,count>0,count<=rate*4,CMBlockBufferGetDataLength(block)==count*2 else {throw PlaybackError.failed}
+            var data=Array(repeating:Int16(0),count:count)
+            guard data.withUnsafeMutableBytes({CMBlockBufferCopyDataBytes(block,atOffset:0,dataLength:count*2,destination:$0.baseAddress!)})==kCMBlockBufferNoErr
+            else {throw PlaybackError.failed}
+            let base=Int64((pts*Double(rate)).rounded())-origin
+            for i in 0..<count {
+                let index=base+Int64(i)
+                if index>=0,index<Int64(n) {values[Int(index)]=Float(Int16(littleEndian:data[i]))/32768}
+            }
+        }
+        try await check()
+        guard reader.status == .completed,values.filter({$0.isFinite}).count>=n*98/100 else {throw PlaybackError.unsupported}
+        return values
+    }
+
+    static func comparePCM(_ a:[Float],_ b:[Float])->[String:Any] {
+        guard a.count==b.count,a.count>=3200 else {return ["state":"insufficient"]}
+        let pairs=zip(a,b).filter{$0.0.isFinite && $0.1.isFinite}
+        guard pairs.count>=a.count*98/100 else {return ["state":"insufficient"]}
+        let ea=sqrt(pairs.reduce(0.0){$0+Double($1.0*$1.0)}/Double(pairs.count))
+        let eb=sqrt(pairs.reduce(0.0){$0+Double($1.1*$1.1)}/Double(pairs.count))
+        if ea<0.002 {return ["state":eb<0.002 ? "silent":"mismatch"]}
+        let ratio=Int(min(10,eb/ea)*1e6)
+        // Decimated 4kHz comparison, ±80ms. Search both directions and
+        // require an unambiguous peak relative to offsets beyond 40ms.
+        var scores:[(Int,Double)]=[]
+        for lag in -320...320 {
+            let shift=lag*4
+            var xy=0.0,xx=0.0,yy=0.0
+            for i in stride(from:1280,to:a.count-1280,by:4) {
+                let x=Double(a[i]),y=Double(b[i+shift])
+                if x.isFinite && y.isFinite {xy+=x*y;xx+=x*x;yy+=y*y}
+            }
+            scores.append((lag,xx>0 && yy>0 ? xy/sqrt(xx*yy):0))
+        }
+        guard let peak=scores.max(by:{abs($0.1-$1.1)<0.000001 ? abs($0.0)>abs($1.0):$0.1<$1.1}) else {return ["state":"insufficient"]}
+        let alternative=scores.filter{abs($0.0-peak.0)>160}.map{$0.1}.max() ?? 0
+        let corr=Int(max(-1,min(1,peak.1))*1e6),margin=Int(max(0,min(2,peak.1-alternative))*1e6)
+        let lag=peak.0*250
+        let state = corr<900_000 || abs(lag)>40_000 || ratio<500_000 || ratio>2_000_000 ? "mismatch" :
+            (margin<10_000 ? "ambiguous":"matched")
+        return ["state":state,"correlation_ppm":corr,"lag_us":lag,"rms_ratio_ppm":ratio,"peak_margin_ppm":margin]
+    }
+
+    static func observe(_ job:PlaybackJob,originals:[String:AVURLAsset],output:URL,
+                        check:@escaping @MainActor () async throws->Void) async throws -> [String:Any] {
+        let encoded=AVURLAsset(url:output)
+        let width=job.width>=job.height ? 96:54,height=job.width>=job.height ? 54:96
+        // Preserve the actual canvas ratio, including nonstandard personal outputs.
+        let scale=min(Double(width)/Double(job.width),Double(height)/Double(job.height))
+        let w=max(2,Int((Double(job.width)*scale).rounded())),h=max(2,Int((Double(job.height)*scale).rounded()))
+        var rows:[[String:Any]]=[]
+        for segment in job.segments {
+            try await check()
+            guard let source=originals[segment.assetID] else {throw PlaybackError.unavailable}
+            var frames:[[String:Any]]=[]
+            for numerator in [1,2,3] {
+                let offset=segment.duration*Int64(numerator)/4
+                try await check()
+                let (a,at)=try await picture(source,segment.start+offset,width:w,height:h)
+                try await check()
+                let (b,bt)=try await picture(encoded,segment.offset+offset,width:w,height:h)
+                var error=0
+                for i in stride(from:0,to:a.count,by:4) {
+                    for channel in 0..<3 { error += abs(Int(a[i+channel])-Int(b[i+channel])) }
+                }
+                let mae=Int(Double(error)*1e6/Double(w*h*3*255))
+                frames.append(["offset_us":offset,"source_actual_us":at,"output_actual_us":bt,"rgb_mae_ppm":mae])
+            }
+            let length=min(Int64(1_200_000),segment.duration/2),offset=(segment.duration-length)/2
+            var audio:[String:Any]=["state":"insufficient"]
+            if !job.preserveAudio {audio=["state":"removed"]}
+            else if length>=240_000 {
+                try await check()
+                let a=try await pcm(source,start:segment.start+offset,duration:length,check:check)
+                let b=try await pcm(encoded,start:segment.offset+offset,duration:length,check:check)
+                if let a,let b {audio=comparePCM(a,b)}
+                else if a==nil {audio=["state":b==nil || (b?.allSatisfy{!$0.isFinite || abs($0)<0.002} ?? false) ? "no_track":"mismatch"]}
+                else {audio=["state":"mismatch"]}
+            }
+            audio["offset_us"]=offset;audio["duration_us"]=length
+            rows.append(["asset_id":segment.assetID,"revision":segment.revision,"source_start_us":segment.start,
+                "timeline_start_us":segment.offset,"duration_us":segment.duration,"frames":frames,"audio":audio])
+        }
+        try await check()
+        return ["schema_version":1,"method":"native_decoded_interval_samples_v1","segments":rows]
+    }
+}

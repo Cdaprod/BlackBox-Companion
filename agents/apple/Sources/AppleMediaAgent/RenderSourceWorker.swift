@@ -135,7 +135,7 @@ import AppleMediaCore
             }
             throw Failure.inactive
         }
-        let (receipt,hashes)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,consume:{url in
+        let (receipt,hashes,fidelity)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,consume:{url in
             let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
             guard size>0,size<=maximum else {throw Failure.invalid}
             let file=try FileHandle(forReadingFrom:url);defer {try? file.close()}
@@ -154,7 +154,7 @@ import AppleMediaCore
         })
         try await active()
         let result=try await client.post(route+"/complete",
-            ["bytes":receipt.0,"sha256":receipt.1,"native_copy_removed":true,"source_hashes":hashes],timeout:10)
+            ["bytes":receipt.0,"sha256":receipt.1,"native_copy_removed":true,"source_hashes":hashes,"fidelity":fidelity],timeout:10)
         guard result["state"] as? String=="ready",result["bytes"] as? Int==receipt.0 else {throw Failure.inactive}
     }
 }

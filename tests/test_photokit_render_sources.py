@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from bridge.acquisition_policy import AcquisitionPolicy, Update
 from bridge.transcription import NativeAudio
-from bridge.photokit_render_sources import install, Chunk, Complete, CHUNK
+from bridge.photokit_render_sources import install, Chunk, Complete, CHUNK, FidelityEvidence, bound_fidelity
 from bridge.render_executor import probe, file_digest
 from test_render_executor import studio, wait
 
@@ -101,6 +101,39 @@ def test_exact_grant_and_two_source_render(provider):
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
 
 
+def fidelity_fixture(manifest):
+    rows=[]
+    for seg in manifest['segments']:
+        d=seg['duration_us'];length=min(1200000,d//2)
+        rows.append(dict(asset_id=seg['source']['asset_id'],revision=seg['source']['revision'],
+            source_start_us=seg['source_start_us'],timeline_start_us=seg['timeline_start_us'],duration_us=d,
+            frames=[dict(offset_us=d*i//4,source_actual_us=seg['source_start_us']+d*i//4,
+                output_actual_us=seg['timeline_start_us']+d*i//4,rgb_mae_ppm=12000) for i in (1,2,3)],
+            audio=dict(state='matched',offset_us=(d-length)//2,duration_us=length,
+                correlation_ppm=980000,lag_us=1000,rms_ratio_ppm=1000000,peak_margin_ppm=300000)))
+    return dict(schema_version=1,method='native_decoded_interval_samples_v1',segments=rows)
+
+
+def test_native_fidelity_bound_to_intervals_and_derived_status():
+    import copy
+    manifest={'audio':'preserve','segments':[dict(source=dict(asset_id=c*64,revision='r1'),
+        source_start_us=1000000,timeline_start_us=i*2000000,duration_us=2000000)
+        for i,c in enumerate('ab')]}
+    evidence=fidelity_fixture(manifest)
+    def bind(value):return bound_fidelity(FidelityEvidence.model_validate(value),manifest,'c'*64)
+    assert bind(evidence)['status']=='sampled_match'
+    wrong=copy.deepcopy(evidence);wrong['segments'][0]['frames'][0]['rgb_mae_ppm']=90000
+    assert bind(wrong)['status']=='mismatch'
+    wrong=copy.deepcopy(evidence);wrong['segments'][0]['audio']['peak_margin_ppm']=0
+    with pytest.raises(ValueError,match='state mismatch'):bind(wrong)
+    wrong['segments'][0]['audio']['state']='ambiguous'
+    assert bind(wrong)['status']=='inconclusive'
+    wrong=copy.deepcopy(evidence);wrong['segments'][0]['revision']='stale'
+    with pytest.raises(ValueError,match='interval changed'):bind(wrong)
+    wrong=copy.deepcopy(evidence);wrong['segments'][0]['frames'][0]['output_actual_us']+=100000
+    with pytest.raises(ValueError,match='outside exact interval'):bind(wrong)
+
+
 def test_native_local_grant_output_receipt_and_no_acquisition(provider,tmp_path):
     import json,subprocess
     from bridge.render_executor import encoding_command
@@ -144,7 +177,8 @@ def test_native_local_grant_output_receipt_and_no_acquisition(provider,tmp_path)
         for offset in range(0,len(raw),CHUNK):
             part=raw[offset:offset+CHUNK]
             assert sources.chunk(owner,work['session_id'],Chunk(offset=offset,data=base64.b64encode(part).decode()))['offset']==offset+len(part)
-        receipt=Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True,source_hashes=before)
+        evidence=fidelity_fixture(work['playback']['manifest'])
+        receipt=Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True,source_hashes=before,fidelity=evidence)
         assert sources.complete(owner,work['session_id'],receipt)['state']=='ready'
         result=wait(service,key)
         assert result['state']=='completed',result
@@ -153,6 +187,9 @@ def test_native_local_grant_output_receipt_and_no_acquisition(provider,tmp_path)
         assert result['artifact']['sha256']==file_digest(output)
         manifest=json.loads(service.output(key,'metadata').read_text())
         assert manifest['lineage']['source_access']=='native_local_original'
+        assert result['native_fidelity']['artifact_sha256']==result['artifact']['sha256']
+        assert result['native_fidelity']['status']=='sampled_match'
+        assert manifest['lineage']['native_fidelity']==result['native_fidelity']
         assert not result['publishing_allowed'] and not manifest['publishing_allowed']
         assert 'Synthetic red' in service.output(key,'captions').read_text()
         assert client.post(endpoint+'/renders',headers=headers,json=body).status_code==403

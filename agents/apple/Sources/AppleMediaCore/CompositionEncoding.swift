@@ -38,7 +38,7 @@ import CryptoKit
         _ job: PlaybackJob, maximumBytes: Int,
         authorize: @escaping @MainActor () async throws -> Void,
         consume: @MainActor (URL) async throws -> T
-    ) async throws -> (T,[String:String]) {
+    ) async throws -> (T,[String:String],[String:Any]) {
         guard CompositionPlayback.currentSources(job) else { throw Failure.inactive }
         cleanupAbandoned()
         let began=ContinuousClock.now
@@ -75,14 +75,16 @@ import CryptoKit
             guard let original=originals[source.assetID] else {throw Failure.format}
             return original
         },sourcesCurrent:{CompositionPlayback.currentSources(job)})
+        var fidelity:[String:Any]=[:]
         let value=try await withOutput(prepared,maximumBytes:maximumBytes,seconds:120,authorize:check,consume:{url in
+            fidelity=try await CompositionFidelity.observe(job,originals:originals,output:url,check:check)
             for (id,original) in originals {
                 try await check()
                 guard try await hash(original.url)==hashes[id] else {throw Failure.source_hash_changed}
             }
             return try await consume(url)
         })
-        return (value,hashes)
+        return (value,hashes,fidelity)
     }
 
     /// Recover only stale, exact, owned export directories. Never traverse

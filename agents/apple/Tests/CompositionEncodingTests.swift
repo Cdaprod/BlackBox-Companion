@@ -7,6 +7,24 @@ import XCTest
 /// Independent decoder checks against generated, time-varying sources.
 /// No Photos access, publication, or production execution grant.
 final class CompositionEncodingTests: XCTestCase {
+    @MainActor func testFidelityRejectsShiftedAndUnrelatedPCM() {
+        var rng:UInt64=17
+        let samples:[Float]=(0..<19200).map{_ in
+            rng=rng &* 6364136223846793005 &+ 1
+            return Float(Int((rng>>40)&65535)-32768)/65536
+        }
+        let same=CompositionFidelity.comparePCM(samples,samples)
+        XCTAssertEqual(same["state"] as? String,"matched")
+        XCTAssertEqual(same["lag_us"] as? Int,0)
+        let shifted=Array(repeating:Float(0),count:960)+Array(samples.dropLast(960))
+        let late=CompositionFidelity.comparePCM(samples,shifted)
+        XCTAssertEqual(late["state"] as? String,"mismatch")
+        XCTAssertEqual(late["lag_us"] as? Int,60000)
+        XCTAssertEqual(CompositionFidelity.comparePCM(samples,samples.map{-$0})["state"] as? String,"mismatch")
+        let silent=Array(repeating:Float(0),count:samples.count)
+        XCTAssertEqual(CompositionFidelity.comparePCM(silent,silent)["state"] as? String,"silent")
+    }
+
     @MainActor func testMonitorCancellationDoesNotHideAuthorityFailure() {
         XCTAssertTrue(CompositionEncoding.monitorCancelled(CancellationError(),taskCancelled:true))
         XCTAssertTrue(CompositionEncoding.monitorCancelled(URLError(.cancelled),taskCancelled:true))
@@ -131,6 +149,18 @@ final class CompositionEncodingTests: XCTestCase {
             try await CompositionEncoding.withOutput(prepared,maximumBytes:8*1024*1024,seconds:60,
                 authorize:{ checks+=1 },consume:{ output in
                     leased=output
+                    let originals=["a":AVURLAsset(url:a),"b":AVURLAsset(url:b)]
+                    let refs=Dictionary(uniqueKeysWithValues:spec.sources.map{($0.assetID,originals[$0.localIdentifier]!)})
+                    let measured=try await CompositionFidelity.observe(spec,originals:refs,output:output,check:{})
+                    let rows=try XCTUnwrap(measured["segments"] as? [[String:Any]])
+                    XCTAssertEqual(rows.count,3)
+                    for row in rows {
+                        let frames=try XCTUnwrap(row["frames"] as? [[String:Any]])
+                        XCTAssertEqual(frames.count,3)
+                        XCTAssertTrue(frames.allSatisfy{($0["rgb_mae_ppm"] as? Int ?? 1000000)<=80000})
+                        let audio=try XCTUnwrap(row["audio"] as? [String:Any])
+                        XCTAssertTrue(["matched","ambiguous"].contains(audio["state"] as? String ?? ""))
+                    }
                     let raw=try command(ffprobe,["-v","error","-show_streams","-show_format","-of","json",output.path])
                     let probe=try XCTUnwrap(JSONSerialization.jsonObject(with:raw) as? [String:Any])
                     let streams=try XCTUnwrap(probe["streams"] as? [[String:Any]])
