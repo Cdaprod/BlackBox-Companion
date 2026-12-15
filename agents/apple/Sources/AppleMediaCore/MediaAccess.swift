@@ -130,7 +130,7 @@ public enum MediaAccess {
 
     /// Metadata only, bounded by a cancellable monotonic deadline. A resolved item is
     /// not proof of complete residency, stream integrity, or a working encoder.
-    public static func inspectCapabilities(_ asset: PHAsset, revision: String, seconds: Double) async throws -> CapabilityReport {
+    public static func inspectCapabilities(_ asset: PHAsset, revision: String, seconds: Double, technicalInterval:CapabilityJob.Interval?=nil) async throws -> CapabilityReport {
         guard asset.mediaType == .video, AssetDiscovery.revision(asset) == revision,
               seconds.isFinite, (2...30).contains(seconds) else { throw CapabilityError.invalidJob }
         let gate = InspectionGate<CapabilityReport>()
@@ -160,6 +160,7 @@ public enum MediaAccess {
                                         measured.nominalFPSMilli = CapabilityReport.measured(Double(fps), scale: 1000, maximum: 1_000_000)
                                     }
                                 }
+                                if let interval=technicalInterval {measured.technical=try await technicalMetadata(original,interval:interval)}
                                 try Task.checkCancellation()
                                 if let tracks = try? await original.loadTracks(withMediaType: .audio), tracks.count <= 64 {
                                     measured.audioTracks = Int64(tracks.count)
@@ -181,6 +182,39 @@ public enum MediaAccess {
         } catch CapabilityError.timedOut {
             return CapabilityReport(revision: revision, access: .timeout)
         }
+    }
+
+    /// Local bounded metadata and three frame descriptions, never frame bytes.
+    static func technicalMetadata(_ original:AVAsset,interval:CapabilityJob.Interval) async throws -> [String:Any] {
+        let tracks=try await original.loadTracks(withMediaType:.video)
+        guard tracks.count==1,let video=tracks.first else {throw CapabilityError.invalidJob}
+        let natural=try await video.load(.naturalSize),t=try await video.load(.preferredTransform)
+        let formats=try await video.load(.formatDescriptions)
+        guard formats.count==1,let format=formats.first,
+              let w=CapabilityReport.measured(Double(natural.width),maximum:32768),
+              let h=CapabilityReport.measured(Double(natural.height),maximum:32768) else {throw CapabilityError.invalidJob}
+        let transform=[t.a,t.b,t.c,t.d,t.tx,t.ty].compactMap{CapabilityReport.measured(Double($0),scale:1e6,minimum:-32768000000,maximum:32768000000)}
+        guard transform.count==6 else {throw CapabilityError.invalidJob}
+        func color(_ key:CFString)->Any {
+            if let s=CMFormatDescriptionGetExtension(format,extensionKey:key) as? String,s.count<=80 {return s}
+            return NSNull()
+        }
+        let g=AVAssetImageGenerator(asset:original)
+        g.appliesPreferredTrackTransform=true;g.maximumSize=CGSize(width:192,height:192)
+        g.requestedTimeToleranceBefore=CMTime(value:33334,timescale:1000000)
+        g.requestedTimeToleranceAfter=g.requestedTimeToleranceBefore
+        let requests=[1,2,3].map{interval.start+(interval.end-interval.start)*Int64($0)/4}
+        let frames=try await generatedFrames(g,at:requests.map{CMTime(value:$0,timescale:1000000)},timeout:8)
+        var measured:[[String:Any]]=[]
+        for (at,frame) in zip(requests,frames) {
+            try Task.checkCancellation()
+            guard let frame,let actual=CapabilityReport.measured(frame.actualTime.seconds,scale:1e6,minimum:0,maximum:86400000000) else {throw CapabilityError.invalidJob}
+            let name=frame.image.colorSpace?.name.map{$0 as String}
+            measured.append(["requested_us":at,"actual_us":actual,"width":frame.image.width,"height":frame.image.height,"color_space":name.map{$0 as Any} ?? NSNull()])
+        }
+        return ["codec_fourcc":Int64(CMFormatDescriptionGetMediaSubType(format)),"natural_width":w,"natural_height":h,"transform_ppm":transform,
+            "primaries":color(kCMFormatDescriptionExtension_ColorPrimaries),"transfer":color(kCMFormatDescriptionExtension_TransferFunction),
+            "matrix":color(kCMFormatDescriptionExtension_YCbCrMatrix),"frames":measured]
     }
 
     // Encoding executes on a worker, not the UI actor. Both macOS and iOS use ImageIO.

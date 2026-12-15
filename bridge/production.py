@@ -475,7 +475,7 @@ CREATE TABLE IF NOT EXISTS recipe_revisions(id TEXT PRIMARY KEY,recipe_id TEXT,p
 CREATE TABLE IF NOT EXISTS cut_keeps(id TEXT PRIMARY KEY,payload TEXT NOT NULL,kept_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS cut_preferences(cut_id TEXT PRIMARY KEY,preference TEXT NOT NULL,updated_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_id TEXT NOT NULL,payload TEXT NOT NULL,cancelled INTEGER NOT NULL DEFAULT 0,updated REAL NOT NULL);''')
-        self.capabilities=CapabilityInspections(runtime,self._render_plan)
+        self.capabilities=CapabilityInspections(runtime,self._render_plan,track_plan=self._technical_track_plan)
         self.playback=PlaybackSessions(runtime,self._playback_snapshot)
         self.discoveries=DiscoveryPlans(self)
         self.relationship_ledger=RelationshipLedger(self.r)
@@ -1538,6 +1538,15 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
         return {'draft_id':draft_id,'revision_id':revision,'parent_revision':row[0],'content':content,
             'state':'review_only','media_written':False,'execution_authorized':False}
 
+    def _technical_track_plan(self,db,draft_id,revision):
+        row=db.execute('SELECT current_revision FROM editorial_track_drafts WHERE id=?',(draft_id,)).fetchone()
+        if not row or row[0]!=revision:raise ValueError('Current track draft revision required')
+        try:from .multitrack_render import build_track_render_plan
+        except ImportError:from multitrack_render import build_track_render_plan
+        draft=self._read_track_revision(db,draft_id,revision)
+        if draft['content'].get('profile')!='personal_story':raise ValueError('Personal draft required')
+        return build_track_render_plan(draft)
+
     def get_track_draft(self,draft_id,revision=None):
         with self.r.db() as db:
             db.execute('BEGIN')
@@ -2520,6 +2529,13 @@ def install(app,production,require_auth):
         try:
             from fastapi.responses import JSONResponse
             return JSONResponse(production.render_admission(revision),headers={'Cache-Control':'private, no-store'})
+        except ValueError as error:raise HTTPException(409,str(error))
+    @app.post('/api/media/editorial/track-drafts/{draft_id}/{revision}/capability-inspections')
+    def request_track_inspection(req:Request,draft_id:str,revision:str,body:CapabilityRequest):
+        require_auth(req)
+        try:
+            from fastapi.responses import JSONResponse
+            return JSONResponse(production.capabilities.create_technical(draft_id,revision,body.request_id,body.asset_id,body.confirmed),headers={'Cache-Control':'private, no-store'})
         except ValueError as error:raise HTTPException(409,str(error))
     @app.post('/api/media/compositions/{revision}/capability-inspections')
     def request_inspection(req:Request,revision:str,body:CapabilityRequest):

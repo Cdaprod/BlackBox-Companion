@@ -129,3 +129,40 @@ class InspectionTests(unittest.TestCase):
         self.assertIsNone(latest()['evidence'])
         with self.runtime.db() as db:
             self.assertIsNone(self.service.latest_for_plan(db,'r','other',plan(db,'r'),self.now)['a'])
+
+
+    def test_technical_inspection_bound_to_exact_current_track_interval(self):
+        asset='a'*64;draft='b'*64;revision='c'*64;plan_id='d'*64
+        self.runtime.conn.execute('UPDATE native_assets SET asset_id=?',(asset,));self.runtime.conn.commit()
+        current=[revision]
+        def track_plan(db,d,r):
+            if d!=draft or r!=current[0]:raise ValueError('Stale draft')
+            return {'plan_id':plan_id,'plan':{'segments':[{'source':{'asset_id':asset,'revision':'s'},'source_interval':{'start':1000000,'end':2000000}}]}}
+        self.service.track_plan=track_plan
+        for args in ((draft,revision,plan_id,asset,False),(draft,revision,'e'*64,asset,True),(draft,revision,plan_id,'f'*64,True)):
+            with self.assertRaises(ValueError):self.service.create_technical(*args)
+        view=self.service.create_technical(draft,revision,plan_id,asset,True);key=view['inspection_id']
+        claim=self.service.claim('agent')['job']
+        self.assertEqual(claim['technical_interval'],{'start':1000000,'end':2000000})
+        self.assertFalse(claim['network_allowed'])
+        detail={'codec_fourcc':1752589105,'natural_width':1920,'natural_height':1080,'transform_ppm':[1000000,0,0,1000000,0,0],
+                'primaries':'ITU_R_2020','transfer':'SMPTE_ST_2084_PQ','matrix':'ITU_R_2020',
+                'frames':[{'requested_us':i,'actual_us':i,'width':192,'height':108,'color_space':'kCGColorSpaceITUR_2100_PQ'} for i in (1250000,1500000,1750000)]}
+        import copy
+        with self.assertRaises(ValueError):self.service.finish('agent',key,result())
+        wrong=copy.deepcopy(detail);wrong['frames'][0]['actual_us']=900000
+        with self.assertRaises(ValueError):self.service.finish('agent',key,{**result(),'technical':wrong})
+        wrong=copy.deepcopy(detail);wrong['frames'][0]['pixels']='forbidden'
+        with self.assertRaises(ValueError):self.service.finish('agent',key,{**result(),'technical':wrong})
+        with self.assertRaises(ValueError):self.service.finish('other',key,{**result(),'technical':detail})
+        current[0]='e'*64
+        self.assertFalse(self.service.active('agent',key)['active'])
+        with self.assertRaises(ValueError):self.service.finish('agent',key,{**result(),'technical':detail})
+        current[0]=revision
+        self.service.finish('agent',key,{**result(),'technical':detail})
+        view=self.service.status(revision,key)
+        self.assertEqual(view['evidence']['technical'],detail)
+        self.assertFalse(view['render_authorized']);self.assertFalse(view['media_written']);self.assertFalse(view['publishing_allowed'])
+        self.assertNotIn('private-local',str(view))
+        self.service.status(revision,key,cancel=True)
+        self.assertIsNone(self.service.status(revision,key)['evidence'])

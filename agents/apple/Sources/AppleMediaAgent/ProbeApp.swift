@@ -817,7 +817,7 @@ import Darwin
                   let asset = AssetDiscovery.asset(localIdentifier: job.localIdentifier),
                   asset.mediaType == .video, AssetDiscovery.revision(asset) == job.revision else { throw CapabilityError.sourceChanged }
             agentStatus = "Inspecting selected local original metadata · no export"
-            let worker = Task { try await MediaAccess.inspectCapabilities(asset, revision: job.revision, seconds: budget) }
+            let worker = Task { try await MediaAccess.inspectCapabilities(asset, revision: job.revision, seconds: budget, technicalInterval:job.technicalInterval) }
             let monitor = Task {
                 while !Task.isCancelled {
                     do {

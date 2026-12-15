@@ -201,6 +201,44 @@ final class CompositionEncodingTests: XCTestCase {
         XCTAssertFalse(fm.fileExists(atPath:try XCTUnwrap(outputURL).deletingLastPathComponent().path))
     }
 
+    @MainActor func testScopedTechnicalMetadataWithoutMediaOutput() async throws {
+        let ffmpeg=try tool("ffmpeg")
+        let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("NativeTechnicalFixture-"+UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer {try? fm.removeItem(at:root)}
+        let input=root.appendingPathComponent("technical.mp4")
+        _=try command(ffmpeg,["-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=320x240:r=30:d=2",
+            "-c:v","libx264","-pix_fmt","yuv420p","-x264-params","colorprim=bt709:transfer=bt709:colormatrix=bt709","-color_primaries","bt709","-color_trc","bt709","-colorspace","bt709","-movflags","+write_colr",input.path])
+        let raw:[String:Any]=["inspection_id":String(repeating:"a",count:32),"local_identifier":"fixture","revision":"r1",
+            "network_allowed":false,"deadline_seconds":120,"technical_interval":["start":200000,"end":1400000]]
+        let job=try CapabilityJob.parse(raw)
+        let interval=try XCTUnwrap(job.technicalInterval)
+        for invalid:[String:Any] in [["start":-1,"end":1400000],["start":100,"end":200],["start":200000,"end":1400000,"url":"private"]] {
+            var bad=raw;bad["technical_interval"]=invalid
+            XCTAssertThrowsError(try CapabilityJob.parse(bad))
+        }
+        let evidence=try await MediaAccess.technicalMetadata(AVURLAsset(url:input),interval:interval)
+        XCTAssertEqual(evidence["codec_fourcc"] as? Int64,Int64(kCMVideoCodecType_H264))
+        XCTAssertEqual(evidence["natural_width"] as? Int64,320)
+        XCTAssertEqual(evidence["natural_height"] as? Int64,240)
+        // Verify the fixture independently. Some AVFoundation versions omit
+        // container color extensions; report unknown rather than infer a tag.
+        let ffprobe=try tool("ffprobe")
+        let tag=try command(ffprobe,["-v","error","-select_streams","v:0","-show_entries","stream=color_transfer","-of","default=nw=1:nk=1",input.path])
+        XCTAssertEqual(String(decoding:tag,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines),"bt709")
+        XCTAssertTrue(evidence["transfer"] is NSNull || evidence["transfer"] as? String=="ITU_R_709_2")
+        let frames=try XCTUnwrap(evidence["frames"] as? [[String:Any]])
+        XCTAssertEqual(frames.count,3)
+        for (frame,at) in zip(frames,[500000,800000,1100000]) {
+            XCTAssertEqual(frame["requested_us"] as? Int64,Int64(at))
+            XCTAssertLessThanOrEqual(abs((frame["actual_us"] as? Int64 ?? -1000000)-Int64(at)),50000)
+            XCTAssertEqual(frame["width"] as? Int,192)
+            XCTAssertEqual(frame["height"] as? Int,144)
+            XCTAssertEqual(Set(frame.keys),Set(["requested_us","actual_us","width","height","color_space"]))
+        }
+        XCTAssertEqual(try fm.contentsOfDirectory(atPath:root.path),["technical.mp4"])
+    }
+
     @MainActor func testMixedResolutionIndependentPictureFidelity() async throws {
         let ffmpeg=try tool("ffmpeg")
         let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("NativeGeometryFixture-"+UUID().uuidString)

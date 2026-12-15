@@ -1,5 +1,6 @@
 """One explicitly requested, local-only capability inspection; never a render job."""
 import json
+import re
 import time
 import uuid
 from decimal import Decimal
@@ -36,13 +37,44 @@ def validate_result(body, revision):
     return dict(body)
 
 
+def validate_technical(body,interval):
+    keys={'codec_fourcc','natural_width','natural_height','transform_ppm','primaries','transfer','matrix','frames'}
+    if not isinstance(body,dict) or set(body)!=keys:raise ValueError('Invalid technical evidence fields')
+    for key in ('codec_fourcc','natural_width','natural_height'):
+        value=body[key]
+        if type(value) is not int or not 1<=value<=(2**32-1 if key=='codec_fourcc' else 32768):raise ValueError('Invalid technical dimensions or codec')
+    t=body['transform_ppm']
+    if not isinstance(t,list) or len(t)!=6 or any(type(x) is not int or abs(x)>32768000000 for x in t):raise ValueError('Invalid transform')
+    for k in ('primaries','transfer','matrix'):
+        x=body[k]
+        if x is not None and (not isinstance(x,str) or not re.fullmatch(r'[A-Za-z0-9_ .-]{1,80}',x)):raise ValueError('Invalid color metadata')
+    frames=body['frames']
+    start,end=interval['start'],interval['end']
+    expected=[start+(end-start)*i//4 for i in (1,2,3)]
+    if not isinstance(frames,list) or len(frames)!=3:raise ValueError('Invalid decoded frame count')
+    for f,at in zip(frames,expected):
+        if not isinstance(f,dict) or set(f)!={'requested_us','actual_us','width','height','color_space'} or f['requested_us']!=at:raise ValueError('Invalid frame identity')
+        if type(f['actual_us']) is not int or not start<=f['actual_us']<end or abs(f['actual_us']-at)>50000:raise ValueError('Decoded frame outside inspection interval')
+        if any(type(f[k]) is not int or not 1<=f[k]<=192 for k in ('width','height')):raise ValueError('Invalid frame geometry')
+        x=f['color_space']
+        if x is not None and (not isinstance(x,str) or not re.fullmatch(r'[A-Za-z0-9_ .-]{1,80}',x)):raise ValueError('Invalid frame color space')
+    return body
+
+
 class CapabilityInspections:
-    def __init__(self, runtime, plan, clock=time.time):
+    def __init__(self, runtime, plan, clock=time.time, track_plan=None):
         self.r, self.plan, self.clock = runtime, plan, clock
+        self.track_plan=track_plan
         with self.r.db() as db:
             db.executescript(SCHEMA)
 
     def _current(self, db, revision, request_id):
+        if request_id.startswith('technical:'):
+            _,draft_id,plan_id=request_id.split(':')
+            if not self.track_plan:raise ValueError('Track inspection unavailable')
+            plan=self.track_plan(db,draft_id,revision)
+            if plan['plan_id']!=plan_id:raise ValueError('Track inspection plan changed')
+            return plan
         row = db.execute('SELECT payload,cancelled FROM render_requests WHERE revision_id=? AND request_id=?', (revision, request_id)).fetchone()
         if not row or row[1]:
             raise ValueError('Active preparation request required')
@@ -87,7 +119,7 @@ class CapabilityInspections:
                 'observed_at': row['observed'], 'expires_at': row['expires'],
                 'evidence_valid_for_seconds': max(0, int(300 - (now - row['observed']))) if state == 'completed' else 0,
                 'render_authorized': False, 'media_written': False,
-                'publishing_allowed': False, 'limitations': ['No network access, full-original read, decode or encode test; metadata only', 'Temporary space is a snapshot, not a reservation or admission']}
+                'publishing_allowed': False, 'limitations': ['No network access, original copy, or encode test; at most three local decoded frame metadata observations' if row['request_id'].startswith('technical:') else 'No network access, full-original read, decode or encode test; metadata only', 'Temporary space is a snapshot, not a reservation or admission']}
 
     def latest_for_plan(self, db, revision, request_id, plan, now):
         """Latest attempt per pinned source; caller holds a validated read snapshot.
@@ -106,6 +138,11 @@ class CapabilityInspections:
             latest[asset] = self._view(db, row, plan, now) if row else None
         return latest
 
+    def create_technical(self,draft_id,revision,plan_id,asset_id,confirmed):
+        if not all(isinstance(x,str) and re.fullmatch('[a-f0-9]{64}',x) for x in (draft_id,revision,plan_id,asset_id)):
+            raise ValueError('Invalid technical inspection identity')
+        return self.create(revision,'technical:'+draft_id+':'+plan_id,asset_id,confirmed)
+
     def create(self, revision, request_id, asset_id, confirmed):
         if confirmed is not True:
             raise ValueError('Explicit local-only inspection confirmation required')
@@ -116,6 +153,8 @@ class CapabilityInspections:
             matches = [s for s in plan['plan']['segments'] if s['source']['asset_id'] == asset_id]
             if not matches:
                 raise ValueError('Source not in prepared composition')
+            if request_id.startswith('technical:') and len(matches)!=1:
+                raise ValueError('Technical inspection requires exactly one picture interval')
             source_revision = matches[0]['source']['revision']
             # One active inspection installation-wide; no automatic retry or background scan.
             for row in db.execute("SELECT * FROM capability_inspections WHERE state IN ('queued','claimed') AND expires>?", (now,)).fetchall():
@@ -144,7 +183,12 @@ class CapabilityInspections:
                 if self._view(db, row)['state'] != 'queued':
                     continue
                 db.execute("UPDATE capability_inspections SET state='claimed' WHERE id=?", (row['id'],))
-                return {'job': {'inspection_id': row['id'], 'local_identifier': row['local_id'], 'revision': row['source_revision'], 'network_allowed': False, 'deadline_seconds': int(row['expires']-now)}}
+                job={'inspection_id': row['id'], 'local_identifier': row['local_id'], 'revision': row['source_revision'], 'network_allowed': False, 'deadline_seconds': int(row['expires']-now)}
+                if row['request_id'].startswith('technical:'):
+                    plan=self._current(db,row['revision'],row['request_id'])
+                    interval=next(s['source_interval'] for s in plan['plan']['segments'] if s['source']['asset_id']==row['asset_id'])
+                    job['technical_interval']=interval
+                return {'job':job}
             return {'job': None}
 
     def active(self, agent, key):
@@ -160,7 +204,15 @@ class CapabilityInspections:
             row = self._row(db, key)
             if row['agent'] != agent or self._view(db, row)['state'] != 'claimed':
                 raise ValueError('Inspection not actively assigned')
-            evidence = validate_result(body, row['source_revision'])
+            technical=row['request_id'].startswith('technical:')
+            detail=body.get('technical') if isinstance(body,dict) else None
+            evidence=validate_result({k:v for k,v in body.items() if k!='technical'} if technical and isinstance(body,dict) else body,row['source_revision'])
+            if technical:
+                plan=self._current(db,row['revision'],row['request_id'])
+                interval=next(s['source_interval'] for s in plan['plan']['segments'] if s['source']['asset_id']==row['asset_id'])
+                if evidence['original_access']=='original_item_resolved':
+                    evidence['technical']=validate_technical(detail,interval)
+                elif detail is not None:raise ValueError('Technical evidence requires resolved original')
             db.execute("UPDATE capability_inspections SET state='completed',result=?,observed=? WHERE id=?", (json.dumps(evidence), self.clock(), key))
             return {'state': 'completed', 'render_authorized': False}
 
