@@ -3354,6 +3354,15 @@ async function loadCompositionDrafts(){
      if(missingArtifacts.has(job.job_id)){renderState.textContent='Completed job · artifact no longer available';return}
      const safePath=url=>typeof url==='string'&&/^\/api\/media\/renders\/[a-f0-9]{32}\/files\/(video|captions|metadata)(\?download=true)?$/.test(url)&&url.startsWith('/api/media/renders/'+renderJob+'/files/');
      if(!safePath(job.playback_url)||!safePath(job.download_url))throw Error('Render output paths could not be verified');
+     const artifact=job.artifact;
+     if(artifact&&/^[a-f0-9]{64}$/.test(artifact.sha256)&&Number.isSafeInteger(artifact.bytes)&&artifact.bytes>0){
+      const receipt=document.createElement('details');receipt.className='media-evidence';
+      const heading=document.createElement('summary');heading.textContent='Output validation receipt';
+      const facts=document.createElement('p');facts.textContent=(artifact.container||'Video')+' · '+artifact.width+' × '+artifact.height+' · '+(artifact.duration_us/1e6).toFixed(3)+'s · '+artifact.bytes.toLocaleString()+' bytes';
+      const hash=document.createElement('p');hash.textContent='SHA-256: '+artifact.sha256;
+      const lifecycle=document.createElement('p');lifecycle.textContent=(job.temporary?'Temporary output · discard after saving your download. ':'Retained output. ')+'Downloads use the validated artifact. Browser receipt and publication are not verified.';
+      receipt.append(heading,facts,hash,lifecycle);files.append(receipt)
+     }
      renderVideo.src=bridgeConfig().url+job.playback_url;renderVideo.hidden=false;
      for(const [label,url] of [['Download video',job.download_url],['Captions',job.captions_url],['Metadata & lineage',job.metadata_url]])if(url&&safePath(url)){const link=document.createElement('a');link.className='btn';link.textContent=label;link.href=bridgeConfig().url+url;link.download='';files.append(link)}
      renderState.textContent+=' · Validated derivative · publication and rights remain separate';

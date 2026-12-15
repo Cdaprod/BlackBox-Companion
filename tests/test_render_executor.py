@@ -174,6 +174,10 @@ def test_browser_composition_render_and_continuous_review(studio,temporary):
         assert abs(duration-2)<.04
         video.evaluate('(video)=>{video.currentTime=1.25}')
         expect(page.get_by_role('link',name='Download video',exact=True)).to_be_visible()
+        receipt=page.get_by_text('Output validation receipt',exact=True)
+        receipt.click()
+        expect(page.locator('#assets-compositions')).to_contain_text('SHA-256:')
+        expect(page.locator('#assets-compositions')).to_contain_text('Browser receipt and publication are not verified')
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
         # Recovery is authoritative even in a fresh browser context.
         page.evaluate('sessionStorage.clear()')
