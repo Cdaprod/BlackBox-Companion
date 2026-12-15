@@ -1,0 +1,167 @@
+#if os(macOS)
+import Foundation
+import AVFoundation
+import XCTest
+@testable import AppleMediaCore
+
+/// Independent decoder checks against generated, time-varying sources.
+/// No Photos access, publication, or production execution grant.
+final class CompositionEncodingTests: XCTestCase {
+    private func command(_ executable: String, _ args: [String]) throws -> Data {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = args
+        process.standardOutput = pipe
+        process.standardError = FileHandle.standardError
+        try process.run()
+        let result = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw CompositionEncoding.Failure.export }
+        return result
+    }
+
+    private func tool(_ name: String) throws -> String {
+        let env = ProcessInfo.processInfo.environment
+        let paths = (env["PATH"] ?? "").split(separator: ":").map(String.init) + ["/opt/homebrew/bin", "/usr/local/bin"]
+        guard let path = paths.map({ $0+"/"+name }).first(where: { FileManager.default.isExecutableFile(atPath: $0) })
+        else { throw XCTSkip("Independent FFmpeg decoder unavailable") }
+        return path
+    }
+
+    private func source(_ ffmpeg: String, _ output: URL, colors: [String], frequencies: [Int]) throws {
+        var args = ["-nostdin","-v","error","-y"]
+        for i in 0..<2 {
+            args += ["-f","lavfi","-i","color=c="+colors[i]+":s=320x240:r=30:d=1",
+                     "-f","lavfi","-i","sine=frequency=\(frequencies[i]):sample_rate=48000:duration=1"]
+        }
+        _ = try command(ffmpeg, args + ["-filter_complex","[0:v][1:a][2:v][3:a]concat=n=2:v=1:a=1[v][a]",
+            "-map","[v]","-map","[a]","-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-ar","48000",
+            "-movflags","+faststart",output.path])
+    }
+
+    private func frame(_ ffmpeg: String, _ url: URL, _ seconds: Double, edge: Bool = false) throws -> [UInt8] {
+        let filter = edge ? "crop=2:2:0:0,scale=1:1" : "crop=2:2:(iw-2)/2:(ih-2)/2,scale=1:1"
+        return Array(try command(ffmpeg,["-nostdin","-v","error","-ss",String(seconds),"-i",url.path,
+            "-frames:v","1","-vf",filter,"-pix_fmt","rgb24","-f","rawvideo","pipe:1"]))
+    }
+
+    private func audio(_ ffmpeg: String, _ url: URL, _ seconds: Double) throws -> [Double] {
+        let raw = Array(try command(ffmpeg,["-nostdin","-v","error","-ss",String(seconds),"-i",url.path,
+            "-t","0.2","-vn","-ac","1","-ar","8000","-f","s16le","pipe:1"]))
+        return stride(from:0,to:raw.count-1,by:2).map {
+            Double(Int16(bitPattern: UInt16(raw[$0]) | UInt16(raw[$0+1]) << 8))
+        }
+    }
+
+    private func correlation(_ a: [Double], _ b: [Double]) -> Double {
+        guard a.count >= 1500, b.count >= 1500 else { return 0 }
+        // Allow only a small decoder/encoder phase offset, not a shifted passage.
+        return (-32...32).map { lag -> Double in
+            let x = max(0,-lag), y = max(0,lag), n = min(a.count-x,b.count-y)
+            var xy=0.0, xx=0.0, yy=0.0
+            for k in 0..<n { let s=a[x+k], t=b[y+k]; xy+=s*t; xx+=s*s; yy+=t*t }
+            return xx>0 && yy>0 ? xy/sqrt(xx*yy) : 0
+        }.max() ?? 0
+    }
+
+    private func job(width: Int, height: Int) throws -> PlaybackJob {
+        let a=String(repeating:"a",count:64), b=String(repeating:"b",count:64), h=String(repeating:"c",count:64)
+        func segment(_ id: String,_ start: Int,_ offset: Int) -> [String:Any] {
+            ["source":["asset_id":id,"revision":"fixture-r1"],"source_start_us":start,
+             "source_end_us":start+600_000,"timeline_start_us":offset,"duration_us":600_000]
+        }
+        let manifest: [String:Any] = ["schema_version":1,"composition_revision":h,"plan_id":h,
+            "duration_us":1_800_000,"rate":1_000_000,"surface":"native_apple_agent","network_allowed":false,
+            "canvas":["width":width,"height":height,"fit":"contain"],"audio":"preserve",
+            "segments":[segment(a,1_200_000,0),segment(b,200_000,600_000),segment(a,200_000,1_200_000)],
+            "captions":[]]
+        return try PlaybackJob.parse(["session_id":String(repeating:"d",count:32),"manifest_id":h,
+            "manifest":manifest,"deadline_seconds":180,"sources":[
+                ["asset_id":a,"revision":"fixture-r1","local_identifier":"a"],
+                ["asset_id":b,"revision":"fixture-r1","local_identifier":"b"]]])
+    }
+
+    @MainActor func testExactNativeIntervalsInTwoCanvasesAndCleanup() async throws {
+        let ffmpeg=try tool("ffmpeg"), ffprobe=try tool("ffprobe")
+        let fm=FileManager.default, root=fm.temporaryDirectory.appendingPathComponent("NativeEncodingFixture-"+UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer { try? fm.removeItem(at:root) }
+        let a=root.appendingPathComponent("a.mp4"), b=root.appendingPathComponent("b.mp4")
+        try source(ffmpeg,a,colors:["red","green"],frequencies:[440,660])
+        try source(ffmpeg,b,colors:["blue","yellow"],frequencies:[880,1100])
+        let intervals=[(a,1.5,0.3),(b,0.5,0.9),(a,0.5,1.5)]
+        for (width,height) in [(1280,720),(1080,1920)] {
+            let spec=try job(width:width,height:height)
+            let prepared=try await CompositionPlayback.assemble(spec,seconds:20,resolveOriginal:{ s,_ in
+                AVURLAsset(url:s.localIdentifier=="a" ? a:b)
+            },sourcesCurrent:{true})
+            var checks=0
+            var leased: URL?
+            try await CompositionEncoding.withOutput(prepared,maximumBytes:8*1024*1024,seconds:60,
+                authorize:{ checks+=1 },consume:{ output in
+                    leased=output
+                    let raw=try command(ffprobe,["-v","error","-show_streams","-show_format","-of","json",output.path])
+                    let probe=try XCTUnwrap(JSONSerialization.jsonObject(with:raw) as? [String:Any])
+                    let streams=try XCTUnwrap(probe["streams"] as? [[String:Any]])
+                    let video=try XCTUnwrap(streams.first{$0["codec_type"] as? String=="video"})
+                    let sound=try XCTUnwrap(streams.first{$0["codec_type"] as? String=="audio"})
+                    XCTAssertEqual(video["codec_name"] as? String,"h264")
+                    XCTAssertEqual(video["pix_fmt"] as? String,"yuv420p")
+                    XCTAssertEqual(video["width"] as? Int,width); XCTAssertEqual(video["height"] as? Int,height)
+                    XCTAssertEqual(sound["codec_name"] as? String,"aac")
+                    XCTAssertEqual(sound["sample_rate"] as? String,"48000")
+                    _=try command(ffmpeg,["-nostdin","-v","error","-xerror","-i",output.path,"-f","null","-"])
+                    for (original,sourceTime,outputTime) in intervals {
+                        let expected=try frame(ffmpeg,original,sourceTime)
+                        let actual=try frame(ffmpeg,output,outputTime)
+                        XCTAssertEqual(expected.count,3); XCTAssertEqual(actual.count,3)
+                        let error=zip(expected,actual).reduce(0){$0+abs(Int($1.0)-Int($1.1))}
+                        XCTAssertLessThan(error,36)
+                        let corr=correlation(try audio(ffmpeg,original,sourceTime-0.1),try audio(ffmpeg,output,outputTime-0.1))
+                        XCTAssertGreaterThan(corr,0.95)
+                        print("native-fidelity canvas=\(width)x\(height) timeline=\(outputTime) rgb_error=\(error) audio_corr=\(corr)")
+                    }
+                    if width<height { XCTAssertTrue(try frame(ffmpeg,output,0.3,edge:true).allSatisfy{$0<20}) }
+                })
+            XCTAssertGreaterThanOrEqual(checks,4)
+            XCTAssertFalse(fm.fileExists(atPath:try XCTUnwrap(leased).deletingLastPathComponent().path))
+            // Denial is not a media-writing or consumption authority.
+            var consumed=false
+            do {
+                try await CompositionEncoding.withOutput(prepared,maximumBytes:8*1024*1024,seconds:60,
+                    authorize:{throw CompositionEncoding.Failure.inactive},consume:{_ in consumed=true})
+                XCTFail("Unapproved encoding accepted")
+            } catch CompositionEncoding.Failure.inactive {}
+            XCTAssertFalse(consumed)
+            if width==1280 {
+                var revoked=false, cancelledOutput: URL?
+                do {
+                    try await CompositionEncoding.withOutput(prepared,maximumBytes:8*1024*1024,seconds:60,
+                        authorize:{if revoked {throw CompositionEncoding.Failure.inactive}},
+                        consume:{url in cancelledOutput=url; revoked=true})
+                    XCTFail("Revoked encoding reported success")
+                } catch CompositionEncoding.Failure.inactive {}
+                XCTAssertFalse(fm.fileExists(atPath:try XCTUnwrap(cancelledOutput).deletingLastPathComponent().path))
+                // An interrupted consumer must release the same private file lease.
+                var interruptedOutput: URL?
+                let worker = Task { @MainActor in
+                    try await CompositionEncoding.withOutput(prepared,maximumBytes:8*1024*1024,seconds:60,
+                        authorize:{},consume:{ url in
+                            interruptedOutput=url
+                            try await Task.sleep(nanoseconds:30_000_000_000)
+                        })
+                }
+                let deadline=ContinuousClock.now.advanced(by:.seconds(20))
+                while interruptedOutput==nil && ContinuousClock.now<deadline {
+                    try await Task.sleep(nanoseconds:50_000_000)
+                }
+                worker.cancel()
+                do { try await worker.value; XCTFail("Cancelled encoding reported success") }
+                catch is CancellationError {}
+                XCTAssertFalse(fm.fileExists(atPath:try XCTUnwrap(interruptedOutput).deletingLastPathComponent().path))
+            }
+        }
+    }
+}
+#endif

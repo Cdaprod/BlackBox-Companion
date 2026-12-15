@@ -27,7 +27,21 @@ public enum CompositionPlayback {
         let gate = InspectionGate<AVPlayerItem>()
         return try await gate.wait(seconds: seconds) {
             let task = Task {
-                do { gate.finish(.success(try await assemble(job, seconds: seconds))) }
+                do {
+                    let prepared = try await assemble(job, seconds: seconds, resolveOriginal: { source, remaining in
+                        guard let photo = AssetDiscovery.asset(localIdentifier: source.localIdentifier) else { throw PlaybackError.unavailable }
+                        let (original, access) = try await MediaAccess.localOriginal(photo, seconds: min(12, remaining))
+                        guard access == .originalItemResolved, let original else { throw PlaybackError.unavailable }
+                        return original
+                    }, sourcesCurrent: { currentSources(job) })
+                    let item = try await MainActor.run {
+                        try Task.checkCancellation()
+                        let item = AVPlayerItem(asset: prepared.composition)
+                        item.videoComposition = prepared.framing
+                        return item
+                    }
+                    gate.finish(.success(item))
+                }
                 catch { gate.finish(.failure(error)) }
             }
             return { task.cancel() }
@@ -37,9 +51,10 @@ public enum CompositionPlayback {
     // Source assembly is complete before crossing to the UI actor. This
     // exclusive handoff owns the AVFoundation objects; no other task mutates
     // them after creation or while AVPlayerItem binds them on MainActor.
-    private struct FinalizedPlaybackHandoff: @unchecked Sendable {
-        let composition: AVMutableComposition
-        let framing: AVMutableVideoComposition
+    struct PreparedComposition: @unchecked Sendable {
+        let job: PlaybackJob
+        let composition: AVComposition
+        let framing: AVVideoComposition
     }
 
     private struct Loaded {
@@ -78,17 +93,20 @@ public enum CompositionPlayback {
         }, onCancel: { asset.cancelLoading() })
     }
 
-    private static func assemble(_ job: PlaybackJob, seconds: Double) async throws -> AVPlayerItem {
+    // Internal source injection is used only by deterministic local fixture tests
+    // and the PhotoKit resolver above. Never accept locators from an HTTP request.
+    static func assemble(_ job: PlaybackJob, seconds: Double,
+                         resolveOriginal: (PlaybackJob.Source, Double) async throws -> AVAsset,
+                         sourcesCurrent: () -> Bool) async throws -> PreparedComposition {
         let began = ContinuousClock.now
         var loaded: [String: Loaded] = [:]
         for source in job.sources {
             try Task.checkCancellation()
-            guard currentSources(job), let photo = AssetDiscovery.asset(localIdentifier: source.localIdentifier) else { throw PlaybackError.unavailable }
+            guard sourcesCurrent() else { throw PlaybackError.unavailable }
             let elapsed = began.duration(to: ContinuousClock.now).components
             let remaining = seconds - Double(elapsed.seconds) - Double(elapsed.attoseconds)/1e18
             guard remaining > 0 else { throw PlaybackError.deadline }
-            let (original, access) = try await MediaAccess.localOriginal(photo, seconds: min(12, remaining))
-            guard access == .originalItemResolved, let original else { throw PlaybackError.unavailable }
+            let original = try await resolveOriginal(source, remaining)
             loaded[source.assetID] = try await load(original, job: job)
         }
         try Task.checkCancellation()
@@ -120,20 +138,14 @@ public enum CompositionPlayback {
             instruction.layerInstructions = [layer]
             instructions.append(instruction)
         }
-        guard CMTimeCompare(composition.duration, time(job.duration)) == 0, currentSources(job) else { throw PlaybackError.unavailable }
+        guard CMTimeCompare(composition.duration, time(job.duration)) == 0, sourcesCurrent() else { throw PlaybackError.unavailable }
         let framing = AVMutableVideoComposition()
         framing.renderSize = CGSize(width: CGFloat(job.width), height: CGFloat(job.height))
         framing.frameDuration = CMTime(value: 1, timescale: 30)
         framing.instructions = instructions
-        // AVPlayerItem initialization and video-composition mutation are
-        // main-actor isolated in modern AVFoundation. Keep source loading and
-        // composition assembly off the UI actor; isolate only final binding.
-        let handoff = FinalizedPlaybackHandoff(composition: composition, framing: framing)
-        return try await MainActor.run {
-            try Task.checkCancellation()
-            let item = AVPlayerItem(asset: handoff.composition)
-            item.videoComposition = handoff.framing
-            return item
-        }
+        // Freeze the timeline before either playback binding or encoding.
+        guard let frozen = composition.copy() as? AVComposition,
+              let video = framing.copy() as? AVVideoComposition else { throw PlaybackError.failed }
+        return PreparedComposition(job: job, composition: frozen, framing: video)
     }
 }
