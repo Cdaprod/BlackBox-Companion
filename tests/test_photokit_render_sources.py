@@ -657,6 +657,44 @@ def test_managed_native_exact_approval_and_rejection(provider):
         sources.revoke(response.json()['grant_id'])
 
 
+def test_three_managed_sources_are_sequential_and_cumulatively_bounded(provider):
+    from bridge.native_agents import Discovery,VirtualClip
+    from bridge.production import Composition,Output
+    from bridge.photokit_render_sources import CompositionConfirm,ManagedSourceApproval
+    native,_,service,app,paths,sources,owner=provider
+    third=native.discover(owner,Discovery(assets=[dict(local_identifier='third',revision='r1',
+        filename='third.mov',duration=2,width=320,height=180)]))['assets'][0]['asset_id']
+    clips=[native.clip(VirtualClip(asset_id=a,revision='r1',start=.5,end=1.5,name='fixture'))['clip_id']
+           for a in [*paths,third]]
+    composition=native.production.compose(Composition(name='Three fixtures',selection_ids=clips,
+        output=Output(container='mp4',width=320,height=180,fit='contain')))
+    rev=composition['revision_id'];plan=native.production.render_plan(rev)
+    approved=[ManagedSourceApproval(asset_id=a,revision='r1') for a in [*paths,third]]
+    data=dict(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',managed_sources=approved,
+              managed_confirmed=True,managed_max_source_bytes=8*1024**2,managed_total_bytes=24*1024**2)
+    sources.claim(owner,native_local=True,native_managed=True)
+    with pytest.raises(ValueError):sources.issue(plan,True,'native_managed',CompositionConfirm(**{**data,'managed_total_bytes':16*1024**2}))
+    sources.issue(plan,True,'native_managed',CompositionConfirm(**data))
+    job=service.submit(rev,plan['plan_id'],True,mode='native_managed')
+    deadline=time.monotonic()+10
+    while time.monotonic()<deadline:
+        work=sources.claim(owner,native_local=True,native_managed=True)['job']
+        if work:break
+        time.sleep(.05)
+    assert work
+    leases=[]
+    for i,identity in enumerate(approved):
+        lease=sources.reserve_managed(owner,work['session_id'],identity);leases.append(lease['id'])
+        if i<2:
+            with pytest.raises(ValueError,match='not completed'):
+                sources.reserve_managed(owner,work['session_id'],approved[i+1])
+        native.acquisition.finish(owner,lease['id'],100,'retained')
+    with pytest.raises((PermissionError,ValueError)):
+        sources.reserve_managed(owner,work['session_id'],approved[0])
+    sources.fail(owner,work['session_id'],'unavailable')
+    for key in leases:native.acquisition.finish(owner,key,100,'completed')
+
+
 def test_managed_native_two_sequential_leases_and_output(provider,tmp_path):
     import json,subprocess
     from bridge.render_executor import encoding_command

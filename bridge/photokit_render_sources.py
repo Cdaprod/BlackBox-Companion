@@ -53,10 +53,10 @@ class ManagedSourceApproval(BaseModel):
 
 class CompositionConfirm(Confirm):
     mode: Literal['source_transfer','native_local','native_managed'] = 'source_transfer'
-    managed_sources: list[ManagedSourceApproval] = Field(default_factory=list,max_length=2)
+    managed_sources: list[ManagedSourceApproval] = Field(default_factory=list,max_length=3)
     managed_confirmed: bool = False
     managed_max_source_bytes: int = Field(default=0,ge=0,le=256*1024**2)
-    managed_total_bytes: int = Field(default=0,ge=0,le=512*1024**2)
+    managed_total_bytes: int = Field(default=0,ge=0,le=768*1024**2)
 
 
 class TrackConfirm(CompositionConfirm):
@@ -397,7 +397,8 @@ class PhotoKitRenderSources:
                 total=approval.managed_total_bytes
                 if (not approved or len(approved)!=len(approval.managed_sources)
                         or not approved.issubset(intervals) or maximum<cap['policy']['max_source_bytes']
-                        or total<cap['policy']['max_source_bytes']*len(approved)):
+                        or total<cap['policy']['max_source_bytes']*len(approved)
+                        or total>maximum*len(approved)):
                     raise ValueError('Managed source scope or budget is invalid')
             elif approval and (approval.managed_sources or approval.managed_confirmed):
                 raise ValueError('Managed acquisition requires its own execution mode')
@@ -427,6 +428,8 @@ class PhotoKitRenderSources:
                      'intervals': intervals, 'agents': bound, 'epoch': cap['epoch'],
                      'mode':mode, 'native_owner':owner,'native_plan':plan if native_mode else None,
                      'managed_approved':approved,'managed_attempts':{},
+                     'managed_total':approval.managed_total_bytes if mode=='native_managed' else 0,
+                     'managed_reserved':0,
                      'expires': time.monotonic()+GRANT_SECONDS, 'state': 'issued', 'job_id': None}
             self.grant = grant
             return {'grant_id': grant['id'], 'plan_id': grant['plan_id'], 'request_id': grant['request_id'],
@@ -474,9 +477,19 @@ class PhotoKitRenderSources:
                 db.execute('BEGIN IMMEDIATE')
                 if not self._source(db,pair,*g['agents'][pair]):
                     raise ValueError('Managed source revision changed')
+                # Native originals are acquired sequentially. Retained copies remain
+                # on the shared storage ledger until their cleanup is acknowledged.
+                for previous in g['managed_attempts'].values():
+                    row=db.execute('SELECT state FROM acquisition_leases WHERE id=?',(previous,)).fetchone()
+                    if not row or row[0]!='retained' or not self.acquisition.active_in(db,owner,previous):
+                        raise ValueError('Previous managed acquisition has not completed')
+                maximum=self.acquisition.read(db)['policy']['max_source_bytes']
+                if g['managed_reserved']+maximum>g['managed_total']:
+                    raise ValueError('Managed acquisition total exceeded')
                 reservation=self.acquisition.reserve(db,owner,*pair,'native_render')
                 if not reservation:raise ValueError('Shared acquisition admission unavailable')
             g['managed_attempts'][pair]=reservation['id']
+            g['managed_reserved']+=reservation['max_source_bytes']
             return reservation
 
     def authorize(self, plan_id, request_id):
