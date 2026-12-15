@@ -28,9 +28,10 @@ def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
                 data=media.read_bytes()
                 return r.fulfill(body=data,content_type='video/mp4',headers={'Accept-Ranges':'bytes','Content-Length':str(len(data))})
             if path=='/api/media/browser-previews':
-                calls.append(r.request.method)
+                payload=r.request.post_data_json
+                calls.append((r.request.method,payload))
                 return r.fulfill(json=dict(session_id=session,asset_id=asset,revision='r1',network_allowed=False,
-                    original_export=False,start=0,end=5,source_duration=5,state='ready',
+                    original_export=False,start=payload['start'],end=payload['end'],source_duration=65 if payload['end']>5 else 5,state='ready',
                     url='/api/media/browser-previews/'+session+'/video'))
             return r.fulfill(json={})
         page.route('**/*',route)
@@ -51,12 +52,21 @@ def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
         modal.get_by_role('button',name='Close').click()
         page.wait_for_function("()=>document.querySelector('#inline-fixture video').currentTime>=1.75",timeout=5000)
         assert abs(video.evaluate('(v)=>v.currentTime')-2)<.25
-        assert calls==['POST']
+        assert len(calls)==1 and calls[0][0]=='POST'
         events=page.evaluate('window.playbackEvents')
         assert all(e['schema_version']==1 and e['asset_id']==asset and e['revision']=='r1' for e in events)
         assert any(e['surface']=='inline' and e['state']=='closed' for e in events)
         assert any(e['surface']=='expanded' and e['state']=='closed' for e in events)
         assert any(e['state']=='time' and e['source_seconds']>=1.75 for e in events)
+        page.evaluate("""asset=>{const c=window.CompanionLibraryHost.mediaAssetCard({asset_id:asset,revision:'r1',
+            source:'apple_photos',media_type:'video',filename:'Long.mov',duration:65,context:{}});c.id='long-fixture';document.body.append(c)}""",asset)
+        long=page.locator('#long-fixture')
+        long.get_by_role('button',name='Play original video: Long.mov').click()
+        page.wait_for_function("()=>document.querySelector('#long-fixture video').readyState>=2")
+        long.locator('video').evaluate("(v)=>v.dispatchEvent(new Event('ended'))")
+        long.get_by_role('button',name='Play next window').click()
+        page.wait_for_function("()=>document.querySelector('#long-fixture video').readyState>=2")
+        assert [(p['start'],p['end']) for _,p in calls]==[(0,5),(0,30),(30,60)]
         browser.close()
 
 

@@ -24,6 +24,10 @@ cover less than the requested interval. Treat the reported bounds as the
 available window, not proof that the entire source or sequence is playable.
 The native video clock drives these events; cached frame samples do not emit
 them. A close or surface transition releases the old event binding.
+For native previews longer than the 30 second transport window, inline
+playback stops at the window boundary. The user can request the next exact
+window explicitly; each window goes through the existing source and network
+authorization checks.
 
 Use the existing play and inspector controls to start or expand playback.
 Expansion and return preserve the playhead and paused state when a preview

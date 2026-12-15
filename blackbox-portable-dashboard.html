@@ -1980,7 +1980,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   resolution.textContent=w+' × '+h+' px'+(Math.max(w,h)<640?' · limited-resolution preview':' · source preview');
  });
  let frames=[],selected=0,motion=null,hoverDelay=null,holdDelay=null,playing=false,suppressTap=false,inspector=null;
- let inline=null,inlineEpoch=0,inlineApproval=null,inlineStatus=null,unbindAuthorized=null;
+ let inline=null,inlineEpoch=0,inlineApproval=null,inlineStatus=null,nextInline=null,unbindAuthorized=null;
  // Only actual video events enter this contract. Cached sample cursors are separate.
  function bindPlayback(video,stream,surface){
   const controller=new AbortController(),source=options.source;
@@ -2029,11 +2029,12 @@ function attachImmersiveMedia(card,visual,image,options={}){
  }
  function endInline(transfer=false){
   ++inlineEpoch;inlineApproval?.(false);inlineApproval=null;
+  if(nextInline)nextInline.hidden=true;
   if(!inline)return null;
   const session=inline;inline=null;
   const saved={...session,time:playable.currentTime||0,paused:playable.paused};
   session.unbind?.();
-  playable.pause();playable.hidden=true;playable.removeAttribute('src');playable.load();
+  playable.onended=null;playable.pause();playable.hidden=true;playable.removeAttribute('src');playable.load();
   image.hidden=!image.getAttribute('src');card.dataset.previewMotion='idle';
   if(activeInlineMedia===endInline)activeInlineMedia=null;
   if(!transfer)session.transport?.close();
@@ -2058,7 +2059,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   activeInlineMedia=endInline;
   try{
    if(!inline.stream){
-    if(options.openStream){inline.transport=options.openStream(inlineAsk);inline.stream=await inline.transport.ready}
+    if(options.openStream){inline.transport=options.openStream(inlineAsk,resume?.windowStart);inline.stream=await inline.transport.ready}
     else if(options.resolveStream)inline.stream=await options.resolveStream();
    }
    if(epoch!==inlineEpoch||!inline)return;
@@ -2069,7 +2070,14 @@ function attachImmersiveMedia(card,visual,image,options={}){
    playable.preload=resume?'metadata':'none';
    inline.unbind=bindPlayback(playable,stream,'inline');
    playable.src=stream.url;playable.hidden=false;image.hidden=true;card.dataset.previewMotion='video';
-   playable.controls=true;playable.loop=!!stream.temporary;
+   playable.controls=true;playable.loop=false;
+   playable.onended=()=>{
+    if(!inline||!stream.temporary)return;
+    const limit=options.bounds?.end??stream.duration;
+    if(Number.isFinite(limit)&&stream.end<limit-.001&&nextInline){
+     nextInline.hidden=false;inlineStatus.textContent='Preview window ended · '+stream.end.toFixed(2)+'s';
+    }
+   };
    if(resume?.time)playable.addEventListener('loadedmetadata',()=>{playable.currentTime=Math.min(resume.time,playable.duration)},{once:true});
    if(!resume?.paused)try{await playable.play()}catch{}
   }catch{if(epoch===inlineEpoch)endInline()}
@@ -2236,6 +2244,9 @@ function attachImmersiveMedia(card,visual,image,options={}){
  inspect.addEventListener('click',openInspector);
   if(options.openStream||options.resolveStream){
    inlineStatus=document.createElement('small');inlineStatus.setAttribute('role','status');inlineStatus.hidden=true;card.querySelector('.media-body')?.append(inlineStatus);
+   nextInline=document.createElement('button');nextInline.type='button';nextInline.className='btn small';nextInline.textContent='Play next window';nextInline.hidden=true;
+   nextInline.onclick=()=>{const at=inline?.stream?.end;if(!Number.isFinite(at))return;endInline();void playInline({windowStart:at})};
+   card.querySelector('.media-body')?.append(nextInline);
    const playButton=document.createElement('button');playButton.type='button';playButton.textContent='▶';
    playButton.title='Play original video';playButton.setAttribute('aria-label','Play original video: '+label);
    playButton.addEventListener('click',()=>{if(inline)endInline();else void playInline()});tools.prepend(playButton);
@@ -2389,7 +2400,7 @@ function mediaAssetCard(asset,selection=null){
   }
   card.contextLongText.textContent=desc;card.contextDetails.hidden=false
  }else if(card.contextDetails)card.contextDetails.hidden=true;concepts.textContent=data.context?.keywords?.length?'Generated descriptive keywords · '+data.context.keywords.join(' · '):data.context?.concept_candidates?.length?'Inferred candidates · '+data.context.concept_candidates.slice(0,6).join(' · ')+' · not publication keywords':'';concepts.hidden=!concepts.textContent;coverage.textContent=asset.coverage_label||(data.context?.description?'Semantic context available':data.context?.concept_candidates?.length?'Visual concepts available':data.perception_state==='completed'?'Visual indexed · concepts inconclusive':'Visual: '+(data.perception_state||'metadata available')+' · deeper context not yet requested');if(card.semanticEvidence)card.semanticEvidence.remove();if(review||historical){const evidence=document.createElement('details');evidence.className='media-evidence';const label=document.createElement('summary');label.textContent=review?'Sampled description · alternatives require review':'Previous revision · not verified against current video';evidence.append(label);if(review){for(const candidate of data.context.description_candidates||[]){const p=document.createElement('p');p.textContent=candidate.value;evidence.append(p)}}if(historical){const p=document.createElement('p');p.textContent=historical.description;const k=document.createElement('p');k.textContent='Historical keywords · '+(historical.keywords||[]).join(' · ');evidence.append(p,k);if(!desc)evidence.open=true}body.append(evidence);card.semanticEvidence=evidence;if(review)coverage.textContent='Sampled context · review competing descriptions';if(historical&&!desc)coverage.textContent='Prior description retained · current revision awaiting hydration'} };card.updateContext(asset);if(asset.media_type!=='image'){const total=Number(asset.duration);if(Number.isFinite(total)&&total>0){const timeline=makeStoryTimeline({start:interval?.start??0,end:interval?.end??total,duration:total,full_source:!interval});body.insertBefore(timeline,description);card.sourceTimeline=timeline}}card.append(visual,body);card.mediaBody=body;attachImmersiveMedia(card,visual,image,{variant:asset.media_type==='image'?'image':'asset',label:asset.filename,source:{asset_id:asset.asset_id,revision:asset.revision},semanticTitle:()=>title.textContent,
-  openStream:asset.source==='apple_photos'&&asset.media_type!=='image'?ask=>nativeBrowserPreview(asset.asset_id,asset.revision,interval?.start??0,interval?Math.min(interval.end,interval.start+30):null,ask):null,
+  openStream:asset.source==='apple_photos'&&asset.media_type!=='image'?(ask,at)=>{const start=at??interval?.start??0,end=interval?.end??(Number(asset.duration)>0?Number(asset.duration):null);return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
   acquireFrames:asset.source==='apple_photos'&&asset.media_type!=='image'?async()=>{
    const data=await sharedPreviewFrames(mediaPreviewKey('asset',asset.asset_id,asset.revision),'/api/assets/'+asset.asset_id+'/preview-frames?revision='+encodeURIComponent(asset.revision));
    if(card.isConnected&&data.frames?.length)card.setPreviewFrames(selectedFrames(data.frames))
@@ -3235,7 +3246,7 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
   const fullText=document.createElement('p');fullText.textContent=full;
   detail.append(label,fullText);body.append(description,detail)
  }else{description.textContent=full;body.append(description)}
-}body.append(makeStoryConceptChips(suggestion),sourceName);card.append(visual,body);attachImmersiveMedia(card,visual,image,{variant:'timeline',label:suggestion.filename,source:{asset_id:suggestion.asset_id,revision:suggestion.revision},semanticTitle:()=>title.textContent,openStream:suggestion.stale?null:ask=>nativeBrowserPreview(suggestion.asset_id,suggestion.revision,suggestion.start,suggestion.end,ask),acquireFrames:suggestion.stale?null:()=>showFrames()});
+}body.append(makeStoryConceptChips(suggestion),sourceName);card.append(visual,body);attachImmersiveMedia(card,visual,image,{variant:'timeline',label:suggestion.filename,source:{asset_id:suggestion.asset_id,revision:suggestion.revision},semanticTitle:()=>title.textContent,bounds:{start:suggestion.start,end:suggestion.end},openStream:suggestion.stale?null:(ask,at)=>{const start=at??suggestion.start;return nativeBrowserPreview(suggestion.asset_id,suggestion.revision,start,Math.min(suggestion.end,start+30),ask)},acquireFrames:suggestion.stale?null:()=>showFrames()});
  const preview=document.createElement('button');preview.className='btn';preview.textContent='Preview on Mac';preview.disabled=suggestion.stale;const status=document.createElement('p');status.setAttribute('role','status');
  preview.onclick=async()=>{try{const job=await requestBridge('/api/media/clips/'+suggestion.clip_id+'/preview',{method:'POST'});status.textContent='Preview requested from the native agent.';let attempts=0;const poll=async()=>{const state=await requestBridge('/api/media/previews/'+job.preview_id);status.textContent=state.state==='ready'?'Playing selected interval in Companion Library Agent.':'Native preview: '+state.state;if(['queued','claimed'].includes(state.state)&&++attempts<20)setTimeout(()=>poll().catch(e=>status.textContent=e.message),2000)};poll().catch(e=>status.textContent=e.message)}catch(e){status.textContent=e.message}};
  const refine=document.createElement('button');refine.className='btn';refine.textContent='Inspect quality';refine.disabled=suggestion.stale||suggestion.end-suggestion.start>20;
