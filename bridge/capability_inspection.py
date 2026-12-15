@@ -91,11 +91,25 @@ class CapabilityInspections:
             raise ValueError('Inspection unavailable')
         return row
 
+    @staticmethod
+    def _source_intervals(plan, request_id, asset_id):
+        picture = [s for s in plan['plan']['segments'] if s['source']['asset_id'] == asset_id]
+        if not request_id.startswith('technical:'):
+            return picture, None
+        dialogue = [s for s in plan['plan'].get('dialogue_segments', []) if s['source']['asset_id'] == asset_id]
+        matches = picture + dialogue
+        if len(picture) > 1:
+            raise ValueError('Technical inspection requires at most one picture interval')
+        if len({s['source']['revision'] for s in matches}) > 1:
+            raise ValueError('Inspection source revision is ambiguous')
+        # A dialogue-only source needs locality and stream metadata, not picture sampling.
+        return matches, picture[0]['source_interval'] if picture else None
+
     def _valid(self, db, row, plan=None):
         if plan is None:
             plan = self._current(db, row['revision'], row['request_id'])
-        matches = [s for s in plan['plan']['segments'] if s['source'] == {'asset_id': row['asset_id'], 'revision': row['source_revision']}]
-        if not matches:
+        matches, interval = self._source_intervals(plan, row['request_id'], row['asset_id'])
+        if not matches or any(s['source']['revision'] != row['source_revision'] for s in matches):
             raise ValueError('Inspection source changed')
         ref = db.execute("SELECT n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND n.agent_id=? AND n.local_id=? AND a.revoked=0 AND json_extract(n.payload,'$.revision')=? AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'", (row['asset_id'], row['agent'], row['local_id'], row['source_revision'])).fetchone()
         if not ref or ticks(json.loads(ref[0])['duration']) < max(s['source_interval']['end'] for s in matches):
@@ -113,13 +127,18 @@ class CapabilityInspections:
                 state = 'source_or_request_changed'
         if state == 'completed' and not (row['observed'] is not None and 0 <= now - row['observed'] < 300):
             state = 'evidence_expired'
+        picture_sampling = False
+        if row['request_id'].startswith('technical:') and state in ('queued', 'claimed', 'completed'):
+            current = plan if plan is not None else self._current(db, row['revision'], row['request_id'])
+            _, interval = self._source_intervals(current, row['request_id'], row['asset_id'])
+            picture_sampling = interval is not None
         return {'inspection_id': row['id'], 'request_id': row['request_id'], 'asset_id': row['asset_id'],
                 'source_revision': row['source_revision'], 'state': state,
                 'evidence': json.loads(row['result']) if state == 'completed' else None,
                 'observed_at': row['observed'], 'expires_at': row['expires'],
                 'evidence_valid_for_seconds': max(0, int(300 - (now - row['observed']))) if state == 'completed' else 0,
                 'render_authorized': False, 'media_written': False,
-                'publishing_allowed': False, 'limitations': ['No network access, original copy, or encode test; at most three local decoded frame metadata observations' if row['request_id'].startswith('technical:') else 'No network access, full-original read, decode or encode test; metadata only', 'Temporary space is a snapshot, not a reservation or admission']}
+                'publishing_allowed': False, 'limitations': ['No network access, original copy, or encode test; at most three local decoded frame metadata observations' if picture_sampling else 'No network access, full-original read, decode or encode test; metadata only', 'Temporary space is a snapshot, not a reservation or admission']}
 
     def latest_for_plan(self, db, revision, request_id, plan, now):
         """Latest attempt per pinned source; caller holds a validated read snapshot.
@@ -127,7 +146,10 @@ class CapabilityInspections:
         Only owner-safe views leave this method.
         """
         latest = {}
-        for item in plan['plan']['segments']:
+        items = plan['plan']['segments']
+        if request_id.startswith('technical:'):
+            items = items + plan['plan'].get('dialogue_segments', [])
+        for item in items:
             source = item['source']
             asset = source['asset_id']
             if asset in latest:
@@ -150,11 +172,9 @@ class CapabilityInspections:
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             plan = self._current(db, revision, request_id)
-            matches = [s for s in plan['plan']['segments'] if s['source']['asset_id'] == asset_id]
+            matches, interval = self._source_intervals(plan, request_id, asset_id)
             if not matches:
                 raise ValueError('Source not in prepared composition')
-            if request_id.startswith('technical:') and len(matches)!=1:
-                raise ValueError('Technical inspection requires exactly one picture interval')
             source_revision = matches[0]['source']['revision']
             # One active inspection installation-wide; no automatic retry or background scan.
             for row in db.execute("SELECT * FROM capability_inspections WHERE state IN ('queued','claimed') AND expires>?", (now,)).fetchall():
@@ -186,8 +206,8 @@ class CapabilityInspections:
                 job={'inspection_id': row['id'], 'local_identifier': row['local_id'], 'revision': row['source_revision'], 'network_allowed': False, 'deadline_seconds': int(row['expires']-now)}
                 if row['request_id'].startswith('technical:'):
                     plan=self._current(db,row['revision'],row['request_id'])
-                    interval=next(s['source_interval'] for s in plan['plan']['segments'] if s['source']['asset_id']==row['asset_id'])
-                    job['technical_interval']=interval
+                    _, interval=self._source_intervals(plan,row['request_id'],row['asset_id'])
+                    if interval is not None:job['technical_interval']=interval
                 return {'job':job}
             return {'job': None}
 
@@ -204,12 +224,14 @@ class CapabilityInspections:
             row = self._row(db, key)
             if row['agent'] != agent or self._view(db, row)['state'] != 'claimed':
                 raise ValueError('Inspection not actively assigned')
-            technical=row['request_id'].startswith('technical:')
+            interval=None
+            if row['request_id'].startswith('technical:'):
+                plan=self._current(db,row['revision'],row['request_id'])
+                _, interval=self._source_intervals(plan,row['request_id'],row['asset_id'])
+            technical=interval is not None
             detail=body.get('technical') if isinstance(body,dict) else None
             evidence=validate_result({k:v for k,v in body.items() if k!='technical'} if technical and isinstance(body,dict) else body,row['source_revision'])
             if technical:
-                plan=self._current(db,row['revision'],row['request_id'])
-                interval=next(s['source_interval'] for s in plan['plan']['segments'] if s['source']['asset_id']==row['asset_id'])
                 if evidence['original_access']=='original_item_resolved':
                     evidence['technical']=validate_technical(detail,interval)
                 elif detail is not None:raise ValueError('Technical evidence requires resolved original')

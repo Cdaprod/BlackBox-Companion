@@ -166,3 +166,43 @@ class InspectionTests(unittest.TestCase):
         self.assertNotIn('private-local',str(view))
         self.service.status(revision,key,cancel=True)
         self.assertIsNone(self.service.status(revision,key)['evidence'])
+
+    def test_dialogue_only_track_inspection_is_metadata_only_and_revision_bound(self):
+        asset='a'*64;draft='b'*64;revision='c'*64;plan_id='d'*64
+        self.runtime.conn.execute('UPDATE native_assets SET asset_id=?',(asset,))
+        self.runtime.conn.commit()
+        dialogue={'source':{'asset_id':asset,'revision':'s'},'source_interval':{'start':4000000,'end':5400000}}
+        spec={'plan_id':plan_id,'plan':{'segments':[], 'dialogue_segments':[dialogue]}}
+        self.service.track_plan=lambda db,d,r:spec
+        view=self.service.create_technical(draft,revision,plan_id,asset,True)
+        key=view['inspection_id']
+        self.assertIn('metadata only',view['limitations'][0])
+        claim=self.service.claim('agent')['job']
+        self.assertFalse(claim['network_allowed'])
+        self.assertNotIn('technical_interval',claim)
+        self.assertFalse(view['media_written'])
+        for patch in ({'technical':{}},{'network_allowed':True},{'revision':'other'},{'url':'forbidden'}):
+            with self.assertRaises(ValueError):self.service.finish('agent',key,{**result(),**patch})
+        self.service.finish('agent',key,result())
+        view=self.service.status(revision,key)
+        self.assertEqual(view['state'],'completed')
+        self.assertEqual(view['evidence'],result())
+        self.assertFalse(view['render_authorized'])
+        self.assertFalse(view['publishing_allowed'])
+        with self.runtime.db() as db:
+            self.assertEqual(self.service.latest_for_plan(db,revision,'technical:'+draft+':'+plan_id,spec,self.now)[asset]['inspection_id'],key)
+        dialogue['source_interval']['end']=11000000
+        self.assertEqual(self.service.status(revision,key)['state'],'source_or_request_changed')
+        with self.assertRaises(ValueError):self.service.create_technical(draft,revision,plan_id,asset,True)
+        dialogue['source_interval']['end']=5400000
+        key=self.service.create_technical(draft,revision,plan_id,asset,True)['inspection_id']
+        self.service.claim('agent')
+        self.runtime.conn.execute('UPDATE media_agents SET revoked=1');self.runtime.conn.commit()
+        self.assertFalse(self.service.active('agent',key)['active'])
+        with self.assertRaises(ValueError):self.service.finish('agent',key,result())
+        self.service.status(revision,key,cancel=True)
+        self.assertIsNone(self.service.status(revision,key)['evidence'])
+        self.runtime.conn.execute('UPDATE media_agents SET revoked=0');self.runtime.conn.commit()
+        spec['plan']['segments']=[{'source':{'asset_id':asset,'revision':'different'},'source_interval':{'start':0,'end':1000000}}]
+        with self.assertRaises(ValueError):self.service.create_technical(draft,revision,plan_id,asset,True)
+
