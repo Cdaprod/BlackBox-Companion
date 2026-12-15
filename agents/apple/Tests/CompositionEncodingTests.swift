@@ -7,6 +7,16 @@ import XCTest
 /// Independent decoder checks against generated, time-varying sources.
 /// No Photos access, publication, or production execution grant.
 final class CompositionEncodingTests: XCTestCase {
+    @MainActor func testMonitorCancellationDoesNotHideAuthorityFailure() {
+        XCTAssertTrue(CompositionEncoding.monitorCancelled(CancellationError(),taskCancelled:true))
+        XCTAssertTrue(CompositionEncoding.monitorCancelled(URLError(.cancelled),taskCancelled:true))
+        XCTAssertFalse(CompositionEncoding.monitorCancelled(URLError(.cancelled),taskCancelled:false))
+        XCTAssertFalse(CompositionEncoding.monitorCancelled(URLError(.timedOut),taskCancelled:true))
+        XCTAssertFalse(CompositionEncoding.monitorCancelled(URLError(.networkConnectionLost),taskCancelled:true))
+        XCTAssertFalse(CompositionEncoding.monitorCancelled(CompositionEncoding.Failure.inactive,taskCancelled:true))
+        XCTAssertEqual(CompositionEncoding.failureCode(URLError(.timedOut)),"transport_error_-1001")
+    }
+
     private func command(_ executable: String, _ args: [String]) throws -> Data {
         let process = Process()
         let pipe = Pipe()

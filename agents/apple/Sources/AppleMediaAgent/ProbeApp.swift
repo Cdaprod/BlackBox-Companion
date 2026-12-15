@@ -507,7 +507,7 @@ import Darwin
                     !self.previewLoading && (!local || self.localReviewAvailable)})
             } catch {
                 if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({"0123456789abcdef".contains($0)}) {
-                    let reason=job["mode"] as? String == "native_local" ? CompositionEncoding.failureCode(error) : "unavailable"
+                    let reason=job["mode"] as? String == "native_local" ? RenderSourceWorker.failureCode(error) : "unavailable"
                     _=try? await client.post("api/media/agent/render-sources/"+key+"/fail",["reason":reason],timeout:5)
                 }
             }

@@ -8,6 +8,17 @@ import AppleMediaCore
 /// Never transcodes a preview or mutates the Photos library.
 @MainActor enum RenderSourceWorker {
     enum Failure: Error { case invalid, inactive, unavailable, cleanup }
+    static func failureCode(_ error:Error)->String {
+        if let own=error as? Failure{return "worker_"+String(describing:own)}
+        if let client=error as? CompanionClient.ClientError {
+            switch client {
+            case .response(let status):return "http_"+String(status)
+            case .configuration:return "client_configuration"
+            case .oversized:return "client_oversized"
+            }
+        }
+        return CompositionEncoding.failureCode(error)
+    }
     static func process(_ job: [String:Any], client: CompanionClient,
                         permitted: @escaping @MainActor () -> Bool) async throws {
         func hex(_ value: Any?, _ count: Int) -> Bool {
@@ -107,10 +118,22 @@ import AppleMediaCore
               job.compositionRevision==raw["composition_revision"] as? String else {throw Failure.invalid}
         let route="api/media/agent/render-sources/"+key
         func active() async throws {
-            try Task.checkCancellation()
-            guard permitted(), CompositionPlayback.currentSources(job),
-                  try await client.post(route+"/active",timeout:5)["active"] as? Bool==true
-            else {throw Failure.inactive}
+            // Only an idempotent authority query may retry on a transient
+            // connection error. Never retry a denial or any media chunk.
+            for attempt in 0..<2 {
+                try Task.checkCancellation()
+                guard permitted(),CompositionPlayback.currentSources(job) else {throw Failure.inactive}
+                do {
+                    guard try await client.post(route+"/active",timeout:5)["active"] as? Bool==true
+                    else {throw Failure.inactive}
+                    try Task.checkCancellation()
+                    return
+                } catch let error as URLError where attempt==0 &&
+                    [.timedOut,.networkConnectionLost].contains(error.code) {
+                    try await Task.sleep(nanoseconds:100_000_000)
+                }
+            }
+            throw Failure.inactive
         }
         let (receipt,hashes)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,consume:{url in
             let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0

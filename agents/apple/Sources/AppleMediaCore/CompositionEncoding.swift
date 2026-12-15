@@ -19,10 +19,17 @@ import CryptoKit
         if let playback=error as? PlaybackError{return "playback_"+String(describing:playback)}
         if error is CancellationError{return "cancelled"}
         let value=error as NSError
+        if value.domain==NSURLErrorDomain{return "transport_error_"+String(value.code)}
         if ["AVFoundationErrorDomain","NSOSStatusErrorDomain","NSCocoaErrorDomain","PHPhotosErrorDomain"].contains(value.domain) {
             return "native_error_"+String(value.code)
         }
         return "native_unavailable"
+    }
+
+    // URLSession translates task cancellation into URLError.cancelled. Do not
+    // discard a genuine denial or timeout racing normal exporter completion.
+    static func monitorCancelled(_ error:Error,taskCancelled:Bool)->Bool {
+        taskCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled)
     }
 
     /// Local original export requires an independently admitted render lease.
@@ -147,7 +154,7 @@ import CryptoKit
                         if let size = try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize,
                            size > maximumBytes { throw Failure.capacity }
                     } catch {
-                        if Task.isCancelled && error is CancellationError { return nil }
+                        if monitorCancelled(error,taskCancelled:Task.isCancelled) { return nil }
                         exporter.cancelExport()
                         return error
                     }
