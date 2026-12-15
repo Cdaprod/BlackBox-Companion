@@ -76,6 +76,34 @@ class DiscoveryPlans:
             raise ValueError('Invalid discovery limit')
         with self.r.db() as db:
             rows=db.execute('SELECT id,payload FROM discovery_plans ORDER BY rowid DESC LIMIT 200').fetchall()
+        return self._validate_rows(rows,limit)
+
+    def page(self,limit=12,before=None):
+        """Bound enrichment to one raw saved-plan page, including stale rows."""
+        if type(limit) is not int or not 1<=limit<=20:
+            raise ValueError('Invalid saved discovery page size')
+        if before is not None and (type(before) is not int or not 1<=before<=9223372036854775807):
+            raise ValueError('Invalid saved discovery cursor')
+        with self.r.db() as db:
+            rows=db.execute(
+                'SELECT rowid,id,payload FROM (SELECT rowid,id,payload FROM discovery_plans '
+                'ORDER BY rowid DESC LIMIT 200) WHERE (? IS NULL OR rowid<?) '
+                'ORDER BY rowid DESC LIMIT ?',(before,before,limit+1)).fetchall()
+        result=self._validate_rows([(key,raw) for _,key,raw in rows[:limit]])
+        result['next_before']=rows[limit-1][0] if len(rows)>limit else None
+        result['scanned_rows']=min(len(rows),limit)
+        return result
+
+    def get(self,key):
+        """Validate the exact saved identity without enriching unrelated plans."""
+        with self.r.db() as db:
+            rows=db.execute(
+                'SELECT id,payload FROM (SELECT id,payload FROM discovery_plans '
+                'ORDER BY rowid DESC LIMIT 200) WHERE id=?',(key,)).fetchall()
+        items=self._validate_rows(rows)['discoveries']
+        return items[0] if items else None
+
+    def _validate_rows(self,rows,limit=None):
         stored=[]
         for key,raw in rows:
             try:
@@ -117,8 +145,7 @@ class DiscoveryPlans:
         return {'discoveries':result,'scope':'current evidence in last 200 persisted plans','execution_authorized':False}
     def draft(self,key):
         # Reconcile again at use time; no grants or implicit rendering.
-        plans={p['opportunity_id']:p for p in self.list()['discoveries']}
-        plan=plans.get(key)
+        plan=self.get(key)
         if not plan:raise ValueError('Discovery evidence changed or is unavailable; refresh discoveries')
         from_model=self.production.compose_discovery
         return from_model(plan)

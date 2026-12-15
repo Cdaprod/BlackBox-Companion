@@ -1027,13 +1027,21 @@ function reviewEmpty(target,title,description,action){
  box.append(heading,note,button);target.replaceChildren(box)
 }
 let discoveryRefreshGeneration=0;
-async function loadDiscoveryPlans(reconcile=false){
+let savedDiscoveryGeneration=0;
+async function loadDiscoveryPlans(reconcile=false,before=null){
  const target=$('discovery-plans');if(!target)return;
+ const generation=before===null?++savedDiscoveryGeneration:savedDiscoveryGeneration;
+ const older=target.querySelector('[data-discovery-next]');
+ if(older)older.disabled=true;
  try{
-  const result=await requestBridge('/api/media/discoveries'+(reconcile?'/reconcile':''),reconcile?{method:'POST'}:{});
-  resetMediaCollection(target);
+  const result=await requestBridge('/api/media/discoveries'+(reconcile?'/reconcile':'')+'?limit=12'+(before===null?'':'&before='+encodeURIComponent(before)),reconcile?{method:'POST'}:{});
+  if(generation!==savedDiscoveryGeneration)return;
+  if(before===null)resetMediaCollection(target);
+  else {older?.remove();target.querySelector('[data-discovery-empty]')?.remove()}
+  const loaded=new Set([...target.querySelectorAll('[data-discovery-key]')].map(el=>el.dataset.discoveryKey));
   for(const plan of result.discoveries){
-   const row=document.createElement('article');row.className='relationship-opportunity';
+   if(loaded.has(plan.opportunity_id))continue;loaded.add(plan.opportunity_id);
+   const row=document.createElement('article');row.className='relationship-opportunity';row.dataset.discoveryKey=plan.opportunity_id;
    const name=document.createElement('strong');name.textContent=plan.name;
    const basis=document.createElement('p');basis.textContent=plan.evidence_basis+' · '+plan.sequence_basis;
    const action=document.createElement('button');action.type='button';action.className='btn primary';action.textContent='Create reviewable composition';
@@ -1041,9 +1049,16 @@ async function loadDiscoveryPlans(reconcile=false){
    action.onclick=async()=>{action.disabled=true;try{await requestBridge('/api/media/discoveries/'+encodeURIComponent(plan.opportunity_id)+'/draft',{method:'POST'});await loadCompositionDrafts();status.textContent='Composition draft saved; no render requested.'}catch(e){status.textContent=e.message}finally{action.disabled=false}};
    const sources=document.createElement('div');sources.className='relationship-sources';const ordered=(plan.scene_intervals||[]).map(source=>({source,asset:(plan.assets||[]).find(a=>a.asset_id===source.asset_id&&a.revision===source.revision)})).filter(item=>item.asset);for(const {asset,source} of ordered)sources.append(mediaAssetCard(asset,source));row.append(name,basis,sources,action,status);decorateSceneGroup(row,sources,{basis:basis.textContent,assets:ordered.map(item=>item.asset)});target.append(row)
   }
-  if(!result.discoveries.length)target.textContent='No saved current-evidence sequences yet. Discover new sequences from indexed relationships.';
+  if(!loaded.size){const empty=document.createElement('p');empty.dataset.discoveryEmpty='true';empty.textContent=result.next_before?'No current-evidence sequences in this page. Older saved plans are available for review.':'No saved current-evidence sequences in the loaded results.';target.append(empty)}
+  if(Number.isSafeInteger(result.next_before)&&result.next_before>0&&(before===null||result.next_before<before)){
+   const next=document.createElement('button');next.type='button';next.className='btn discovery-more';next.dataset.discoveryNext='true';next.textContent='Load older saved discoveries';
+   next.onclick=()=>loadDiscoveryPlans(false,result.next_before);target.append(next);
+  }
   discoveryShelf('discovery-plans',2);
- }catch(e){target.textContent='Saved narrative discoveries unavailable: '+e.message}
+ }catch(e){if(generation!==savedDiscoveryGeneration)return;
+  if(before!==null&&older){older.disabled=false;older.textContent='Retry loading older discoveries';older.title=e.message}
+  else target.textContent='Saved narrative discoveries unavailable: '+e.message
+ }
 }
 async function refreshDiscoveries(){
  const generation=++discoveryRefreshGeneration;$('discovery-refresh').disabled=true;$('discovery-status').textContent='Refreshing saved evidence…';

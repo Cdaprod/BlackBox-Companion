@@ -70,6 +70,40 @@ class DiscoveryTests(unittest.TestCase):
             self.assertTrue(all(len(call.args[0])<=2 for call in calls.call_args_list))
         with self.assertRaises(ValueError):self.s.list(limit=0)
 
+    def test_saved_discovery_pages_bound_raw_rows_and_exact_lookup(self):
+        from unittest.mock import patch
+        from bridge.discovery_plans import canonical
+        keys={}
+        for i in range(8):
+            r=relation();r['relationship_id']='rel'+str(i)
+            plan=candidate(r);keys[i]=identity(plan)
+            with self.p.r.db() as db:
+                db.execute('INSERT INTO discovery_plans VALUES(?,?)',(keys[i],canonical(plan)))
+        original=self.p.relationships
+        def scoped(rows=None):
+            result=original(rows)
+            return {'relationships':[r for r in result['relationships'] if r['relationship_id'] not in {'rel7','rel6'}]}
+        with patch.object(self.p,'relationships',side_effect=scoped) as calls:
+            first=self.s.page(2)
+            self.assertEqual(first['discoveries'],[])
+            self.assertEqual(first['scanned_rows'],2)
+            self.assertIsNotNone(first['next_before'])
+            second=self.s.page(2,first['next_before'])
+            self.assertEqual([p['opportunity_id'] for p in second['discoveries']],[keys[5],keys[4]])
+            self.assertEqual(calls.call_count,2)
+            self.assertTrue(all(len(call.args[0])<=2 for call in calls.call_args_list))
+            calls.reset_mock()
+            self.assertEqual(self.s.get(keys[1])['opportunity_id'],keys[1])
+            self.assertEqual(calls.call_count,1)
+            self.assertEqual(len(calls.call_args.args[0]),1)
+            self.assertIsNone(self.s.get(keys[7]))
+            self.assertTrue(self.s.draft(keys[1])['draft'])
+            self.p.r.assets['a']['revision']='r2'
+            self.assertIsNone(self.s.get(keys[1]))
+            with self.assertRaises(ValueError):self.s.draft(keys[1])
+        for limit,before in ((0,None),(21,None),(2,0),(2,'bad')):
+            with self.assertRaises(ValueError):self.s.page(limit,before)
+
     def test_chapter_review_evidence_is_exact_and_deterministic(self):
         from bridge.discovery_plans import chapter_review_evidence, contextual_delivery
         source={'asset_id':'a','revision':'r1','duration_seconds':20,'capture_time_ms':1000,

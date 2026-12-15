@@ -2,7 +2,7 @@
 import json
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 from playwright.sync_api import sync_playwright
 
 html = Path(sys.argv[1] if len(sys.argv)>1 else Path(__file__).resolve().parents[1]/"blackbox-portable-dashboard.html").read_text()
@@ -27,10 +27,18 @@ with sync_playwright() as pw:
         errors, requests = [], []
         page.on("pageerror",lambda e: errors.append(str(e)))
         def route(r):
-            path = urlparse(r.request.url).path
+            parsed = urlparse(r.request.url); path = parsed.path
             requests.append(path)
             if path=="/": return r.fulfill(status=200,content_type="text/html",body=html)
             if path.endswith(".js"): return r.fulfill(status=200,content_type="application/javascript",body="")
+            if path=="/api/media/discoveries":
+                params=parse_qs(parsed.query)
+                assert params.get("limit")==["12"]
+                if params.get("before")==["42"]:
+                    older=dict(opportunity_id="fixture-older",name="Older narrative",evidence_basis="Synthetic support",sequence_basis="Review order",assets=[])
+                    return r.fulfill(json=dict(discoveries=[older],next_before=None))
+                assert "before" not in params
+                return r.fulfill(json=dict(**payloads[path],next_before=42))
             return r.fulfill(status=200,content_type="application/json",body=json.dumps(payloads.get(path,dict(state="pending",frames=[]))))
         page.route("**/*",route)
         page.goto("https://companion.test/")
@@ -41,6 +49,11 @@ with sync_playwright() as pw:
         assert not page.locator("#asset-library").is_visible()
         assert "/api/assets" not in requests
         assert page.locator("#discovery-plans").get_by_text("Tools narrative").count()==1
+        page.locator("#discovery-plans").get_by_role("button",name="Load older saved discoveries").click()
+        page.wait_for_function("document.querySelector('#discovery-plans').textContent.includes('Older narrative')")
+        assert page.locator("#discovery-plans [data-discovery-key]").count()==2
+        assert page.locator("#discovery-plans [data-discovery-key=fixture-plan]").count()==1
+        assert page.locator("#discovery-plans [data-discovery-next]").count()==0
         page.locator("#discovery-save-plans").click()
         page.wait_for_function("document.querySelector('#discovery-save-plans').disabled===false")
         assert "/api/media/discoveries/reconcile" in requests

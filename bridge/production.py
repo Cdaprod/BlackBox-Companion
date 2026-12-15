@@ -827,7 +827,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
             if not page['items']:raise ValueError('Review evidence changed; refresh the feed')
             cut=self._review_cut(page['items'][0])
         elif kind=='discovery':
-            plan=next((p for p in self.discoveries.list()['discoveries'] if p['opportunity_id']==key),None)
+            plan=self.discoveries.get(key)
             if not plan:raise ValueError('Discovery changed; refresh the feed')
             cut=self._discovery_cut(plan)
         elif kind=='composition':cut=self._composition_cut(key)
@@ -2444,14 +2444,19 @@ def install(app,production,require_auth):
                 'basis':'Existing bounded scheduler hints; no override of consent, stopped work, cooldowns or resource budgets'}
 
     @app.get('/api/media/discoveries')
-    def discoveries(req:Request):
+    def discoveries(req:Request,limit:int|None=None,before:int|None=None):
         require_auth(req)
-        return production.discoveries.list()
+        try:
+            if limit is None and before is None:return production.discoveries.list()
+            return production.discoveries.page(12 if limit is None else limit,before)
+        except ValueError as error:raise HTTPException(422,str(error)) from error
     @app.post('/api/media/discoveries/reconcile')
-    def reconcile_discoveries(req:Request):
+    def reconcile_discoveries(req:Request,limit:int|None=None):
         require_auth(req)
+        if limit is not None and not 1<=limit<=20:raise HTTPException(422,'Invalid saved discovery page size')
         production.discover_related()
-        return {'inserted':production.discoveries.reconcile(force=True),**production.discoveries.list()}
+        inserted=production.discoveries.reconcile(force=True)
+        return {'inserted':inserted,**(production.discoveries.list() if limit is None else production.discoveries.page(limit))}
     @app.post('/api/media/discoveries/{key}/draft')
     def draft_discovery(req:Request,key:str):
         require_auth(req)
