@@ -1,0 +1,91 @@
+"""Spatial explorer browser contract: all media is synthetic, no native or cloud access.
+Set SPATIAL_TEST_REF to an exact Git commit to run against that snapshot without
+changing the shared worktree. Optional COMPANION_BROWSER_CHANNEL selects Chrome.
+"""
+import base64
+import io
+import json
+import os
+import subprocess
+from pathlib import Path
+from urllib.parse import urlparse
+from PIL import Image
+from playwright.sync_api import sync_playwright
+
+root=Path.cwd() if os.getenv('SPATIAL_TEST_REF') else Path(__file__).resolve().parents[1]
+ref=os.getenv('SPATIAL_TEST_REF')
+html=subprocess.check_output(['git','show',ref+':blackbox-portable-dashboard.html'],cwd=root,text=True) if ref else (root/'blackbox-portable-dashboard.html').read_text()
+def jpeg(color):
+    buf=io.BytesIO()
+    Image.new('RGB',(96,54),color).save(buf,'JPEG',quality=95)
+    return base64.b64encode(buf.getvalue()).decode()
+frames=[dict(seconds=t,jpeg=jpeg(color)) for t,color in [(2,(220,20,20)),(4,(20,220,20)),(8,(20,20,220))]]
+assets=[dict(asset_id='fixture'+str(i),revision='r1',filename='fixture'+str(i)+'.mov',source='apple_photos',media_type='video',duration=10,context=dict(description='Synthetic scene '+str(i))) for i in range(2)]
+suggestions=[dict(asset_id=a['asset_id'],clip_id='clip'+str(i),revision='r1',filename=a['filename'],start=2,end=9,duration=10,stale=False,review_topic='tools',context=a['context'],recommendation_basis=['Synthetic evidence']) for i,a in enumerate(assets)]
+relationship=dict(relationship_id='fixture-group',shared_concepts=['tools'],assets=assets,sources=[dict(selection_id='clip0'),dict(selection_id='clip1')])
+payloads={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Synthetic'),'/api/media/interval-suggestions':dict(suggestions=suggestions),'/api/media/relationships':dict(relationships=[relationship]),'/api/media/narratives':dict(narratives=[dict(asset=assets[0],excerpt='Synthetic dialogue',basis='Speech evidence')]),'/api/media/production-opportunities':dict(opportunities=[]),'/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[]),'/api/media/index/status':dict(analyzed_assets=2,discovered_assets=2,progressive=dict(policy=dict(enabled=True))),'/api/media/card-context':dict(assets=assets),'/api/inventory':dict(total=0,sync_history=[],videos=[])}
+with sync_playwright() as pw:
+    browser=pw.chromium.launch(args=['--no-sandbox'],channel=os.getenv('COMPANION_BROWSER_CHANNEL') or None)
+    for width,reduced in [(390,'no-preference'),(1440,'no-preference'),(390,'reduce')]:
+        page=browser.new_page(viewport={'width':width,'height':900},reduced_motion=reduced,has_touch=width<500)
+        errors=[]; requests=[]
+        page.on('pageerror',lambda error:errors.append(str(error)))
+        def route(r):
+            p=urlparse(r.request.url).path
+            requests.append((r.request.method,p))
+            if p=='/':return r.fulfill(status=200,content_type='text/html',body=html)
+            if p.endswith('.js'):return r.fulfill(status=200,content_type='application/javascript',body='')
+            if p.endswith('/storyboard') or p.endswith('/preview-frames'):data=dict(frames=frames)
+            elif p.endswith('/thumbnail'):data=dict(state='pending',retry_after=30)
+            else:data=payloads.get(p,dict(state='pending',frames=[]))
+            return r.fulfill(status=200,content_type='application/json',body=json.dumps(data))
+        page.route('**/*',route)
+        page.goto('https://companion.test/')
+        page.locator('#open-media-library').click()
+        first=page.locator('#assets-suggestions article.immersive-card').first
+        first.scroll_into_view_if_needed()
+        first.locator('.spatial-sample-control').wait_for(state='visible')
+        request_start=len(requests)
+        first.locator('.spatial-sample-control').focus()
+        first.locator('.spatial-sample-control').press('Space')
+        page.wait_for_function("document.querySelector('#assets-suggestions .spatial-sprite:not([hidden])')")
+        sprite=first.locator('.spatial-sprite')
+        sheet=sprite.evaluate("""el=>({width:el.width,height:el.height,colors:[0,1,2].map(i=>[...el.getContext('2d').getImageData(Math.floor((i+.5)*el.width/3),Math.floor(el.height/2),1,1).data])})""")
+        assert sheet['width']==720 and sheet['height']<=360,sheet
+        assert [max(range(3),key=lambda j:p[j]) for p in sheet['colors']]==[0,1,2],sheet
+        page.wait_for_function("document.querySelector('#assets-suggestions .spatial-sprite')?.style.getPropertyValue('--sprite-offset').startsWith('-66.666')")
+        assert first.locator('.media-visual img').get_attribute('data-source-seconds')=='8'
+        first.locator('.spatial-sample-control').press('Space')
+        assert first.locator('.spatial-sprite').count()==0
+        assert first.get_attribute('data-preview-motion')=='idle'
+        assert not [r for r in requests[request_start:] if r[0]=='POST'],requests[request_start:]
+        # Actual related renderer; no new inference is requested by the review controls.
+        strip=page.locator('#assets-related .scene-strip').first
+        strip.scroll_into_view_if_needed()
+        cards=strip.locator('.immersive-card')
+        assert cards.count()==2
+        for i in range(2):
+            cards.nth(i).scroll_into_view_if_needed()
+            cards.nth(i).locator('.spatial-sample-control').wait_for(state='visible')
+        # Return the first scene to the shelf viewport before starting.
+        cards.first.scroll_into_view_if_needed()
+        controls=page.locator('#assets-related .spatial-sequence-tools').first
+        review=controls.get_by_role('button',name='Review sampled scenes')
+        review.scroll_into_view_if_needed()
+        review.click()
+        page.wait_for_function("document.querySelector('#assets-related .scene-panel[data-spatial-state=active]')===document.querySelector('#assets-related .scene-panel')")
+        first_x=cards.first.evaluate('el=>el.offsetLeft')
+        page.wait_for_function("document.querySelectorAll('#assets-related .scene-panel')[1]?.dataset.spatialState==='active'",timeout=6000)
+        assert cards.first.evaluate('el=>el.offsetLeft')==first_x
+        assert cards.first.get_attribute('data-spatial-state')=='previous'
+        assert cards.nth(1).get_attribute('aria-current')=='true'
+        assert page.locator('.spatial-sprite').count()<=1
+        if reduced=='reduce':
+            assert cards.nth(1).evaluate('el=>getComputedStyle(el).transitionDuration')=='0s'
+        page.wait_for_function("document.querySelector('#assets-related .spatial-sequence-tools small').textContent.includes('2 scenes reviewed')",timeout=6000)
+        assert page.locator('.spatial-sprite').count()==0
+        assert not errors,errors
+        assert not page.evaluate('document.documentElement.scrollWidth>innerWidth')
+        print(json.dumps(dict(viewport=width,reduced_motion=reduced,sprite_bytes=sheet['width']*sheet['height']*4,frames=3,sequence='2 scenes reviewed',page_errors=errors)),flush=True)
+        page.close()
+    browser.close()
