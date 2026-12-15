@@ -239,6 +239,44 @@ final class CompositionEncodingTests: XCTestCase {
         XCTAssertEqual(try fm.contentsOfDirectory(atPath:root.path),["technical.mp4"])
     }
 
+    @MainActor func testNonAlignedSixtyFPSIndependentPictureFidelity() async throws {
+        let ffmpeg=try tool("ffmpeg")
+        let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("NativeTemporalFixture-"+UUID().uuidString)
+        try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        defer {try? fm.removeItem(at:root)}
+        let a=root.appendingPathComponent("a.mp4"),b=root.appendingPathComponent("b.mp4")
+        _=try command(ffmpeg,["-nostdin","-v","error","-f","lavfi","-i","testsrc2=s=320x180:r=30:d=5",
+            "-f","lavfi","-i","sine=frequency=440:sample_rate=48000:duration=5",
+            "-c:v","libx264","-pix_fmt","yuv420p","-c:a","aac","-shortest",a.path])
+        // Distinguish consecutive source frames, not merely constant-color clips.
+        _=try command(ffmpeg,["-nostdin","-v","error","-f","lavfi","-i",
+            "nullsrc=s=320x180:r=60:d=3,geq=lum='if(mod(N,2),220,32)':cb=128:cr=128",
+            "-c:v","libx264","-pix_fmt","yuv420p",b.path])
+        let aid=String(repeating:"a",count:64),bid=String(repeating:"b",count:64),hash=String(repeating:"c",count:64)
+        func seg(_ id:String,_ start:Int,_ offset:Int,_ duration:Int)->[String:Any] {
+            ["source":["asset_id":id,"revision":"fixture-r1"],"source_start_us":start,"source_end_us":start+duration,
+             "timeline_start_us":offset,"duration_us":duration]
+        }
+        let manifest:[String:Any]=["schema_version":2,"composition_revision":hash,"plan_id":hash,
+            "duration_us":4218000,"rate":1000000,"surface":"native_apple_render","network_allowed":false,
+            "canvas":["width":1280,"height":720,"fit":"contain"],"audio":"preserve",
+            "segments":[seg(aid,0,0,1668000),seg(bid,280000,1668000,1320000),seg(aid,2988000,2988000,1230000)],
+            "dialogue_segments":[seg(aid,0,0,4218000)],"captions":[]]
+        let job=try PlaybackJob.parseRender(["session_id":String(repeating:"d",count:32),"manifest_id":hash,
+            "manifest":manifest,"deadline_seconds":180,"sources":[["asset_id":aid,"revision":"fixture-r1","local_identifier":"a"],
+            ["asset_id":bid,"revision":"fixture-r1","local_identifier":"b"]]])
+        let refs=[aid:AVURLAsset(url:a),bid:AVURLAsset(url:b)]
+        let prepared=try await CompositionPlayback.assemble(job,seconds:20,resolveOriginal:{s,_ in refs[s.assetID]!},sourcesCurrent:{true})
+        try await CompositionEncoding.withOutput(prepared,maximumBytes:32*1024*1024,seconds:60,authorize:{},consume:{output in
+            let evidence=try await CompositionFidelity.observe(job,originals:refs,output:output,check:{})
+            let rows=try XCTUnwrap(evidence["segments"] as? [[String:Any]])
+            let frames=try XCTUnwrap(rows[1]["frames"] as? [[String:Any]])
+            print("paired-time fixture",frames)
+            XCTAssertEqual(frames.count,3)
+            XCTAssertTrue(frames.allSatisfy{($0["rgb_mae_ppm"] as? Int ?? 1000000)<=80000})
+        })
+    }
+
     @MainActor func testMixedResolutionIndependentPictureFidelity() async throws {
         let ffmpeg=try tool("ffmpeg")
         let fm=FileManager.default,root=fm.temporaryDirectory.appendingPathComponent("NativeGeometryFixture-"+UUID().uuidString)
