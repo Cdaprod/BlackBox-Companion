@@ -417,8 +417,37 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
     import json
     manifest=json.loads(service.output(job['job_id'],'metadata').read_text())
     assert manifest['lineage']['source_content_sha256']==before
+    fidelity=result['multitrack_fidelity']
+    assert fidelity==manifest['lineage']['multitrack_fidelity']
+    assert fidelity['artifact_sha256']==result['artifact']['sha256']
+    assert fidelity['method']=='scoped_original_decoded_samples_v1'
+    assert len(fidelity['segments'])==len(plan['plan']['segments'])+len(plan['plan']['dialogue_segments'])
+    assert all(row['source_sha256']==before[row['source']['asset_id']] for row in fidelity['segments'])
+    assert all(frame['state']=='matched' for row in fidelity['segments'] if row['role']=='picture' for frame in row['frames'])
+    assert all(row['audio']['state'] in ('matched','ambiguous') for row in fidelity['segments'] if row['role']=='dialogue')
+    # Periodic synthetic tone cannot establish a unique synchronization lag.
+    assert fidelity['status'] in ('sampled_match','inconclusive')
+    assert 'requested_interior_times' in fidelity['picture_sampling']
     assert manifest['publishing_allowed'] is False
     assert not list(sources.root.iterdir()) and not list(service.root.glob('.work-*'))
     service.release_temporary(job['job_id'])
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+
+
+def test_multitrack_pcm_fidelity_retains_phase_and_rejects_wrong_dialogue():
+    from bridge.render_executor import _pcm_fidelity
+    import random
+    rng=random.Random(93)
+    samples=tuple(rng.uniform(-.3,.3) for _ in range(19200))
+    check=lambda:None
+    same=_pcm_fidelity(samples,samples,check)
+    assert same['state']=='matched' and same['lag_us']==0
+    shifted=_pcm_fidelity(samples,(0.,)+samples[:-1],check)
+    assert shifted['state']=='matched' and abs(shifted['lag_us']) in (62,63)
+    late=_pcm_fidelity(samples,(0.,)*960+samples[:-960],check)
+    assert late['state']=='mismatch' and abs(late['lag_us'])==60000
+    wrong=tuple(rng.uniform(-.3,.3) for _ in samples)
+    assert _pcm_fidelity(samples,wrong,check)['state']=='mismatch'
+    assert _pcm_fidelity((0.,)*19200,(0.,)*19200,check)['state']=='silent'
+    assert _pcm_fidelity(None,samples,check)['state']=='insufficient'

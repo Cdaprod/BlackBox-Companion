@@ -136,6 +136,113 @@ def file_digest(path,check=None):
     return h.hexdigest()
 
 
+def _fidelity_picture(path, at, width, height, check):
+    # Independent decode at a requested interior timestamp, not an encoder
+    # fragment or its intermediate buffer. Actual decoded PTS is not attested.
+    raw=checked_process(['ffmpeg','-v','error','-xerror','-nostdin','-ss',f'{at/1e6:.6f}',
+        '-i',str(path),'-map','0:v:0','-frames:v','1','-an','-vf',
+        f'scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1',
+        '-pix_fmt','rgb24','-f','rawvideo','pipe:1'],check,timeout=20,maximum_output=width*height*3)
+    return raw if len(raw)==width*height*3 else None
+
+
+def _fidelity_pcm(path, at, duration, check):
+    import struct
+    count=duration*16000//1000000
+    raw=checked_process(['ffmpeg','-v','error','-xerror','-nostdin','-ss',f'{at/1e6:.6f}',
+        '-i',str(path),'-t',f'{duration/1e6:.6f}','-map','0:a:0','-vn',
+        '-ac','1','-ar','16000','-f','f32le','pipe:1'],check,timeout=20,maximum_output=count*4+4096)
+    if len(raw)<count*4 or len(raw)%4:return None
+    return struct.unpack_from('<'+str(count)+'f',raw)
+
+
+def _pcm_fidelity(a,b,check):
+    import math
+    try:from .audio_alignment import _fft
+    except ImportError:from audio_alignment import _fft
+    if a is None or b is None or len(a)!=len(b) or not 3840<=len(a)<=19200:
+        return {'state':'insufficient'}
+    if any(not math.isfinite(x) or abs(x)>2 for seq in (a,b) for x in seq):
+        return {'state':'insufficient'}
+    ea=math.sqrt(sum(x*x for x in a)/len(a));eb=math.sqrt(sum(x*x for x in b)/len(b))
+    if ea<.002:return {'state':'silent' if eb<.002 else 'mismatch'}
+    lag=1280;x=a[lag:-lag];n=len(x);energy=sum(t*t for t in x)
+    size=1<<(len(b)+n-2).bit_length()
+    u=[complex(t) for t in b]+[0j]*(size-len(b))
+    v=[complex(t) for t in reversed(x)]+[0j]*(size-n)
+    check();_fft(u);check();_fft(v);check()
+    for i in range(size):u[i]*=v[i]
+    del v
+    _fft(u,True);check()
+    squares=[0.]
+    for t in b:squares.append(squares[-1]+t*t)
+    scores=[]
+    for i in range(2*lag+1):
+        e=squares[i+n]-squares[i]
+        scores.append(max(-1.,min(1.,u[i+n-1].real/math.sqrt(energy*e))) if energy*e>0 else 0.)
+    best=max(range(len(scores)),key=lambda i:(round(scores[i],6),-abs(i-lag)))
+    peak=scores[best];alternative=max((s for i,s in enumerate(scores) if abs(i-best)>640),default=0.)
+    corr=round(peak*1000000);margin=round(max(0.,peak-alternative)*1000000)
+    delta=round((best-lag)*1000000/16000);ratio=round(min(10.,eb/ea)*1000000)
+    state=('mismatch' if corr<900000 or abs(delta)>40000 or not 500000<=ratio<=2000000 else
+           'ambiguous' if margin<10000 else 'matched')
+    return {'state':state,'correlation_ppm':corr,'lag_us':delta,'rms_ratio_ppm':ratio,'peak_margin_ppm':margin}
+
+
+class ScopedTrackFidelity:
+    """Bounded volatile original samples; only numeric evidence survives."""
+    def __init__(self,plan):
+        w,h=plan['output']['width'],plan['output']['height']
+        scale=96/max(w,h)
+        self.width=max(2,round(w*scale/2)*2);self.height=max(2,round(h*scale/2)*2)
+        self.expected=len(plan['segments'])+len(plan['dialogue_segments'])
+        if self.expected>64:raise ValueError('Fidelity interval budget exceeded')
+        self.samples={}
+
+    def collect(self,index,segment,role,path,sha,check):
+        check()
+        d=segment['duration'];start=segment['source_interval']['start']
+        row={'role':role,'source':dict(segment['source']),'source_sha256':sha,
+             'source_interval':dict(segment['source_interval']),'timeline_start_us':segment['timeline_start'],
+             'duration_us':d}
+        if role=='picture':
+            samples=[(d*i//4,_fidelity_picture(path,start+d*i//4,self.width,self.height,check)) for i in (1,2,3)] if d>=160000 else []
+        else:
+            length=min(1200000,d//2);offset=(d-length)//2
+            samples=[(offset,length,_fidelity_pcm(path,start+offset,length,check))] if length>=240000 else []
+        self.samples[index]=(row,samples)
+
+    def finish(self,path,artifact,check):
+        if len(self.samples)!=self.expected:raise ValueError('Fidelity source coverage incomplete')
+        rows=[];states=[]
+        try:
+            for index in range(self.expected):
+                row,samples=self.samples.pop(index);check()
+                if row['role']=='picture':
+                    frames=[]
+                    for offset,original in samples:
+                        actual=_fidelity_picture(path,row['timeline_start_us']+offset,self.width,self.height,check)
+                        error=round(sum(abs(x-y) for x,y in zip(original,actual))*1000000/(len(original)*255)) if original is not None and actual is not None else None
+                        state='insufficient' if error is None else 'matched' if error<=80000 else 'mismatch'
+                        frames.append({'offset_us':offset,'rgb_mae_ppm':error,'state':state});states.append(state)
+                    if not frames:states.append('insufficient')
+                    row['frames']=frames
+                else:
+                    audio={'state':'insufficient'}
+                    if samples:
+                        offset,length,original=samples[0]
+                        actual=_fidelity_pcm(path,row['timeline_start_us']+offset,length,check)
+                        audio={**_pcm_fidelity(original,actual,check),'offset_us':offset,'duration_us':length}
+                    row['audio']=audio;states.append(audio['state'])
+                rows.append(row)
+            check()
+            status='mismatch' if 'mismatch' in states else 'sampled_match' if states and all(x=='matched' for x in states) else 'inconclusive'
+            return {'schema_version':1,'method':'scoped_original_decoded_samples_v1','status':status,
+                    'artifact_sha256':artifact['sha256'],'picture_sampling':'requested_interior_times_not_measured_pts',
+                    'sample_canvas':{'width':self.width,'height':self.height},'segments':rows}
+        finally:self.samples.clear()
+
+
 def vtt(cues):
     def stamp(us):
         ms = us//1000
@@ -743,7 +850,7 @@ class RenderExecutor:
         segments=picture+dialogue;width=plan['output']['width'];height=plan['output']['height']
         stage_id=uuid.uuid4().hex;stage=self.root/('.work-'+stage_id)
         budget=96*1024**2;accounting=self._output_accounting()
-        paths={};hashes={};staged_hashes={}
+        paths={};hashes={};staged_hashes={};fidelity=ScopedTrackFidelity(plan)
         identities={}
         for index,segment in enumerate(segments):
             source=segment['source'];identity=(source['asset_id'],source['revision'])
@@ -774,6 +881,7 @@ class RenderExecutor:
                             raise ValueError('Source content differs from verified alignment receipt')
                         if duration*1000000+1<segment['source_interval']['end']:
                             raise ValueError('Source interval exceeds measured duration')
+                        fidelity.collect(index,segment,'picture' if index<len(picture) else 'dialogue',original,sha,check)
                         remaining=budget-sum(x.stat().st_size for x in stage.iterdir())
                         if remaining<=0:raise ValueError('Bounded interval staging capacity exhausted')
                         command=['ffmpeg','-v','error','-xerror','-nostdin','-threads','2','-i',str(original)]
@@ -817,7 +925,7 @@ class RenderExecutor:
             command+=['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
             command+=['-map','[a]','-c:a','aac','-ar','48000'] if dialogue else ['-an']
             command+=['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
-            yield command,hashes,staged_hashes
+            yield command,hashes,staged_hashes,fidelity
         finally:
             shutil.rmtree(stage)
             if accounting:self._release_output_reservation(stage_id)
@@ -835,7 +943,7 @@ class RenderExecutor:
             self._check(preflight, request, cancelled)
             plan = preflight['plan'];segments = plan['segments'];multitrack=plan.get('kind')=='editorial_multitrack_render';all_segments=segments+plan.get('dialogue_segments',[]);inputs=[];hashes={};infos=[];resolved={}
             staged = multitrack and self.ephemeral and self.resolve_scoped is not None and not plan.get('splice_review')
-            staged_hashes={}
+            staged_hashes={};track_fidelity=None
             native_local=job.get('mode')=='native_local'
             if native_local:
                 maximum_output=self._reserve_output(key,native_local=True)
@@ -844,7 +952,7 @@ class RenderExecutor:
                 hashes=self.receive_native_output(job,preflight,request,work/'video.mp4',maximum_output,check)
             else:
                 if staged:
-                    command,hashes,staged_hashes=sources.enter_context(self._stage_scoped_tracks(job,preflight,request,check))
+                    command,hashes,staged_hashes,track_fidelity=sources.enter_context(self._stage_scoped_tracks(job,preflight,request,check))
                 else:
                     for segment in all_segments:
                         source = segment['source'];identity=(source['asset_id'],source['revision'])
@@ -943,6 +1051,7 @@ class RenderExecutor:
             # Fully decode the output; a readable container alone is insufficient.
             validate_decode(output,check)
             artifact={'sha256':file_digest(output,check),'bytes':output.stat().st_size,'container':'mp4','width':width,'height':height,'duration_us':measured_duration}
+            if track_fidelity is not None:job['multitrack_fidelity']=track_fidelity.finish(output,artifact,check)
             revisions={s['source']['asset_id']:s['source']['revision'] for s in all_segments}
             # Preserve draft contracts as drafts; measured execution evidence is separate.
             draft=None;intent=None
@@ -955,7 +1064,7 @@ class RenderExecutor:
                 intent=build_deliverable_draft(draft,preflight,request,revisions,'personal_studio_review',{'title':'Personal composition','description':'Rendered saved composition','keywords':[]},caption)
             elif plan['captions']:
                 (work/'captions.vtt').write_text(vtt(plan['captions']),encoding='utf-8')
-            lineage={**({'native_fidelity':job['native_fidelity']} if 'native_fidelity' in job else {}),**({'source_access':'native_local_original','source_hash_verification':'authenticated_native_attestation'} if native_local else {}),'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,**({'tracks':plan['tracks'],'draft_id':plan['draft_id'],'audio_policy':plan['audio_policy']} if multitrack else {}),'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
+            lineage={**({'multitrack_fidelity':job['multitrack_fidelity']} if 'multitrack_fidelity' in job else {}),**({'native_fidelity':job['native_fidelity']} if 'native_fidelity' in job else {}),**({'source_access':'native_local_original','source_hash_verification':'authenticated_native_attestation'} if native_local else {}),'composition_revision':job['revision'],'plan_id':preflight['plan_id'],'request_id':request['request_id'],'segments':segments,**({'tracks':plan['tracks'],'draft_id':plan['draft_id'],'audio_policy':plan['audio_policy']} if multitrack else {}),'source_content_sha256':{asset:h for (asset,_),(path,h) in hashes.items()},'artifact':artifact,'planned_duration_us':plan['duration']}
             asset_id=digest(lineage)
             manifest={'asset_id':asset_id,'lineage':lineage,'artifact_verified':True,'download_ready':True,'publishing_allowed':False,'rights_cleared':False,'caption_provenance':'machine_transcript' if multitrack else 'operator_authored','preparation_draft':draft,'delivery_intent':intent}
             (work/'deliverable.json').write_text(json.dumps(manifest,ensure_ascii=False,indent=2),encoding='utf-8')
