@@ -40,17 +40,18 @@ class ReleaseBusy(ValueError):
     pass
 
 
-def checked_process(command,check=None,*,timeout,maximum_output=0):
-    """Bounded cancellable inspection, with no stderr or media-file retention."""
+def checked_process(command,check=None,*,timeout,maximum_output=0,maximum_diagnostics=0):
+    """Bounded cancellable inspection; optional volatile diagnostics, never persisted."""
     import selectors
     check=check or (lambda:None)
     check()
     process=subprocess.Popen(command,stdout=subprocess.PIPE if maximum_output else subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
-    data=bytearray();deadline=time.monotonic()+timeout
+                             stderr=subprocess.PIPE if maximum_diagnostics else subprocess.DEVNULL)
+    data=bytearray();diagnostics=bytearray();deadline=time.monotonic()+timeout
     try:
         with selectors.DefaultSelector() as selector:
-            if maximum_output:selector.register(process.stdout,selectors.EVENT_READ)
+            if maximum_output:selector.register(process.stdout,selectors.EVENT_READ,(data,maximum_output))
+            if maximum_diagnostics:selector.register(process.stderr,selectors.EVENT_READ,(diagnostics,maximum_diagnostics))
             while process.poll() is None or selector.get_map():
                 check()
                 if time.monotonic()>deadline:raise TimeoutError('Media inspection exceeded bounded runtime')
@@ -62,12 +63,13 @@ def checked_process(command,check=None,*,timeout,maximum_output=0):
                     if not chunk:
                         selector.unregister(key.fileobj)
                         continue
-                    if len(data)+len(chunk)>maximum_output:
+                    buffer,limit=key.data
+                    if len(buffer)+len(chunk)>limit:
                         raise ValueError('Media inspection exceeded bounded response capacity')
-                    data.extend(chunk)
+                    buffer.extend(chunk)
         check()
         if process.returncode:raise ValueError('Media inspection failed')
-        return bytes(data)
+        return (bytes(data),bytes(diagnostics)) if maximum_diagnostics else bytes(data)
     finally:
         if process.poll() is None:
             process.terminate()
@@ -75,6 +77,7 @@ def checked_process(command,check=None,*,timeout,maximum_output=0):
             except subprocess.TimeoutExpired:
                 process.kill();process.wait(timeout=3)
         if process.stdout is not None:process.stdout.close()
+        if process.stderr is not None:process.stderr.close()
 
 
 def alignment_review_segments(plan):
@@ -137,13 +140,38 @@ def file_digest(path,check=None):
 
 
 def _fidelity_picture(path, at, width, height, check):
-    # Independent decode at a requested interior timestamp, not an encoder
-    # fragment or its intermediate buffer. Actual decoded PTS is not attested.
-    raw=checked_process(['ffmpeg','-v','error','-xerror','-nostdin','-ss',f'{at/1e6:.6f}',
+    # Preserve source-relative timestamps during the same decode that emits
+    # the sampled RGB bytes. showinfo observes the frame before muxing; no
+    # second seek, persisted diagnostic log, or guessed PTS is needed.
+    from fractions import Fraction
+    raw,diagnostics=checked_process(['ffmpeg','-hide_banner','-loglevel','info','-xerror','-nostdin',
+        '-copyts','-start_at_zero','-ss',f'{at/1e6:.6f}',
         '-i',str(path),'-map','0:v:0','-frames:v','1','-an','-vf',
-        f'scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1',
-        '-pix_fmt','rgb24','-f','rawvideo','pipe:1'],check,timeout=20,maximum_output=width*height*3)
-    return raw if len(raw)==width*height*3 else None
+        f'scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=rgb24,showinfo',
+        '-fps_mode','passthrough','-pix_fmt','rgb24','-f','rawvideo','pipe:1'],check,timeout=20,
+        maximum_output=width*height*3,maximum_diagnostics=65536)
+    timebases=re.findall(rb'config in time_base:\s*(\d+)/(\d+)',diagnostics)
+    frames=re.findall(rb'\bn:\s*0\s+pts:\s*(-?\d+)\s+pts_time:',diagnostics)
+    if len(raw)!=width*height*3 or len(timebases)!=1 or len(frames)!=1:return None
+    numerator,denominator=map(int,timebases[0])
+    if not numerator or not denominator:return None
+    pts=round(Fraction(int(frames[0])*numerator*1000000,denominator))
+    return raw,pts
+
+
+def _picture_fidelity(original,actual,row,offset):
+    result={'offset_us':offset,'rgb_mae_ppm':None,'source_actual_us':None,'output_actual_us':None,'state':'insufficient'}
+    if original is None or actual is None:return result
+    a,source_pts=original;b,output_pts=actual
+    if not a or len(a)!=len(b):return result
+    start=row['source_interval']['start'];target=row['timeline_start_us'];duration=row['duration_us']
+    error=round(sum(abs(x-y) for x,y in zip(a,b))*1000000/(len(a)*255))
+    result.update(rgb_mae_ppm=error,source_actual_us=source_pts,output_actual_us=output_pts)
+    timing=(start<=source_pts<row['source_interval']['end'] and target<=output_pts<target+duration
+        and abs(source_pts-start-offset)<=50000 and abs(output_pts-target-offset)<=50000
+        and abs((source_pts-start)-(output_pts-target))<=50000)
+    result['state']='matched' if timing and error<=80000 else 'mismatch'
+    return result
 
 
 def _fidelity_pcm(path, at, duration, check):
@@ -222,9 +250,8 @@ class ScopedTrackFidelity:
                     frames=[]
                     for offset,original in samples:
                         actual=_fidelity_picture(path,row['timeline_start_us']+offset,self.width,self.height,check)
-                        error=round(sum(abs(x-y) for x,y in zip(original,actual))*1000000/(len(original)*255)) if original is not None and actual is not None else None
-                        state='insufficient' if error is None else 'matched' if error<=80000 else 'mismatch'
-                        frames.append({'offset_us':offset,'rgb_mae_ppm':error,'state':state});states.append(state)
+                        frame=_picture_fidelity(original,actual,row,offset)
+                        frames.append(frame);states.append(frame['state'])
                     if not frames:states.append('insufficient')
                     row['frames']=frames
                 else:
@@ -237,8 +264,8 @@ class ScopedTrackFidelity:
                 rows.append(row)
             check()
             status='mismatch' if 'mismatch' in states else 'sampled_match' if states and all(x=='matched' for x in states) else 'inconclusive'
-            return {'schema_version':1,'method':'scoped_original_decoded_samples_v1','status':status,
-                    'artifact_sha256':artifact['sha256'],'picture_sampling':'requested_interior_times_not_measured_pts',
+            return {'schema_version':1,'method':'scoped_original_decoded_samples_v2','status':status,
+                    'artifact_sha256':artifact['sha256'],'picture_sampling':'same_decode_measured_pts',
                     'sample_canvas':{'width':self.width,'height':self.height},'segments':rows}
         finally:self.samples.clear()
 

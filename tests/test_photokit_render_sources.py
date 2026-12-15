@@ -420,14 +420,18 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
     fidelity=result['multitrack_fidelity']
     assert fidelity==manifest['lineage']['multitrack_fidelity']
     assert fidelity['artifact_sha256']==result['artifact']['sha256']
-    assert fidelity['method']=='scoped_original_decoded_samples_v1'
+    assert fidelity['method']=='scoped_original_decoded_samples_v2'
     assert len(fidelity['segments'])==len(plan['plan']['segments'])+len(plan['plan']['dialogue_segments'])
     assert all(row['source_sha256']==before[row['source']['asset_id']] for row in fidelity['segments'])
     assert all(frame['state']=='matched' for row in fidelity['segments'] if row['role']=='picture' for frame in row['frames'])
+    for row in fidelity['segments']:
+        for frame in row.get('frames',[]):
+            assert row['source_interval']['start']<=frame['source_actual_us']<row['source_interval']['end']
+            assert row['timeline_start_us']<=frame['output_actual_us']<row['timeline_start_us']+row['duration_us']
     assert all(row['audio']['state'] in ('matched','ambiguous') for row in fidelity['segments'] if row['role']=='dialogue')
     # Periodic synthetic tone cannot establish a unique synchronization lag.
     assert fidelity['status'] in ('sampled_match','inconclusive')
-    assert 'requested_interior_times' in fidelity['picture_sampling']
+    assert fidelity['picture_sampling']=='same_decode_measured_pts'
     assert manifest['publishing_allowed'] is False
     assert not list(sources.root.iterdir()) and not list(service.root.glob('.work-*'))
     service.release_temporary(job['job_id'])
@@ -451,3 +455,16 @@ def test_multitrack_pcm_fidelity_retains_phase_and_rejects_wrong_dialogue():
     assert _pcm_fidelity(samples,wrong,check)['state']=='mismatch'
     assert _pcm_fidelity((0.,)*19200,(0.,)*19200,check)['state']=='silent'
     assert _pcm_fidelity(None,samples,check)['state']=='insufficient'
+
+def test_multitrack_picture_fidelity_rejects_wrong_pts_even_for_identical_pixels():
+    from bridge.render_executor import _picture_fidelity
+    row={'source_interval':{'start':1000000,'end':2000000},
+         'timeline_start_us':3000000,'duration_us':1000000}
+    pixels=bytes([20,100,150])*4
+    assert _picture_fidelity((pixels,1250000),(pixels,3250000),row,250000)['state']=='matched'
+    late=_picture_fidelity((pixels,1250000),(pixels,3350000),row,250000)
+    assert late['state']=='mismatch' and late['rgb_mae_ppm']==0
+    assert _picture_fidelity((pixels,1999999),(pixels,4000000),row,999999)['state']=='mismatch'
+    assert _picture_fidelity((pixels,1200000),(pixels,3300000),row,250000)['state']=='mismatch'
+    assert _picture_fidelity(None,(pixels,3250000),row,250000)['state']=='insufficient'
+    assert _picture_fidelity((pixels,1250000),(bytes(12),3250000),row,250000)['state']=='mismatch'
