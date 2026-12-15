@@ -556,6 +556,7 @@ def source_audio_envelope(native,asset,revision,start,end):
         if not db.execute('SELECT 1 FROM media_assets WHERE id=? AND revision=?',(asset,revision)).fetchone():
             raise HTTPException(409,'Source revision changed')
         rows=db.execute("""SELECT c.payload FROM audio_chunks c
+            JOIN media_assets a ON a.id=c.asset AND a.revision=c.revision
             JOIN audio_grants p ON p.owner=c.owner AND p.enabled=1 AND p.epoch=c.epoch
             JOIN media_agents g ON g.id=c.owner AND g.revoked=0
             JOIN native_assets n ON n.agent_id=c.owner AND n.asset_id=c.asset
