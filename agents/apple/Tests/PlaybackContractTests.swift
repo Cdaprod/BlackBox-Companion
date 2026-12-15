@@ -2,6 +2,13 @@ import Foundation
 
 @main struct PlaybackContractTests {
     static func main() throws {
+        precondition(PlaybackJob.localReviewAvailable(hasPlayer:false,paused:false,rate:0,compositionActive:false))
+        precondition(PlaybackJob.localReviewAvailable(hasPlayer:true,paused:true,rate:0,compositionActive:false))
+        precondition(!PlaybackJob.localReviewAvailable(hasPlayer:true,paused:false,rate:0,compositionActive:false))
+        precondition(!PlaybackJob.localReviewAvailable(hasPlayer:true,paused:false,rate:1,compositionActive:false))
+        precondition(!PlaybackJob.localReviewAvailable(hasPlayer:true,paused:true,rate:1,compositionActive:false))
+        precondition(!PlaybackJob.localReviewAvailable(hasPlayer:true,paused:true,rate:0,compositionActive:true))
+        precondition(!PlaybackJob.localReviewAvailable(hasPlayer:false,paused:false,rate:0,compositionActive:true))
         let a = String(repeating:"a",count:64), b = String(repeating:"b",count:64), hash = String(repeating:"c",count:64)
         func segment(_ id:String,_ start:Int,_ end:Int,_ offset:Int) -> [String:Any] {
             ["source":["asset_id":id,"revision":"r1"],"source_start_us":start,"source_end_us":end,"timeline_start_us":offset,"duration_us":end-start]

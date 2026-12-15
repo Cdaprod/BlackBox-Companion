@@ -569,9 +569,17 @@ import Darwin
         }
     }
 
+    private var localReviewAvailable: Bool {
+        PlaybackJob.localReviewAvailable(hasPlayer: player != nil,
+            paused: player?.timeControlStatus == .paused, rate: player?.rate ?? 0,
+            compositionActive: compositionPlayback)
+    }
+
     private func pollPlayback(_ client: CompanionClient) async -> Bool {
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard !busy, !previewLoading, player == nil, auth == .authorized || auth == .limited else { return false }
+        guard !busy, !previewLoading, localReviewAvailable, auth == .authorized || auth == .limited else { return false }
+        let previousPreview = player
+        let previousSelection = selected
         busy=true;defer {busy=false}
         let began=ContinuousClock.now
         var claimed: PlaybackJob?
@@ -583,9 +591,12 @@ import Darwin
             if reply["job"] is NSNull { return false }
             guard let raw=reply["job"] as? [String:Any] else {throw PlaybackError.invalidJob}
             let job=try PlaybackJob.parse(raw);claimed=job
+            guard !Task.isCancelled, !updateRequested, !previewLoading, localReviewAvailable,
+                  player === previousPreview, selected == previousSelection else {throw PlaybackError.inactive}
+            player=nil
             compositionPlayback=true;playbackCaption="";playbackPosition=0
             defer {
-                player?.pause();player?.replaceCurrentItem(with:nil);player=nil
+                player?.pause();player?.replaceCurrentItem(with:nil);player=previousPreview
                 playbackWorker=nil;compositionPlayback=false;playbackCaption="";playbackPosition=0
             }
             try Task.checkCancellation()
@@ -695,7 +706,7 @@ import Darwin
     /// until it unwinds, and never submit a late or cancelled observation.
     private func pollMetadata(_ client: CompanionClient) async -> Bool {
         let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard !busy, !previewLoading, player == nil, auth == .authorized || auth == .limited else { return false }
+        guard !busy, !previewLoading, localReviewAvailable, auth == .authorized || auth == .limited else { return false }
         busy = true
         defer { busy = false }
         let began = ContinuousClock.now
@@ -768,7 +779,7 @@ import Darwin
     /// and sampling worker are idle. Older bridges can continue normal polling.
     private func pollCapability(_ client: CompanionClient) async -> Bool {
         let authorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-        guard !busy, !previewLoading, player == nil,
+        guard !busy, !previewLoading, localReviewAvailable,
               authorization == .authorized || authorization == .limited else { return false }
         busy = true
         defer { busy = false }

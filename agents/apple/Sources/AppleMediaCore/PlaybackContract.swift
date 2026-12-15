@@ -5,6 +5,11 @@ public enum PlaybackError: Error { case invalidJob, unavailable, unsupported, in
 
 /// Strict, bounded wire parser shared by the native executor and standalone tests.
 public struct PlaybackJob: Sendable {
+    /// A retained paused preview is idle; waiting or playing media is not.
+    public static func localReviewAvailable(hasPlayer: Bool, paused: Bool, rate: Float, compositionActive: Bool) -> Bool {
+        !compositionActive && (!hasPlayer || (paused && rate == 0))
+    }
+
     public struct Source: Equatable, Sendable { public let assetID: String; public let revision: String; public let localIdentifier: String }
     public struct Segment: Sendable { public let assetID: String; public let revision: String; public let start: Int64; public let end: Int64; public let offset: Int64; public let duration: Int64 }
     public struct Cue: Sendable { public let start: Int64; public let end: Int64; public let text: String }
