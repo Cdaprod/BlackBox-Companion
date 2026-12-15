@@ -1439,7 +1439,20 @@ function editorialTrackEditor(group,profile,chapterId=null){
   intervals.sort((a,b)=>a[0]-b[0]);return !intervals.some((x,i)=>i&&intervals[i-1][1]>x[0]);
  }
  function sync(){save.disabled=loading||!consent.checked||!valid()}
+ // BEGIN immutable archived track recall
+ function paintArchived(saved){
+  plan=null;draft=null;edits=[];changed();consent.disabled=true;tracks.replaceChildren();
+  for(const [key,title] of [['picture','Base picture'],['dialogue','Dialogue — original recorded passages'],['broll','B-roll — saved overlays']]){
+   const section=document.createElement('section'),h=document.createElement('h4');h.textContent=title;section.append(h);
+   const clips=saved.content.tracks[key]||[];
+   for(const clip of clips){const text=document.createElement('p');text.textContent='Timeline '+seconds(clip.timeline_start_us)+'s · source '+seconds(clip.start_us)+'–'+seconds(clip.end_us)+'s'+(clip.receipt_text?' · '+clip.receipt_text:'');section.append(text)}
+   if(!clips.length)section.append(document.createTextNode('No saved intervals.'));tracks.append(section)
+  }
+  notice.textContent='Archived immutable revision '+saved.revision_id.slice(0,12)+' · source evidence validated. Review only; editing and rendering are unavailable for superseded groups.';sync()
+ }
+ // END immutable archived track recall
  function paint(saved=null){
+  consent.disabled=false;
   draft=saved;tracks.replaceChildren();edits=[];changed();
   for(const [key,title]of [['picture','Base picture'],['dialogue','Dialogue — original recorded passages']]){
    const section=document.createElement('section'),h=document.createElement('h4');h.textContent=title;section.append(h);
@@ -1472,7 +1485,9 @@ function editorialTrackEditor(group,profile,chapterId=null){
  }catch(e){if(live()){changed();notice.textContent='Save rejected: '+e.message+' Reload current tracks before retrying.'}}finally{loading=false;if(live())sync()}};
  recall.onclick=async()=>{recall.disabled=true;try{const result=await requestBridge(base+'/track-drafts');if(!live())return;revisions.replaceChildren();
   for(const item of result.drafts||[]){const button=document.createElement('button');button.type='button';button.className='btn';button.textContent='Load revision '+item.revision_id.slice(0,12);button.onclick=async()=>{button.disabled=true;try{
-   const current=await requestBridge('/api/media/editorial/track-drafts/'+encodeURIComponent(item.draft_id));if(!live())return;
+   const current=await requestBridge('/api/media/editorial/track-drafts/'+encodeURIComponent(item.draft_id)+'?revision='+encodeURIComponent(item.revision_id));if(!live())return;
+   if(current.revision_id!==item.revision_id)throw Error('Draft revision changed');
+   if(current.source_group_superseded===true){paintArchived(current);return}
    const fresh=await requestBridge(base+'/tracks'+trackQuery(current.content.profile,current.content.chapter_id));if(!live())return;
    if(fresh.track_plan_id!==current.content.track_plan_id)throw Error('Source evidence changed');plan=fresh;paint(current);
   }catch(e){if(live()){changed();notice.textContent='Draft unavailable: '+e.message}}finally{button.disabled=false}};revisions.append(button)}

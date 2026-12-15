@@ -224,7 +224,9 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                         saved_track.update(draft_id='2'*64,revision_id='3'*64,content=dict(profile=None,track_plan_id='1'*64,tracks=dict(broll=[dict(overlay,timeline_start_us=2000000)])))
                         return r.fulfill(json=saved_track)
                     return r.fulfill(json=dict(drafts=[saved_track] if saved_track else []))
-                if path=='/api/media/editorial/track-drafts/'+'2'*64:return r.fulfill(json=saved_track)
+                if path=='/api/media/editorial/track-drafts/'+'2'*64:
+                    assert params.get('revision')==[saved_track['revision_id']]
+                    return r.fulfill(json=saved_track)
                 if path=='/api/media/relationships/collections/saved-project/proposal':
                     if params.get('profile')==['blackbox_stock']:
                         return r.fulfill(json=dict(plan_id='stock-fixture',draft_available=False,scenes=[],duration_us=0,speech_sources=0,sequence_basis='Independent stock intervals',output_kind='independent_stock_candidates',excluded_scope_sources=2))
@@ -308,6 +310,21 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
             editor.get_by_label('I reviewed this multitrack edit').check()
             save_tracks.click()
             expect(editor.get_by_role('status')).to_contain_text('Saved immutable multitrack revision')
+            saved_track['source_group_superseded']=True
+            saved_track['content']['tracks'].update(picture=track_plan['tracks']['picture'],dialogue=track_plan['tracks']['dialogue'])
+            before=len(calls)
+            editor.get_by_role('button',name='Recall multitrack drafts',exact=True).click()
+            editor.get_by_role('button',name='Load revision '+'3'*12,exact=True).click()
+            expect(editor.get_by_role('status')).to_contain_text('Archived immutable revision')
+            expect(editor.get_by_role('heading',name='B-roll — saved overlays')).to_be_visible()
+            expect(editor.get_by_role('heading',name='Dialogue — original recorded passages')).to_be_visible()
+            expect(editor.get_by_label('I reviewed this multitrack edit')).to_be_disabled()
+            expect(save_tracks).to_be_disabled()
+            assert not any(path.endswith('/tracks') or 'render-plan' in path or method=='POST' for method,path,params in calls[before:])
+            saved_track.pop('source_group_superseded')
+            editor.get_by_role('button',name='Reload current tracks',exact=True).click()
+            expect(editor.get_by_role('status')).to_contain_text('Speech-backed track plan ready')
+            expect(editor.get_by_label('I reviewed this multitrack edit')).to_be_enabled()
             if os.getenv('TRACK_REVIEW_CAPTURE'):editor.screenshot(path='/tmp/editorial-tracks-'+str(width)+'.png')
             editor.evaluate('(el)=>el.remove()')
             panel.get_by_role('button',name='Plan review composition',exact=True).click()
