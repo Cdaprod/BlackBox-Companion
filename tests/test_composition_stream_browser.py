@@ -47,6 +47,7 @@ def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
             source:'apple_photos',media_type:'video',filename:'Fixture.mov',duration:5,context:{}});c.id='inline-fixture';
             window.playbackEvents=[];c.addEventListener('companion:playback',e=>window.playbackEvents.push(e.detail));document.body.append(c)}""",asset)
         card=page.locator('#inline-fixture')
+        card.get_by_text('Audio and speech evidence').click()
         card.get_by_role('button',name='Show timed speech').click()
         expect(card.get_by_role('button',name='Timed speech loaded')).to_be_visible()
         card.get_by_role('button',name='Show audio envelope').click()

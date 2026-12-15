@@ -147,7 +147,7 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 .immersive-card>.media-visual img,.immersive-card>.media-visual video{position:absolute;inset:0;width:100%;height:100%;max-width:none;max-height:none;object-fit:cover;object-position:center;display:block}
 .immersive-card[data-preview-motion="video"]>.media-visual video{pointer-events:auto;z-index:2;object-fit:contain}
 .inline-playback-status,.inline-playback-next{position:absolute;z-index:6;top:54px;left:10px;max-width:calc(100% - 20px);background:#102431;color:#eef9ff;padding:5px 8px;border-radius:6px}
-.timed-speech-label{display:block;overflow-wrap:anywhere;color:#d7eaf0;padding:6px 10px;background:#102431;border-radius:6px}
+.timed-speech-label{display:block;position:absolute;z-index:5;bottom:54%;left:10px;right:10px;pointer-events:none;overflow-wrap:anywhere;color:#d7eaf0;padding:6px 10px;background:#102431;border-radius:6px}
 .timed-speech-label[hidden]{display:none}
 .audio-envelope{position:relative;width:100%;height:42px;background:#102431;border-radius:5px;overflow:hidden;color:#78c9d5}
 .audio-envelope svg{display:block;width:100%;height:100%}
@@ -284,7 +284,9 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 #view-assets #assets-results>.immersive-card,#view-assets #assets-suggestions>.immersive-card,#view-assets #assets-narratives>.immersive-card{aspect-ratio:16/10;height:auto;min-height:205px;max-height:340px;margin:0}
 #view-assets .asset-shelf .immersive-card>.media-body{max-height:none;overflow:visible;padding:12px;background:linear-gradient(180deg,transparent,#071019e8 28%,#071019);gap:6px}
 #view-assets .asset-shelf .immersive-card>.media-body>strong{font-size:clamp(13px,1.2vw,16px);line-height:1.3;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
-#view-assets .asset-shelf .immersive-card>.media-body> :not(strong):not(.story-timeline):not(.story-kicker):not(.composition-add){display:none}
+#view-assets .asset-shelf .immersive-card>.media-body> :not(strong):not(.story-timeline):not(.story-kicker):not(.composition-add):not(.media-evidence-tools){display:none}
+.media-evidence-tools>summary{cursor:pointer;color:#b6d9e1;font-size:12px}
+.media-evidence-tools[open]{display:grid;gap:6px}
 #view-assets .asset-shelf .immersive-card>.media-body>.story-timeline{margin:0;padding:5px 7px;min-width:0}
 #view-assets .asset-shelf .immersive-card>.media-body .story-timeline small{font-size:10px}
 #view-assets .asset-shelf .immersive-card>.media-body>.story-kicker{font-size:10px;letter-spacing:.1em}
@@ -2559,9 +2561,15 @@ function mediaAssetCard(asset,selection=null){
   }:null});
  if(asset.media_type==='video'&&Number.isFinite(Number(asset.duration))&&Number(asset.duration)>0){
   const speechButton=document.createElement('button');speechButton.type='button';speechButton.className='btn small';speechButton.textContent='Show timed speech';
+  const evidenceTools=document.createElement('details');evidenceTools.className='media-evidence-tools';
+  const evidenceSummary=document.createElement('summary');evidenceSummary.textContent='Audio and speech evidence';evidenceTools.append(evidenceSummary,speechButton);body.append(evidenceTools);
   const speechLabel=document.createElement('small');speechLabel.className='timed-speech-label';speechLabel.hidden=true; speechLabel.setAttribute('role','status');
   let speech=[],activeSpeech=null;
-  card.append(speechLabel);body.append(speechButton);
+  card.setTimedSpeech=segments=>{
+   speech=(Array.isArray(segments)?segments:[]).filter(x=>x.provenance==='machine_transcript'&&Number.isSafeInteger(x.start_us)&&Number.isSafeInteger(x.end_us)&&x.start_us>=0&&x.end_us>x.start_us&&typeof x.text==='string').slice(0,256);
+   activeSpeech=null;speechButton.textContent=speech.length?'Timed speech loaded':'No current timed speech';speechButton.disabled=!!speech.length;
+  };
+  card.append(speechLabel);
   card.addEventListener('companion:playback',({detail:d})=>{
    if(d.asset_id!==asset.asset_id||d.revision!==asset.revision)return;
    if(['closed','error','ended'].includes(d.state)||!Number.isFinite(d.source_seconds)){speechLabel.hidden=true;activeSpeech=null;return}
@@ -2575,14 +2583,13 @@ function mediaAssetCard(asset,selection=null){
    try{
     const r=await requestBridge('/api/media/assets/'+encodeURIComponent(asset.asset_id)+'/transcript');
     if(r.asset_id!==asset.asset_id||r.revision!==asset.revision||card.sourceStale)throw Error('Current transcript unavailable');
-    speech=(r.segments||[]).filter(x=>x.provenance==='machine_transcript'&&Number.isSafeInteger(x.start_us)&&Number.isSafeInteger(x.end_us)&&x.start_us>=0&&x.end_us>x.start_us&&typeof x.text==='string').slice(0,256);
-    speechButton.textContent=speech.length?'Timed speech loaded':'No current timed speech';
+    card.setTimedSpeech(r.segments);
    }catch(e){speechButton.textContent='Retry timed speech';speechButton.disabled=false}
   };
   const envelopeButton=document.createElement('button');envelopeButton.type='button';envelopeButton.className='btn small';envelopeButton.textContent='Show audio envelope';
   const envelope=document.createElement('div');envelope.className='audio-envelope';envelope.hidden=true;envelope.setAttribute('role','img');
   const envelopeStatus=document.createElement('small');envelopeStatus.setAttribute('role','status');
-  body.append(envelopeButton,envelope,envelopeStatus);
+  evidenceTools.append(envelopeButton,envelope,envelopeStatus);
   let envelopeEnabled=false,envelopeWindow=null,envelopeEpoch=0,envelopeTime=interval?.start||0,cursor=null;
   async function loadEnvelope(seconds){
    const start=Math.floor(Math.max(0,seconds)/30)*30000000,end=Math.min(Math.round(Number(asset.duration)*1e6),start+30000000);
@@ -2666,7 +2673,13 @@ let refreshingMediaContext=false;
 setInterval(async()=>{if(refreshingMediaContext||document.hidden||($('view-assets').classList.contains('hidden')&&$('view-library').classList.contains('hidden')))return;const cards=[...visibleMediaCards].filter(c=>c.isConnected&&c.sourceId).slice(0,16);if(!cards.length)return;refreshingMediaContext=true;try{const data=await requestBridge('/api/media/card-context?asset_ids='+[...new Set(cards.map(c=>c.sourceId))].join(','));for(const asset of data.assets)for(const card of cards)if(card.isConnected&&card.sourceId===asset.asset_id)card.updateContext(asset)}catch{}finally{refreshingMediaContext=false}},15000);
 function semanticMatchCard(match){
  const asset={asset_id:match.asset_id,revision:match.revision,filename:match.filename,source:match.provider,coverage_label:match.observation.coverage==='poster_only'?(match.observation.predicate==='visible_poster_description'?'Poster description match · no known timestamp':'Poster visual match · no known timestamp'):match.observation.coverage==='ordered_sampled_frames'?'Sampled video sequence match · experimental':match.observation.coverage==='metadata_only'?'Source metadata match':'Indexed semantic observation',geometry:match.geometry,duration:match.duration,media_type:'video',context:{description:match.observation.coverage!=='ordered_sampled_frames'&&typeof match.observation.value==='string'?match.observation.value:''},privacy:{visibility:match.visibility}};
- const card=mediaAssetCard(asset);card.dataset.variant='semantic';const contents=card.mediaBody;const total=Number(match.duration),start=Number(match.observation.start_seconds),end=Number(match.observation.end_seconds);if(Number.isFinite(total)&&total>0&&Number.isFinite(start)&&Number.isFinite(end)&&start>=0&&end>start&&end<=total&&['sampled_frames','ordered_sampled_frames'].includes(match.observation.coverage)){const timeline=makeStoryTimeline({start,end,duration:total});if(card.sourceTimeline)card.sourceTimeline.replaceWith(timeline);else contents.prepend(timeline)}
+ const card=mediaAssetCard(asset);card.dataset.variant='semantic';const contents=card.mediaBody;const total=Number(match.duration),start=Number(match.observation.start_seconds),end=Number(match.observation.end_seconds);if(Number.isFinite(total)&&total>0&&Number.isFinite(start)&&Number.isFinite(end)&&start>=0&&end>start&&end<=total&&['sampled_frames','ordered_sampled_frames'].includes(match.observation.coverage)){const timeline=makeStoryTimeline({start,end,duration:total});if(card.sourceTimeline)card.sourceTimeline.replaceWith(timeline);else contents.prepend(timeline);card.sourceTimeline=timeline;
+  if(typeof match.observation.value==='string'&&match.observation.value.trim()){
+   const label=document.createElement('small');label.className='timed-speech-label';label.hidden=true;card.append(label);
+   label.textContent='Sampled semantic evidence · '+match.observation.value.slice(0,240);
+   card.addEventListener('companion:playback',({detail:d})=>{label.hidden=d.asset_id!==asset.asset_id||d.revision!==asset.revision||!Number.isFinite(d.source_seconds)||['closed','error','ended'].includes(d.state)||d.source_seconds<start||d.source_seconds>=end})
+  }
+ }
  const description=document.createElement('p');description.textContent=match.observation.value;contents.append(description);
  const provenance=document.createElement('small');const state=match.observation.epistemic_state;
  provenance.textContent=(match.observation.coverage==='poster_only'?(match.observation.predicate==='visible_poster_description'?'AI description of cached poster · no timeline evidence':'Cached poster only · no timeline evidence'):state==='operator_confirmed'?'Confirmed by you':state==='inferred'?'AI observation':match.observation.producer?.modality==='sampled_video_sequence'?'Encoded sampled video sequence':match.observation.producer?.modality==='shared_text_visual'?'Encoded visual evidence':'Source metadata')+(['sampled_frames','ordered_sampled_frames'].includes(match.observation.coverage)?' · '+match.observation.start_seconds.toFixed(2)+'–'+match.observation.end_seconds.toFixed(2)+'s':'');contents.append(provenance);
@@ -2704,7 +2717,7 @@ async function loadSavedSelections(){
 let relatedGeneration=0,compositionGeneration=0,relatedRenderedSignature='';
 async function loadNarratives(){
  let target=$('assets-narratives');if(!target)return;
- try{const result=await requestBridge('/api/media/narratives');discoveryCount('discovery-narratives',result.narratives.length);resetMediaCollection(target);for(const item of result.narratives){const card=mediaAssetCard(item.asset);card.dataset.variant='narrative';const excerpt=document.createElement('p');excerpt.textContent=item.excerpt;const basis=document.createElement('p');basis.className='muted';basis.textContent=item.basis+' · Possible standalone narrative or captioned composition';card.mediaBody.append(excerpt,basis);target.append(card)}if(!result.narratives.length)reviewEmpty(target,'No speech-backed stories yet','Review a recording in Find footage and transcribe locally when authorized. Existing footage remains available without transcription.');discoveryShelf('assets-narratives',$('view-assets').dataset.assetMode==='discoveries'?4:1000);return true}catch(e){resetMediaCollection(target);target.textContent=e.message;discoveryCount('discovery-narratives',null);return false}
+ try{const result=await requestBridge('/api/media/narratives');discoveryCount('discovery-narratives',result.narratives.length);resetMediaCollection(target);for(const item of result.narratives){const card=mediaAssetCard(item.asset);card.setTimedSpeech?.(item.segments);card.dataset.variant='narrative';const excerpt=document.createElement('p');excerpt.textContent=item.excerpt;const basis=document.createElement('p');basis.className='muted';basis.textContent=item.basis+' · Possible standalone narrative or captioned composition';card.mediaBody.append(excerpt,basis);target.append(card)}if(!result.narratives.length)reviewEmpty(target,'No speech-backed stories yet','Review a recording in Find footage and transcribe locally when authorized. Existing footage remains available without transcription.');discoveryShelf('assets-narratives',$('view-assets').dataset.assetMode==='discoveries'?4:1000);return true}catch(e){resetMediaCollection(target);target.textContent=e.message;discoveryCount('discovery-narratives',null);return false}
 }
 async function loadRelatedMedia(){
  const generation=++relatedGeneration;
