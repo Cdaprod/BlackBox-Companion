@@ -148,6 +148,10 @@ sys.path.insert(0,str(p))
 import progressive,temporal_depth,native_intelligence_inspection,native_reference
 assert progressive.acquisition_retry_at is native_reference.acquisition_retry_at
 assert temporal_depth.acquisition_retry_at is native_reference.acquisition_retry_at
+if 'capability_inspection.py' in json.loads(os.environ['EXPECTED']):
+    import production,capability_inspection,inspect
+    assert hasattr(capability_inspection.CapabilityInspections,'create_technical')
+    assert 'track_plan' in inspect.signature(capability_inspection.CapabilityInspections).parameters
 """
         docker("run", "--rm", "--pull=never", "--network=none", "--read-only",
                "--entrypoint", "python", "-e", "EXPECTED=" + json.dumps(expected),
