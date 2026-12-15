@@ -87,6 +87,11 @@ with sync_playwright() as pw:
         assert cards.first.evaluate('el=>el.offsetLeft')==first_x
         assert cards.first.get_attribute('data-spatial-state')=='previous'
         assert cards.nth(1).get_attribute('aria-current')=='true'
+        assert cards.nth(1).evaluate("el=>getComputedStyle(el,'::after').pointerEvents")=='none'
+        assert strip.evaluate("el=>getComputedStyle(el).overscrollBehaviorX")=='contain'
+        if os.getenv('SPATIAL_SCREENSHOT_DIR'):
+            folder=Path(os.environ['SPATIAL_SCREENSHOT_DIR']);folder.mkdir(parents=True,exist_ok=True)
+            strip.screenshot(path=str(folder/f'spatial-{width}-{reduced}.png'))
         assert page.locator('.spatial-sprite').count()<=1
         if reduced=='reduce':
             assert cards.nth(1).evaluate('el=>getComputedStyle(el).transitionDuration')=='0s'

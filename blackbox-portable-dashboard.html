@@ -357,7 +357,17 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 #view-assets[data-asset-mode] #assets-suggestions>.immersive-card>.media-visual::after{background:linear-gradient(180deg,#07101966 0%,transparent 16%,transparent 57%,#071019ba 81%,#071019 100%)}
 
 /* Spatial explorer: stable scene slots, bounded sample atlas, no layout animation. */
-#view-assets .scene-deliverable{container:spatial-sequence / inline-size}
+#view-assets .scene-deliverable{container:spatial-sequence / inline-size;--spatial-accent:#84d3e1;--spatial-duration:280ms}
+#view-assets .scene-strip{overscroll-behavior-x:contain;scroll-padding-inline:12px}
+#view-assets .scene-strip:focus-visible{outline:2px solid var(--spatial-accent);outline-offset:3px}
+#view-assets .scene-panel::after{content:"";position:absolute;inset:0;z-index:5;pointer-events:none;border:1px solid transparent;opacity:0;transition:opacity var(--spatial-duration) ease;background:linear-gradient(180deg,#84d3e12b,transparent 28%,transparent 88%,#84d3e122);border-radius:inherit}
+#view-assets .scene-panel[data-spatial-state="active"]::after{opacity:1;border-color:var(--spatial-accent)}
+#view-assets .scene-panel:focus-within::after{opacity:1;border-color:#f0ffff}
+#view-assets .scene-panel[data-spatial-state="upcoming"] .scene-index{color:#bdd0d9}
+#view-assets .spatial-evidence-track{isolation:isolate}
+#view-assets .spatial-evidence-track>i{opacity:.85}
+#view-assets .spatial-evidence-track::after{box-shadow:0 0 0 1px #071019;z-index:1}
+#view-assets .spatial-filmstrip{mask-image:linear-gradient(90deg,transparent,#000 4%,#000 96%,transparent)}
 #view-assets[data-asset-mode] .scene-strip[data-spatial-focus]>.scene-panel{transform:perspective(900px) translate3d(0,4px,-18px) scale(.99);opacity:.74;transition:transform 280ms cubic-bezier(.2,.8,.2,1),opacity 180ms ease;transform-origin:center;z-index:0}
 #view-assets[data-asset-mode] .scene-strip[data-spatial-focus]>.scene-panel[data-spatial-state="active"]{transform:perspective(900px) translate3d(0,-2px,12px) scale(1.0);opacity:1;z-index:3}
 #view-assets[data-asset-mode] .scene-strip[data-spatial-focus]>.scene-panel[data-spatial-state="previous"]{transform:perspective(900px) translate3d(0,5px,-24px) scale(.99)}
@@ -396,6 +406,7 @@ html,body{width:100%;max-width:100%;margin:0}body{overflow-wrap:anywhere}img,vid
 }
 @media(prefers-reduced-motion:reduce){
  #view-assets[data-asset-mode] .scene-strip[data-spatial-focus]>.scene-panel{transition:none!important;transform:none!important}
+ #view-assets .scene-panel::after{transition:none}
 }
 </style>
 </head>
