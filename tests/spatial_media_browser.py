@@ -23,7 +23,7 @@ frames=[dict(seconds=t,jpeg=jpeg(color)) for t,color in [(2,(220,20,20)),(4,(20,
 assets=[dict(asset_id='fixture'+str(i),revision='r1',filename='fixture'+str(i)+'.mov',source='apple_photos',media_type='video',duration=10,context=dict(description='Synthetic scene '+str(i))) for i in range(2)]
 suggestions=[dict(asset_id=a['asset_id'],clip_id='clip'+str(i),revision='r1',filename=a['filename'],start=2,end=9,duration=10,stale=False,review_topic='tools',context=a['context'],recommendation_basis=['Synthetic evidence']) for i,a in enumerate(assets)]
 relationship=dict(relationship_id='fixture-group',shared_concepts=['tools'],assets=assets,sources=[dict(selection_id='clip0'),dict(selection_id='clip1')])
-payloads={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Synthetic'),'/api/media/interval-suggestions':dict(suggestions=suggestions),'/api/media/relationships':dict(relationships=[relationship]),'/api/media/narratives':dict(narratives=[dict(asset=assets[0],excerpt='Synthetic dialogue',basis='Speech evidence')]),'/api/media/production-opportunities':dict(opportunities=[]),'/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[]),'/api/media/index/status':dict(analyzed_assets=2,discovered_assets=2,progressive=dict(policy=dict(enabled=True))),'/api/media/card-context':dict(assets=assets),'/api/inventory':dict(total=0,sync_history=[],videos=[])}
+payloads={'/auth/operator/check':{},'/auth/status':dict(state='disconnected',enabled=False,message='Synthetic'),'/api/media/interval-suggestions':dict(suggestions=suggestions),'/api/media/relationships':dict(relationships=[relationship]),'/api/media/narratives':dict(narratives=[dict(asset=assets[0],excerpt='Synthetic dialogue',basis='Speech evidence',segments=[dict(start_us=1000000,end_us=3000000,text='First words',provenance='machine_transcript'),dict(start_us=3000000,end_us=6000000,text='Second words',provenance='machine_transcript'),dict(start_us=6000000,end_us=9000000,text='Third words',provenance='machine_transcript'),dict(start_us=-1,end_us=9999999,text='Invalid span',provenance='machine_transcript')])]),'/api/media/production-opportunities':dict(opportunities=[]),'/api/media/compositions':dict(compositions=[]),'/api/media/discoveries':dict(discoveries=[]),'/api/media/index/status':dict(analyzed_assets=2,discovered_assets=2,progressive=dict(policy=dict(enabled=True))),'/api/media/card-context':dict(assets=assets),'/api/inventory':dict(total=0,sync_history=[],videos=[])}
 with sync_playwright() as pw:
     browser=pw.chromium.launch(args=['--no-sandbox'],channel=os.getenv('COMPANION_BROWSER_CHANNEL') or None)
     for width,reduced in [(390,'no-preference'),(1440,'no-preference'),(390,'reduce')]:
@@ -47,14 +47,18 @@ with sync_playwright() as pw:
         first.locator('.spatial-sample-control').wait_for(state='visible')
         request_start=len(requests)
         first.locator('.spatial-sample-control').focus()
+        t0=page.evaluate('performance.now()')
         first.locator('.spatial-sample-control').press('Space')
         page.wait_for_function("document.querySelector('#assets-suggestions .spatial-sprite:not([hidden])')")
+        atlas_ready_ms=round(page.evaluate('performance.now()')-t0,1)
         sprite=first.locator('.spatial-sprite')
         sheet=sprite.evaluate("""el=>({width:el.width,height:el.height,colors:[0,1,2].map(i=>[...el.getContext('2d').getImageData(Math.floor((i+.5)*el.width/3),Math.floor(el.height/2),1,1).data])})""")
         assert sheet['width']==720 and sheet['height']<=360,sheet
         assert [max(range(3),key=lambda j:p[j]) for p in sheet['colors']]==[0,1,2],sheet
         page.wait_for_function("document.querySelector('#assets-suggestions .spatial-sprite')?.style.getPropertyValue('--sprite-offset').startsWith('-66.666')")
         assert first.locator('.media-visual img').get_attribute('data-source-seconds')=='8'
+        assert first.locator('.spatial-filmstrip').count()==1
+        assert first.locator('.spatial-sample-marks').evaluate("el=>el.style.getPropertyValue('--filmstrip-playhead').startsWith('83.333')")
         first.locator('.spatial-sample-control').press('Space')
         assert first.locator('.spatial-sprite').count()==0
         assert first.get_attribute('data-preview-motion')=='idle'
@@ -72,6 +76,7 @@ with sync_playwright() as pw:
         controls=page.locator('#assets-related .spatial-sequence-tools').first
         review=controls.get_by_role('button',name='Review sampled scenes')
         review.scroll_into_view_if_needed()
+        page.evaluate("""()=>{window.spatialPerf=[];let prev=performance.now();const tick=t=>{window.spatialPerf.push(t-prev);prev=t;if(window.spatialPerf.length<300)requestAnimationFrame(tick)};requestAnimationFrame(tick)}""")
         review.click()
         page.wait_for_function("document.querySelector('#assets-related .scene-panel[data-spatial-state=active]')===document.querySelector('#assets-related .scene-panel')")
         first_x=cards.first.evaluate('el=>el.offsetLeft')
@@ -84,8 +89,21 @@ with sync_playwright() as pw:
             assert cards.nth(1).evaluate('el=>getComputedStyle(el).transitionDuration')=='0s'
         page.wait_for_function("document.querySelector('#assets-related .spatial-sequence-tools small').textContent.includes('2 scenes reviewed')",timeout=6000)
         assert page.locator('.spatial-sprite').count()==0
+        raf=sorted(page.evaluate('window.spatialPerf.slice(1)'))
+        assert raf
+        # Timestamped speech: no fabricated waveform; invalid evidence is rejected.
+        story=page.locator('#assets-narratives article.immersive-card').first
+        story.scroll_into_view_if_needed()
+        story.locator('.spatial-sample-control').wait_for(state='visible')
+        assert story.locator('.spatial-evidence-speech').count()==3
+        story.locator('.spatial-sample-control').focus()
+        story.locator('.spatial-sample-control').press('Space')
+        page.wait_for_function("document.querySelector('#assets-narratives .spatial-evidence-label').textContent.includes('First words')")
+        page.wait_for_function("document.querySelector('#assets-narratives .spatial-evidence-label').textContent.includes('Second words')")
+        story.locator('.spatial-sample-control').press('Space')
+        assert story.locator('.spatial-sprite').count()==0
         assert not errors,errors
         assert not page.evaluate('document.documentElement.scrollWidth>innerWidth')
-        print(json.dumps(dict(viewport=width,reduced_motion=reduced,sprite_bytes=sheet['width']*sheet['height']*4,frames=3,sequence='2 scenes reviewed',page_errors=errors)),flush=True)
+        print(json.dumps(dict(viewport=width,reduced_motion=reduced,sprite_bytes=sheet['width']*sheet['height']*4,filmstrip_bytes=3*64*36*4,atlas_ready_ms=atlas_ready_ms,raf_samples=len(raf),raf_p95_ms=round(raf[int((len(raf)-1)*.95)],2),frames=3,sequence='2 scenes reviewed',speech='3 valid spans; 1 invalid rejected',page_errors=errors)),flush=True)
         page.close()
     browser.close()
