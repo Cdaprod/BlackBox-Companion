@@ -113,6 +113,24 @@ class AlignmentTests(unittest.TestCase):
         self.assertEqual(len(matches),2)
         self.assertTrue(all(not m['verified'] for m in matches))
 
+    def test_identical_rich_receipts_flag_shared_origin_without_proving_duplicate(self):
+        sources=[dict(asset_id=k,revision='r1',capture_time_ms=1000,duration_seconds=7) for k in ('a','b')]
+        rows=[dict(observation(i,b,chroma=[1.0 if x==b else 0 for x in range(12)]),
+                   zero_crossing=.1,energy_onset=[.1]*10) for i,b in enumerate([0,3,7,2,5,1,6])]
+        records={('a','r1'):rows,('b','r1'):[dict(x) for x in rows]}
+        match=event_overlap_candidates(sources,records)[0][0]
+        self.assertEqual(match['source_origin_state'],'shared_origin_suspected')
+        self.assertFalse(match['duplicate_verified'])
+        self.assertFalse(match['independent_recordings_verified'])
+        self.assertFalse(match['alignment_verified'])
+        records[('b','r1')][0]['zero_crossing']=.11
+        match=event_overlap_candidates(sources,records)[0][0]
+        self.assertEqual(match['source_origin_state'],'unverified')
+        self.assertEqual(match['similarity'],1.0)
+        records[('b','r1')]=[dict(x) for x in rows]
+        records[('b','r1')][0].pop('energy_onset')
+        self.assertEqual(event_overlap_candidates(sources,records)[0][0]['source_origin_state'],'unverified')
+
     def test_valid_chroma_can_refine_without_claiming_continuity(self):
         seq=[0,3,7,2,5,1,6]
         left=[observation(i,b,chroma=[1.0 if x==b else 0 for x in range(12)]) for i,b in enumerate(seq)]

@@ -135,6 +135,36 @@ def align_bins(left, right, approximate_offset_us, max_lag_seconds=2):
     }
 
 
+def _shared_origin_suspected(left, right, match):
+    """Identical rich receipts suggest shared media, not independent capture."""
+    if (match['approximate_offset_us']!=0 or
+            match['first_interval_us']!=match['second_interval_us']):
+        return False
+    start,end=match['first_interval_us']
+    def complete(rows):
+        result={}
+        for row in rows:
+            get=row.get if isinstance(row,dict) else lambda k,d=None:getattr(row,k,d)
+            stamp=get('start_us')
+            if type(stamp) is not int or not start<=stamp<end:continue
+            if stamp in result:return None
+            fields=_fields(row)
+            z=get('zero_crossing')
+            chroma=get('chroma');onset=get('energy_onset')
+            if (fields is None or type(z) not in (int,float) or not 0<=z<=1
+                    or not isinstance(chroma,(list,tuple)) or len(chroma)!=12
+                    or not isinstance(onset,(list,tuple)) or not 1<=len(onset)<=10):
+                return None
+            if any(type(v) not in (float,int) or not math.isfinite(v) or not 0<=v<=1
+                   for v in (*chroma,*onset)):return None
+            # Compare unnormalized measurements, not only cosine/spectral scores.
+            result[stamp]=(get('end_us'),get('rms'),z,tuple(get('bands')),
+                           tuple(chroma),tuple(onset))
+        return result
+    a,b=complete(left),complete(right)
+    return bool(a and b and len(a)==match['matched_bins'] and a==b)
+
+
 def event_overlap_candidates(sources, records, *, max_pairs=400, limit=40):
     """Compare overlapping observed recordings, not merely chronological neighbors.
 
@@ -177,6 +207,10 @@ def event_overlap_candidates(sources, records, *, max_pairs=400, limit=40):
         # Retain the original bounded matcher, report incomplete scan scope.
         match=align_bins(left[:200],right[:200],offset)
         if match:
+            suspected=offset==0 and _shared_origin_suspected(left[:200],right[:200],match)
+            match['source_origin_state']='shared_origin_suspected' if suspected else 'unverified'
+            match['independent_recordings_verified']=False
+            match['duplicate_verified']=False
             matches.append({'first_asset_id':ka[0],'first_revision':ka[1],
                 'second_asset_id':kb[0],'second_revision':kb[1],**match})
     matches.sort(key=lambda m:(-m['similarity'],-m['matched_bins'],m['first_asset_id'],m['second_asset_id']))

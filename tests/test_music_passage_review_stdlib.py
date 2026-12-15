@@ -53,6 +53,7 @@ class MusicReview(unittest.TestCase):
         self.assertFalse(reviews[0]['alignment_verified'])
         self.assertFalse(reviews[0]['render_authorized'])
         self.assertFalse(reviews[0]['complete_passage_verified'])
+        self.assertEqual(music_overlap_reviews(passages,[dict(match,source_origin_state='shared_origin_suspected')]),[])
         self.assertEqual(music_overlap_reviews(passages,[dict(match,second_revision='stale')]),[])
         self.assertEqual(music_overlap_reviews(passages,[dict(match,second_interval_us=[0,6_000_000])]),[])
         self.assertEqual(music_overlap_reviews(passages[:1],[match]),[])

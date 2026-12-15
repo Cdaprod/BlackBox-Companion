@@ -51,6 +51,7 @@ def music_overlap_reviews(passages, overlaps, limit=40):
     result=[];seen=set()
     for match in overlaps[:40]:
         if match.get('basis')!='time_constrained_nonstationary_spectral_candidate':continue
+        if match.get('source_origin_state')=='shared_origin_suspected':continue
         a=(match['first_asset_id'],match['first_revision'])
         b=(match['second_asset_id'],match['second_revision'])
         x,y=match['first_interval_us'],match['second_interval_us']
