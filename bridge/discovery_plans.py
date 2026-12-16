@@ -98,8 +98,7 @@ class DiscoveryPlans:
         """Validate the exact saved identity without enriching unrelated plans."""
         with self.r.db() as db:
             rows=db.execute(
-                'SELECT id,payload FROM (SELECT id,payload FROM discovery_plans '
-                'ORDER BY rowid DESC LIMIT 200) WHERE id=?',(key,)).fetchall()
+                'SELECT id,payload FROM discovery_plans WHERE id=?',(key,)).fetchall()
         items=self._validate_rows(rows)['discoveries']
         return items[0] if items else None
 

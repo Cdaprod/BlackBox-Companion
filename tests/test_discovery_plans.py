@@ -96,6 +96,11 @@ class DiscoveryTests(unittest.TestCase):
             self.assertEqual(self.s.get(keys[1])['opportunity_id'],keys[1])
             self.assertEqual(calls.call_count,1)
             self.assertEqual(len(calls.call_args.args[0]),1)
+            # Exact identity lookup must survive more than one listing window.
+            with self.p.r.db() as db:
+                db.executemany('INSERT INTO discovery_plans VALUES(?,?)',
+                               [('padding-'+str(i),'{}') for i in range(201)])
+            self.assertEqual(self.s.get(keys[1])['opportunity_id'],keys[1])
             self.assertIsNone(self.s.get(keys[7]))
             self.assertTrue(self.s.draft(keys[1])['draft'])
             self.p.r.assets['a']['revision']='r2'
