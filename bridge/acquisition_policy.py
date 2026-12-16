@@ -72,7 +72,7 @@ class AcquisitionPolicy:
                 for key,session in list(previews.sessions.items()):
                     if session.acquisition:previews.remove(key)
         return self.status()
-    def has_capacity(self,db,now=None):
+    def has_capacity(self,db,now=None,*,purpose=None):
         """Read-only shared admission check; reserve repeats it in the writer transaction."""
         now=time.time() if now is None else now
         p=self.read(db)['policy']
@@ -87,7 +87,12 @@ class AcquisitionPolicy:
         # Failed or expired transfers may have consumed bytes; never treat them as free.
         used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
         hourly=db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]
-        return used+p['max_source_bytes']<=p['daily_source_bytes'] and hourly<p['max_per_hour']
+        # Protect ten percent of the unchanged rolling daily budget for
+        # explicitly admitted native renders. Background callers cannot spend
+        # this headroom; existing leases and all historical charges still count.
+        # Storage and concurrency remain independent hard constraints.
+        protected=min(p['daily_source_bytes']//10, max(0,p['daily_source_bytes']-p['max_source_bytes'])) if purpose!='native_render' else 0
+        return used+p['max_source_bytes']<=p['daily_source_bytes']-protected and hourly<p['max_per_hour']
 
     def reserve_buffer(self,db,key,root,maximum_bytes,owner,acquisition=None,*,headroom_bytes=64*1024**2):
         """Reserve unwritten bytes on the existing processing-buffer ledger.
@@ -142,7 +147,7 @@ class AcquisitionPolicy:
         source=db.execute("""SELECT json_extract(n.payload,'$.duration') FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision AND json_extract(n.payload,'$.media_type')='video'""",(revision,owner,asset)).fetchone()
         if not source or not 0<source[0]<=p['max_source_seconds']:return None
         if db.execute("SELECT 1 FROM acquisition_leases WHERE owner=? AND asset=? AND revision=? AND (state='active' OR (state='retained' AND purpose='native_render'))",(owner,asset,revision)).fetchone():return None
-        if not self.has_capacity(db,now):return None
+        if not self.has_capacity(db,now,purpose=purpose):return None
         key=secrets.token_hex(24)
         db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,created,expires) VALUES(?,?,?,?,?,?,'active',?,?,?)",(key,owner,asset,revision,purpose,row['epoch'],p['max_source_bytes'],now,now+180))
         return {'id':key,'epoch':row['epoch'],'max_source_bytes':p['max_source_bytes'],'unmetered_only':p['unmetered_only'],'expires_in':180,'network_allowed':True}

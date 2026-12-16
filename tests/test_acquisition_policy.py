@@ -674,3 +674,19 @@ def test_shared_visual_window_admission_and_publication(native,monkeypatch,case)
                 assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
                 assert db.execute('SELECT count(*) FROM source_local_observations').fetchone()[0]==0
     asyncio.run(run())
+
+
+def test_editorial_headroom_preserves_rolling_charges(native):
+    broker,owner,asset=setup(native)
+    configure(broker)
+    gib=1024**3
+    with native.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        now=time.time()
+        db.execute("INSERT INTO acquisition_leases VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                   ('history',owner,'old','r1','audio',1,'completed',18*gib,18*gib,now,now+180))
+        assert not broker.has_capacity(db,now,purpose='audio')
+        assert broker.has_capacity(db,now,purpose='native_render')
+        assert broker.reserve(db,owner,asset,'r1','audio') is None
+        assert broker.reserve(db,owner,asset,'r1','native_render')
+    assert not broker.active('wrong-owner','history')

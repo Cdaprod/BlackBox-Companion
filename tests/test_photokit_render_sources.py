@@ -793,7 +793,7 @@ def test_managed_native_fails_closed_and_releases(provider,failure,monkeypatch):
             db.execute('BEGIN IMMEDIATE')
             busy=native.acquisition.reserve(db,owner,*pairs[0],'fixture')
         assert busy is None  # retained source still belongs to this render
-        monkeypatch.setattr(native.acquisition,'has_capacity',lambda *args:False)
+        monkeypatch.setattr(native.acquisition,'has_capacity',lambda *args,**kwargs:False)
         with pytest.raises(ValueError,match='admission'):
             sources.reserve_managed(owner,session,ManagedSourceApproval(**approved[1]))
         sources.fail(owner,session,'unavailable')
