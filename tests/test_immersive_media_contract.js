@@ -19,6 +19,7 @@ class E{
  addEventListener(k,fn){(this.listeners[k]??=[]).push(fn)}
  dispatch(k,e={}){for(const fn of this.listeners[k]||[])fn({target:this,pointerType:'mouse',detail:1,...e})}
  querySelector(){return null}
+ querySelectorAll(){return []}
  closest(){return null}
  play(){this.paused=false;return Promise.resolve()}
  pause(){this.paused=true}
@@ -69,7 +70,7 @@ intervals[0].fn();assert.equal(image.dataset.sourceSeconds,'2');
 intervals[0].fn();assert.equal(finished,1);assert.equal(cancelled,0);assert.equal(intervals.length,0);
 assert.equal(card.startSharedSamples(()=>finished++,()=>cancelled++),true);
 card.stopImmersive();assert.equal(cancelled,1);assert.equal(intervals.length,0);
-assert.match(html,/\.immersive-card>\.media-visual\{position:absolute/);
-assert.match(html,/\.immersive-card>\.media-body\{max-height:52%/);
+assert.match(html,/\.media-visual\{position:relative/);
+assert.match(html,/object-fit:contain;object-position:center;background:#080809;pointer-events:auto/);
 assert.match(html,/prefers-reduced-motion/);
 console.log('15 immersive media-surface interactions, containment and provenance checks passed');

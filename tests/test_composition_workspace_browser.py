@@ -211,9 +211,16 @@ def test_source_tray_builds_reordered_three_clip_composition():
                     expect(panel.get_by_role('status')).to_contain_text('valid interval')
                     assert not submitted
                 panel.get_by_label('Start seconds').fill(str(i))
-                panel.get_by_label('End seconds').fill(str(i + 5))
+                panel.get_by_label('End seconds').fill(str(i + 5 + i))
+                if i == 0:
+                    panel.get_by_label('Adjust source in').press('ArrowRight')
+                    assert float(panel.get_by_label('Start seconds').input_value()) > 0
+                    panel.get_by_label('Start seconds').fill('0')
                 panel.get_by_role('button', name='Save interval to draft').click()
                 expect(panel.get_by_role('list', name='Selected composition intervals').locator('li')).to_have_count(i + 1)
+            widths = panel.locator('.draft-timeline > span').evaluate_all(
+                'els => els.map(el => el.getBoundingClientRect().width)')
+            assert widths[0] < widths[1] < widths[2], widths
             panel.get_by_role('button', name='Move earlier c.mov').click()
             items = panel.get_by_role('list', name='Selected composition intervals').locator('li')
             expect(items.nth(1)).to_contain_text('c.mov')
@@ -258,7 +265,8 @@ def test_media_shelf_reveals_source_tools_without_covering_poster():
         assert card.locator('.media-visual img').get_attribute('data-source-seconds') == '9'
         toggle.click()
         expect(card.get_by_role('button', name='Hide source details and evidence')).to_have_attribute('aria-expanded', 'true')
-        card.get_by_text('Audio and speech evidence').click()
+        if not card.locator('.media-evidence-tools').evaluate('el => el.open'):
+            card.get_by_text('Audio and speech evidence').click()
         expect(card.get_by_role('button', name='Show audio envelope')).to_be_visible()
         expect(card.get_by_role('button', name='Add Story.mov to composition')).to_be_visible()
         card.get_by_role('button', name='Hide source details and evidence').click()
