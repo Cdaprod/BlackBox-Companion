@@ -53,10 +53,10 @@ class ManagedSourceApproval(BaseModel):
 
 class CompositionConfirm(Confirm):
     mode: Literal['source_transfer','native_local','native_managed'] = 'source_transfer'
-    managed_sources: list[ManagedSourceApproval] = Field(default_factory=list,max_length=3)
+    managed_sources: list[ManagedSourceApproval] = Field(default_factory=list,max_length=4)
     managed_confirmed: bool = False
     managed_max_source_bytes: int = Field(default=0,ge=0,le=256*1024**2)
-    managed_total_bytes: int = Field(default=0,ge=0,le=768*1024**2)
+    managed_total_bytes: int = Field(default=0,ge=0,le=1024*1024**2)
 
 
 class TrackConfirm(CompositionConfirm):
@@ -452,8 +452,9 @@ class PhotoKitRenderSources:
                 try:
                     self._native_report(db,g['native_plan'])
                 except ValueError:return False
-            for acquisition in g.get('managed_attempts',{}).values():
-                if not self.acquisition.active_in(db,g['native_owner'],acquisition):
+            for pair,acquisition in g.get('managed_attempts',{}).items():
+                if not (self.acquisition.active_in(db,g['native_owner'],acquisition)
+                        or self._managed_released(db,g,pair,acquisition)):
                     return False
             for identity, spans in g['intervals'].items():
                 bound = g['agents'].get(identity)
@@ -462,6 +463,15 @@ class PhotoKitRenderSources:
                            and d<=cap['policy']['max_source_seconds'] for _,_,d in rows):
                     return False
         return True
+
+    @staticmethod
+    def _managed_released(db,grant,pair,acquisition):
+        # An authenticated positive cleanup receipt ends storage residency,
+        # not the exact source grant or its cumulative acquisition charge.
+        return bool(db.execute("""SELECT 1 FROM acquisition_leases
+            WHERE id=? AND owner=? AND asset=? AND revision=? AND epoch=?
+            AND purpose='native_render' AND state='completed' AND actual>0""",
+            (acquisition,grant['native_owner'],*pair,grant['epoch'])).fetchone())
 
     def reserve_managed(self, owner, key, identity):
         """Reserve once for an explicitly approved source of this executing job."""
@@ -479,9 +489,10 @@ class PhotoKitRenderSources:
                     raise ValueError('Managed source revision changed')
                 # Native originals are acquired sequentially. Retained copies remain
                 # on the shared storage ledger until their cleanup is acknowledged.
-                for previous in g['managed_attempts'].values():
+                for previous_pair,previous in g['managed_attempts'].items():
                     row=db.execute('SELECT state FROM acquisition_leases WHERE id=?',(previous,)).fetchone()
-                    if not row or row[0]!='retained' or not self.acquisition.active_in(db,owner,previous):
+                    retained=bool(row and row[0]=='retained' and self.acquisition.active_in(db,owner,previous))
+                    if not retained and not self._managed_released(db,g,previous_pair,previous):
                         raise ValueError('Previous managed acquisition has not completed')
                 maximum=self.acquisition.read(db)['policy']['max_source_bytes']
                 if g['managed_reserved']+maximum>g['managed_total']:

@@ -657,21 +657,23 @@ def test_managed_native_exact_approval_and_rejection(provider):
         sources.revoke(response.json()['grant_id'])
 
 
-def test_three_managed_sources_are_sequential_and_cumulatively_bounded(provider):
+def test_four_managed_sources_are_sequential_and_cumulatively_bounded(provider):
     from bridge.native_agents import Discovery,VirtualClip
     from bridge.production import Composition,Output
     from bridge.photokit_render_sources import CompositionConfirm,ManagedSourceApproval
     native,_,service,app,paths,sources,owner=provider
     third=native.discover(owner,Discovery(assets=[dict(local_identifier='third',revision='r1',
         filename='third.mov',duration=2,width=320,height=180)]))['assets'][0]['asset_id']
+    fourth=native.discover(owner,Discovery(assets=[dict(local_identifier='fourth',revision='r1',
+        filename='fourth.mov',duration=2,width=320,height=180)]))['assets'][0]['asset_id']
     clips=[native.clip(VirtualClip(asset_id=a,revision='r1',start=.5,end=1.5,name='fixture'))['clip_id']
-           for a in [*paths,third]]
-    composition=native.production.compose(Composition(name='Three fixtures',selection_ids=clips,
+           for a in [*paths,third,fourth]]
+    composition=native.production.compose(Composition(name='Four fixtures',selection_ids=clips,
         output=Output(container='mp4',width=320,height=180,fit='contain')))
     rev=composition['revision_id'];plan=native.production.render_plan(rev)
-    approved=[ManagedSourceApproval(asset_id=a,revision='r1') for a in [*paths,third]]
+    approved=[ManagedSourceApproval(asset_id=a,revision='r1') for a in [*paths,third,fourth]]
     data=dict(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',managed_sources=approved,
-              managed_confirmed=True,managed_max_source_bytes=8*1024**2,managed_total_bytes=24*1024**2)
+              managed_confirmed=True,managed_max_source_bytes=8*1024**2,managed_total_bytes=32*1024**2)
     sources.claim(owner,native_local=True,native_managed=True)
     with pytest.raises(ValueError):sources.issue(plan,True,'native_managed',CompositionConfirm(**{**data,'managed_total_bytes':16*1024**2}))
     sources.issue(plan,True,'native_managed',CompositionConfirm(**data))
@@ -685,10 +687,16 @@ def test_three_managed_sources_are_sequential_and_cumulatively_bounded(provider)
     leases=[]
     for i,identity in enumerate(approved):
         lease=sources.reserve_managed(owner,work['session_id'],identity);leases.append(lease['id'])
-        if i<2:
+        if i<len(approved)-1:
             with pytest.raises(ValueError,match='not completed'):
                 sources.reserve_managed(owner,work['session_id'],approved[i+1])
         native.acquisition.finish(owner,lease['id'],100,'retained')
+        # A verified independent local reference allows the native spool to
+        # be deleted early. Its positive receipt must not invalidate the job.
+        if i%2==0:
+            native.acquisition.finish(owner,lease['id'],100,'completed')
+        assert sources.authorize(plan['plan_id'],sources.grant['request_id'])
+    assert sources.grant['managed_reserved']==32*1024**2
     with pytest.raises((PermissionError,ValueError)):
         sources.reserve_managed(owner,work['session_id'],approved[0])
     sources.fail(owner,work['session_id'],'unavailable')
@@ -732,6 +740,10 @@ def test_managed_native_two_sequential_leases_and_output(provider,tmp_path):
             with pytest.raises((ValueError,PermissionError)):
                 sources.reserve_managed(owner,session,identity)
             native.acquisition.finish(owner,lease['id'],100,'retained')
+        # Original copies are released after independent fidelity, before
+        # output transport. Positive terminal receipts preserve exact authority.
+        for lease in leases:native.acquisition.finish(owner,lease,100,'completed')
+        assert sources.authorize(plan['plan_id'],sources.grant['request_id'])
         raw=output.read_bytes()
         for offset in range(0,len(raw),CHUNK):
             part=raw[offset:offset+CHUNK]

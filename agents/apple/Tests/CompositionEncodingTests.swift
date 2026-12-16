@@ -30,6 +30,52 @@ final class CompositionEncodingTests: XCTestCase {
         XCTAssertEqual(CompositionFidelity.comparePCM(silent,silent)["state"] as? String,"silent")
     }
 
+    @MainActor func testManagedReplacementNeverPointsIntoReleasedDirectory() throws {
+        let fm=FileManager.default
+        let root=fm.temporaryDirectory.appendingPathComponent("ReplacementFixture-"+UUID().uuidString)
+        let staging=root.appendingPathComponent("lease")
+        try fm.createDirectory(at:staging,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:root)}
+        let managed=staging.appendingPathComponent("source.mov")
+        let local=root.appendingPathComponent("local.mov")
+        try Data([1,2,3]).write(to:managed)
+        try Data([1,2,3]).write(to:local)
+        XCTAssertFalse(CompositionEncoding.replacementURL(managed,managed:managed))
+        XCTAssertTrue(CompositionEncoding.replacementURL(local,managed:managed))
+        let alias=root.appendingPathComponent("alias.mov")
+        try fm.createSymbolicLink(at:alias,withDestinationURL:managed)
+        XCTAssertFalse(CompositionEncoding.replacementURL(alias,managed:managed))
+        XCTAssertFalse(CompositionEncoding.replacementURL(URL(string:"https://example.invalid/source.mov")!,managed:managed))
+    }
+
+    @MainActor func testManagedOriginalEarlyReleaseRequiresIdenticalBytes() async throws {
+        let fm=FileManager.default
+        let root=fm.temporaryDirectory.appendingPathComponent("ManagedReleaseFixture-"+UUID().uuidString)
+        let spool=root.appendingPathComponent("lease")
+        try fm.createDirectory(at:spool,withIntermediateDirectories:true)
+        defer {try? fm.removeItem(at:root)}
+        let managed=spool.appendingPathComponent("source.mov"),local=root.appendingPathComponent("local.mov")
+        try Data([1,2,3]).write(to:managed)
+        let staged=AVURLAsset(url:managed),candidate=AVURLAsset(url:local)
+        try Data([1,2,4]).write(to:local)
+        var released=false
+        let rejected=try await CompositionEncoding.selectManagedOriginal(staged,candidate:candidate,check:{},release:{released=true})
+        XCTAssertFalse(rejected.2);XCTAssertFalse(released);XCTAssertEqual(rejected.0.url,managed)
+        try Data([1,2,3]).write(to:local)
+        do {
+            _=try await CompositionEncoding.selectManagedOriginal(staged,candidate:candidate,check:{throw CancellationError()},release:{released=true})
+            XCTFail("Cancelled execution must not release a source")
+        } catch is CancellationError {}
+        XCTAssertFalse(released)
+        let promoted=try await CompositionEncoding.selectManagedOriginal(staged,candidate:candidate,check:{},release:{
+            try fm.removeItem(at:spool);released=true
+        })
+        XCTAssertTrue(promoted.2);XCTAssertTrue(released);XCTAssertEqual(promoted.0.url,local)
+        XCTAssertEqual(promoted.1,rejected.1)
+        XCTAssertFalse(fm.fileExists(atPath:managed.path))
+        XCTAssertEqual(try Data(contentsOf:local),Data([1,2,3]))
+    }
+
     @MainActor func testMonitorCancellationDoesNotHideAuthorityFailure() {
         XCTAssertTrue(CompositionEncoding.monitorCancelled(CancellationError(),taskCancelled:true))
         XCTAssertTrue(CompositionEncoding.monitorCancelled(URLError(.cancelled),taskCancelled:true))

@@ -32,12 +32,54 @@ import CryptoKit
         taskCancelled && (error is CancellationError || (error as? URLError)?.code == .cancelled)
     }
 
+    // Byte-identical local replacement is an optimization, never network consent.
+    // Reject a URL inside the managed directory: its lifetime ends on release.
+    static func replacementURL(_ candidate:URL, managed:URL) -> Bool {
+        guard candidate.isFileURL, candidate.host == nil || candidate.host == "" || candidate.host == "localhost" else {return false}
+        let local=candidate.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let leased=managed.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        return !local.starts(with:leased)
+    }
+
+    static func sourceHash(_ url:URL,check:@MainActor () async throws->Void) async throws -> String {
+        let file=try FileHandle(forReadingFrom:url);defer {try? file.close()}
+        var digest=SHA256(),total=0
+        while let data=try file.read(upToCount:1024*1024),!data.isEmpty {
+            try Task.checkCancellation()
+            total+=data.count;digest.update(data:data)
+            if total%(16*1024*1024)==0 {try await check()}
+        }
+        guard total>0 else {throw Failure.format}
+        return digest.finalize().map{String(format:"%02x",$0)}.joined()
+    }
+
+    /// Return the exact acquired hash even when the leased file is released.
+    /// A local candidate with different bytes never substitutes for the source.
+    static func selectManagedOriginal(_ staged:AVURLAsset,candidate:AVURLAsset?,
+                                      check:@MainActor () async throws->Void,
+                                      release:@MainActor () async throws->Void) async throws -> (AVURLAsset,String,Bool) {
+        try await check()
+        let digest=try await sourceHash(staged.url,check:check)
+        if let candidate,replacementURL(candidate.url,managed:staged.url),
+           let stagedSize=try? staged.url.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+           let localSize=try? candidate.url.resourceValues(forKeys:[.fileSizeKey]).fileSize,
+           stagedSize==localSize,try await sourceHash(candidate.url,check:check)==digest {
+            try await check()
+            try await release()
+            try await check()
+            return (candidate,digest,true)
+        }
+        try await check()
+        return (staged,digest,false)
+    }
+
     /// Local original export requires an independently admitted render lease.
     /// The native worker supplies the server check; a PlaybackJob alone has no authority.
     public static func renderLocal<T>(
         _ job: PlaybackJob, maximumBytes: Int,
         authorize: @escaping @MainActor () async throws -> Void,
         managedOriginal: (@MainActor (PlaybackJob.Source, PHAsset) async throws -> AVURLAsset)? = nil,
+        releaseManaged: (@MainActor (PlaybackJob.Source, URL) async throws -> Void)? = nil,
         consume: @MainActor (URL) async throws -> T
     ) async throws -> (T,[String:String],[String:Any]) {
         guard CompositionPlayback.currentSources(job) else { throw Failure.inactive }
@@ -50,17 +92,8 @@ import CryptoKit
             try await authorize()
         }
         var originals:[String:AVURLAsset]=[:], hashes:[String:String]=[:]
-        func hash(_ url:URL) async throws -> String {
-            let file=try FileHandle(forReadingFrom:url);defer {try? file.close()}
-            var digest=SHA256(),total=0
-            while let data=try file.read(upToCount:1024*1024),!data.isEmpty {
-                try Task.checkCancellation()
-                total+=data.count;digest.update(data:data)
-                if total%(16*1024*1024)==0 {try await check()}
-            }
-            guard total>0 else {throw Failure.format}
-            return digest.finalize().map{String(format:"%02x",$0)}.joined()
-        }
+        var retained:[String:(PlaybackJob.Source,URL)]=[:]
+        func hash(_ url:URL) async throws -> String {try await sourceHash(url,check:check)}
         for source in job.sources {
             try await check()
             guard let photo=AssetDiscovery.asset(localIdentifier:source.localIdentifier),
@@ -68,15 +101,31 @@ import CryptoKit
             else { throw Failure.adjusted_source }
             let (asset,access)=try await MediaAccess.localOriginal(photo,seconds:12)
             let original:AVURLAsset
+            var acquiredHash:String?
             if access == .originalItemResolved,let local=asset as? AVURLAsset {
                 original=local
             } else if access == .networkRequired,let managedOriginal {
                 try await check()
-                original=try await managedOriginal(source,photo)
+                let staged=try await managedOriginal(source,photo)
+                try await check()
+                // PhotoKit may have independently hydrated a local original.
+                // Re-probe with network disabled; never assume hydration.
+                if let releaseManaged {
+                    var local:AVURLAsset?
+                    if let (candidate,availability)=try? await MediaAccess.localOriginal(photo,seconds:5),
+                       availability == .originalItemResolved {local=candidate as? AVURLAsset}
+                    try await check()
+                    let selected=try await selectManagedOriginal(staged,candidate:local,check:check,release:{
+                        try await releaseManaged(source,staged.url)
+                    })
+                    original=selected.0;acquiredHash=selected.1
+                    if !selected.2 {retained[source.assetID]=(source,staged.url)}
+                } else {original=staged;acquiredHash=try await hash(staged.url)}
                 try await check()
             } else {throw Failure.original_unavailable}
             originals[source.assetID]=original
             hashes[source.assetID]=try await hash(original.url)
+            if let acquiredHash,hashes[source.assetID] != acquiredHash {throw Failure.source_hash_changed}
         }
         let prepared=try await CompositionPlayback.assemble(job,seconds:20,resolveOriginal:{ source,_ in
             guard let original=originals[source.assetID] else {throw Failure.format}
@@ -88,6 +137,12 @@ import CryptoKit
             for (id,original) in originals {
                 try await check()
                 guard try await hash(original.url)==hashes[id] else {throw Failure.source_hash_changed}
+                // Export and independent source fidelity have both finished.
+                // Release each remaining original before output transport.
+                if let releaseManaged,let (source,leased)=retained[id] {
+                    try await releaseManaged(source,leased)
+                    try await check()
+                }
             }
             return try await consume(url)
         })

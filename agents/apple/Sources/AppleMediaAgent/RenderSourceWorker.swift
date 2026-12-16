@@ -200,7 +200,17 @@ import AppleMediaCore
             }
         } else {resolver=nil}
         do {
-        let (receipt,hashes,fidelity)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,managedOriginal:resolver,consume:{url in
+        let (receipt,hashes,fidelity)=try await CompositionEncoding.renderLocal(job,maximumBytes:maximum,authorize:active,managedOriginal:resolver,releaseManaged:{_,url in
+            try await active()
+            guard let index=copies.firstIndex(where:{$0.0.url==url}) else {throw Failure.invalid}
+            let (copy,id)=copies[index]
+            guard ManagedAcquisition.removeRenderCopy(id) else {throw Failure.cleanup}
+            let receipt=try await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                ["actual_bytes":copy.bytes,"state":"completed"],timeout:5)
+            guard receipt["recorded"] as? Bool==true else {throw Failure.cleanup}
+            copies.remove(at:index)
+            try await active()
+        },consume:{url in
             let size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
             guard size>0,size<=maximum else {throw Failure.invalid}
             let file=try FileHandle(forReadingFrom:url);defer {try? file.close()}
