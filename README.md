@@ -13,6 +13,8 @@ See the [operating guide](docs/USING-COMPANION.md) for the shared engine, both i
 
 *Live portfolio example captured December 2, 2026. Account totals and video metadata are a dated snapshot.*
 
+Your Swift agent handles native media access. Your Python perception service handles inference. Your bridge coordinates execution, persistence and retrieval. The user-facing application delivers the resulting intelligence.
+
 ## Why I'm building this library
 
 I've recorded so many moments that even I can't tell you everything that's buried in my footage. Some are personal memories. Others could become a useful scene in a video, a collaboration, or a stock submission. I don't want to spend hours opening one file after another just to remember what I shot.

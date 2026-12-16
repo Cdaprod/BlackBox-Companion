@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<script>if(/^https?:$/.test(location.protocol))document.documentElement.classList.add("hosted","locked");</script>
+<script>window.PREVIEW_MODE = true;if (!window.PREVIEW_MODE && /^https?:$/.test(location.protocol))document.documentElement.classList.add("hosted", "locked");</script>
 <meta name="color-scheme" content="dark">
 <title>BlackBox Companion — Portable Creator Dashboard</title>
 <style>
@@ -3836,8 +3836,7 @@ $('portal-disconnect').onclick=async()=>{if(confirm('Disconnect BlackBox? Your s
 $('portal-config-load').onclick=async()=>{try{$('portal-config').value=JSON.stringify(await requestBridge('/api/portal/config'),null,2)}catch(e){toast(e.message,true)}};
 $('portal-config-save').onclick=async()=>{try{await requestBridge('/api/portal/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(JSON.parse($('portal-config').value))});toast('Settings saved')}catch(e){toast(e.message,true)}};
 $('create-invitation').onclick=async()=>{try{const r=await requestBridge('/auth/operator/invitations',{method:'POST'});$('invitation-link').value=location.origin+'/#setup='+encodeURIComponent(r.token);$('invitation-link').classList.remove('hidden');$('invitation-link').select();try{await navigator.clipboard.writeText($('invitation-link').value);toast('Private invitation copied. It expires in thirty minutes.')}catch{toast('Copy this private invitation. It expires in thirty minutes.')}}catch(e){toast(e.message,true)}};
-if(/^https?:$/.test(location.protocol)){showStage(setupToken?'enroll':'signin');if(!setupToken)refreshPortal();let nextPoll;async function pollPortal(){if(!setupToken&&!document.hidden&&companionAuthorized&&!authSubmitting)await refreshPortal();nextPoll=setTimeout(pollPortal,['synchronizing','awaiting_login'].includes(portalStatus?.state)?3000:30000)}nextPoll=setTimeout(pollPortal,3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden&&companionAuthorized&&!authSubmitting)refreshPortal()})}
-
+if(!window.PREVIEW_MODE && /^https?:$/.test(location.protocol)){showStage(setupToken?'enroll':'signin');if(!setupToken)refreshPortal();let nextPoll;async function pollPortal(){if(!setupToken&&!document.hidden&&companionAuthorized&&!authSubmitting)await refreshPortal();nextPoll=setTimeout(pollPortal,['synchronizing','awaiting_login'].includes(portalStatus?.state)?3000:30000)}nextPoll=setTimeout(pollPortal,3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden&&companionAuthorized&&!authSubmitting)refreshPortal()})}
 window.CompanionLibraryHost=Object.freeze({requestBridge,bridgeConfig,resetMediaCollection,mediaAssetCard,assetContextEditor,enqueueMediaCard});
 })();
 </script>
