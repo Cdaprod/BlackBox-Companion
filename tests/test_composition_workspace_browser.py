@@ -228,6 +228,9 @@ def test_source_tray_builds_reordered_three_clip_composition():
                 if i: page.locator('#view-assets .asset-nav a[href="#asset-library"]').click()
                 page.locator('#assets-results').get_by_role('button', name=f"Add {asset['filename']} to composition").click()
                 panel = page.locator('#composition-builder')
+                expect(panel.locator('.edit-inspector')).to_have_count(0)
+                expect(panel.locator('.edit-pending')).to_be_visible()
+                expect(panel.locator('.edit-trim-overlay')).to_be_hidden()
                 expect(panel.locator('.edit-name')).to_have_text(asset['filename'])
                 if i == 0:
                     # Keyboard trim and precision controls share the same interval.
@@ -240,6 +243,13 @@ def test_source_tray_builds_reordered_three_clip_composition():
                     panel.get_by_text('Precise times').click()
                 panel.get_by_role('button', name='Add to sequence').click()
                 expect(panel.locator('.edit-clip')).to_have_count(i + 1)
+                expect(panel.locator('.edit-pending')).to_be_hidden()
+                expect(panel.locator('.edit-source-strip')).to_be_hidden()
+                expect(panel.locator('.edit-trim-overlay')).to_be_visible()
+                expect(panel.locator('.edit-clip').nth(i).locator('.edit-clip-caption')).to_contain_text(asset['filename'])
+                assert panel.locator('.edit-viewer').evaluate(
+                    'el => el.getBoundingClientRect().width >= el.closest(".composition-editor").clientWidth * .78')
+                assert panel.locator('.edit-clip button').count() == 0
             clips = panel.locator('.edit-clip')
             # Drag the actual media object into the preceding slot.
             clips.nth(2).scroll_into_view_if_needed()
@@ -265,6 +275,10 @@ def test_source_tray_builds_reordered_three_clip_composition():
             expect(clips).to_have_count(4)
             panel.get_by_role('button', name='Remove', exact=True).click()
             expect(clips).to_have_count(3)
+            # The selected clip owns sibling timeline handles; no duplicate source inspector.
+            expect(panel.locator('.edit-inspector')).to_have_count(0)
+            expect(panel.locator('.edit-trim-overlay')).to_be_visible()
+            expect(panel.locator('.edit-precision')).not_to_have_attribute('open', '')
             # A selected clip can be trimmed without creating a new source selection.
             clips.nth(1).click()
             panel.get_by_role('slider', name='Source out').press('ArrowLeft')
