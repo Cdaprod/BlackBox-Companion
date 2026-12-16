@@ -343,17 +343,17 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 @media(prefers-reduced-motion:reduce){#view-assets .scene-surface{transition:none;transform:none}#view-assets .scene-strip{scroll-behavior:auto}}
 #view-assets .scene-preview[data-presentation=spatial]>.media-body{display:none}
 
-/* Composition editor: the sequence and source handles are the editing surfaces. */
+/* Composition editor: viewer + direct-manipulation sequence; pending source preparation is contextual. */
 #view-assets .composition-editor{container:composition-editor / inline-size;display:grid;gap:16px;min-width:0;padding:18px;background:#111112;border:1px solid #303033;border-radius:12px;color:#e9e7e1}
 #view-assets .composition-editor :is(button,input,summary):focus-visible{outline:2px solid #e2c482;outline-offset:2px}
 #view-assets .composition-editor button{cursor:pointer;color:inherit}
 #view-assets .composition-editor button:disabled{opacity:.42;cursor:default}
-#view-assets .edit-heading,#view-assets .edit-viewer-bar,#view-assets .edit-trim-label,#view-assets .edit-boundaries,#view-assets .edit-sequence-head,#view-assets .edit-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px}
+#view-assets .edit-heading,#view-assets .edit-viewer-bar,#view-assets .edit-boundaries,#view-assets .edit-sequence-head,#view-assets .edit-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px}
 #view-assets .edit-heading h3{margin:2px 0 0;font-size:23px;letter-spacing:-.035em}
-#view-assets .composition-editor :is(small,.edit-total,.edit-viewer-bar,.edit-trim-label,.edit-boundaries,.edit-status){font-size:12px;color:#a8a6a0}
+#view-assets .composition-editor :is(small,.edit-total,.edit-viewer-bar,.edit-boundaries,.edit-status){font-size:12px;color:#a8a6a0}
 #view-assets .edit-heading small{letter-spacing:.14em;font-size:10px}
-#view-assets .edit-workspace{display:grid;grid-template-columns:minmax(0,1.65fr) minmax(220px,1fr);gap:20px;align-items:start}
-#view-assets .edit-viewer,#view-assets .edit-inspector{min-width:0}
+#view-assets .edit-workspace{display:block;min-width:0}
+#view-assets .edit-viewer{min-width:0}
 #view-assets .edit-surface{background:#080809;border-radius:8px;overflow:visible;aspect-ratio:16/9;display:grid;place-items:center}
 #view-assets .edit-viewer-card{position:relative;display:block;width:100%;height:100%;min-height:0}
 #view-assets .edit-viewer-card>.media-visual{position:relative;inset:auto;width:100%;height:100%;aspect-ratio:auto;display:grid;place-items:center;background:#080809;overflow:hidden}
@@ -368,8 +368,19 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 
 #view-assets .edit-view-empty,#view-assets .edit-empty{font-size:12px;color:#aaa8a1;text-align:center}
 #view-assets .edit-viewer-bar{padding:8px 1px;font-variant-numeric:tabular-nums}
-#view-assets .edit-inspector{display:grid;gap:10px;padding:12px;background:#1b1b1d;border-radius:8px}
-#view-assets .edit-name{font-size:15px;overflow-wrap:anywhere}
+#view-assets .edit-context{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 0 0}
+#view-assets .edit-context[hidden],#view-assets .edit-pending[hidden],#view-assets .edit-trim-overlay[hidden]{display:none}
+#view-assets .edit-pending{flex:1 1 100%;display:grid;gap:8px;min-width:0}
+#view-assets .edit-pending small{font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+#view-assets .edit-name{font-size:13px;overflow-wrap:anywhere}
+#view-assets .edit-context .edit-boundaries{flex:1 1 160px;max-width:280px}
+#view-assets .edit-context .edit-precision{flex:0 0 auto;position:relative}
+#view-assets .edit-context .edit-precision[open]{flex:1 1 100%}
+#view-assets .edit-context .edit-precision>summary{display:inline-flex;align-items:center;min-height:40px;padding:8px 10px;border:1px solid #38383a;border-radius:6px}
+#view-assets .edit-trim-overlay{position:absolute;top:32px;height:92px;z-index:7;pointer-events:none;left:0;width:0}
+#view-assets .edit-trim-overlay .edit-handle{pointer-events:auto;cursor:ew-resize}
+#view-assets .edit-trim-overlay .edit-in{left:0}
+#view-assets .edit-trim-overlay .edit-out{left:100%}
 #view-assets .edit-source-strip{position:relative;height:62px;margin:0 10px;touch-action:none;isolation:isolate;background:#252526;border-radius:5px}
 #view-assets .edit-samples{position:absolute;inset:0;display:flex;overflow:hidden;border-radius:5px}
 #view-assets .edit-sample{width:0;flex:1;min-width:0;height:100%;object-fit:cover}
@@ -404,7 +415,7 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 #view-assets .edit-clip::after{content:"";position:absolute;inset:0;background:linear-gradient(transparent 35%,#000b);z-index:1;pointer-events:none}
 #view-assets .edit-clip[aria-pressed=true]{outline:2px solid #e2c482;outline-offset:-2px;z-index:1}
 #view-assets .edit-clip.is-dragging{z-index:5;opacity:.85;box-shadow:0 6px 18px #0008;cursor:grabbing}
-#view-assets .edit-clip-caption,#view-assets .edit-no-image{position:absolute;left:6px;bottom:6px;font-size:11px;white-space:nowrap;color:#fff;z-index:2}
+#view-assets .edit-clip-caption,#view-assets .edit-no-image{position:absolute;left:6px;right:4px;bottom:6px;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff;z-index:2}
 #view-assets .edit-no-image{top:8px;bottom:auto;color:#aaa}
 #view-assets .edit-pan{display:none}
 #view-assets .edit-track-inner[data-zoomed=true] .edit-pan{display:block;height:20px;touch-action:pan-x;background:linear-gradient(transparent 8px,#343436 8px,#343436 10px,transparent 10px)}
@@ -422,16 +433,16 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
  #view-assets .edit-heading{order:0}
  #view-assets .edit-viewer{order:1}
  #view-assets .edit-sequence{order:2}
- #view-assets .edit-inspector{order:3}
- #view-assets .edit-toolbar{order:4}
- #view-assets .edit-status{order:5}
- #view-assets .edit-track{height:76px}
+ #view-assets .edit-toolbar{order:3}
+ #view-assets .edit-status{order:4}
+ #view-assets .edit-track,#view-assets .edit-trim-overlay{height:76px}
  #view-assets .edit-toolbar button{min-height:44px}
  #view-assets .edit-toolbar .edit-save{margin-left:0}
 }
 @media(max-width:450px){
  #view-assets .composition-editor{padding:10px;gap:12px}
- #view-assets .edit-inspector{padding:8px}
+ #view-assets .edit-context{gap:8px}
+ #view-assets .edit-context .edit-boundaries{max-width:none}
 }
 </style>
 </head>
@@ -2623,14 +2634,16 @@ function openCompositionSource(asset,interval,poster=null){
  if(!panel){
   panel=document.createElement('section');panel.id='composition-builder';panel.className='composition-editor';
   panel.innerHTML='<header class="edit-heading"><div><small>EDITORIAL WORKSPACE</small><h3>Composition</h3></div><span class="edit-total"></span></header>'+
-   '<div class="edit-workspace"><div class="edit-viewer"><div class="edit-surface"></div><div class="edit-viewer-bar"><span class="edit-time"></span><span class="edit-mode"></span></div></div>'+
-   '<div class="edit-inspector"><small class="edit-source-label">Source</small><strong class="edit-name"></strong><div class="edit-trim-label"><span>Source interval</span><span class="edit-length"></span></div>'+
+   '<div class="edit-workspace"><div class="edit-viewer"><div class="edit-surface"></div><div class="edit-viewer-bar"><span class="edit-time"></span><span class="edit-mode"></span></div></div></div>'+
+   '<div class="edit-sequence"><div class="edit-sequence-head"><strong>Sequence</strong><div class="edit-zoom"><button type="button" aria-label="Zoom out">−</button><button type="button" aria-label="Zoom in">+</button></div></div>'+
+   '<div class="edit-scroll"><div class="edit-track-inner"><div class="edit-ruler" tabindex="0" role="slider" aria-label="Composition playhead"></div><div class="edit-track"></div>'+
+   '<div class="edit-trim-overlay" hidden><button type="button" class="edit-handle edit-in" role="slider" aria-label="Source in"></button><button type="button" class="edit-handle edit-out" role="slider" aria-label="Source out"></button></div>'+
+   '<div class="edit-cursor"></div><div class="edit-pan" aria-hidden="true"></div></div></div>'+
+   '<div class="edit-context" hidden><div class="edit-pending" hidden><small>Preparing source</small><strong class="edit-name"></strong>'+
    '<div class="edit-source-strip"><div class="edit-samples"></div><div class="edit-range"></div><div class="edit-source-cursor"></div>'+
-   '<button type="button" class="edit-handle edit-in" role="slider" aria-label="Source in"></button><button type="button" class="edit-handle edit-out" role="slider" aria-label="Source out"></button></div>'+
+   '<button type="button" class="edit-handle edit-in" role="slider" aria-label="Source in"></button><button type="button" class="edit-handle edit-out" role="slider" aria-label="Source out"></button></div></div>'+
    '<div class="edit-boundaries"><span class="edit-start"></span><span class="edit-end"></span></div>'+
    '<details class="edit-precision"><summary>Precise times</summary><div><label>In <input type="number" step="0.01" min="0" aria-label="Precise source in"></label><label>Out <input type="number" step="0.01" min="0" aria-label="Precise source out"></label><button type="button" class="edit-apply">Apply</button></div></details></div></div>'+
-   '<div class="edit-sequence"><div class="edit-sequence-head"><strong>Sequence</strong><div class="edit-zoom"><button type="button" aria-label="Zoom out">−</button><button type="button" aria-label="Zoom in">+</button></div></div>'+
-   '<div class="edit-scroll"><div class="edit-track-inner"><div class="edit-ruler" tabindex="0" role="slider" aria-label="Composition playhead"></div><div class="edit-track"></div><div class="edit-cursor"></div><div class="edit-pan" aria-hidden="true"></div></div></div></div>'+
    '<footer class="edit-toolbar"><button type="button" class="edit-trim">Trim</button><button type="button" class="edit-split">Split</button><button type="button" class="edit-duplicate">Duplicate</button><button type="button" class="edit-remove">Remove</button><button type="button" class="edit-add-source">Add source</button><button type="button" class="edit-commit">Add to sequence</button><button type="button" class="edit-save">Save composition</button></footer><p class="edit-status" role="status"></p>';
   workbench.prepend(panel);
   const $e=s=>panel.querySelector(s), el=(tag,cls)=>{const n=document.createElement(tag);n.className=cls;return n};
@@ -2660,12 +2673,19 @@ function openCompositionSource(asset,interval,poster=null){
   const total=()=>compositionTray.reduce((n,x)=>n+x.end-x.start,0);
   const bounds=x=>pending===x?{start:0,end:Number(x.asset.duration)}:{start:x.baseStart,end:x.baseEnd};
   const offset=x=>{let n=0;for(const item of compositionTray){if(item===x)return n;n+=item.end-item.start}return n};
+  function positionTrimOverlay(){
+   const overlay=$e('.edit-trim-overlay'),t=total(),x=current&&!pending?current:null;
+   overlay.hidden=!x||!compositionTray.includes(x)||!(t>0);
+   if(overlay.hidden)return;
+   overlay.style.left=100*offset(x)/t+'%';
+   overlay.style.width=100*(x.end-x.start)/t+'%';
+  }
   function controls(){
    const x=chosen(),t=total();
    $e('.edit-total').textContent='Draft · '+fmt(t);
-   $e('.edit-name').textContent=x?x.name:'Select a clip';
-   $e('.edit-source-label').textContent=pending?'New source':'Selected source';
-   $e('.edit-length').textContent=x?fmt(x.end-x.start):'';
+   $e('.edit-context').hidden=!x;
+   $e('.edit-pending').hidden=!pending;
+   $e('.edit-name').textContent=pending?x?.name||'':'';
    $e('.edit-start').textContent=x?fmt(x.start)+' IN':'';
    $e('.edit-end').textContent=x?fmt(x.end)+' OUT':'';
    $e('.edit-commit').hidden=!pending;$e('.edit-commit').disabled=busy||compositionTray.length>=12;
@@ -2675,13 +2695,20 @@ function openCompositionSource(asset,interval,poster=null){
    $e('.edit-duplicate').disabled=busy||!!pending||!current||compositionTray.length>=12;
    $e('.edit-save').disabled=busy||!!pending||compositionTray.length<2||new Set(compositionTray.map(i=>i.asset.asset_id)).size<2;
    $e('.edit-precision').hidden=!x;
-   strip.hidden=!x; if(!x)return;
+   strip.hidden=!pending;
+   positionTrimOverlay();
+   if(!x)return;
    const b=bounds(x),span=b.end-b.start;
-   const a=100*(x.start-b.start)/span,z=100*(x.end-b.start)/span;
-   strip.style.setProperty('--in',a+'%');strip.style.setProperty('--out',z+'%');
-   strip.style.setProperty('--source-pos',100*clamp((position-b.start)/span,0,1)+'%');
-   for(const [sel,value,min,max] of [['.edit-in',x.start,b.start,x.end-.01],['.edit-out',x.end,x.start+.01,b.end]]){
-    const h=$e(sel);h.setAttribute('aria-valuemin',String(min));h.setAttribute('aria-valuemax',String(max));h.setAttribute('aria-valuenow',String(value));h.setAttribute('aria-valuetext',fmt(value))
+   if(pending){
+    strip.style.setProperty('--in',100*(x.start-b.start)/span+'%');
+    strip.style.setProperty('--out',100*(x.end-b.start)/span+'%');
+    strip.style.setProperty('--source-pos',100*clamp((position-b.start)/span,0,1)+'%');
+   }
+   for(const h of panel.querySelectorAll('.edit-in,.edit-out')){
+    const isIn=h.classList.contains('edit-in'),value=isIn?x.start:x.end;
+    const min=isIn?b.start:x.start+.01,max=isIn?x.end-.01:b.end;
+    h.setAttribute('aria-valuemin',String(min));h.setAttribute('aria-valuemax',String(max));
+    h.setAttribute('aria-valuenow',String(value));h.setAttribute('aria-valuetext',fmt(value));
    }
    const inputs=$e('.edit-precision').querySelectorAll('input');inputs[0].value=x.start;inputs[1].value=x.end;
   }
@@ -2689,7 +2716,7 @@ function openCompositionSource(asset,interval,poster=null){
    const x=chosen(),t=total(),p=x&&!pending?offset(x)+clamp(position-x.start,0,x.end-x.start):0;
    inner.style.setProperty('--cursor',t?100*p/t+'%':'0%');
    ruler.setAttribute('aria-valuemin','0');ruler.setAttribute('aria-valuemax',String(t));ruler.setAttribute('aria-valuenow',String(p));
-   if(x){const b=bounds(x);strip.style.setProperty('--source-pos',100*clamp((position-b.start)/(b.end-b.start),0,1)+'%')}
+   if(x&&pending){const b=bounds(x);strip.style.setProperty('--source-pos',100*clamp((position-b.start)/(b.end-b.start),0,1)+'%')}
    if($e('.edit-split'))$e('.edit-split').disabled=busy||!!pending||!current||compositionTray.length>=12||position-current.start<.01||current.end-position<.01;
    $e('.edit-time').textContent=pending?'Source '+fmt(position):fmt(p)+' / '+fmt(t);
   }
@@ -2713,7 +2740,7 @@ function openCompositionSource(asset,interval,poster=null){
      button.append(film)
     }else if(validPoster(x.poster)){const im=el('img','edit-clip-image');im.src=x.poster;im.alt='';button.append(im)}
     else {const empty=el('span','edit-no-image');empty.textContent='No poster';button.append(empty)}
-    const caption=el('span','edit-clip-caption');caption.textContent=(i+1)+' · '+fmt(x.end-x.start);button.append(caption);
+    const caption=el('span','edit-clip-caption');caption.textContent=x.name+' · '+fmt(x.end-x.start);button.append(caption);
     button.title=x.name+' · drag to reorder; Alt + arrow keys to move';
     button.addEventListener('click',e=>{
      if(button.dataset.moved==='true'){delete button.dataset.moved;return}
@@ -2747,7 +2774,7 @@ function openCompositionSource(asset,interval,poster=null){
     };
     button.addEventListener('pointerup',finish);button.addEventListener('pointercancel',finish);track.append(button)
    }
-   cursor()
+   cursor();positionTrimOverlay()
   }
   function reorder(i,j){
    if(busy||i===j||i<0||j<0||i>=compositionTray.length||j>=compositionTray.length)return;
@@ -2755,6 +2782,7 @@ function openCompositionSource(asset,interval,poster=null){
   }
   function drawSamples(x){
    samples.replaceChildren();
+   if(!pending)return;
    const b=bounds(x),all=frames.filter(f=>f.seconds>=b.start&&f.seconds<=b.end);
    const list=all.filter((f,i)=>i===0||f.jpeg!==all[i-1].jpeg);
    if(list.length){
@@ -2842,29 +2870,50 @@ function openCompositionSource(asset,interval,poster=null){
    const x=chosen();if(!x)return;strip.setPointerCapture(e.pointerId);const b=bounds(x);seekSource(b.start+point(strip,e)*(b.end-b.start))
   });
   strip.addEventListener('pointermove',e=>{if(strip.hasPointerCapture(e.pointerId)){const x=chosen();if(x){const b=bounds(x);seekSource(b.start+point(strip,e)*(b.end-b.start))}}});
-  function changeRange(a,z){
+  function changeRange(a,z,deferPaint=false){
    const x=chosen();if(!x||busy)return false;
    const b=bounds(x);a=round(a);z=round(z);
    if(!Number.isFinite(a)||!Number.isFinite(z)||a<b.start||z>b.end||z-a<.009999){status('Choose a valid interval within the source selection');return false}
-   viewer?.stopImmersive?.();x.start=a;x.end=z;position=clamp(position,a,z);controls();showPosition();paintTrack();status('Source interval updated');return true
+   viewer?.stopImmersive?.();x.start=a;x.end=z;position=clamp(position,a,z);controls();showPosition();if(!deferPaint)paintTrack();status('Source interval updated');return true
   }
-  for(const [sel,side] of [['.edit-in','in'],['.edit-out','out']]){
-   const h=$e(sel);
-   h.addEventListener('pointerdown',e=>{if(e.button!==0||busy)return;e.stopPropagation();h.setPointerCapture(e.pointerId)});
-   h.addEventListener('pointermove',e=>{
-    if(!h.hasPointerCapture(e.pointerId))return;
-    const x=chosen();if(!x)return;const b=bounds(x),n=b.start+point(strip,e)*(b.end-b.start);
-    changeRange(side==='in'?clamp(n,b.start,x.end-.01):x.start,side==='out'?clamp(n,x.start+.01,b.end):x.end)
+  // A single interval model drives either pending-source preparation or the
+  // committed clip's timeline-edge handles. Handles are siblings of clip buttons.
+  for(const h of panel.querySelectorAll('.edit-handle')){
+   const side=h.classList.contains('edit-in')?'in':'out',sourceHandle=!!h.closest('.edit-source-strip');
+   let gesture=null;
+   h.addEventListener('pointerdown',e=>{
+    if(e.button!==0||busy||!chosen()||sourceHandle!==!!pending)return;
+    e.preventDefault();e.stopPropagation();
+    const x=chosen();gesture={id:e.pointerId,clientX:e.clientX,value:side==='in'?x.start:x.end,
+     pxPerSecond:Math.max(1,track.getBoundingClientRect().width)/Math.max(.01,total()),changed:false};
+    h.setPointerCapture(e.pointerId);
    });
+   h.addEventListener('pointermove',e=>{
+    if(!gesture||gesture.id!==e.pointerId||!h.hasPointerCapture(e.pointerId))return;
+    const x=chosen();if(!x)return;
+    const b=bounds(x);
+    const n=sourceHandle?b.start+point(strip,e)*(b.end-b.start):
+     gesture.value+(e.clientX-gesture.clientX)/gesture.pxPerSecond;
+    const a=side==='in'?clamp(n,b.start,x.end-.01):x.start;
+    const z=side==='out'?clamp(n,x.start+.01,b.end):x.end;
+    gesture.changed=changeRange(a,z,true)||gesture.changed;
+   });
+   const finish=e=>{
+    if(!gesture||gesture.id!==e.pointerId)return;
+    const changed=gesture.changed;gesture=null;
+    if(changed){paintTrack();controls()}
+   };
+   h.addEventListener('pointerup',finish);h.addEventListener('pointercancel',finish);
    h.addEventListener('keydown',e=>{
     if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();
-    const x=chosen();if(!x)return;const b=bounds(x),d=(e.shiftKey?1:.1)*(e.key==='ArrowLeft'?-1:1);
+    const x=chosen();if(!x||sourceHandle!==!!pending)return;
+    const b=bounds(x),d=(e.shiftKey?1:.1)*(e.key==='ArrowLeft'?-1:1);
     const n=e.key==='Home'?b.start:e.key==='End'?b.end:(side==='in'?x.start:x.end)+d;
     changeRange(side==='in'?clamp(n,b.start,x.end-.01):x.start,side==='out'?clamp(n,x.start+.01,b.end):x.end)
-   })
+   });
   }
   $e('.edit-apply').onclick=()=>{const inputs=$e('.edit-precision').querySelectorAll('input');changeRange(Number(inputs[0].value),Number(inputs[1].value))};
-  $e('.edit-trim').onclick=()=>{$e('.edit-in').focus();strip.scrollIntoView({block:'nearest'})};
+  $e('.edit-trim').onclick=()=>{const h=$e(pending?'.edit-source-strip .edit-in':'.edit-trim-overlay .edit-in');h?.focus();h?.scrollIntoView({block:'nearest'})};
   $e('.edit-split').onclick=()=>{
    const i=compositionTray.indexOf(current),cut=round(position);
    if(i<0||busy||compositionTray.length>=12||cut-current.start<.01||current.end-cut<.01)return;
