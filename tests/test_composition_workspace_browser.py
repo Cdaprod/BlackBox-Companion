@@ -165,7 +165,8 @@ def test_real_video_review_reports_missing_following_source(tmp_path):
 
 
 def test_source_tray_builds_reordered_three_clip_composition():
-    """The owner can select actual source identities and edit intervals before saving."""
+    """Direct manipulation updates the revision-bound composition request."""
+    import base64
     assets = [dict(asset_id=c * 64, revision='r1', source='apple_photos', media_type='video',
                    filename=f'{c}.mov', duration=20, context={'description': f'Workshop footage {c}'}) for c in 'abc']
     defaults = {'/auth/operator/check': {}, '/auth/status': {'state': 'disconnected', 'enabled': False, 'message': 'Fixture'},
@@ -174,11 +175,25 @@ def test_source_tray_builds_reordered_three_clip_composition():
                 '/api/media/discoveries': {'discoveries': []}, '/api/media/compositions': {'compositions': []},
                 '/api/media/index/status': {'analyzed_assets': 3, 'discovered_assets': 3, 'progressive': {'policy': {'enabled': True}}},
                 '/api/assets': {'assets': assets, 'sources': ['apple_photos']}}
-    for width in (390, 1440):
-        submitted, saved = [], []
+    for width in (320, 390, 430, 1440):
+        submitted, saved, photos = [], [], []
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'), headless=True)
-            page = browser.new_page(viewport={'width': width, 'height': 900})
+            page = browser.new_page(viewport={'width': width, 'height': 900}, has_touch=width == 390)
+            def drag_pointer(x1, y1, x2, y2):
+                if width == 390:
+                    client = page.context.new_cdp_session(page)
+                    client.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x1, 'y': y1}]})
+                    for step in range(1, 9):
+                        client.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [
+                            {'x': x1 + (x2-x1)*step/8, 'y': y1 + (y2-y1)*step/8}]})
+                    client.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+                    client.detach()
+                else:
+                    page.mouse.move(x1, y1); page.mouse.down()
+                    page.mouse.move(x2, y2, steps=8); page.mouse.up()
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
             def route(r):
                 path = urlsplit(r.request.url).path
                 if path == '/': return r.fulfill(body=(ROOT / 'blackbox-portable-dashboard.html').read_text(), content_type='text/html')
@@ -189,46 +204,113 @@ def test_source_tray_builds_reordered_three_clip_composition():
                 if path == '/api/media/compositions' and r.request.method == 'POST':
                     saved.append(r.request.post_data_json)
                     return r.fulfill(json={'revision_id': 'f' * 64})
+                if path.endswith('/preview-frames') and photos:
+                    i = next((j for j, a in enumerate(assets) if a['asset_id'] in path), 0)
+                    if width == 320 and i == 2: return r.fulfill(json={'frames': []})
+                    return r.fulfill(json={'frames': [{'seconds': t, 'jpeg': photos[i]} for t in (0, 5, 10, 15, 19)]})
                 return r.fulfill(json=defaults.get(path, {'state': 'pending', 'frames': []}))
             page.route('**/*', route)
             page.goto('https://companion.test/')
+            for i in range(3):
+                photo_dir = os.getenv('BB_EDITOR_PHOTO_DIR')
+                if photo_dir:
+                    photos.append(base64.b64encode((Path(photo_dir) / f'{i}.jpg').read_bytes()).decode())
+                else:
+                    photos.append(page.evaluate('''i => {
+                      const c=document.createElement('canvas');c.width=640;c.height=360;
+                      const x=c.getContext('2d');x.fillStyle=['#805c39','#396775','#65536f'][i];x.fillRect(0,0,640,360);
+                      return c.toDataURL('image/jpeg').split(',')[1]
+                    }''', i))
             page.locator('#open-media-library').click()
             page.locator('#view-assets .asset-nav a[href="#asset-library"]').click()
-            cards = page.locator('#assets-results .media-card')
-            expect(cards).to_have_count(3)
+            expect(page.locator('#assets-results .media-card')).to_have_count(3)
             for i, asset in enumerate(assets):
-                if i:
-                    page.locator('#view-assets .asset-nav a[href="#asset-library"]').click()
-                card = page.locator('#assets-results').get_by_role('button', name=f"Add {asset['filename']} to composition")
-                expect(card).to_be_visible()
-                card.click()
+                if i: page.locator('#view-assets .asset-nav a[href="#asset-library"]').click()
+                page.locator('#assets-results').get_by_role('button', name=f"Add {asset['filename']} to composition").click()
                 panel = page.locator('#composition-builder')
-                expect(panel).to_contain_text(asset['filename'])
+                expect(panel.locator('.edit-inspector')).to_have_count(0)
+                expect(panel.locator('.edit-pending')).to_be_visible()
+                expect(panel.locator('.edit-trim-overlay')).to_be_hidden()
+                expect(panel.locator('.edit-name')).to_have_text(asset['filename'])
                 if i == 0:
-                    panel.get_by_label('Start seconds').fill('5')
-                    panel.get_by_label('End seconds').fill('5')
-                    panel.get_by_role('button', name='Save interval to draft').click()
-                    expect(panel.get_by_role('status')).to_contain_text('valid interval')
-                    assert not submitted
-                panel.get_by_label('Start seconds').fill(str(i))
-                panel.get_by_label('End seconds').fill(str(i + 5 + i))
-                if i == 0:
-                    panel.get_by_label('Adjust source in').press('ArrowRight')
-                    assert float(panel.get_by_label('Start seconds').input_value()) > 0
-                    panel.get_by_label('Start seconds').fill('0')
-                panel.get_by_role('button', name='Save interval to draft').click()
-                expect(panel.get_by_role('list', name='Selected composition intervals').locator('li')).to_have_count(i + 1)
-            widths = panel.locator('.draft-timeline > span').evaluate_all(
-                'els => els.map(el => el.getBoundingClientRect().width)')
-            assert widths[0] < widths[1] < widths[2], widths
-            panel.get_by_role('button', name='Move earlier c.mov').click()
-            items = panel.get_by_role('list', name='Selected composition intervals').locator('li')
-            expect(items.nth(1)).to_contain_text('c.mov')
-            panel.get_by_role('button', name='Save composition draft').click()
+                    # Keyboard trim and precision controls share the same interval.
+                    panel.get_by_role('slider', name='Source in').press('ArrowRight')
+                    expect(panel.locator('.edit-start')).to_contain_text('0.10')
+                    panel.get_by_text('Precise times').click()
+                    panel.get_by_label('Precise source in').fill('1')
+                    panel.get_by_label('Precise source out').fill('6')
+                    panel.get_by_role('button', name='Apply', exact=True).click()
+                    panel.get_by_text('Precise times').click()
+                panel.get_by_role('button', name='Add to sequence').click()
+                expect(panel.locator('.edit-clip')).to_have_count(i + 1)
+                expect(panel.locator('.edit-pending')).to_be_hidden()
+                expect(panel.locator('.edit-source-strip')).to_be_hidden()
+                expect(panel.locator('.edit-trim-overlay')).to_be_visible()
+                expect(panel.locator('.edit-clip').nth(i).locator('.edit-clip-caption')).to_contain_text(asset['filename'])
+                assert panel.locator('.edit-viewer').evaluate(
+                    'el => el.getBoundingClientRect().width >= el.closest(".composition-editor").clientWidth * .78')
+                assert panel.locator('.edit-clip button').count() == 0
+            clips = panel.locator('.edit-clip')
+            # Drag the actual media object into the preceding slot.
+            clips.nth(2).scroll_into_view_if_needed()
+            src, dst = clips.nth(2).bounding_box(), clips.nth(1).bounding_box()
+            drag_pointer(src['x'] + src['width'] / 2, src['y'] + src['height'] / 2,
+                         dst['x'] + dst['width'] / 2, dst['y'] + dst['height'] / 2)
+            expect(clips.nth(1)).to_have_attribute('aria-label', 'c.mov · 20.00s')
+            # Keyboard reordering remains available.
+            clips.nth(1).press('Alt+ArrowRight')
+            clips.nth(2).press('Alt+ArrowLeft')
+            # Splitting and duplicating operate on the selected timeline object.
+            clips.nth(1).click()
+            panel.get_by_role('button', name='Split', exact=True).click()
+            expect(clips).to_have_count(4)
+            panel.get_by_role('button', name='Remove', exact=True).click()
+            expect(clips).to_have_count(3)
+            clips.nth(1).click()
+            panel.get_by_text('Precise times').click()
+            panel.get_by_label('Precise source out').fill('20')
+            panel.get_by_role('button', name='Apply', exact=True).click()
+            panel.get_by_text('Precise times').click()
+            panel.get_by_role('button', name='Duplicate', exact=True).click()
+            expect(clips).to_have_count(4)
+            panel.get_by_role('button', name='Remove', exact=True).click()
+            expect(clips).to_have_count(3)
+            # The selected clip owns sibling timeline handles; no duplicate source inspector.
+            expect(panel.locator('.edit-inspector')).to_have_count(0)
+            expect(panel.locator('.edit-trim-overlay')).to_be_visible()
+            expect(panel.locator('.edit-precision')).not_to_have_attribute('open', '')
+            # A selected clip can be trimmed without creating a new source selection.
+            clips.nth(1).click()
+            panel.get_by_role('slider', name='Source out').press('ArrowLeft')
+            expect(panel.locator('.edit-end')).to_contain_text('19.90')
+            # Drag the source out handle, then restore via the precision disclosure.
+            handle = panel.get_by_role('slider', name='Source out')
+            handle.scroll_into_view_if_needed()
+            box = handle.bounding_box()
+            drag_pointer(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2,
+                         box['x'] + box['width'] / 2 - 12, box['y'] + box['height'] / 2)
+            expect(panel.locator('.edit-end')).not_to_contain_text('19.90')
+            panel.get_by_text('Precise times').click()
+            panel.get_by_label('Precise source out').fill('19.9')
+            panel.get_by_role('button', name='Apply', exact=True).click()
+            panel.get_by_text('Precise times').click()
+            panel.get_by_role('slider', name='Composition playhead').press('End')
+            if width == 320:
+                expect(clips.nth(1).locator('.edit-no-image')).to_have_text('No poster')
+            else:
+                assert panel.locator('.edit-clip').evaluate_all("clips => clips.every(c => c.querySelector('img'))")
+            if os.getenv('BB_EDITOR_SCREENSHOT_DIR') and width in (390, 1440):
+                out = Path(os.environ['BB_EDITOR_SCREENSHOT_DIR']); out.mkdir(parents=True, exist_ok=True)
+                panel.scroll_into_view_if_needed()
+                page.screenshot(path=str(out / f'editor-{width}.png'))
+            panel.get_by_role('button', name='Zoom in').click()
+            panel.get_by_role('button', name='Save composition').click()
             expect(panel.get_by_role('status')).to_contain_text('Draft saved')
             assert [x['asset_id'] for x in submitted] == [x['asset_id'] for x in assets]
-            assert [x['start'] for x in submitted] == [0, 1, 2]
+            assert submitted[0]['start'] == 1 and submitted[0]['end'] == 6
             assert saved[0]['selection_ids'] == ['1' * 64, '3' * 64, '2' * 64]
+            assert saved[0]['source_trims'] == [None, {'start': 0, 'end': 19900000}, None]
+            assert not errors, errors
             browser.close()
 
 
@@ -271,4 +353,85 @@ def test_media_shelf_reveals_source_tools_without_covering_poster():
         expect(card.get_by_role('button', name='Add Story.mov to composition')).to_be_visible()
         card.get_by_role('button', name='Hide source details and evidence').click()
         expect(card).to_have_attribute('data-expanded', 'false')
+        browser.close()
+
+def test_editor_source_playback_requires_consent_and_scrubs_authorized_stream(tmp_path):
+    import subprocess
+    media = tmp_path / 'source.mp4'
+    subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                    'testsrc2=s=90x160:r=15:d=3', '-c:v', 'libx264',
+                    '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(media)], check=True)
+    asset = dict(asset_id='a' * 64, revision='r1', source='apple_photos',
+                 media_type='video', filename='Portrait.mov', duration=5)
+    session = 'b' * 48
+    approvals, releases = [], []
+    with sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'), headless=True)
+        page = browser.new_page(viewport={'width': 390, 'height': 844})
+        errors = []
+        page.on('pageerror', lambda e: errors.append(str(e)))
+        def route(r):
+            path = urlsplit(r.request.url).path
+            if path == '/': return r.fulfill(body=(ROOT / 'blackbox-portable-dashboard.html').read_text(), content_type='text/html')
+            if path.endswith('.js'): return r.fulfill(body='', content_type='application/javascript')
+            if path == '/api/assets': return r.fulfill(json={'assets': [asset], 'sources': ['apple_photos']})
+            if path == '/api/media/browser-previews':
+                payload = r.request.post_data_json
+                return r.fulfill(json=dict(**payload, session_id=session, state='network_required',
+                    network_allowed=False, original_export=False, source_duration=5, policy_managed=True))
+            if path.endswith('/allow-network'):
+                approvals.append(True)
+                return r.fulfill(json=dict(session_id=session, asset_id=asset['asset_id'], revision='r1',
+                    start=1, end=4, state='ready', network_allowed=True, original_export=False,
+                    source_duration=5, policy_managed=True, url='/api/media/browser-previews/' + session + '/video'))
+            if path.endswith('/video'):
+                data = media.read_bytes()
+                requested = r.request.headers.get('range')
+                if requested and requested.startswith('bytes='):
+                    start = int(requested[6:].split('-')[0] or 0)
+                    chunk = data[start:]
+                    return r.fulfill(status=206, body=chunk, content_type='video/mp4',
+                        headers={'Accept-Ranges': 'bytes', 'Content-Range': f'bytes {start}-{len(data)-1}/{len(data)}',
+                                 'Content-Length': str(len(chunk))})
+                return r.fulfill(body=data, content_type='video/mp4',
+                    headers={'Accept-Ranges': 'bytes', 'Content-Length': str(len(data))})
+            if r.request.method == 'DELETE':
+                releases.append(path)
+            return r.fulfill(json={'state': 'pending', 'frames': [], 'suggestions': [],
+                'relationships': [], 'narratives': [], 'discoveries': [], 'opportunities': [], 'compositions': []})
+        page.route('**/*', route)
+        page.goto('https://companion.test/')
+        page.locator('#open-media-library').click()
+        page.locator('#view-assets .asset-nav a[href="#asset-library"]').click()
+        page.locator('#assets-results').get_by_role('button', name='Add Portrait.mov to composition').click()
+        panel = page.locator('#composition-builder')
+        panel.get_by_text('Precise times').click()
+        panel.get_by_label('Precise source in').fill('1')
+        panel.get_by_label('Precise source out').fill('4')
+        panel.get_by_role('button', name='Apply', exact=True).click()
+        panel.get_by_text('Precise times').click()
+        panel = page.locator('#composition-builder')
+        card = panel.locator('.edit-viewer-card')
+        play = card.get_by_role('button', name='Play original video: Portrait.mov')
+        play.click()
+        prompt = card.get_by_role('group', name='iCloud preview approval')
+        expect(prompt).to_be_visible()
+        prompt.get_by_role('button', name='Not now').click()
+        assert not approvals
+        play.click()
+        prompt.get_by_role('button', name='Allow once').click()
+        video = card.locator('video:not([hidden])')
+        expect(video).to_be_visible()
+        page.wait_for_function('v => v.readyState >= 2', arg=video.element_handle())
+        video.evaluate('v => v.pause()')
+        strip = panel.locator('.edit-source-strip')
+        strip.scroll_into_view_if_needed()
+        box = strip.bounding_box()
+        strip.click(position={'x': box['width'] * .5, 'y': box['height'] / 2})
+        assert not errors, errors
+        page.wait_for_function('v => Math.abs(v.currentTime - 1.5) < .2', arg=video.element_handle(), timeout=5000)
+        assert video.evaluate("v => getComputedStyle(v).objectFit") == 'contain'
+        page.locator('#view-assets .asset-nav a[href="#asset-library"]').click()
+        expect(card.locator('video:not([hidden])')).to_have_count(0)
+        assert len(approvals) == 1 and releases
         browser.close()
