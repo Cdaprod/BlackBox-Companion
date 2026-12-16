@@ -63,6 +63,8 @@ with sync_playwright() as pw:
                                 overflow:document.documentElement.scrollWidth>innerWidth};
                     }""")
                     assert geometry['mediaWidth']>=.90*geometry['cardWidth'],geometry
+                    assert abs(geometry['mediaHeight']/geometry['mediaWidth']-9/16)<.02,geometry
+                    assert image.evaluate('el=>Math.abs(el.getBoundingClientRect().height-el.parentElement.getBoundingClientRect().height)<2')
                     assert geometry['clearHeight']>=.50*geometry['mediaHeight'],geometry
                     assert not geometry['overflow'],geometry
                     if width==390:assert geometry['mediaWidth']>=280,geometry

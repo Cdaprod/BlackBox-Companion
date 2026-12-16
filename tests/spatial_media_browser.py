@@ -54,30 +54,58 @@ with sync_playwright() as pw:
   cards=strip.locator('.immersive-card')
   cards.first.wait_for()
   for i in range(cards.count()):
-   cards.nth(i).evaluate('(el,frames)=>el.setPreviewFrames(frames)',frames)
+   cards.nth(i).evaluate('(el,frames)=>el.setPreviewFrames(frames)',[{**f,'jpeg':frames[(j+i)%len(frames)]['jpeg']} for j,f in enumerate(frames)])
   chooser=page.locator('#assets-related .scene-chooser').first
   if cards.count()>1:
    chooser.get_by_role('button',name='Emphasize scene 2').click()
    assert cards.nth(1).get_attribute('aria-current')=='true'
    assert cards.nth(1).get_attribute('data-preview-motion')=='idle'
   review=page.locator('#assets-related .spatial-sequence-tools').first.get_by_role('button',name='Review sampled scenes')
-  def pacing():
-   return page.evaluate('''()=>new Promise(resolve=>{let a=[],p=performance.now();function tick(t){
-    a.push(t-p);p=t;if(a.length<35)requestAnimationFrame(tick);else resolve(a.slice(1).sort((x,y)=>x-y))
-   }requestAnimationFrame(tick)})''')
-  idle=pacing() if width in (390,1440) else None
+  def pacing(active=False):
+   return page.evaluate('''active=>new Promise(resolve=>{
+    let intervals=[],previous=performance.now(),last='',transitions=0;
+    function tick(t){
+     intervals.push(t-previous);previous=t;
+     if(active){
+      const strip=document.querySelector('#assets-related .scene-strip');
+      const panel=strip?.querySelector('[data-spatial-state=active]');
+      const key=panel?String([...strip.children].indexOf(panel)):'';
+      if(key&&key!==last){transitions++;last=key}
+      const button=document.querySelector('#assets-related .spatial-sequence-tools button');
+      if(button?.textContent==='Review sampled scenes')button.click();
+     }
+     if(intervals.length< (active?480:300))requestAnimationFrame(tick);
+     else resolve({intervals:intervals.slice(1).sort((x,y)=>x-y),transitions})
+    }
+    requestAnimationFrame(tick)
+   })''',active)
+  idle=pacing()['intervals'] if width in (390,1440) else None
   before=len(requests);review.click()
   if idle:
-   active=pacing()
-   print(f'{width}px: idle p95 {idle[int(.95*(len(idle)-1))]:.1f}ms; active p95 {active[int(.95*(len(active)-1))]:.1f}ms',flush=True)
+   measured=pacing(True);active=measured['intervals']
+   assert measured['transitions']>=4,measured['transitions']
+   print(f'{width}px: idle p95 {idle[int(.95*(len(idle)-1))]:.1f}ms; active p95 {active[int(.95*(len(active)-1))]:.1f}ms; {measured["transitions"]} scene transitions',flush=True)
   page.wait_for_function("document.querySelector('#assets-related .scene-panel[data-spatial-state=active]')")
   anchors=cards.evaluate_all("els=>els.map(el=>el.offsetLeft)")
-  if os.getenv('SPATIAL_SCREENSHOT_DIR'):
-   dest=Path(os.environ['SPATIAL_SCREENSHOT_DIR']);dest.mkdir(parents=True,exist_ok=True)
-   page.screenshot(path=str(dest/f'spatial-{width}.png'),full_page=True)
+  dest=Path(os.environ['SPATIAL_SCREENSHOT_DIR']) if os.getenv('SPATIAL_SCREENSHOT_DIR') else None
+  if dest and width in (390,1440):
+   dest.mkdir(parents=True,exist_ok=True)
+   page.screenshot(path=str(dest/f'spatial-active-{width}.png'))
   status=page.locator('#assets-related .spatial-sequence-tools small').first
   status.wait_for()
   page.wait_for_function("document.querySelector('#assets-related .spatial-sequence-tools small').textContent.includes('Sample review complete')",timeout=10000)
+  if dest:
+   if cards.count()>1:
+    chooser.get_by_role('button',name='Emphasize scene 2').click()
+    page.wait_for_timeout(450)
+   dest.mkdir(parents=True,exist_ok=True)
+   images=cards.locator('.media-visual img')
+   for img in images.all():
+    img.evaluate('el=>el.decode().catch(()=>{})')
+   if width in (390,1440):
+    print('image state',width,images.evaluate_all('els=>els.map(e=>[e.hidden,e.naturalWidth,e.getAttribute("src")?.length])'),flush=True)
+   strip.screenshot(path=str(dest/f'spatial-stage-{width}.png'))
+   page.screenshot(path=str(dest/f'spatial-{width}.png'),full_page=True)
   assert cards.evaluate_all("els=>els.map(el=>el.offsetLeft)")==anchors
   assert not any(method=='POST' or '/video' in path or '/streams' in path for method,path in requests[before:])
   assert not page.evaluate('document.documentElement.scrollWidth>innerWidth')
