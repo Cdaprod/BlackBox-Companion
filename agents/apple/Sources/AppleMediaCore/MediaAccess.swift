@@ -118,6 +118,13 @@ public enum MediaAccess {
         }
     }
 
+    /// Exact original, network disabled. A nil value with networkRequired
+    /// is the only reason a scoped transfer worker may request acquisition.
+    public static func scopedLocalOriginal(_ asset:PHAsset,seconds:Double) async throws -> (AVURLAsset?,Bool) {
+        let (value,access)=try await localOriginal(asset,seconds:seconds)
+        return (access == .originalItemResolved ? value as? AVURLAsset:nil,access == .networkRequired)
+    }
+
     private static func advertisedH264Encoder() -> Bool? {
         #if os(macOS)
         var list: CFArray?

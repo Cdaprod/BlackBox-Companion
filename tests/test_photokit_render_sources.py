@@ -436,7 +436,8 @@ def test_render_waits_for_background_acquisition_without_expanding_policy(provid
     assert not list(sources.root.iterdir())
 
 
-def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monkeypatch):
+@pytest.mark.parametrize('jit',[False,'mixed','all_cloud'])
+def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monkeypatch,jit):
     from bridge.multitrack_render import build_track_render_plan
     from test_multitrack_render import draft
     import subprocess,struct,math
@@ -447,13 +448,50 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
     output=dict(container='mp4',width=320,height=180,fit='contain')
     plan=build_track_render_plan(d,output)
     before={asset:file_digest(path) for asset,path in paths.items()}
-    sources.issue(plan,True)
+    if jit:
+        from bridge.photokit_render_sources import TrackConfirm,ManagedSourceApproval
+        d.update(draft_id='d'*64,revision_id='e'*64)
+        d['content']['profile']='personal_story'
+        monkeypatch.setattr(native.production,'_read_track_revision',lambda *args:d)
+        with native.r.db() as db:
+            db.execute('INSERT INTO editorial_track_drafts VALUES(?,?,?,?)',(d['draft_id'],'fixture',d['revision_id'],time.time()))
+        plan=build_track_render_plan(d,output)
+        cloud=set(paths) if jit=='all_cloud' else {next(iter(paths))}
+        approval=TrackConfirm(plan_id=plan['plan_id'],revision=d['revision_id'],confirmed=True,
+            mode='source_transfer',managed_confirmed=True,managed_sources=[ManagedSourceApproval(asset_id=a,revision='r1') for a in sorted(cloud)],
+            managed_max_source_bytes=8*1024**2,managed_total_bytes=len(cloud)*8*1024**2)
+        sources.claim(owner,jit_source_transfer=True)
+        assert sources.issue(plan,True,'source_transfer',approval)['jit_source_transfer']
+    else:sources.issue(plan,True)
     job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
     for _ in range(2):
-        source=claim(sources,owner)
+        if jit:
+            deadline=time.monotonic()+10
+            source=None
+            while time.monotonic()<deadline:
+                assert sources.claim(owner)['job'] is None
+                source=sources.claim(owner,jit_source_transfer=True)['job']
+                if source:break
+                time.sleep(.05)
+            assert source and source['jit_source_transfer'] and 'acquisition' not in source
+        else:source=claim(sources,owner)
         # At acquisition of the next source, no previous original may remain.
         assert len(list(sources.root.glob('*/source.mov')))==1
-        deliver(native,sources,owner,source,paths[source['asset_id']])
+        if jit:
+            pair=ManagedSourceApproval(asset_id=source['asset_id'],revision=source['revision'])
+            raw=paths[source['asset_id']].read_bytes()
+            assert source['network_approved']==(source['asset_id'] in cloud)
+            if source['network_approved']:
+                lease=sources.reserve_managed(owner,source['session_id'],pair)
+                native.acquisition.finish(owner,lease['id'],len(raw),'active')
+            else:
+                with pytest.raises(PermissionError):sources.reserve_managed(owner,source['session_id'],pair)
+            for offset in range(0,len(raw),CHUNK):
+                part=raw[offset:offset+CHUNK]
+                sources.chunk(owner,source['session_id'],Chunk(offset=offset,data=base64.b64encode(part).decode()))
+            assert sources.complete(owner,source['session_id'],Complete(bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))['state']=='ready'
+        else:deliver(native,sources,owner,source,paths[source['asset_id']])
     result=wait(service,job['job_id'])
     assert result['state']=='completed',result
     video=service.output(job['job_id'],'video')
@@ -488,6 +526,9 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
     service.release_temporary(job['job_id'])
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        if jit:
+            assert sorted(tuple(row) for row in db.execute("SELECT asset,state,actual FROM acquisition_leases"))==sorted(
+                (a,'completed',paths[a].stat().st_size) for a in cloud)
 
 
 def test_multitrack_pcm_fidelity_retains_phase_and_rejects_wrong_dialogue():

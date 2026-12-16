@@ -68,6 +68,7 @@ class NativeClaim(BaseModel):
     native_local: bool = False
     native_multitrack: bool = False
     native_managed: bool = False
+    jit_source_transfer: bool = False
 
 
 class Chunk(BaseModel):
@@ -278,6 +279,7 @@ class Lease:
     source_hashes: dict = field(default_factory=dict)
     failure_reason: str = 'unavailable'
     fidelity: dict|None=None
+    jit: bool=False
 
 
 class PhotoKitRenderSources:
@@ -291,6 +293,7 @@ class PhotoKitRenderSources:
         self.native_workers = {}
         self.multitrack_workers = {}
         self.managed_workers = {}
+        self.jit_workers = {}
         self.grant = None
         root = Path(root)
         if not root.is_absolute() or root.is_symlink():
@@ -387,7 +390,14 @@ class PhotoKitRenderSources:
                 raise PermissionError('Shared acquisition capability unavailable')
             native_mode=mode in ('native_local','native_managed')
             approved=set()
-            if mode=='native_managed':
+            # Explicit managed confirmation on a non-splice track transfer
+            # opts into the existing bounded interval-staging executor.
+            jit=bool(mode=='source_transfer' and approval and approval.managed_confirmed)
+            if jit:
+                if not multitrack or plan['plan'].get('splice_review'):
+                    raise ValueError('JIT transfer requires a non-splice multitrack plan')
+                self._native_report(db,plan) # current personal draft + bounded timeline
+            if mode=='native_managed' or jit:
                 if not approval or not approval.managed_confirmed:
                     raise PermissionError('Separate exact managed acquisition confirmation required')
                 if not cap['policy']['unmetered_only']:
@@ -412,30 +422,31 @@ class PhotoKitRenderSources:
                             and duration<=cap['policy']['max_source_seconds']
                             and (not native_mode or time.monotonic()-self.native_workers.get(a,float('-inf'))<120)
                             and (mode!='native_managed' or time.monotonic()-self.managed_workers.get(a,float('-inf'))<120)
-                            and (not native_mode or not multitrack or time.monotonic()-self.multitrack_workers.get(a,float('-inf'))<120)}
+                            and (not native_mode or not multitrack or time.monotonic()-self.multitrack_workers.get(a,float('-inf'))<120)
+                            and (not jit or time.monotonic()-self.jit_workers.get(a,float('-inf'))<120)}
                 if not eligible:
                     raise ValueError('Current eligible Photos source unavailable')
                 common = set(eligible) if common is None else common & set(eligible)
                 locations[identity]=eligible
-            if native_mode and not common:
-                raise ValueError('No common native encoder for all exact sources')
+            if (native_mode or jit) and not common:
+                raise ValueError('No common qualified native provider for all exact sources')
             if native_mode:
                 self._native_report(db,plan)
-            owner=sorted(common)[0] if native_mode else None
+            owner=sorted(common)[0] if native_mode or jit else None
             bound={identity:(owner,locations[identity][owner]) for identity in intervals} if owner else {}
             grant = {'id': secrets.token_hex(24), 'plan_id': plan['plan_id'],
                      'request_id': request_for(plan), 'revision': plan['plan']['composition_revision'],
                      'intervals': intervals, 'agents': bound, 'epoch': cap['epoch'],
-                     'mode':mode, 'native_owner':owner,'native_plan':plan if native_mode else None,
+                     'mode':mode, 'jit':jit,'native_owner':owner,'native_plan':plan if native_mode or jit else None,
                      'managed_approved':approved,'managed_attempts':{},
-                     'managed_total':approval.managed_total_bytes if mode=='native_managed' else 0,
+                     'managed_total':approval.managed_total_bytes if mode=='native_managed' or jit else 0,
                      'managed_reserved':0,
                      'expires': time.monotonic()+GRANT_SECONDS, 'state': 'issued', 'job_id': None}
             self.grant = grant
             return {'grant_id': grant['id'], 'plan_id': grant['plan_id'], 'request_id': grant['request_id'],
                     'revision': grant['revision'], 'expires_in': GRANT_SECONDS,
                     'source_count': len(intervals), 'temporary_processing_copy': mode=='source_transfer',
-                    'mode':mode, 'network_allowed':mode in ('source_transfer','native_managed'),
+                    'mode':mode, 'jit_source_transfer':jit,'network_allowed':mode in ('source_transfer','native_managed'),
                     'publication_allowed': False, 'original_modification_allowed': False}
 
     def _valid(self, plan_id, request_id, state):
@@ -448,7 +459,7 @@ class PhotoKitRenderSources:
             cap = self.acquisition.read(db)
             if cap['epoch'] != g['epoch'] or not self.acquisition.enabled(db):
                 return False
-            if g['mode'] in ('native_local','native_managed'):
+            if g['mode'] in ('native_local','native_managed') or g.get('jit'):
                 try:
                     self._native_report(db,g['native_plan'])
                 except ValueError:return False
@@ -479,7 +490,10 @@ class PhotoKitRenderSources:
             lease=self._active(owner,key)
             g=self.grant
             pair=(identity.asset_id,identity.revision)
-            if (not lease.native_output or not g or g['mode']!='native_managed'
+            jit=bool(g and g.get('jit') and lease.jit and not lease.native_output
+                     and lease.state=='claimed' and lease.received==0 and not lease.acquisition
+                     and pair==(lease.scope['asset_id'],lease.scope['revision']))
+            if (not g or not (jit or (lease.native_output and g['mode']=='native_managed'))
                     or g['native_owner']!=owner or pair not in g['managed_approved']
                     or pair in g['managed_attempts']):
                 raise PermissionError('Exact unused managed source approval required')
@@ -499,6 +513,11 @@ class PhotoKitRenderSources:
                     raise ValueError('Managed acquisition total exceeded')
                 reservation=self.acquisition.reserve(db,owner,*pair,'native_render')
                 if not reservation:raise ValueError('Shared acquisition admission unavailable')
+                if jit:
+                    updated=db.execute('UPDATE render_source_buffers SET acquisition=? WHERE id=? AND owner=? AND acquisition IS NULL',
+                                       (reservation['id'],key,owner))
+                    if updated.rowcount!=1:raise ValueError('Missing JIT transfer buffer reservation')
+            if jit:lease.acquisition=reservation
             g['managed_attempts'][pair]=reservation['id']
             g['managed_reserved']+=reservation['max_source_bytes']
             return reservation
@@ -578,22 +597,29 @@ class PhotoKitRenderSources:
                 with self.r.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     cap = self.acquisition.read(db)['policy']
-                    candidates = [(a,l,d) for a,l,d in self._source(db,identity)
+                    jit=bool(g.get('jit'))
+                    rows=self._source(db,identity,*g['agents'][identity]) if jit else self._source(db,identity)
+                    candidates = [(a,l,d) for a,l,d in rows
                                   if time.monotonic()-self.workers.get(a,float('-inf'))<120
+                                  and (not jit or time.monotonic()-self.jit_workers.get(a,float('-inf'))<120)
                                   and type(d) in (int,float) and max(b for _,b in scope['intervals_us'])<=d*1e6+1]
                     if not candidates:
                         raise ValueError('No current render-capable Photos agent')
                     owner, local, duration = candidates[0]
                     maximum = cap['max_source_bytes']
-                    acquisition = self.acquisition.reserve(db,owner,*identity,'render_source')
-                    if not acquisition:
+                    # JIT reserves only bridge staging initially. The worker
+                    # must try local originals with the network disabled.
+                    acquisition = {} if jit else self.acquisition.reserve(db,owner,*identity,'render_source')
+                    if jit:
+                        self.acquisition.reserve_buffer(db,key,self.root,maximum,owner)
+                    elif not acquisition:
                         active = db.execute("SELECT 1 FROM acquisition_leases WHERE state='active' AND expires>? LIMIT 1",
                                             (time.time(),)).fetchone()
                         if not active or time.monotonic() >= deadline:
                             raise ValueError('Shared acquisition resource admission unavailable')
                     else:
                         self.acquisition.reserve_buffer(db,key,self.root,maximum,owner,acquisition['id'])
-                if acquisition:
+                if jit or acquisition:
                     try:
                         directory = self.root/key
                         directory.mkdir(mode=0o700)
@@ -601,11 +627,12 @@ class PhotoKitRenderSources:
                         fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
                         os.close(fd)
                         lease = Lease(key,dict(scope),owner,local,acquisition,path,check,
-                                      time.monotonic()+min(LEASE_SECONDS,acquisition['expires_in']),duration)
+                                      time.monotonic()+min(LEASE_SECONDS,acquisition.get('expires_in',LEASE_SECONDS)),duration,
+                                      maximum=maximum,jit=jit)
                         self.sessions[key] = lease
                         g['agents'][identity]=(owner,local)
                     except BaseException:
-                        self._release(key,owner,acquisition['id'],0,'unused')
+                        self._release(key,owner,acquisition.get('id'),0,'unused')
                         raise
             if lease is None:
                 time.sleep(.25)
@@ -631,7 +658,7 @@ class PhotoKitRenderSources:
         finally:
             with self.lock:
                 # Retain accounting until cleanup has actually succeeded.
-                self._release(key,lease.owner,lease.acquisition['id'],0,
+                self._release(key,lease.owner,lease.acquisition.get('id'),0,
                               'completed' if lease.state=='ready' else 'failed')
                 self.sessions.pop(key,None)
 
@@ -683,13 +710,13 @@ class PhotoKitRenderSources:
             raise HTTPException(410,'Render source lease inactive')
         try:
             lease.check()
-            if not lease.native_output and lease.state!='ready' and not self.acquisition.active(owner,lease.acquisition['id']):
+            if not lease.native_output and lease.acquisition and lease.state!='ready' and not self.acquisition.active(owner,lease.acquisition['id']):
                 raise ValueError('Acquisition lease inactive')
         except Exception:
             raise HTTPException(410,'Render source lease inactive') from None
         return lease
 
-    def claim(self, owner, native_local=False,native_multitrack=False,native_managed=False):
+    def claim(self, owner, native_local=False,native_multitrack=False,native_managed=False,jit_source_transfer=False):
         with self.lock:
             now = time.monotonic()
             self.workers = {a:t for a,t in self.workers.items() if now-t<120}
@@ -700,9 +727,12 @@ class PhotoKitRenderSources:
             if native_local and native_managed:self.managed_workers[owner]=now
             self.multitrack_workers={a:t for a,t in self.multitrack_workers.items() if now-t<120}
             if native_local and native_multitrack:self.multitrack_workers[owner]=now
+            self.jit_workers={a:t for a,t in self.jit_workers.items() if now-t<120}
+            if jit_source_transfer:self.jit_workers[owner]=now
             for key, lease in self.sessions.items():
                 if (lease.owner!=owner or lease.state!='queued' or (lease.native_output and not native_local)
                         or (lease.native_output and self.grant and self.grant['mode']=='native_managed' and not native_managed)
+                        or (lease.jit and not jit_source_transfer)
                         or ('render' in lease.scope and not native_multitrack)):
                     continue
                 try:
@@ -713,6 +743,12 @@ class PhotoKitRenderSources:
                 if lease.native_output:
                     return {'job':{**lease.scope,'session_id':key,'mode':self.grant['mode'],
                                    'execution_grant':self.grant['id'],'max_bytes':lease.maximum}}
+                if lease.jit:
+                    pair=(lease.scope['asset_id'],lease.scope['revision'])
+                    return {'job':{**lease.scope,'session_id':key,'local_identifier':lease.local,
+                        'jit_source_transfer':True,'max_bytes':lease.maximum,
+                        'network_approved':pair in self.grant['managed_approved'],
+                        'execution_grant':self.grant['id']}}
                 return {'job': {**lease.scope,'session_id':key,'local_identifier':lease.local,
                     'acquisition':lease.acquisition,'execution_grant':self.grant['id']}}
             return {'job':None}
@@ -730,7 +766,7 @@ class PhotoKitRenderSources:
                 raw = base64.b64decode(body.data,validate=True)
             except ValueError:
                 raise HTTPException(422,'Invalid source chunk') from None
-            maximum=lease.maximum if lease.native_output else lease.acquisition['max_source_bytes']
+            maximum=lease.maximum if lease.native_output or lease.jit else lease.acquisition['max_source_bytes']
             if not raw or len(raw)>CHUNK or lease.received+len(raw)>maximum:
                 lease.state='failed'
                 raise HTTPException(413,'Render source exceeds bounded reservation')
@@ -778,22 +814,29 @@ class PhotoKitRenderSources:
                 raise HTTPException(409,'Unexpected native provenance for source transfer')
             with self.r.db() as db:
                 db.execute('BEGIN IMMEDIATE')
-                # Native posts an active actual-byte receipt before transfer.
-                row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
-                                 (lease.acquisition['id'],owner)).fetchone()
-                if (not row or row[0]!=body.bytes
-                        or not self.acquisition.active_in(db,owner,lease.acquisition['id'])):
-                    lease.state='failed'
-                    raise HTTPException(409,'Missing matching acquisition byte receipt')
-                # Transfer the existing reservation atomically. Releasing it in
-                # a separate transaction lets another scheduler admit bytes
-                # before this retained processing copy is accounted for.
-                updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition=?',
-                                   (body.bytes,key,str(self.root),lease.acquisition['id']))
-                if updated.rowcount!=1:
-                    raise ValueError('Missing retained source reservation')
-                db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
-                           (lease.acquisition['id'],owner))
+                if lease.jit and not lease.acquisition:
+                    # Network-disabled original was read directly; no local
+                    # acquisition reservation or source-byte charge is created.
+                    updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition IS NULL',
+                                       (body.bytes,key,str(self.root)))
+                    if updated.rowcount!=1:raise ValueError('Missing local JIT transfer reservation')
+                else:
+                    # Native posts an active actual-byte receipt before transfer.
+                    row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
+                                     (lease.acquisition['id'],owner)).fetchone()
+                    if (not row or row[0]!=body.bytes
+                            or not self.acquisition.active_in(db,owner,lease.acquisition['id'])):
+                        lease.state='failed'
+                        raise HTTPException(409,'Missing matching acquisition byte receipt')
+                    # Transfer the existing reservation atomically. Releasing it in
+                    # a separate transaction lets another scheduler admit bytes
+                    # before this retained processing copy is accounted for.
+                    updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition=?',
+                                       (body.bytes,key,str(self.root),lease.acquisition['id']))
+                    if updated.rowcount!=1:
+                        raise ValueError('Missing retained source reservation')
+                    db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
+                               (lease.acquisition['id'],owner))
             lease.state='ready'
             return {'state':'ready','bytes':body.bytes}
 
@@ -902,7 +945,7 @@ def install(app, native, require_auth, output, root):
 
     @app.post('/api/media/agent/render-sources/claim')
     def claim(req:Request,body:NativeClaim|None=None):
-        return sources.claim(native.authenticate(req),bool(body and body.native_local),bool(body and body.native_multitrack),bool(body and body.native_managed))
+        return sources.claim(native.authenticate(req),bool(body and body.native_local),bool(body and body.native_multitrack),bool(body and body.native_managed),bool(body and body.jit_source_transfer))
 
     @app.post('/api/media/agent/render-sources/{key}/managed')
     def managed(req:Request,key:str,body:ManagedSourceApproval):

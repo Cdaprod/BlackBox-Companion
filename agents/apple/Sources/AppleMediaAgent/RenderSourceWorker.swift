@@ -50,12 +50,9 @@ import AppleMediaCore
               let intervals=job["intervals_us"] as? [[Int]],!intervals.isEmpty,
               intervals.allSatisfy({$0.count==2 && $0[0]>=0 && $0[1]>$0[0]}),
               let end=intervals.map({$0[1]}).max(),
-              let grant=job["acquisition"] as? [String:Any],
-              let acquisitionID=grant["id"] as? String,hex(acquisitionID,48),
-              let maximum=grant["max_source_bytes"] as? Int,
-              (8*1024*1024...1024*1024*1024).contains(maximum),
-              grant["network_allowed"] as? Bool == true,
-              let unmetered=grant["unmetered_only"] as? Bool else {throw Failure.invalid}
+              let assetID=job["asset_id"] as? String else {throw Failure.invalid}
+        let jit=job["jit_source_transfer"] as? Bool == true
+        if jit && job["acquisition"] != nil {throw Failure.invalid}
         let route="api/media/agent/render-sources/"+key
         func current() -> PHAsset? {
             let auth=PHPhotoLibrary.authorizationStatus(for:.readWrite)
@@ -73,45 +70,93 @@ import AppleMediaCore
         }
         try await active()
         guard let asset=current() else {throw Failure.unavailable}
-        let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered)}
-        let watchdog=Task {
-            while !Task.isCancelled {
-                do {try await Task.sleep(nanoseconds:1_000_000_000);try await active()}
-                catch {if !Task.isCancelled {worker.cancel()};return}
+        var grant=job["acquisition"] as? [String:Any]
+        var sourceURL:URL?
+        var localReference:AVURLAsset?
+        defer {withExtendedLifetime(localReference){}}
+        var maximum:Int=0
+        if jit {
+            guard let bound=job["max_bytes"] as? Int,(8*1024*1024...256*1024*1024).contains(bound),
+                  let allowed=job["network_approved"] as? Bool,
+                  !PHAssetResource.assetResources(for:asset).contains(where:{$0.type == .adjustmentData || $0.type == .fullSizeVideo})
+            else {throw Failure.invalid}
+            maximum=bound
+            let (local,networkRequired)=try await MediaAccess.scopedLocalOriginal(asset,seconds:12)
+            try await active()
+            if let local {localReference=local;sourceURL=local.url}
+            else {
+                guard allowed,networkRequired else {throw Failure.unavailable}
+                grant=try await client.post(route+"/managed",["asset_id":assetID,"revision":revision],timeout:10)
             }
         }
-        defer {watchdog.cancel()}
-        let source=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
-        defer {source.cleanup()}
-        try await active()
-        _=try await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",
-                                ["actual_bytes":source.bytes,"state":"active"],timeout:5)
-        guard source.bytes>0,source.bytes<=maximum else {throw Failure.invalid}
-        let file=try FileHandle(forReadingFrom:source.url)
-        defer {try? file.close()}
-        var digest=SHA256()
-        var offset=0
-        while offset<source.bytes {
+        var managed:ManagedAcquisition.Source?
+        var acquisitionID:String?
+        var size=0
+        do {
+            if sourceURL==nil {
+                guard let grant,let id=grant["id"] as? String,hex(id,48),
+                      let limit=grant["max_source_bytes"] as? Int,
+                      (8*1024*1024...1024*1024*1024).contains(limit),
+                      !jit || limit<=maximum,
+                      grant["network_allowed"] as? Bool == true,
+                      let unmetered=grant["unmetered_only"] as? Bool else {throw Failure.invalid}
+                acquisitionID=id;maximum=limit
+                let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:limit,unmeteredOnly:unmetered,renderLease:jit ? id:nil)}
+                let watchdog=Task {
+                    while !Task.isCancelled {
+                        do {try await Task.sleep(nanoseconds:1_000_000_000);try await active()}
+                        catch {if !Task.isCancelled {worker.cancel()};return}
+                    }
+                }
+                defer {watchdog.cancel()}
+                let source=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+                managed=source;sourceURL=source.url;size=source.bytes
+                try await active()
+                _=try await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                    ["actual_bytes":size,"state":"active"],timeout:5)
+            }
+            guard let url=sourceURL else {throw Failure.unavailable}
+            if managed==nil {size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0}
+            guard size>0,size<=maximum else {throw Failure.invalid}
+            let file=try FileHandle(forReadingFrom:url)
+            defer {try? file.close()}
+            var digest=SHA256(),offset=0
+            while offset<size {
+                try await active()
+                guard let bytes=try file.read(upToCount:min(512*1024,size-offset)),!bytes.isEmpty
+                else {throw Failure.unavailable}
+                digest.update(data:bytes)
+                let reply=try await client.post(route+"/chunk",["offset":offset,"data":bytes.base64EncodedString()],timeout:15)
+                offset+=bytes.count
+                guard reply["offset"] as? Int == offset else {throw Failure.inactive}
+            }
+            guard (try file.read(upToCount:1) ?? Data()).isEmpty else {throw Failure.invalid}
+            try file.close()
             try await active()
-            guard let bytes=try file.read(upToCount:min(512*1024,source.bytes-offset)),!bytes.isEmpty
-            else {throw Failure.unavailable}
-            digest.update(data:bytes)
-            let reply=try await client.post(route+"/chunk",["offset":offset,"data":bytes.base64EncodedString()],timeout:15)
-            offset+=bytes.count
-            guard reply["offset"] as? Int == offset else {throw Failure.inactive}
+            if let source=managed {
+                if jit,let id=acquisitionID {
+                    guard ManagedAcquisition.removeRenderCopy(id) else {throw Failure.cleanup}
+                } else {
+                    source.cleanup()
+                    guard !FileManager.default.fileExists(atPath:source.url.deletingLastPathComponent().path)
+                    else {throw Failure.cleanup}
+                }
+            }
+            try await active()
+            let hash=digest.finalize().map {String(format:"%02x",$0)}.joined()
+            let result=try await client.post(route+"/complete",
+                ["bytes":offset,"sha256":hash,"native_copy_removed":true],timeout:10)
+            guard result["state"] as? String == "ready",result["bytes"] as? Int == offset
+            else {throw Failure.inactive}
+        } catch {
+            if jit,let id=acquisitionID {
+                if ManagedAcquisition.removeRenderCopy(id) {
+                    _=try? await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                        ["actual_bytes":size,"state":"failed"],timeout:5)
+                }
+            } else {managed?.cleanup()}
+            throw error
         }
-        guard (try file.read(upToCount:1) ?? Data()).isEmpty else {throw Failure.invalid}
-        try file.close()
-        try await active()
-        source.cleanup()
-        guard !FileManager.default.fileExists(atPath:source.url.deletingLastPathComponent().path)
-        else {throw Failure.cleanup}
-        try await active()
-        let hash=digest.finalize().map {String(format:"%02x",$0)}.joined()
-        let result=try await client.post(route+"/complete",
-            ["bytes":offset,"sha256":hash,"native_copy_removed":true],timeout:10)
-        guard result["state"] as? String == "ready",result["bytes"] as? Int == offset
-        else {throw Failure.inactive}
     }
 
     private static func encodeLocal(_ raw:[String:Any],client:CompanionClient,

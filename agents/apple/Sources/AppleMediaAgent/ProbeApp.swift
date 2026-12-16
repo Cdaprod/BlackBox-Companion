@@ -502,14 +502,18 @@ import Darwin
             await RenderSourceWorker.recoverManagedCopies(client)
             let reply:[String:Any]
             do {
-                reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable,"native_managed":localReviewAvailable],timeout:5)
+                reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable,"native_managed":localReviewAvailable,"jit_source_transfer":localReviewAvailable],timeout:5)
             } catch CompanionClient.ClientError.response(422) {
                 // Older bridge schema rejected the request before claiming work.
                 // Preserve rollback compatibility; do not retry ambiguous transport failures.
-                reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable],timeout:5)
+                do {
+                    reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable,"native_managed":localReviewAvailable],timeout:5)
+                } catch CompanionClient.ClientError.response(422) {
+                    reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable],timeout:5)
+                }
             }
             guard let job=reply["job"] as? [String:Any] else {return false}
-            let local=["native_local","native_managed"].contains(job["mode"] as? String ?? "")
+            let local=["native_local","native_managed"].contains(job["mode"] as? String ?? "") || job["jit_source_transfer"] as? Bool == true
             do {
                 try await RenderSourceWorker.process(job,client:client,permitted:{self.photosAuthorized && !self.updateRequested &&
                     !self.previewLoading && (!local || self.localReviewAvailable)})
