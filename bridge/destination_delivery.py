@@ -311,6 +311,12 @@ class DestinationDeliveries:
                         with self.r.db() as db:self._save_claim(db,key,value)
                     result=self.adapter.transfer(source,binding,check,progress)
                     check()
+                    # Do not promote an adapter return into verified delivery unless
+                    # the readback receipt independently matches the exact artifact.
+                    verification=result.get('verification') if isinstance(result,dict) else None
+                    if (not isinstance(verification,dict) or type(verification.get('bytes')) is not int
+                            or verification['bytes']!=binding['bytes'] or verification.get('sha256')!=binding['sha256']):
+                        raise ValueError('Destination readback receipt differs from artifact binding')
                 value.update(state='completed',remote_verification=True,remote=result,bytes_sent=binding['bytes'],retry='none')
                 with self.r.db() as db:self._save_claim(db,key,value)
             return value

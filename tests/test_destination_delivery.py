@@ -234,3 +234,21 @@ def test_destination_policy_revocation_stops_upload(delivery):
     result=f.service.deliver(f.revision,f.job_id,token)
     assert result['state']=='cancelled' and not result['remote_verification']
     assert not f.peer.files and 'rename' not in f.peer.commands
+
+
+@pytest.mark.parametrize('defect', ['missing', 'wrong-size', 'wrong-digest', 'boolean-size'])
+def test_adapter_readback_receipt_must_match_exact_binding(delivery, defect):
+    f=delivery
+    verification={'bytes':f.job['artifact']['bytes'],'sha256':f.job['artifact']['sha256']}
+    if defect=='missing': verification=None
+    elif defect=='wrong-size': verification['bytes']-=1
+    elif defect=='wrong-digest': verification['sha256']='0'*64
+    else: verification['bytes']=True
+    # A successful adapter return is not itself proof of verified delivery.
+    f.adapter.transfer=lambda source,binding,check,progress: {
+        'remote_name':'fixture.mp4','verification':verification,'already_present':False}
+    result=f.service.deliver(f.revision,f.job_id,grant(f))
+    assert result['state']=='failed'
+    assert result['remote_verification'] is False
+    assert result['retry']=='review_required'
+    assert f.leases==['acquired','released']
