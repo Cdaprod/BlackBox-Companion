@@ -23,7 +23,7 @@ public struct CompanionClient: Equatable {
         return URLSession(configuration:config,delegate:NoRedirect(),delegateQueue:nil)
     }
     private static let controlSessions:[TimeInterval:URLSession] =
-        Dictionary(uniqueKeysWithValues:[5.0,8.0,25.0,45.0].map {($0,makeSession($0))})
+        Dictionary(uniqueKeysWithValues:[5.0,8.0,15.0,25.0,45.0].map {($0,makeSession($0))})
 
     public func post(_ path:String, _ body:[String:Any]=[:], timeout:TimeInterval?=nil) async throws -> [String:Any] {
         var request=URLRequest(url:base.appendingPathComponent(path))
