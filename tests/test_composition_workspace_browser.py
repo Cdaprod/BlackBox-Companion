@@ -146,6 +146,8 @@ def test_real_video_review_reports_missing_following_source(tmp_path):
         page.route('**/*', route)
         page.goto('https://companion.test/')
         page.locator('#open-media-library').click()
+        page.get_by_text('Discovery tools & saved themes', exact=True).click()
+        page.get_by_text('Creative channel & saved Keeps', exact=True).click()
         page.locator('#cut-channel').get_by_role('button', name='Discover Cuts').click()
         page.locator('#cut-channel').get_by_role('button', name='Play Cut', exact=True).click()
         dialog = page.get_by_role('dialog')
@@ -221,3 +223,44 @@ def test_source_tray_builds_reordered_three_clip_composition():
             assert [x['start'] for x in submitted] == [0, 1, 2]
             assert saved[0]['selection_ids'] == ['1' * 64, '3' * 64, '2' * 64]
             browser.close()
+
+
+def test_media_shelf_reveals_source_tools_without_covering_poster():
+    asset = dict(asset_id='a' * 64, revision='r1', filename='Story.mov',
+                 source='apple_photos', media_type='video', duration=10,
+                 context={'description': 'A workshop recording'})
+    with sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'), headless=True)
+        page = browser.new_page(viewport={'width': 390, 'height': 844})
+        def route(r):
+            path = urlsplit(r.request.url).path
+            if path == '/':
+                return r.fulfill(body=(ROOT / 'blackbox-portable-dashboard.html').read_text(), content_type='text/html')
+            if path.endswith('.js'):
+                return r.fulfill(body='', content_type='application/javascript')
+            if path == '/api/media/narratives':
+                return r.fulfill(json={'narratives': [{'asset': asset, 'excerpt': 'A spoken story',
+                    'basis': 'Machine transcript', 'segments': []}]})
+            return r.fulfill(json={'state': 'pending', 'frames': [], 'relationships': [],
+                                   'suggestions': [], 'discoveries': [], 'opportunities': []})
+        page.route('**/*', route)
+        page.goto('https://companion.test/')
+        page.locator('#open-media-library').click()
+        page.locator('#view-assets .asset-nav a[href="#asset-narrative-section"]').click()
+        card = page.locator('#assets-narratives .immersive-card').first
+        toggle = card.get_by_role('button', name='Show source details and evidence')
+        card.evaluate('''el => {
+            const jpeg = document.createElement('canvas').toDataURL('image/jpeg').split(',')[1];
+            el.setPreviewFrames(Array.from({length: 10}, (_, i) => ({seconds: i, jpeg})));
+        }''')
+        expect(card.locator('.shared-filmstrip img')).to_have_count(6)
+        assert card.evaluate('el => el.selectPreviewFrame(5)')
+        assert card.locator('.media-visual img').get_attribute('data-source-seconds') == '9'
+        toggle.click()
+        expect(card.get_by_role('button', name='Hide source details and evidence')).to_have_attribute('aria-expanded', 'true')
+        card.get_by_text('Audio and speech evidence').click()
+        expect(card.get_by_role('button', name='Show audio envelope')).to_be_visible()
+        expect(card.get_by_role('button', name='Add Story.mov to composition')).to_be_visible()
+        card.get_by_role('button', name='Hide source details and evidence').click()
+        expect(card).to_have_attribute('data-expanded', 'false')
+        browser.close()
