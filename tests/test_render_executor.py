@@ -170,6 +170,42 @@ def test_default_application_has_no_execution_authority(studio):
         assert response.status_code==403
 
 
+
+def test_render_admission_busy_releases_mutex_and_has_no_job(studio):
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    with native.r.db() as writer:
+        writer.execute('BEGIN IMMEDIATE')
+        with pytest.raises(ValueError,match='Render admission busy'):
+            service.submit(revision,plan['plan_id'],True)
+        assert not service.lock.locked()
+        assert not service.tasks and not service.cancellations and not service._workers
+        assert writer.execute('SELECT count(*) FROM render_jobs').fetchone()[0]==0
+    job=service.submit(revision,plan['plan_id'],True)
+    assert wait(service,job['job_id'])['state']=='completed'
+
+
+def test_registration_cleanup_contention_releases_mutex(studio,monkeypatch):
+    import sqlite3
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    original=service._save
+    def save(job,**changes):
+        if changes.get('state')=='cancelled':
+            raise sqlite3.OperationalError('database is locked')
+        return original(job,**changes)
+    def fail_registration(*args):
+        raise RuntimeError('registration interrupted')
+    monkeypatch.setattr(service,'_save',save)
+    monkeypatch.setattr(service,'_register_worker',fail_registration)
+    with pytest.raises(RuntimeError,match='registration interrupted'):
+        service.submit(revision,plan['plan_id'],True)
+    assert not service.lock.locked()
+    assert not service.tasks and not service.cancellations and not service._workers
+
+
 @pytest.mark.parametrize('temporary',[False,True])
 def test_browser_composition_render_and_continuous_review(studio,temporary):
     """Real HTML -> actual API -> generated inputs -> encoder -> browser video."""

@@ -610,6 +610,30 @@ class RenderExecutor:
                 self.tasks[key]=task
                 task.start()
 
+    def _queue_admitted(self,job,plan,request,event):
+        """Release admission even when the SQLite writer is unavailable."""
+        import sqlite3
+        key=job['job_id']
+        saved=False
+        try:
+            self._save(job)
+            saved=True
+            task=threading.Thread(target=self._run,args=(job,plan,request,event),daemon=True)
+            self._register_worker(key,event,task)
+        except BaseException as error:
+            self.cancellations.pop(key,None);self.tasks.pop(key,None);self._workers.pop(key,None)
+            try:
+                # A failed initial insert has no durable job to cancel.
+                if saved:self._save(job,state='cancelled',error='Executor admission interrupted')
+            except Exception as cleanup:
+                error.add_note('Render admission cleanup failed: '+type(cleanup).__name__)
+            finally:
+                self.lock.release()
+            if (not saved and isinstance(error,sqlite3.OperationalError)
+                    and getattr(error,'sqlite_errorcode',0)&255 in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):
+                raise ValueError('Render admission busy; a fresh execution grant is required') from error
+            raise
+
     def shutdown(self,timeout=10):
         """Stop admission, cancel owned work, and bound worker retirement."""
         if type(timeout) not in (int,float) or not 0<timeout<=30:
@@ -666,15 +690,7 @@ class RenderExecutor:
         job = {'job_id':key, 'revision':revision, 'plan_id':plan_id,
                'request_id':request['request_id'], 'mode':mode, 'state':'queued', 'progress':0.,
                'error':None, 'media_written':False, 'publishing_allowed':False}
-        try:
-            self._save(job)
-            task = threading.Thread(target=self._run, args=(job, plan, request, event), daemon=True)
-            self._register_worker(key,event,task)
-        except BaseException:
-            self.cancellations.pop(key,None);self.tasks.pop(key,None);self._workers.pop(key,None)
-            self._save(job,state='cancelled',error='Executor admission interrupted')
-            self.lock.release()
-            raise
+        self._queue_admitted(job,plan,request,event)
         return self.status(key)
 
     def submit_tracks(self, draft_id, revision, plan_id, confirmed, output=None,mode='source_transfer'):
@@ -695,14 +711,7 @@ class RenderExecutor:
         self._admit()
         key=uuid.uuid4().hex
         job={'job_id':key,'revision':revision,'plan_id':plan_id,'request_id':request['request_id'],'state':'queued','progress':0.,'error':None,'media_written':False,'publishing_allowed':False,'kind':'editorial_multitrack_render','mode':mode}
-        try:
-            self._save(job)
-            task=threading.Thread(target=self._run,args=(job,plan,request,event),daemon=True)
-            self._register_worker(key,event,task)
-        except BaseException:
-            self.cancellations.pop(key,None);self.tasks.pop(key,None);self._workers.pop(key,None)
-            self._save(job,state='cancelled',error='Executor admission interrupted')
-            self.lock.release();raise
+        self._queue_admitted(job,plan,request,event)
         return self.status(key)
 
     def cancel(self, key):

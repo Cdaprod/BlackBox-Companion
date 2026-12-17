@@ -469,6 +469,17 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
         sources.claim(owner,jit_source_transfer=True)
         assert sources.issue(plan,True,'source_transfer',approval)['jit_source_transfer']
     else:sources.issue(plan,True)
+    if jit=='all_cloud':
+        # Exercise the actual guarded track submission with competing SQLite writer.
+        with native.r.db() as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            with pytest.raises(ValueError,match='Render admission busy'):
+                service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+            assert writer.execute('SELECT count(*) FROM render_jobs').fetchone()[0]==0
+            assert writer.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+        assert sources.grant is None and not service.lock.locked()
+        assert not service.tasks and not service.cancellations and not service._workers
+        assert sources.issue(plan,True,'source_transfer',approval)['jit_source_transfer']
     job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
     for _ in range(2):
         if jit:
