@@ -546,13 +546,13 @@ def test_short_dialogue_keeps_minimum_pcm_window(monkeypatch):
     from bridge import render_executor as renderer
     import random
     rng=random.Random(84)
-    samples=tuple(rng.uniform(-.3,.3) for _ in range(3840))
+    samples=tuple(rng.uniform(-.3,.3) for _ in range(6400))
     calls=[]
     def read(path,start,length,check):
         calls.append((start,length))
         return samples
     monkeypatch.setattr(renderer,'_fidelity_pcm',read)
-    for duration in (468000,239999):
+    for duration in (468000,279999,239999):
         segment={'duration':duration,'source_interval':{'start':4500000,'end':4500000+duration},
                  'timeline_start':1200000,'source':{}}
         verifier=renderer.ScopedTrackFidelity({'output':{'width':1280,'height':720},
@@ -560,7 +560,7 @@ def test_short_dialogue_keeps_minimum_pcm_window(monkeypatch):
         verifier.collect(0,segment,'dialogue',None,'a'*64,lambda:None)
         result=verifier.finish(None,{'sha256':'b'*64},lambda:None)
         assert result['status']==('sampled_match' if duration==468000 else 'inconclusive')
-    assert calls==[(4614000,240000),(1314000,240000)]
+    assert calls==[(4534000,400000),(1234000,400000)]
 
 
 def test_multitrack_pcm_fidelity_retains_phase_and_rejects_wrong_dialogue():

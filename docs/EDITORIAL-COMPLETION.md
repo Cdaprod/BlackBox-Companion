@@ -1,5 +1,11 @@
 # Editorial intelligence completion register
 
+## 2026-12-17 UTC · four-source JIT and browser export · 14/20 retained
+
+- EDIT-03. Job 14d5db9a84a04dc682ac05d4deda513f ran once with source_transfer on plan 6636270fb50b17b5327ba47b9bf6166f35215e6661d436fd5bd6272b74f734c6. All four originals transferred, including the 240273061-byte 9ebe653a original. Only 1e2e31fb required a new managed acquisition (5121073 bytes). No new native_managed run. Artifact c8316378875849dd5cd718a8cf3d304f7d0efd01fb40e788282e9bb8760c177a. All nine picture samples matched (maximum 29432 ppm, B-roll 1944/5353/4351 ppm, limit 80000). Dialogue 1 and 3 matched at zero lag. The 468 ms middle segment selected a 234 ms window below the 240 ms minimum. Overall inconclusive. Subsequent window correction requires fresh scoped execution to verify.
+- EDIT-04. Handoff 7f834fd29c8d7429dad81f57d473cfa6 verified authenticated attachment, 820923 bytes, SHA-256, lineage, full decode, timing, framing and sample evidence. 1280x720 H.264, 90 frames over 3 s, AAC 48 kHz over 2.988 s. Released derivative with receipt retained and zero temporary accounting (29064703031ed615f0bd8b11207d5cb4). Profile-free download and optional contain-format exports shipped in ed97137, 109 tests passed (ec4a5bd2743e779c70be3fe52123c33e). No automatic timeline edits, platform publication, network delivery or commercial clearance. Actual profile adaptations remain unverified.
+- AUD-04/05. Of 233 authorized music/orchestra sources with capture timestamps, ten had overlapping capture windows. Four pairs had comparable observations. Three spectral matches were flagged shared_origin_suspected, none independently verified. Preserve recording gaps. MCP-01 connected catalog exposes six portfolio tools. UI-01 still requires physical-device evidence.
+
 Updated 2026-12-15. Active engineering with Handoff continuity. This register is an acceptance plan, not a declaration of completion. Refer to docs/MULTIMODAL-EDITORIAL-HANDOFF.md and current Handoff checkpoint for architecture and release details. All checks must be based on current runtime evidence.
 
 ## 2026-12-15 expanded independent-source audit and exact replacement review proposal — 14/20 unchanged

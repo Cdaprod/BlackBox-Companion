@@ -236,8 +236,10 @@ class ScopedTrackFidelity:
         if role=='picture':
             samples=[(d*i//4,_fidelity_picture(path,start+d*i//4,self.width,self.height,check)) for i in (1,2,3)] if d>=160000 else []
         else:
-            # Use an in-bounds 240 ms window when half the clip is too short.
-            length=min(d,1200000,max(240000,d//2))
+            # Match CompositionFidelity.swift, retaining 20 ms on each side of a cut.
+            length=min(1200000,d//2)
+            if length<240000 and d>=280000:
+                length=min(400000,d-40000)
             offset=(d-length)//2
             samples=[(offset,length,_fidelity_pcm(path,start+offset,length,check))] if length>=240000 else []
         self.samples[index]=(row,samples)
