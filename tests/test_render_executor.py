@@ -1,5 +1,6 @@
 """Actual generated-media execution in temporary storage; no Photos or model calls."""
 import hashlib
+import tempfile
 import json
 from pathlib import Path
 import subprocess
@@ -104,6 +105,33 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
             assert review['captions']['bytes']>0
             assert review['checks']['duration_preference_met'] is False
             if profile=='blackbox_stock':assert not review['checks']['independent_stock_interval']
+        export=route.replace('destination-review','destination-export')
+        def prepare(profile):
+            return client.get(route,headers=headers,params={'profile':profile}).json()
+        def body(profile):
+            return dict(profile=profile,review_id=prepare(profile)['review_id'],confirmed=True)
+        shorts=body('cdaprod_youtube_shorts')
+        assert client.post(export,json=shorts).status_code==401
+        assert client.post(export,headers=headers,json={**shorts,'confirmed':False}).status_code==403
+        assert client.post(export,headers=headers,json={**shorts,'profile':'personal_story'}).status_code==409
+        assert client.post(export,headers=headers,json=body('blackbox_stock')).status_code==409
+        for profile in ('cdaprod_youtube_shorts','davidcannan_facebook_reels','davidcannan_facebook_stories',
+                        'cdaprod_youtube_long_form','personal_story'):
+            spec=body(profile)
+            result=client.post(export,headers=headers,json=spec)
+            assert result.status_code==200,result.text[:100] if result.status_code!=200 else ''
+            assert result.headers['x-review-id']==spec['review_id']
+            assert result.headers['x-video-sha256']==hashlib.sha256(result.content).hexdigest()
+            assert result.headers['x-duration-preference']=='outside'
+            with tempfile.TemporaryDirectory() as root:
+                dest=Path(root)/'video.mp4';dest.write_bytes(result.content)
+                info=probe(dest);streams=info['streams']
+                assert {s['codec_type'] for s in streams}=={'video','audio'}
+                video=next(s for s in streams if s['codec_type']=='video')
+                assert (video['height']>video['width'])==(profile not in ('personal_story','cdaprod_youtube_long_form'))
+                assert abs(float(info['format']['duration'])-2)<.04
+                subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(dest),'-f','null','-'],check=True)
+            assert not list(service.root.glob('.work-*')) and not service.lock.locked()
         asset=native.r.get(job['asset_id'])
         assert asset['revision']==job['artifact']['sha256']
         assert native.r.resolve(asset['asset_id'])[1].is_file()

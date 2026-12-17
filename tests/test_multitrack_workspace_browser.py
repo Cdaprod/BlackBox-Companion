@@ -45,7 +45,12 @@ def test_splice_preview_save_grant_play_release(tmp_path):
                 elif path.endswith('/destination-review'):
                     result=dict(job_id=job,revision=revision,plan_id=plan,profile='cdaprod_youtube_shorts',artifact={'sha256':'8'*64},
                         artifact_verified=True,publication_authorized=False,rights_cleared=False,review_id='9'*64,
-                        checks={'aspect_preference_met':False},local_review_ready=False)
+                        checks={'aspect_preference_met':False,'duration_preference_met':False,'independent_stock_interval':True},local_review_ready=False)
+                elif path.endswith('/destination-export'):
+                    assert body==dict(profile='cdaprod_youtube_shorts',review_id='9'*64,confirmed=True)
+                    import hashlib
+                    raw=media.read_bytes()
+                    return r.fulfill(body=raw,content_type='video/mp4',headers={'X-Review-Id':'9'*64,'X-Video-SHA256':hashlib.sha256(raw).hexdigest(),'X-Video-Size':'720x1280','Content-Length':str(len(raw))})
                 elif path.endswith('/renders') or path.endswith('/'+job):
                     result=dict(job_id=job,revision=revision,plan_id=plan,state='completed',temporary=True,artifact_present=not released,playback_url='/api/media/renders/'+job+'/files/video',artifact={'sha256':'8'*64})
                 else:result={}
@@ -74,9 +79,14 @@ def test_splice_preview_save_grant_play_release(tmp_path):
             expect(page.get_by_text('Source transfer authorized · confirm render separately')).to_be_visible()
             page.get_by_role('button',name='Render saved tracks').click()
             expect(page.get_by_text('Temporary track render · Picture/dialogue fidelity not verified')).to_be_visible()
+            expect(page.get_by_label('Local delivery destination')).to_be_hidden()
+            page.get_by_text('Optional destination formats').click()
             page.get_by_label('Local delivery destination').select_option('cdaprod_youtube_shorts')
             page.get_by_role('button',name='Validate destination preparation').click()
-            expect(page.get_by_text('Adaptation required: aspect preference met · rights and platform delivery not verified')).to_be_visible()
+            expect(page.get_by_text('Fit to 720×1280 with padding',exact=False)).to_be_visible()
+            with page.expect_download() as download:
+                page.get_by_role('button',name='Prepare and download MP4').click()
+            assert download.value.path().read_bytes()==media.read_bytes()
             expect(page.get_by_role('button',name='Download destination review')).to_be_enabled()
             page.locator('video').evaluate('(v)=>{v.muted=true;return v.play()}')
             page.wait_for_function('document.querySelector("video").currentTime>0.25')

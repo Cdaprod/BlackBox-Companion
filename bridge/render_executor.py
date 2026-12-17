@@ -236,7 +236,9 @@ class ScopedTrackFidelity:
         if role=='picture':
             samples=[(d*i//4,_fidelity_picture(path,start+d*i//4,self.width,self.height,check)) for i in (1,2,3)] if d>=160000 else []
         else:
-            length=min(1200000,d//2);offset=(d-length)//2
+            # Use an in-bounds 240 ms window when half the clip is too short.
+            length=min(d,1200000,max(240000,d//2))
+            offset=(d-length)//2
             samples=[(offset,length,_fidelity_pcm(path,start+offset,length,check))] if length>=240000 else []
         self.samples[index]=(row,samples)
 
@@ -373,6 +375,60 @@ class RenderExecutor:
 
     def _output_accounting(self):
         return getattr(getattr(self.r,'native',None),'acquisition',None) if self.ephemeral else None
+
+    @contextmanager
+    def destination_export(self,key,review,check):
+        """Keep only one bounded derivative until its HTTP response finishes."""
+        checks=review['checks']
+        if (review['job_id']!=key or not checks['independent_stock_interval']
+                or not checks.get('sampled_track_fidelity_met',True)):
+            raise ValueError('Source fidelity or stock eligibility failed')
+        self._admit()
+        token=uuid.uuid4().hex
+        work=self.root/('.work-'+token)
+        try:
+            with self.artifact_lease(key,'video') as source:
+                artifact=review['artifact']
+                if self.status(key)['artifact']!=artifact:
+                    raise ValueError('Reviewed artifact changed')
+                width,height=artifact['width'],artifact['height']
+                path=source
+                if not checks['aspect_preference_met']:
+                    width,height=((1280,720) if review['aspect_preference']=='landscape' else (720,1280))
+                    limit=self._reserve_output(token)
+                    if shutil.disk_usage(self.root).free<limit+4*1024**2:
+                        raise ValueError('Insufficient temporary output space')
+                    work.mkdir(mode=0o700)
+                    path=work/'video.mp4'
+                    vf=(f'scale={width}:{height}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
+                        f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,setsar=1')
+                    checked_process(['ffmpeg','-nostdin','-v','error','-xerror','-threads','2','-i',str(source),
+                        '-map','0:v:0','-map','0:a:0?','-map_metadata','-1','-map_chapters','-1',
+                        '-vf',vf,'-c:v','libx264','-threads','2','-preset','veryfast','-crf','18',
+                        '-pix_fmt','yuv420p','-c:a','copy','-fs',str(limit),str(path)],check,timeout=300)
+                    if path.stat().st_size>=limit:
+                        raise ValueError('Output exceeded reservation')
+                result=probe(path,check)
+                video=[s for s in result['streams'] if s['codec_type']=='video']
+                audio=[s for s in result['streams'] if s['codec_type']=='audio']
+                original=result if path==source else probe(source,check)
+                duration=artifact['duration_us']/1e6
+                if (len(video)!=1 or video[0]['codec_name']!='h264'
+                    or (video[0]['width'],video[0]['height'])!=(width,height)
+                    or abs(float(video[0]['duration'])-duration)>.06
+                    or abs(float(result['format']['duration'])-duration)>.06
+                    or len(audio)!=sum(s['codec_type']=='audio' for s in original['streams'])
+                    or any(s['codec_name']!='aac' or abs(float(s['duration'])-duration)>.06
+                           or abs(float(s.get('start_time',0)))>.034 for s in audio)):
+                    raise ValueError('Destination media validation failed')
+                validate_decode(path,check)
+                yield path,file_digest(path,check),width,height
+        finally:
+            try:
+                if work.exists():shutil.rmtree(work)
+                self._release_output_reservation(token)
+            finally:
+                self.lock.release()
 
     def _reserve_output(self,key,native_local=False):
         accounting=self._output_accounting()

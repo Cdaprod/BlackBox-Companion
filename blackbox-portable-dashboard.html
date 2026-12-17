@@ -1594,19 +1594,48 @@ function destinationArtifactReview(job){
  panel.className='media-body';label.textContent='Local destination review ';select.setAttribute('aria-label','Local delivery destination');label.append(select);
  for(const [id,name] of [['personal_story','Personal story'],['cdaprod_youtube_long_form','YouTube long-form'],['cdaprod_youtube_shorts','YouTube Shorts'],['davidcannan_facebook_reels','Facebook Reels'],['davidcannan_facebook_stories','Facebook Stories'],['blackbox_stock','Independent BlackBox stock']]){const o=document.createElement('option');o.value=id;o.textContent=name;select.append(o)}
  status.setAttribute('role','status');review.type=download.type='button';review.className=download.className='btn';review.textContent='Validate destination preparation';download.textContent='Download destination review';download.disabled=true;
- let generation=0,receipt=null;
- const reset=()=>{generation++;receipt=null;download.disabled=true;review.disabled=false;status.textContent='Validate the existing artifact against the selected profile. No upload or publication.'};
+ const videoExport=document.createElement('button'),cancel=document.createElement('button');
+ videoExport.type=cancel.type='button';videoExport.className=cancel.className='btn';
+ videoExport.textContent='Prepare and download MP4';cancel.textContent='Cancel export';cancel.hidden=true;
+ let generation=0,receipt=null,controller=null;
+ const reset=()=>{generation++;controller?.abort();controller=null;cancel.hidden=true;videoExport.disabled=true;receipt=null;download.disabled=true;review.disabled=false;status.textContent='Validate the existing artifact against the selected profile. No upload or publication.'};
  select.onchange=reset;panel.dispose=reset;reset();
- review.onclick=async()=>{const g=++generation,profile=select.value;receipt=null;review.disabled=true;download.disabled=true;
+ review.onclick=async()=>{const g=++generation,profile=select.value;receipt=null;videoExport.disabled=true;review.disabled=true;download.disabled=true;
   try{const r=await requestBridge('/api/media/renders/'+job.job_id+'/destination-review?profile='+encodeURIComponent(profile));
    if(g!==generation||!panel.isConnected)return;
    if(r.job_id!==job.job_id||r.revision!==job.revision||r.plan_id!==job.plan_id||r.profile!==profile||r.artifact?.sha256!==job.artifact?.sha256||r.artifact_verified!==true||r.publication_authorized!==false||r.rights_cleared!==false||!/^[a-f0-9]{64}$/.test(r.review_id))throw Error('Destination review identity changed');
-   receipt=r;download.disabled=false;const misses=Object.entries(r.checks||{}).filter(([,ok])=>ok!==true).map(([name])=>name.replaceAll('_',' '));
-   status.textContent=(r.local_review_ready?'Local profile review passed':'Adaptation required: '+misses.join(', '))+' · rights and platform delivery not verified';
+   receipt=r;download.disabled=false;
+   videoExport.disabled=r.checks?.independent_stock_interval!==true||r.checks?.sampled_track_fidelity_met===false;
+   const guidance=[];
+   if(r.checks?.independent_stock_interval===false)guidance.push('Select a single independent stock interval');
+   if(r.checks?.sampled_track_fidelity_met===false)guidance.push('Resolve picture or dialogue fidelity first');
+   if(!videoExport.disabled&&!r.checks.aspect_preference_met)guidance.push(r.aspect_preference==='landscape'?'Fit to 1280×720 with padding':'Fit to 720×1280 with padding');
+   if(r.checks?.duration_preference_met===false)guidance.push('Outside preferred duration · full timeline retained');
+   status.textContent=(guidance.join(' · ')||'Local profile review passed')+' · rights and platform delivery not verified';
   }catch(e){if(g===generation&&panel.isConnected)status.textContent=e.message}finally{if(g===generation)review.disabled=false}
  };
  download.onclick=()=>{if(receipt)saveFile('destination-review-'+receipt.review_id.slice(0,12)+'.json','application/json',JSON.stringify(receipt,null,2))};
- panel.append(label,review,download,status);return panel
+ cancel.onclick=()=>controller?.abort();
+ videoExport.onclick=async()=>{
+  if(!receipt||videoExport.disabled||controller)return;
+  const g=generation,r=receipt,active=new AbortController();controller=active;
+  videoExport.disabled=review.disabled=true;cancel.hidden=false;status.textContent='Preparing local MP4…';
+  try{
+   const response=await fetch(bridgeConfig().url+'/api/media/renders/'+job.job_id+'/destination-export',{method:'POST',credentials:'same-origin',signal:active.signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({profile:r.profile,review_id:r.review_id,confirmed:true})});
+   const sha=response.headers.get('X-Video-SHA256'),size=Number(response.headers.get('Content-Length'));
+   if(response.status!==200||response.headers.get('X-Review-Id')!==r.review_id||!(/^[a-f0-9]{64}$/.test(sha||''))||!size||size>256*1024**2)throw Error('Export unavailable. Recheck the destination and available storage.');
+   const blob=await response.blob();
+   if(blob.size!==size)throw Error('Incomplete MP4');
+   if(g!==generation||!panel.isConnected||active.signal.aborted)return;
+   const url=URL.createObjectURL(blob),link=document.createElement('a');
+   link.href=url;link.download=r.profile+'-'+sha.slice(0,12)+'.mp4';panel.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+   status.textContent='Validated MP4 · '+response.headers.get('X-Video-Size')+' · download requested'+(r.checks.duration_preference_met?'':' · outside preferred duration');
+  }catch(e){if(g===generation)status.textContent=active.signal.aborted?'Export cancelled':e.message}
+  finally{if(g===generation){controller=null;cancel.hidden=true;review.disabled=videoExport.disabled=false}}
+ };
+ const options=document.createElement('details'),summary=document.createElement('summary');
+ summary.textContent='Optional destination formats';options.append(summary,label,review,videoExport,cancel,download,status);
+ panel.append(options);return panel
 }
 function savedTrackReview(draft){
  const panel=document.createElement('details'),title=document.createElement('summary'),status=document.createElement('p'),video=document.createElement('video');
@@ -1644,7 +1673,7 @@ function savedTrackReview(draft){
     status.textContent='Temporary track render · '+trackFidelitySummary(current);
     deliverables.replaceChildren();
     for(const [label,actual,expected] of [
-     ['Download review video',current.download_url,path+'?download=true'],
+     ['Download video',current.download_url,path+'?download=true'],
      ['Download render receipt',current.metadata_url,'/api/media/renders/'+id+'/files/metadata'],
      ['Download captions',current.captions_url,'/api/media/renders/'+id+'/files/captions']]){
      if(actual!==expected)continue;const link=document.createElement('a');link.className='btn';link.textContent=label;link.href=bridgeConfig().url+expected;link.download='';deliverables.append(link)

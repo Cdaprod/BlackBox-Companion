@@ -148,6 +148,12 @@ class ExecuteCompositionRender(ExecuteRender):
 class ExecuteTrackRender(ExecuteCompositionRender):
     revision:str=Field(pattern='^[a-f0-9]{64}$')
 
+class DestinationExport(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    profile:str=Field(min_length=1,max_length=80)
+    review_id:str=Field(pattern='^[a-f0-9]{64}$')
+    confirmed:bool=Field(strict=True)
+
 class SaveSeedDiscovery(BaseModel):
     model_config=ConfigDict(extra='forbid')
     revision:str=Field(min_length=1,max_length=128)
@@ -2209,6 +2215,7 @@ def install(app,production,require_auth):
                 manifest=json.loads(receipt.read_text(encoding='utf-8'))
                 artifact=job['artifact'];lineage=manifest['lineage']
                 if (manifest.get('artifact_verified') is not True or manifest.get('publishing_allowed') is not False
+                    or manifest.get('asset_id')!=digest(lineage)
                     or lineage.get('artifact')!=artifact or lineage.get('composition_revision')!=job['revision']
                     or lineage.get('plan_id')!=job['plan_id'] or lineage.get('request_id')!=job['request_id']):
                     raise ValueError('Render receipt identity changed')
@@ -2239,6 +2246,48 @@ def install(app,production,require_auth):
                 return {**binding,'review_id':digest(binding)}
         except (ValueError,KeyError,TypeError,OSError) as error:
             raise HTTPException(409,'Validated local artifact or destination receipt unavailable') from None
+
+    @app.post('/api/media/renders/{key}/destination-export')
+    def destination_export(req:Request,key:str,body:DestinationExport):
+        require_auth(req)
+        if not body.confirmed:raise HTTPException(403,'Explicit local export confirmation required')
+        review=local_destination_review(req,key,body.profile)
+        if review['review_id']!=body.review_id:
+            raise HTTPException(409,'Destination review changed')
+        from fastapi.responses import FileResponse,Response
+        from starlette.concurrency import run_in_threadpool
+        from contextlib import ExitStack
+        import asyncio,threading
+        service=executor()
+        class LocalExport(Response):
+            async def __call__(self,scope,receive,send):
+                stopped=threading.Event()
+                def check():
+                    if stopped.is_set() or service._closing:raise ValueError('Export cancelled')
+                async def disconnect():
+                    while True:
+                        if (await receive())['type']=='http.disconnect':
+                            stopped.set()
+                            return
+                watcher=asyncio.create_task(disconnect())
+                try:
+                    with ExitStack() as stack:
+                        try:
+                            path,sha,w,h=await run_in_threadpool(stack.enter_context,
+                                service.destination_export(key,review,check))
+                        except (ValueError,OSError,TimeoutError,KeyError):
+                            if not stopped.is_set():await Response(status_code=409)(scope,receive,send)
+                            return
+                        headers={'Cache-Control':'private, no-store','X-Review-Id':body.review_id,
+                            'X-Video-SHA256':sha,'X-Video-Size':f'{w}x{h}',
+                            'X-Duration-Preference':'met' if review['checks']['duration_preference_met'] else 'outside'}
+                        response=FileResponse(path,media_type='video/mp4',headers=headers,
+                            filename=f'{body.profile}-{sha[:12]}.mp4')
+                        await response({**scope,'headers':[(k,v) for k,v in scope['headers'] if k!=b'range']},receive,send)
+                finally:
+                    watcher.cancel()
+                    await asyncio.gather(watcher,return_exceptions=True)
+        return LocalExport()
 
     @app.get('/api/media/renders/{key}/files/{role}')
     def render_file(req:Request,key:str,role:str,download:bool=False):
