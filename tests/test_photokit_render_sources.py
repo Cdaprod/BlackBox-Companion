@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from bridge.acquisition_policy import AcquisitionPolicy, Update
 from bridge.transcription import NativeAudio
-from bridge.photokit_render_sources import install, Chunk, Complete, CHUNK, FidelityEvidence, bound_fidelity
+from bridge.photokit_render_sources import install, Chunk, Complete, CHUNK, JIT_CHUNK, FidelityEvidence, bound_fidelity
 from bridge.render_executor import probe, file_digest
 from test_render_executor import studio, wait
 
@@ -447,6 +447,12 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
     monkeypatch.setattr(native.production,'get_track_draft',lambda *args:d)
     output=dict(container='mp4',width=320,height=180,fit='contain')
     plan=build_track_render_plan(d,output)
+    if jit:
+        # A valid MP4 free box exercises a full negotiated chunk plus a tail
+        # without changing decoded media or checking in large fixture files.
+        for path in paths.values():
+            with path.open('ab') as f:
+                f.write(struct.pack('>I4s',JIT_CHUNK+8,b'free')+bytes(JIT_CHUNK))
     before={asset:file_digest(path) for asset,path in paths.items()}
     if jit:
         from bridge.photokit_render_sources import TrackConfirm,ManagedSourceApproval
@@ -474,6 +480,7 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
                 if source:break
                 time.sleep(.05)
             assert source and source['jit_source_transfer'] and 'acquisition' not in source
+            assert source['chunk_max_bytes']==JIT_CHUNK==4*CHUNK
         else:source=claim(sources,owner)
         # At acquisition of the next source, no previous original may remain.
         assert len(list(sources.root.glob('*/source.mov')))==1
@@ -486,9 +493,13 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
                 native.acquisition.finish(owner,lease['id'],len(raw),'active')
             else:
                 with pytest.raises(PermissionError):sources.reserve_managed(owner,source['session_id'],pair)
-            for offset in range(0,len(raw),CHUNK):
-                part=raw[offset:offset+CHUNK]
-                sources.chunk(owner,source['session_id'],Chunk(offset=offset,data=base64.b64encode(part).decode()))
+            assert len(raw)>JIT_CHUNK
+            with pytest.raises(HTTPException) as wrong:
+                sources.chunk(owner,source['session_id'],Chunk(offset=1,data=base64.b64encode(raw[:JIT_CHUNK]).decode()))
+            assert wrong.value.status_code==409
+            for offset in range(0,len(raw),JIT_CHUNK):
+                part=raw[offset:offset+JIT_CHUNK]
+                assert sources.chunk(owner,source['session_id'],Chunk(offset=offset,data=base64.b64encode(part).decode()))['offset']==offset+len(part)
             assert sources.complete(owner,source['session_id'],Complete(bytes=len(raw),
                 sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))['state']=='ready'
         else:deliver(native,sources,owner,source,paths[source['asset_id']])

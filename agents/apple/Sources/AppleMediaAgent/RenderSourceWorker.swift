@@ -53,6 +53,10 @@ import AppleMediaCore
               let assetID=job["asset_id"] as? String else {throw Failure.invalid}
         let jit=job["jit_source_transfer"] as? Bool == true
         if jit && job["acquisition"] != nil {throw Failure.invalid}
+        // Only the new bridge may advertise the bounded JIT chunk contract.
+        // Older bridges and non-JIT modes retain their existing wire behavior.
+        let largeJITChunks=jit && job["chunk_max_bytes"] as? Int == 2*1024*1024
+        let chunkMaximum=largeJITChunks ? 2*1024*1024 : 512*1024
         let route="api/media/agent/render-sources/"+key
         func current() -> PHAsset? {
             let auth=PHPhotoLibrary.authorizationStatus(for:.readWrite)
@@ -122,8 +126,13 @@ import AppleMediaCore
             defer {try? file.close()}
             var digest=SHA256(),offset=0
             while offset<size {
-                try await active()
-                guard let bytes=try file.read(upToCount:min(512*1024,size-offset)),!bytes.isEmpty
+                if largeJITChunks {
+                    // The authenticated chunk handler performs the same server
+                    // lease, grant, plan and acquisition check before writing.
+                    try Task.checkCancellation()
+                    guard current() != nil else {throw Failure.inactive}
+                } else {try await active()}
+                guard let bytes=try file.read(upToCount:min(chunkMaximum,size-offset)),!bytes.isEmpty
                 else {throw Failure.unavailable}
                 digest.update(data:bytes)
                 let reply=try await client.post(route+"/chunk",["offset":offset,"data":bytes.base64EncodedString()],timeout:15)

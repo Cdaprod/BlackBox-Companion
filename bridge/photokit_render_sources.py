@@ -33,6 +33,7 @@ except ImportError:
 
 TOKEN = r'[a-f0-9]{48}'
 CHUNK = 512 * 1024
+JIT_CHUNK = 2 * 1024 * 1024
 LEASE_SECONDS = 180
 GRANT_SECONDS = 1800
 BUFFER_TABLE = """CREATE TABLE IF NOT EXISTS render_source_buffers(
@@ -74,7 +75,7 @@ class NativeClaim(BaseModel):
 class Chunk(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True, hide_input_in_errors=True)
     offset: int = Field(ge=0)
-    data: str = Field(min_length=1, max_length=699052)
+    data: str = Field(min_length=1, max_length=4*((JIT_CHUNK+2)//3))
 
 
 class FailureReceipt(BaseModel):
@@ -747,6 +748,7 @@ class PhotoKitRenderSources:
                     pair=(lease.scope['asset_id'],lease.scope['revision'])
                     return {'job':{**lease.scope,'session_id':key,'local_identifier':lease.local,
                         'jit_source_transfer':True,'max_bytes':lease.maximum,
+                        'chunk_max_bytes':JIT_CHUNK,
                         'network_approved':pair in self.grant['managed_approved'],
                         'execution_grant':self.grant['id']}}
                 return {'job': {**lease.scope,'session_id':key,'local_identifier':lease.local,
@@ -767,7 +769,8 @@ class PhotoKitRenderSources:
             except ValueError:
                 raise HTTPException(422,'Invalid source chunk') from None
             maximum=lease.maximum if lease.native_output or lease.jit else lease.acquisition['max_source_bytes']
-            if not raw or len(raw)>CHUNK or lease.received+len(raw)>maximum:
+            chunk_maximum=JIT_CHUNK if lease.jit else CHUNK
+            if not raw or len(raw)>chunk_maximum or lease.received+len(raw)>maximum:
                 lease.state='failed'
                 raise HTTPException(413,'Render source exceeds bounded reservation')
             try:
