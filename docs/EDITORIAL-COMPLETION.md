@@ -1,5 +1,35 @@
 # Editorial intelligence completion register
 
+## Acceptance evidence matrix · audited at b52d471
+
+The original 20 gate definitions and statuses below remain authoritative. Each row records implementation observed, qualification evidence, production or actual-use evidence, and original acceptance independently. Historical receipts are carried forward at their recorded scope. Current commissioning observations cover bridge and dashboard identity and health, and do not replay earlier empirical checks.
+
+Metrics for this snapshot: 20/20 gates mapped, 14/20 originally verified, 6/20 partial. Of the six partial gates, two need actual product-output verification (EDIT-03/04), two need qualifying source data (AUD-04/05), one needs connected-client commissioning (MCP-01), and one needs physical-device evidence (UI-01). UI-01 parity remains to be measured. MCP-01 server registration is distinct from ChatGPT registration. The EDIT-03 sampling defect is already fixed and deployed. EDIT-04 browser download is verified separately from the destination-fit gate.
+
+| Gate | Implementation | Qualification evidence | Commissioning or empirical evidence | Original acceptance |
+|---|---|---|---|---|
+| INF-01 | Immutable dashboard delivery | Exact bytes, TLS and auth after cutover | Current dashboard hash and 401 in e4cb74e1 | Verified |
+| INF-02 | Reproducible releases | Reviewed revision and immutable artifact hash checks | b52d471 bridge image and ed97137 dashboard overlay verified | Verified |
+| AUD-01 | Signed native permissions and identity | Strict signature and live permission checks | Signed 0d714df agent, heartbeat in 0f2f809e | Verified |
+| AUD-02 | Bounded acoustic acquisition | Policy negative cases and no-track receipt | Dec 12 live acoustic receipts and bounded leases | Verified |
+| AUD-03 | Speech, vector persistence and retrieval | Canonical receipt and nonlexical paraphrase checks | Dec 12 two authorized recordings and persistent vectors | Verified |
+| AUD-04 | Acoustic overlap candidates and shared-origin discrimination | Bounded matcher and exact-bin shared-origin regression | 233 music-labeled sources, three shared-origin suspects (16d7ddc4) | Partial — needs independently captured overlapping performance with verified alignment |
+| AUD-05 | Passage and gap review | Continuity guards and bounded overlap review | Recital receipt 82441934 and current scan 16d7ddc4 | Partial — needs verified independent overlap and continuous coverage plus playback review |
+| PERF-01 | Scoped throughput and resource telemetry | Pressure, cancellation and baseline comparability checks | Accepted comparable production windows in register | Verified |
+| DISC-01 | Cross-date multimodal grouping and chapter evidence | Stable identities and exact interval checks | Actual cross-date project in 6b49876c | Verified |
+| DISC-02 | Policy-bounded demand replenishment | Cooldown, stop and duplicate suppression checks | Actual event-attributed recital progress and reuse in register | Verified |
+| EDIT-01 | Speech-led multitrack plans | Exact source timing and compiled-track checks | Actual four-source saved plan 6636270f | Verified |
+| EDIT-02 | Immutable editable track revisions | Revision change, denial and revalidation checks | Actual edited revision evidence in register | Verified |
+| EDIT-03 | Scoped JIT render and short-dialogue verifier | 109 focused checks and 33 after Swift sampling parity | Live 14d5db9a: four originals, nine frames, two dialogue matches, full decode and cleanup | Partial — corrected 468 ms dialogue measurement needs one fresh scoped real-media run |
+| EDIT-04 | Local downloads and optional format adaptation | Generated-media MP4 decode, dimensions, checksum and browser workflow in ec4a5bd2 | Actual original-format download 7f834fd2, production adaptation deployed | Partial — actual profile-fit personal, YouTube long/short and single-interval stock outputs with quality and rights review |
+| UI-01 | Web and Swift review, playback and recall surfaces | Responsive browser checks and archived recall | Mac Chrome headless production HTTPS 4ac807e3 and current dashboard cutover | Partial — physical iPhone and interactive Mac authenticated workflow and native UI parity still need evidence |
+| MEM-01 | Durable creator decisions, series and recall | Deduplication and stale-plan guards | Owner-approved decision and series persisted in f6ed351b | Verified |
+| MEM-02 | Provider-scoped publication observations | Provider identity and lineage integrity audit | Seven Facebook and fifteen YouTube observations as recorded Dec 12 | Verified |
+| MCP-01 | Server operator and scoped editorial tools | Server registration and authorization evidence | Prior server catalog twelve, actual connected catalog six portfolio tools | Partial — refresh owner connector registration and verify actual plan, recall and scoped permissions |
+| MCP-02 | Bounded storyline review and handoff | Evidence-bound orchestration and no routine Codex dependency | Accepted review handoff in register | Verified |
+| QA-01 | Regression and four real source cases | Fixture corrections and retained regression receipts | Recital, cross-date, speech and stock case audit 6b49876c | Verified |
+
+
 ## 2026-12-17 UTC · four-source JIT and browser export · 14/20 retained
 
 - EDIT-03. Job 14d5db9a84a04dc682ac05d4deda513f ran once with source_transfer on plan 6636270fb50b17b5327ba47b9bf6166f35215e6661d436fd5bd6272b74f734c6. All four originals transferred, including the 240273061-byte 9ebe653a original. Only 1e2e31fb required a new managed acquisition (5121073 bytes). No new native_managed run. Artifact c8316378875849dd5cd718a8cf3d304f7d0efd01fb40e788282e9bb8760c177a. All nine picture samples matched (maximum 29432 ppm, B-roll 1944/5353/4351 ppm, limit 80000). Dialogue 1 and 3 matched at zero lag. The 468 ms middle segment selected a 234 ms window below the 240 ms minimum. Overall inconclusive. Subsequent window correction requires fresh scoped execution to verify.
