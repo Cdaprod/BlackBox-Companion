@@ -532,12 +532,14 @@ class RenderExecutor:
             return {'job_id':key,'released':True,'recipe_retained':True,
                     'requires_new_render_authorization':True}
 
-    def _save(self, job, **changes):
+    def _save(self, job, *, _busy_ms=1000, **changes):
         job.update(changes, updated=time.time())
         with self.r.db() as db:
             # Progress or terminal receipt contention must not strand worker
             # cancellation for SQLite's default thirty-second busy timeout.
-            db.execute('PRAGMA busy_timeout=1000')
+            # Initial queue persistence has no worker or source lease yet and
+            # can wait longer for an existing background writer to finish.
+            db.execute(f'PRAGMA busy_timeout={int(_busy_ms)}')
             db.execute('INSERT OR REPLACE INTO render_jobs VALUES(?,?,?,?)',
                        (job['job_id'], job['revision'], job['state'], json.dumps(job)))
 
@@ -616,7 +618,7 @@ class RenderExecutor:
         key=job['job_id']
         saved=False
         try:
-            self._save(job)
+            self._save(job,_busy_ms=10000)
             saved=True
             task=threading.Thread(target=self._run,args=(job,plan,request,event),daemon=True)
             self._register_worker(key,event,task)

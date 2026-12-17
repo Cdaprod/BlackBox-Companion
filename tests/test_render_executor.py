@@ -186,6 +186,38 @@ def test_render_admission_busy_releases_mutex_and_has_no_job(studio):
     assert wait(service,job['job_id'])['state']=='completed'
 
 
+def test_render_admission_waits_for_short_writer_contention(studio,monkeypatch):
+    import threading
+    native,composition,service,app,allowed,paths=studio
+    revision=composition['revision_id']
+    plan=native.production.render_plan(revision)
+    locked=threading.Event()
+    start=threading.Event()
+    admission=[]
+    def occupy_writer():
+        assert start.wait(10)
+        with native.r.db() as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            locked.set()
+            time.sleep(2.5)
+    owner=threading.Thread(target=occupy_writer)
+    owner.start()
+    original=service._save
+    def save(job,**changes):
+        if not start.is_set():
+            admission.append(changes.get('_busy_ms'))
+            start.set()
+            assert locked.wait(5)
+        return original(job,**changes)
+    monkeypatch.setattr(service,'_save',save)
+    try:
+        job=service.submit(revision,plan['plan_id'],True)
+        assert wait(service,job['job_id'])['state']=='completed'
+        assert admission==[10000]
+    finally:
+        owner.join(timeout=5)
+
+
 def test_registration_cleanup_contention_releases_mutex(studio,monkeypatch):
     import sqlite3
     native,composition,service,app,allowed,paths=studio
