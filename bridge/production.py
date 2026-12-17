@@ -2192,6 +2192,54 @@ def install(app,production,require_auth):
         try:return executor().release_temporary(key)
         except ValueError as error:raise HTTPException(409,str(error))
 
+    @app.get('/api/media/renders/{key}/destination-review')
+    def local_destination_review(req:Request,key:str,profile:str):
+        """Read-only destination review of the exact validated local artifact."""
+        require_auth(req)
+        if profile not in EDITORIAL_PROFILES or not re.fullmatch(r'[a-f0-9]{32}',key):
+            raise HTTPException(422,'Exact render and configured destination profile required')
+        from contextlib import ExitStack
+        try:
+            service=executor()
+            with ExitStack() as stack:
+                stack.enter_context(service.artifact_lease(key,'video'))
+                job=service.status(key)
+                receipt=stack.enter_context(service.artifact_lease(key,'metadata'))
+                if receipt.stat().st_size>4*1024**2:raise ValueError('Render receipt exceeds bounded review')
+                manifest=json.loads(receipt.read_text(encoding='utf-8'))
+                artifact=job['artifact'];lineage=manifest['lineage']
+                if (manifest.get('artifact_verified') is not True or manifest.get('publishing_allowed') is not False
+                    or lineage.get('artifact')!=artifact or lineage.get('composition_revision')!=job['revision']
+                    or lineage.get('plan_id')!=job['plan_id'] or lineage.get('request_id')!=job['request_id']):
+                    raise ValueError('Render receipt identity changed')
+                config=EDITORIAL_PROFILES[profile]
+                width,height=artifact['width'],artifact['height'];duration=artifact['duration_us']
+                aspect=config['aspect_preference'];bounds=config['preferred_output_seconds']
+                aspect_met={'any':True,'landscape':width>height,'vertical':height>width,
+                            'vertical_or_square':height>=width}.get(aspect,False)
+                checks={'aspect_preference_met':aspect_met,
+                        'duration_preference_met':bounds[0]*1000000<=duration<=bounds[1]*1000000,
+                        'independent_stock_interval':profile!='blackbox_stock' or
+                            (len(lineage['segments'])==1 and not lineage.get('tracks'))}
+                fidelity=lineage.get('multitrack_fidelity') or lineage.get('native_fidelity')
+                if lineage.get('tracks'):
+                    checks['sampled_track_fidelity_met']=bool(fidelity and fidelity.get('status')=='sampled_match'
+                        and fidelity.get('artifact_sha256')==artifact['sha256'])
+                captions=None
+                if job.get('captions_url'):
+                    path=stack.enter_context(service.artifact_lease(key,'captions'))
+                    if path.stat().st_size>4*1024**2:raise ValueError('Caption sidecar exceeds bounded review')
+                    raw=path.read_bytes();captions={'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}
+                binding={'schema_version':1,'job_id':key,'revision':job['revision'],'plan_id':job['plan_id'],
+                         'request_id':job['request_id'],'artifact':artifact,'profile':profile,
+                         'profile_digest':digest(config),'aspect_preference':aspect,'preferred_output_seconds':bounds,
+                         'checks':checks,'captions':captions,'artifact_verified':True,
+                         'local_review_ready':all(checks.values()),'rights_cleared':False,
+                         'publication_authorized':False,'destination_delivery_verified':False}
+                return {**binding,'review_id':digest(binding)}
+        except (ValueError,KeyError,TypeError,OSError) as error:
+            raise HTTPException(409,'Validated local artifact or destination receipt unavailable') from None
+
     @app.get('/api/media/renders/{key}/files/{role}')
     def render_file(req:Request,key:str,role:str,download:bool=False):
         require_auth(req)

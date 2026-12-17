@@ -90,6 +90,20 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
         assert manifest['preparation_draft']['artifact_verified'] is False
         assert len(manifest['lineage']['segments'])==2
         assert manifest['lineage']['source_content_sha256']==before
+        route=f"/api/media/renders/{job['job_id']}/destination-review"
+        assert client.get(route,params={'profile':'personal_story'}).status_code==401
+        assert client.get(route,headers=headers,params={'profile':'unknown'}).status_code==422
+        for profile in ('personal_story','cdaprod_youtube_long_form','cdaprod_youtube_shorts',
+                        'davidcannan_facebook_reels','davidcannan_facebook_stories','blackbox_stock'):
+            response=client.get(route,headers=headers,params={'profile':profile})
+            assert response.status_code==200,response.text
+            review=response.json()
+            assert review['profile']==profile and review['artifact']==job['artifact']
+            assert review['artifact_verified'] and not review['publication_authorized'] and not review['rights_cleared']
+            assert not review['destination_delivery_verified'] and not review['local_review_ready']
+            assert review['captions']['bytes']>0
+            assert review['checks']['duration_preference_met'] is False
+            if profile=='blackbox_stock':assert not review['checks']['independent_stock_interval']
         asset=native.r.get(job['asset_id'])
         assert asset['revision']==job['artifact']['sha256']
         assert native.r.resolve(asset['asset_id'])[1].is_file()

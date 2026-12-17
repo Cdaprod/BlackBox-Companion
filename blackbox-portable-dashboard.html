@@ -1589,6 +1589,25 @@ function trackFidelitySummary(job){
  if(f.status==='sampled_match')return 'Picture/dialogue samples matched · independent acceptance pending';
  return 'Measured fidelity inconclusive · review required';
 }
+function destinationArtifactReview(job){
+ const panel=document.createElement('section'),label=document.createElement('label'),select=document.createElement('select'),status=document.createElement('p'),review=document.createElement('button'),download=document.createElement('button');
+ panel.className='media-body';label.textContent='Local destination review ';select.setAttribute('aria-label','Local delivery destination');label.append(select);
+ for(const [id,name] of [['personal_story','Personal story'],['cdaprod_youtube_long_form','YouTube long-form'],['cdaprod_youtube_shorts','YouTube Shorts'],['davidcannan_facebook_reels','Facebook Reels'],['davidcannan_facebook_stories','Facebook Stories'],['blackbox_stock','Independent BlackBox stock']]){const o=document.createElement('option');o.value=id;o.textContent=name;select.append(o)}
+ status.setAttribute('role','status');review.type=download.type='button';review.className=download.className='btn';review.textContent='Validate destination preparation';download.textContent='Download destination review';download.disabled=true;
+ let generation=0,receipt=null;
+ const reset=()=>{generation++;receipt=null;download.disabled=true;review.disabled=false;status.textContent='Validate the existing artifact against the selected profile. No upload or publication.'};
+ select.onchange=reset;panel.dispose=reset;reset();
+ review.onclick=async()=>{const g=++generation,profile=select.value;receipt=null;review.disabled=true;download.disabled=true;
+  try{const r=await requestBridge('/api/media/renders/'+job.job_id+'/destination-review?profile='+encodeURIComponent(profile));
+   if(g!==generation||!panel.isConnected)return;
+   if(r.job_id!==job.job_id||r.revision!==job.revision||r.plan_id!==job.plan_id||r.profile!==profile||r.artifact?.sha256!==job.artifact?.sha256||r.artifact_verified!==true||r.publication_authorized!==false||r.rights_cleared!==false||!/^[a-f0-9]{64}$/.test(r.review_id))throw Error('Destination review identity changed');
+   receipt=r;download.disabled=false;const misses=Object.entries(r.checks||{}).filter(([,ok])=>ok!==true).map(([name])=>name.replaceAll('_',' '));
+   status.textContent=(r.local_review_ready?'Local profile review passed':'Adaptation required: '+misses.join(', '))+' · rights and platform delivery not verified';
+  }catch(e){if(g===generation&&panel.isConnected)status.textContent=e.message}finally{if(g===generation)review.disabled=false}
+ };
+ download.onclick=()=>{if(receipt)saveFile('destination-review-'+receipt.review_id.slice(0,12)+'.json','application/json',JSON.stringify(receipt,null,2))};
+ panel.append(label,review,download,status);return panel
+}
 function savedTrackReview(draft){
  const panel=document.createElement('details'),title=document.createElement('summary'),status=document.createElement('p'),video=document.createElement('video');
  title.textContent='Render & play saved tracks';status.setAttribute('role','status');
@@ -1630,6 +1649,7 @@ function savedTrackReview(draft){
      ['Download captions',current.captions_url,'/api/media/renders/'+id+'/files/captions']]){
      if(actual!==expected)continue;const link=document.createElement('a');link.className='btn';link.textContent=label;link.href=bridgeConfig().url+expected;link.download='';deliverables.append(link)
     }
+    if(/^[a-f0-9]{64}$/.test(current.artifact?.sha256||''))deliverables.append(destinationArtifactReview(current))
    }else if(current.state==='completed'){clearMedia();status.textContent='Temporary copy released · saved tracks can be rendered again'}
    sync();
   }catch(e){if(live(g)){busy=false;status.textContent=e.message;sync()}}
@@ -3887,6 +3907,7 @@ async function loadCompositionDrafts(){
      renderVideo.src=bridgeConfig().url+job.playback_url;renderVideo.hidden=false;
      for(const [label,url] of [['Download video',job.download_url],['Captions',job.captions_url],['Metadata & lineage',job.metadata_url]])if(url&&safePath(url)){const link=document.createElement('a');link.className='btn';link.textContent=label;link.href=bridgeConfig().url+url;link.download='';files.append(link)}
      renderState.textContent+=' · Validated derivative · publication and rights remain separate';
+     if(/^[a-f0-9]{64}$/.test(job.artifact?.sha256||''))files.append(destinationArtifactReview(job));
      releaseOutput.disabled=job.temporary!==true;
      }
    }catch(e){if(generation!==renderGeneration||!renderPanel.open)return;renderState.textContent=e.message;cancelOutput.disabled=true;renderBusy=false;syncRenderControls()}
