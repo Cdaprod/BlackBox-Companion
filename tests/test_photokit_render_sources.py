@@ -508,9 +508,24 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
             with pytest.raises(HTTPException) as wrong:
                 sources.chunk(owner,source['session_id'],Chunk(offset=1,data=base64.b64encode(raw[:JIT_CHUNK]).decode()))
             assert wrong.value.status_code==409
+            key=source['session_id']
+            assert source['binary_source_transfer'] is True
+            assert sources.offset(owner,key)=={'offset':0}
+            with pytest.raises(HTTPException) as denied:
+                sources.offset('other-agent',key)
+            assert denied.value.status_code==404
             for offset in range(0,len(raw),JIT_CHUNK):
                 part=raw[offset:offset+JIT_CHUNK]
-                assert sources.chunk(owner,source['session_id'],Chunk(offset=offset,data=base64.b64encode(part).decode()))['offset']==offset+len(part)
+                assert sources.offset(owner,key)=={'offset':offset}
+                assert sources.binary_chunk(owner,key,offset,part)['offset']==offset+len(part)
+                # Simulate a lost acknowledgement: query, then reject stale replay.
+                assert sources.offset(owner,key)=={'offset':offset+len(part)}
+                with pytest.raises(HTTPException) as duplicate:
+                    sources.binary_chunk(owner,key,offset,part)
+                assert duplicate.value.status_code==409
+                assert sources.offset(owner,key)=={'offset':offset+len(part)}
+            assert sources.sessions[key].path.read_bytes()==raw
+            assert sources.sessions[key].checksum.hexdigest()==hashlib.sha256(raw).hexdigest()
             assert sources.complete(owner,source['session_id'],Complete(bytes=len(raw),
                 sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))['state']=='ready'
         else:deliver(native,sources,owner,source,paths[source['asset_id']])
