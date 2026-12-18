@@ -643,8 +643,11 @@ class PhotoKitRenderSources:
                     check()
                     if lease.state=='ready':
                         break
-                    if lease.state=='failed' or time.monotonic()>=lease.expires:
-                        raise ValueError('Native render source unavailable or expired')
+                    if lease.state=='failed':
+                        raise ValueError('Native render source failed: '+lease.failure_reason)
+                    if time.monotonic()>=lease.expires:
+                        raise ValueError(f'Native render source expired: state={lease.state}, '
+                                         f'received_bytes={lease.received}')
                 time.sleep(.2)
             # Verify the retained file, not just the native claim or container header.
             if lease.path.stat().st_size!=lease.received or file_digest(lease.path)!=lease.checksum.hexdigest():
