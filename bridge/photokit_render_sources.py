@@ -794,17 +794,53 @@ class PhotoKitRenderSources:
         if not raw or len(raw)>chunk_maximum or lease.received+len(raw)>maximum:
             lease.state='failed'
             raise HTTPException(413,'Render source exceeds bounded reservation')
+        original=lease.received
+        expected=original+len(raw)
+        fd=None
+        rollback=False
+        identity=None
         try:
-            fd = os.open(lease.path,os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW)
-            with os.fdopen(fd,'ab') as out:
-                if os.fstat(out.fileno()).st_size!=lease.received:
-                    raise ValueError('Private source buffer changed')
-                out.write(raw)
-            lease.checksum.update(raw)
-            lease.received+=len(raw)
+            checksum=lease.checksum.copy()
+            checksum.update(raw)
+            fd=os.open(lease.path,os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW)
+            info=os.fstat(fd)
+            if info.st_size!=original:
+                raise ValueError('Private source buffer changed')
+            identity=(info.st_dev,info.st_ino)
+            rollback=True
+            if os.write(fd,raw)!=len(raw) or os.fstat(fd).st_size!=expected:
+                raise OSError('Incomplete private source buffer write')
+            os.fsync(fd)
+            closing=fd
+            fd=None
+            os.close(closing)
         except (OSError,ValueError):
             lease.state='failed'
-            raise HTTPException(409,'Private render buffer write failed') from None
+            lease.failure_reason='Private render buffer write failed'
+            if rollback:
+                try:
+                    if fd is None:
+                        fd=os.open(lease.path,os.O_WRONLY|os.O_NOFOLLOW)
+                    info=os.fstat(fd)
+                    if (info.st_dev,info.st_ino)!=identity or not original<=info.st_size<=expected:
+                        raise OSError('Private source buffer identity or length changed')
+                    os.ftruncate(fd,original)
+                    os.fsync(fd)
+                    if os.fstat(fd).st_size!=original:
+                        raise OSError('Private source buffer rollback incomplete')
+                except (OSError,ValueError):
+                    lease.failure_reason='Private render buffer rollback failed'
+            raise HTTPException(409,lease.failure_reason) from None
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    lease.state='failed'
+                    lease.failure_reason='Private render buffer cleanup close failed'
+                    raise HTTPException(409,lease.failure_reason) from None
+        lease.checksum=checksum
+        lease.received=expected
         return {'offset':lease.received}
 
     def complete(self, owner, key, body):

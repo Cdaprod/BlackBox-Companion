@@ -936,3 +936,72 @@ def test_managed_native_fails_closed_and_releases(provider,failure,monkeypatch):
     assert result['state'] in ('failed','cancelled'),result
     with native.r.db() as db:
         assert db.execute("SELECT count(*) FROM acquisition_leases WHERE purpose='native_render' AND state IN ('active','retained')").fetchone()[0]==0
+
+
+@pytest.mark.parametrize('fault',[
+    'success','short','partial_exception','sync','close','rollback','size_mismatch'
+])
+def test_transactional_source_write_faults(tmp_path,monkeypatch,fault):
+    import os
+    from types import SimpleNamespace
+    from bridge.photokit_render_sources import PhotoKitRenderSources
+    prefix=b'previous committed bytes'
+    raw=b'new chunk payload'
+    path=tmp_path/'source.mov'
+    path.write_bytes(prefix+(b'external' if fault=='size_mismatch' else b''))
+    lease=SimpleNamespace(path=path,received=len(prefix),checksum=hashlib.sha256(prefix),
+        native_output=False,jit=True,maximum=1024,state='claimed',failure_reason='unavailable')
+    original_checksum=lease.checksum
+    write,fsync,close,truncate=os.write,os.fsync,os.close,os.ftruncate
+    calls={'sync':0,'close':0,'truncate':0}
+    def injected_write(fd,data):
+        if fault in ('short','partial_exception','rollback'):
+            count=write(fd,data[:3])
+            if fault=='partial_exception':raise OSError('injected partial write')
+            return count
+        return write(fd,data)
+    def injected_sync(fd):
+        calls['sync']+=1
+        if fault=='sync' and calls['sync']==1:raise OSError('injected sync failure')
+        return fsync(fd)
+    def injected_close(fd):
+        calls['close']+=1
+        close(fd)
+        if fault=='close' and calls['close']==1:raise OSError('injected close failure')
+    def injected_truncate(fd,size):
+        calls['truncate']+=1
+        if fault=='rollback':raise OSError('injected rollback failure')
+        return truncate(fd,size)
+    with monkeypatch.context() as m:
+        m.setattr(os,'write',injected_write)
+        m.setattr(os,'fsync',injected_sync)
+        m.setattr(os,'close',injected_close)
+        m.setattr(os,'ftruncate',injected_truncate)
+        if fault=='success':
+            assert PhotoKitRenderSources._write_chunk(None,lease,raw)=={'offset':len(prefix+raw)}
+        else:
+            with pytest.raises(HTTPException) as exc:
+                PhotoKitRenderSources._write_chunk(None,lease,raw)
+            assert exc.value.status_code==409
+    if fault=='success':
+        assert lease.state=='claimed'
+        assert lease.received==len(prefix+raw)
+        assert lease.checksum.hexdigest()==hashlib.sha256(prefix+raw).hexdigest()
+        assert path.read_bytes()==prefix+raw
+        assert calls['truncate']==0
+    else:
+        assert lease.state=='failed'
+        assert lease.received==len(prefix)
+        assert lease.checksum is original_checksum
+        assert lease.checksum.hexdigest()==hashlib.sha256(prefix).hexdigest()
+        if fault=='rollback':
+            assert lease.failure_reason=='Private render buffer rollback failed'
+            assert path.read_bytes()==prefix+raw[:3]
+        elif fault=='size_mismatch':
+            assert path.read_bytes()==prefix+b'external'
+            assert calls['truncate']==0
+        else:
+            assert path.read_bytes()==prefix
+            assert calls['truncate']==1
+        if fault=='close':
+            assert calls['close']==2
