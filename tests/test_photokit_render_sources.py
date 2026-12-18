@@ -514,16 +514,32 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
             with pytest.raises(HTTPException) as denied:
                 sources.offset('other-agent',key)
             assert denied.value.status_code==404
-            for offset in range(0,len(raw),JIT_CHUNK):
-                part=raw[offset:offset+JIT_CHUNK]
-                assert sources.offset(owner,key)=={'offset':offset}
-                assert sources.binary_chunk(owner,key,offset,part)['offset']==offset+len(part)
-                # Simulate a lost acknowledgement: query, then reject stale replay.
-                assert sources.offset(owner,key)=={'offset':offset+len(part)}
-                with pytest.raises(HTTPException) as duplicate:
-                    sources.binary_chunk(owner,key,offset,part)
-                assert duplicate.value.status_code==409
-                assert sources.offset(owner,key)=={'offset':offset+len(part)}
+            route='/api/media/agent/render-sources/'+key
+            # Inject identity at the authentication boundary, not the transfer methods.
+            with monkeypatch.context() as auth:
+                def authenticate(req):
+                    identity=req.headers.get('x-test-agent')
+                    if not identity:raise HTTPException(401)
+                    return identity
+                auth.setattr(native,'authenticate',authenticate)
+                headers={'x-test-agent':owner,'content-type':'application/octet-stream','upload-offset':'0'}
+                with TestClient(app) as client:
+                    assert client.get(route+'/offset').status_code==401
+                    assert client.get(route+'/offset',headers={'x-test-agent':'other-agent'}).status_code==404
+                    assert client.patch(route+'/chunk',headers={**headers,'content-type':'text/plain'},content=b'x').status_code==415
+                    assert client.patch(route+'/chunk',headers={**headers,'upload-offset':'-1'},content=b'x').status_code==422
+                    assert client.patch(route+'/chunk',headers=headers,content=bytes(JIT_CHUNK+1)).status_code==413
+                    assert client.get(route+'/offset',headers=headers).json()=={'offset':0}
+                    for offset in range(0,len(raw),JIT_CHUNK):
+                        part=raw[offset:offset+JIT_CHUNK]
+                        h={**headers,'upload-offset':str(offset)}
+                        assert client.get(route+'/offset',headers=h).json()=={'offset':offset}
+                        response=client.patch(route+'/chunk',headers=h,content=part)
+                        assert response.status_code==200,response.text
+                        # Discard the acknowledgement and recover using only GET.
+                        assert client.get(route+'/offset',headers=h).json()=={'offset':offset+len(part)}
+                        assert client.patch(route+'/chunk',headers=h,content=part).status_code==409
+                        assert client.get(route+'/offset',headers=h).json()=={'offset':offset+len(part)}
             assert sources.sessions[key].path.read_bytes()==raw
             assert sources.sessions[key].checksum.hexdigest()==hashlib.sha256(raw).hexdigest()
             assert sources.complete(owner,source['session_id'],Complete(bytes=len(raw),
