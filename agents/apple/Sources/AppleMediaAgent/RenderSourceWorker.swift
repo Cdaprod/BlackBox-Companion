@@ -73,6 +73,33 @@ import AppleMediaCore
                   try await client.post(route+"/active",timeout:5)["active"] as? Bool == true
             else {throw Failure.inactive}
         }
+        // Retain the same bytes until the server confirms their exact end offset.
+        // A lost response may mean the write committed; never blindly replay it.
+        func uploadRecovering(_ offset:Int,_ bytes:Data) async throws -> Int {
+            let expected=offset+bytes.count
+            for attempt in 0..<3 {
+                try Task.checkCancellation()
+                guard current() != nil else {throw Failure.inactive}
+                do {
+                    return try await client.uploadSourceChunk(route,offset:offset,data:bytes)
+                } catch {
+                    let transient:Bool
+                    if let network=error as? URLError {
+                        transient=[.timedOut,.networkConnectionLost,.cannotConnectToHost,.notConnectedToInternet].contains(network.code)
+                    } else if let response=error as? CompanionClient.ClientError,
+                              case .response(let status)=response {
+                        transient=[409,502,503,504].contains(status)
+                    } else {transient=false}
+                    guard transient else {throw error}
+                    try await active()
+                    let received=try await client.sourceOffset(route)
+                    if received==expected {return received}
+                    guard received==offset,attempt<2 else {throw error}
+                    try await Task.sleep(nanoseconds:UInt64(attempt+1)*200_000_000)
+                }
+            }
+            throw Failure.inactive
+        }
         try await active()
         guard let asset=current() else {throw Failure.unavailable}
         var grant=job["acquisition"] as? [String:Any]
@@ -140,7 +167,7 @@ import AppleMediaCore
                 else {throw Failure.unavailable}
                 let expected=offset+bytes.count
                 if binaryTransfer {
-                    let received=try await client.uploadSourceChunk(route,offset:offset,data:bytes)
+                    let received=try await uploadRecovering(offset,bytes)
                     guard received==expected else {throw Failure.inactive}
                 } else {
                     let reply=try await client.post(route+"/chunk",["offset":offset,"data":bytes.base64EncodedString()],timeout:15)
