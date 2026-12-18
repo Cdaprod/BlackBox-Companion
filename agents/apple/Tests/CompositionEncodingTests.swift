@@ -458,3 +458,62 @@ final class CompositionEncodingTests: XCTestCase {
     }
 }
 #endif
+
+
+#if os(macOS)
+final class SourceChunkRecoveryTests: XCTestCase {
+    @MainActor func testLostAcknowledgementDoesNotReplay() async throws {
+        var sends=0,queries=0
+        let bytes=Data([1,2,3])
+        let result=try await SourceChunkRecovery.upload(offset:7,bytes:bytes,
+            validate:{},active:{},send:{ offset,data in
+                sends+=1
+                XCTAssertEqual(offset,7);XCTAssertEqual(data,bytes)
+                throw URLError(.networkConnectionLost)
+            },query:{queries+=1;return 10},delay:{_ in XCTFail("Unexpected retry")})
+        XCTAssertEqual(result,10);XCTAssertEqual(sends,1);XCTAssertEqual(queries,1)
+    }
+
+    @MainActor func testTimeoutBeforeCommitRetriesIdenticalBytes() async throws {
+        var sends=0,delays:[UInt64]=[]
+        let bytes=Data([4,5,6])
+        let result=try await SourceChunkRecovery.upload(offset:0,bytes:bytes,
+            validate:{},active:{},send:{ offset,data in
+                sends+=1
+                XCTAssertEqual(offset,0);XCTAssertEqual(data,bytes)
+                if sends==1 {throw URLError(.timedOut)}
+                return 3
+            },query:{0},delay:{delays.append($0)})
+        XCTAssertEqual(result,3);XCTAssertEqual(sends,2)
+        XCTAssertEqual(delays,[200_000_000])
+    }
+
+    @MainActor func testRecoveryFailsClosed() async {
+        for scenario in ["unexpected","exhausted","revoked","cancelled","denied","queryFailure","badAck"] {
+            var sends=0,queries=0,delays:[UInt64]=[]
+            do {
+                _=try await SourceChunkRecovery.upload(offset:0,bytes:Data([1,2,3]),
+                    validate:{},active:{
+                        if scenario=="revoked" {throw CompanionClient.ClientError.response(403)}
+                        if scenario=="cancelled" {throw CancellationError()}
+                    },send:{_,_ in
+                        sends+=1
+                        if scenario=="denied" {throw CompanionClient.ClientError.response(401)}
+                        if scenario=="badAck" {return 2}
+                        throw URLError(.timedOut)
+                    },query:{
+                        queries+=1
+                        if scenario=="queryFailure" {throw URLError(.timedOut)}
+                        return scenario=="unexpected" ? 1 : 0
+                    },delay:{delays.append($0)})
+                XCTFail("Expected failure: "+scenario)
+            } catch {
+                XCTAssertEqual(sends,scenario=="exhausted" ? 3 : 1,scenario)
+                XCTAssertEqual(queries,scenario=="exhausted" ? 3 :
+                    (["unexpected","queryFailure"].contains(scenario) ? 1 : 0),scenario)
+                XCTAssertEqual(delays,scenario=="exhausted" ? [200_000_000,400_000_000] : [],scenario)
+            }
+        }
+    }
+}
+#endif
