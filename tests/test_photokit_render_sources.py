@@ -1005,3 +1005,59 @@ def test_transactional_source_write_faults(tmp_path,monkeypatch,fault):
             assert calls['truncate']==1
         if fault=='close':
             assert calls['close']==2
+
+@pytest.mark.parametrize('phase,field',[
+    ('queue','queue_deadline'),('acquisition','acquisition_deadline'),
+    ('transfer','transfer_deadline'),('transfer','idle_deadline'),
+    ('execution','execution_deadline')
+])
+def test_phase_clock_boundary(tmp_path,phase,field):
+    from bridge.photokit_render_sources import Lease
+    lease=Lease('',{},'owner','',{},tmp_path/'source.mov',lambda:None,500,1,
+                authorization_deadline=400,deadline_phase=phase)
+    setattr(lease,field,100)
+    assert lease.deadline_failure(99.999) is None
+    assert lease.deadline_failure(100)==field.removesuffix('_deadline')
+    assert lease.deadline_failure(400)=='authorization'
+
+@pytest.mark.parametrize('fault',['success','write','late','authorization','resource'])
+def test_progress_clock_faults(tmp_path,monkeypatch,fault):
+    import os
+    from bridge import photokit_render_sources as mod
+    path=tmp_path/'source.mov'
+    path.write_bytes(b'')
+    grant_limit=130 if fault=='authorization' else 400
+    resource_limit=130 if fault=='resource' else 500
+    lease=mod.Lease('',{},'owner','',{},path,lambda:None,resource_limit,1,
+                    state='claimed',jit=True,maximum=1024,
+                    authorization_deadline=grant_limit,deadline_phase='acquisition',
+                    acquisition_deadline=200)
+    service=object.__new__(mod.PhotoKitRenderSources)
+    clock=[100.]
+    monkeypatch.setattr(mod.time,'monotonic',lambda:clock[0])
+    assert service._transfer_chunk(lease,b'a')=={'offset':1}
+    assert lease.transfer_deadline==280
+    assert lease.idle_deadline==min(145,grant_limit,resource_limit)
+    clock[0]=120
+    if fault=='write':
+        def fail(fd,data):raise OSError('injected')
+        monkeypatch.setattr(os,'write',fail)
+    elif fault=='late':
+        sync=os.fsync
+        def late(fd):
+            sync(fd)
+            clock[0]=145
+        monkeypatch.setattr(os,'fsync',late)
+    if fault in ('write','late'):
+        with pytest.raises(HTTPException) as exc:
+            service._transfer_chunk(lease,b'b')
+        assert exc.value.status_code==(409 if fault=='write' else 410)
+        assert lease.state=='failed'
+        assert lease.idle_deadline==145
+        assert lease.received==(1 if fault=='write' else 2)
+    else:
+        assert service._transfer_chunk(lease,b'b')=={'offset':2}
+        assert lease.idle_deadline==(165 if fault=='success' else 130)
+        assert lease.transfer_deadline==280
+        assert lease.deadline_failure(lease.idle_deadline) == (
+            'idle' if fault=='success' else 'authorization' if fault=='authorization' else 'lease')

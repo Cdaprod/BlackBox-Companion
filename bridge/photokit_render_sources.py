@@ -35,6 +35,7 @@ TOKEN = r'[a-f0-9]{48}'
 CHUNK = 512 * 1024
 JIT_CHUNK = 2 * 1024 * 1024
 LEASE_SECONDS = 180
+TRANSFER_IDLE_SECONDS = 45
 GRANT_SECONDS = 1800
 BUFFER_TABLE = """CREATE TABLE IF NOT EXISTS render_source_buffers(
     id TEXT PRIMARY KEY, root TEXT NOT NULL, reserved INTEGER NOT NULL,
@@ -281,6 +282,31 @@ class Lease:
     failure_reason: str = 'unavailable'
     fidelity: dict|None=None
     jit: bool=False
+    # Phase clocks are monotonic; expires is the immutable resource cap.
+    authorization_deadline: float|None=None
+    queue_deadline: float|None=None
+    acquisition_deadline: float|None=None
+    transfer_deadline: float|None=None
+    idle_deadline: float|None=None
+    execution_deadline: float|None=None
+    deadline_phase: str='queue'
+
+    def deadline_failure(self, now: float) -> str|None:
+        """Return the first expired applicable clock without extending any grant."""
+        clocks=[('authorization',self.authorization_deadline),('lease',self.expires)]
+        phases={
+            'queue': [('queue',self.queue_deadline)],
+            'acquisition': [('acquisition',self.acquisition_deadline)],
+            'transfer': [('transfer',self.transfer_deadline),('idle',self.idle_deadline)],
+            'execution': [('execution',self.execution_deadline)],
+        }
+        if self.deadline_phase not in phases:
+            return 'invalid deadline phase'
+        clocks.extend(phases[self.deadline_phase])
+        for name,deadline in clocks:
+            if deadline is not None and now>=deadline:
+                return name
+        return None
 
 
 class PhotoKitRenderSources:
@@ -629,7 +655,9 @@ class PhotoKitRenderSources:
                         os.close(fd)
                         lease = Lease(key,dict(scope),owner,local,acquisition,path,check,
                                       time.monotonic()+min(LEASE_SECONDS,acquisition.get('expires_in',LEASE_SECONDS)),duration,
-                                      maximum=maximum,jit=jit)
+                                      maximum=maximum,jit=jit,
+                                      authorization_deadline=g['expires'],
+                                      queue_deadline=time.monotonic()+LEASE_SECONDS)
                         self.sessions[key] = lease
                         g['agents'][identity]=(owner,local)
                     except BaseException:
@@ -645,8 +673,8 @@ class PhotoKitRenderSources:
                         break
                     if lease.state=='failed':
                         raise ValueError('Native render source failed: '+lease.failure_reason)
-                    if time.monotonic()>=lease.expires:
-                        raise ValueError(f'Native render source expired: state={lease.state}, '
+                    if (expired:=lease.deadline_failure(time.monotonic())):
+                        raise ValueError(f'Native render source expired: phase={expired}, state={lease.state}, '
                                          f'received_bytes={lease.received}')
                 time.sleep(.2)
             # Verify the retained file, not just the native claim or container header.
@@ -688,15 +716,18 @@ class PhotoKitRenderSources:
             fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
             os.close(fd)
             lease=Lease(key,scope,owner,'',{},path,check,time.monotonic()+LEASE_SECONDS,
-                        plan['plan']['duration']/1e6,native_output=True,maximum=maximum)
+                        plan['plan']['duration']/1e6,native_output=True,maximum=maximum,
+                        authorization_deadline=g['expires'],queue_deadline=time.monotonic()+LEASE_SECONDS)
             self.sessions[key]=lease
         try:
             while True:
                 with self.lock:
                     check()
                     if lease.state=='ready':break
-                    if lease.state=='failed' or time.monotonic()>=lease.expires:
-                        raise ValueError('Native encoded output '+(lease.failure_reason if lease.state=='failed' else 'expired'))
+                    if lease.state=='failed':
+                        raise ValueError('Native encoded output '+lease.failure_reason)
+                    if (expired:=lease.deadline_failure(time.monotonic())):
+                        raise ValueError('Native encoded output expired: '+expired)
                 time.sleep(.2)
             if path.stat().st_size!=lease.received or file_digest(path,check)!=lease.checksum.hexdigest():
                 raise ValueError('Native encoded output receipt changed')
@@ -710,7 +741,7 @@ class PhotoKitRenderSources:
         lease = self.sessions.get(key)
         if not lease or lease.owner!=owner:
             raise HTTPException(404,'Render source lease unavailable')
-        if lease.state not in ('queued','claimed') or time.monotonic()>=lease.expires:
+        if lease.state not in ('queued','claimed') or lease.deadline_failure(time.monotonic()):
             raise HTTPException(410,'Render source lease inactive')
         try:
             lease.check()
@@ -744,6 +775,11 @@ class PhotoKitRenderSources:
                 except HTTPException:
                     continue
                 lease.state='claimed'
+                lease.deadline_phase='execution' if lease.native_output else 'acquisition'
+                if lease.native_output:
+                    lease.execution_deadline=now+LEASE_SECONDS
+                else:
+                    lease.acquisition_deadline=now+LEASE_SECONDS
                 if lease.native_output:
                     return {'job':{**lease.scope,'session_id':key,'mode':self.grant['mode'],
                                    'execution_grant':self.grant['id'],'max_bytes':lease.maximum}}
@@ -779,14 +815,30 @@ class PhotoKitRenderSources:
                 raw = base64.b64decode(body.data,validate=True)
             except ValueError:
                 raise HTTPException(422,'Invalid source chunk') from None
-            return self._write_chunk(lease,raw)
+            return self._transfer_chunk(lease,raw)
 
     def binary_chunk(self, owner, key, offset, raw):
         with self.lock:
             lease = self._active(owner,key)
             if lease.state!='claimed' or offset!=lease.received:
                 raise HTTPException(409,'Render source offset or state changed')
-            return self._write_chunk(lease,raw)
+            return self._transfer_chunk(lease,raw)
+
+    def _transfer_chunk(self, lease, raw):
+        if lease.deadline_phase in ('acquisition','execution'):
+            lease.deadline_phase='transfer'
+            lease.transfer_deadline=time.monotonic()+LEASE_SECONDS
+            if lease.execution_deadline is not None:
+                lease.transfer_deadline=min(lease.transfer_deadline,lease.execution_deadline)
+        receipt=self._write_chunk(lease,raw)
+        now=time.monotonic()
+        if (expired:=lease.deadline_failure(now)):
+            lease.state='failed'
+            lease.failure_reason='Transfer expired: '+expired
+            raise HTTPException(410,lease.failure_reason)
+        lease.idle_deadline=min(now+TRANSFER_IDLE_SECONDS,lease.transfer_deadline,lease.expires,
+                                lease.authorization_deadline if lease.authorization_deadline is not None else float('inf'))
+        return receipt
 
     def _write_chunk(self, lease, raw):
         maximum=lease.maximum if lease.native_output or lease.jit else lease.acquisition['max_source_bytes']
