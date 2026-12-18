@@ -759,6 +759,13 @@ class PhotoKitRenderSources:
         with self.lock:
             return {'active':self._active(owner,key).state=='claimed'}
 
+    def offset(self, owner, key):
+        with self.lock:
+            lease = self._active(owner,key)
+            if lease.state!='claimed':
+                raise HTTPException(409,'Render source state changed')
+            return {'offset':lease.received}
+
     def chunk(self, owner, key, body):
         with self.lock:
             lease = self._active(owner,key)
@@ -768,23 +775,33 @@ class PhotoKitRenderSources:
                 raw = base64.b64decode(body.data,validate=True)
             except ValueError:
                 raise HTTPException(422,'Invalid source chunk') from None
-            maximum=lease.maximum if lease.native_output or lease.jit else lease.acquisition['max_source_bytes']
-            chunk_maximum=JIT_CHUNK if lease.jit else CHUNK
-            if not raw or len(raw)>chunk_maximum or lease.received+len(raw)>maximum:
-                lease.state='failed'
-                raise HTTPException(413,'Render source exceeds bounded reservation')
-            try:
-                fd = os.open(lease.path,os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW)
-                with os.fdopen(fd,'ab') as out:
-                    if os.fstat(out.fileno()).st_size!=lease.received:
-                        raise ValueError('Private source buffer changed')
-                    out.write(raw)
-                lease.checksum.update(raw)
-                lease.received+=len(raw)
-            except (OSError,ValueError):
-                lease.state='failed'
-                raise HTTPException(409,'Private render buffer write failed') from None
-            return {'offset':lease.received}
+            return self._write_chunk(lease,raw)
+
+    def binary_chunk(self, owner, key, offset, raw):
+        with self.lock:
+            lease = self._active(owner,key)
+            if lease.state!='claimed' or offset!=lease.received:
+                raise HTTPException(409,'Render source offset or state changed')
+            return self._write_chunk(lease,raw)
+
+    def _write_chunk(self, lease, raw):
+        maximum=lease.maximum if lease.native_output or lease.jit else lease.acquisition['max_source_bytes']
+        chunk_maximum=JIT_CHUNK if lease.jit else CHUNK
+        if not raw or len(raw)>chunk_maximum or lease.received+len(raw)>maximum:
+            lease.state='failed'
+            raise HTTPException(413,'Render source exceeds bounded reservation')
+        try:
+            fd = os.open(lease.path,os.O_WRONLY|os.O_APPEND|os.O_NOFOLLOW)
+            with os.fdopen(fd,'ab') as out:
+                if os.fstat(out.fileno()).st_size!=lease.received:
+                    raise ValueError('Private source buffer changed')
+                out.write(raw)
+            lease.checksum.update(raw)
+            lease.received+=len(raw)
+        except (OSError,ValueError):
+            lease.state='failed'
+            raise HTTPException(409,'Private render buffer write failed') from None
+        return {'offset':lease.received}
 
     def complete(self, owner, key, body):
         with self.lock:
@@ -961,6 +978,29 @@ def install(app, native, require_auth, output, root):
     @app.post('/api/media/agent/render-sources/{key}/chunk')
     def chunk(req:Request,key:str,body:Chunk):
         return sources.chunk(native.authenticate(req),key,body)
+
+    @app.get('/api/media/agent/render-sources/{key}/offset')
+    def offset(req:Request,key:str):
+        return sources.offset(native.authenticate(req),key)
+
+    @app.patch('/api/media/agent/render-sources/{key}/chunk')
+    async def binary_chunk(req:Request,key:str):
+        owner=native.authenticate(req)
+        if req.headers.get('content-type','').split(';')[0].strip().lower()!='application/octet-stream':
+            raise HTTPException(415,'Expected application/octet-stream')
+        value=req.headers.get('upload-offset','')
+        if not re.fullmatch(r'[0-9]{1,20}',value):
+            raise HTTPException(422,'Invalid upload offset')
+        offset=int(value)
+        if sources.offset(owner,key)['offset']!=offset:
+            raise HTTPException(409,'Render source offset changed')
+        raw=bytearray()
+        async for part in req.stream():
+            if len(raw)+len(part)>JIT_CHUNK:
+                raise HTTPException(413,'Source chunk exceeds transport limit')
+            raw.extend(part)
+        from starlette.concurrency import run_in_threadpool
+        return await run_in_threadpool(sources.binary_chunk,owner,key,offset,bytes(raw))
 
     @app.post('/api/media/agent/render-sources/{key}/complete')
     def complete(req:Request,key:str,body:Complete):
