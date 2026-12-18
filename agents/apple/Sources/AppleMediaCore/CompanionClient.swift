@@ -25,6 +25,40 @@ public struct CompanionClient: Equatable {
     private static let controlSessions:[TimeInterval:URLSession] =
         Dictionary(uniqueKeysWithValues:[5.0,8.0,15.0,25.0,45.0].map {($0,makeSession($0))})
 
+    /// Binary render-source transport; the bridge retains lease and offset authority.
+    public func sourceOffset(_ path:String) async throws -> Int {
+        let reply=try await sourceRequest(path+"/offset",method:"GET",offset:nil,data:nil,timeout:5)
+        guard let offset=reply["offset"] as? Int,offset>=0 else {throw ClientError.configuration}
+        return offset
+    }
+
+    public func uploadSourceChunk(_ path:String,offset:Int,data:Data) async throws -> Int {
+        guard offset>=0,!data.isEmpty,data.count<=2*1024*1024 else {throw ClientError.oversized}
+        let reply=try await sourceRequest(path+"/chunk",method:"PATCH",offset:offset,data:data,timeout:15)
+        guard let received=reply["offset"] as? Int,received>=0 else {throw ClientError.configuration}
+        return received
+    }
+
+    private func sourceRequest(_ path:String,method:String,offset:Int?,data:Data?,timeout:TimeInterval) async throws -> [String:Any] {
+        var request=URLRequest(url:base.appendingPathComponent(path))
+        request.httpMethod=method;request.timeoutInterval=timeout
+        request.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
+        if let offset,let data {
+            request.setValue("application/octet-stream",forHTTPHeaderField:"Content-Type")
+            request.setValue(String(offset),forHTTPHeaderField:"Upload-Offset")
+            request.httpBody=data
+        }
+        let pooled=Self.controlSessions[timeout]
+        let session=pooled ?? Self.makeSession(timeout)
+        defer {if pooled == nil {session.finishTasksAndInvalidate()}}
+        let (result,response)=try await session.data(for:request)
+        guard let http=response as? HTTPURLResponse,(200..<300).contains(http.statusCode) else {
+            throw ClientError.response((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        guard result.count<=1_000_000 else {throw ClientError.oversized}
+        return try JSONSerialization.jsonObject(with:result) as? [String:Any] ?? [:]
+    }
+
     public func post(_ path:String, _ body:[String:Any]=[:], timeout:TimeInterval?=nil) async throws -> [String:Any] {
         var request=URLRequest(url:base.appendingPathComponent(path))
         request.httpMethod="POST";request.timeoutInterval=timeout ?? 45
