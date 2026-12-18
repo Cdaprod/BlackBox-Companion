@@ -7,6 +7,27 @@ import XCTest
 /// Independent decoder checks against generated, time-varying sources.
 /// No Photos access, publication, or production execution grant.
 final class CompositionEncodingTests: XCTestCase {
+    func testRenderAdmissionClosesDuringUpdateWithoutCancellingExecution() {
+        XCTAssertTrue(RenderAdmissionPolicy.canAdmit(photosAuthorized:true,updateRequested:false,previewLoading:false))
+        XCTAssertFalse(RenderAdmissionPolicy.canAdmit(photosAuthorized:true,updateRequested:true,previewLoading:false))
+        XCTAssertTrue(RenderAdmissionPolicy.canContinue(photosAuthorized:true,previewLoading:false,requiresLocalReview:true,localReviewAvailable:true))
+    }
+
+    func testRenderLocalAuthorityTruthTable() {
+        for photos in [false,true] {
+            for preview in [false,true] {
+                for update in [false,true] {
+                    XCTAssertEqual(RenderAdmissionPolicy.canAdmit(photosAuthorized:photos,updateRequested:update,previewLoading:preview),photos && !update && !preview)
+                }
+                for local in [false,true] {
+                    for available in [false,true] {
+                        XCTAssertEqual(RenderAdmissionPolicy.canContinue(photosAuthorized:photos,previewLoading:preview,requiresLocalReview:local,localReviewAvailable:available),photos && !preview && (!local || available))
+                    }
+                }
+            }
+        }
+    }
+
     @MainActor func testFidelityRejectsShiftedAndUnrelatedPCM() {
         var rng:UInt64=17
         let samples:[Float]=(0..<19200).map{_ in

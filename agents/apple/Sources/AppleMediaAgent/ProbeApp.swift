@@ -495,28 +495,33 @@ import Darwin
     }
     private var nextRenderSourcePoll=ContinuousClock.now
     private func pollRenderSource(_ client: CompanionClient) async -> Bool {
-        guard photosAuthorized,!updateRequested,!busy,!previewLoading,
+        guard RenderAdmissionPolicy.canAdmit(photosAuthorized:photosAuthorized,updateRequested:updateRequested,previewLoading:previewLoading),!busy,
               ContinuousClock.now>=nextRenderSourcePoll else {return false}
         busy=true;defer {busy=false}
         do {
             await RenderSourceWorker.recoverManagedCopies(client)
+            guard RenderAdmissionPolicy.canAdmit(photosAuthorized:photosAuthorized,updateRequested:updateRequested,previewLoading:previewLoading) else {return false}
             let reply:[String:Any]
             do {
                 reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable,"native_managed":localReviewAvailable,"jit_source_transfer":localReviewAvailable],timeout:5)
             } catch CompanionClient.ClientError.response(422) {
                 // Older bridge schema rejected the request before claiming work.
                 // Preserve rollback compatibility; do not retry ambiguous transport failures.
+                guard RenderAdmissionPolicy.canAdmit(photosAuthorized:photosAuthorized,updateRequested:updateRequested,previewLoading:previewLoading) else {return false}
                 do {
                     reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable,"native_multitrack":localReviewAvailable,"native_managed":localReviewAvailable],timeout:5)
                 } catch CompanionClient.ClientError.response(422) {
+                    guard RenderAdmissionPolicy.canAdmit(photosAuthorized:photosAuthorized,updateRequested:updateRequested,previewLoading:previewLoading) else {return false}
                     reply=try await client.post("api/media/agent/render-sources/claim",["native_local":localReviewAvailable],timeout:5)
                 }
             }
             guard let job=reply["job"] as? [String:Any] else {return false}
             let local=["native_local","native_managed"].contains(job["mode"] as? String ?? "") || job["jit_source_transfer"] as? Bool == true
             do {
-                try await RenderSourceWorker.process(job,client:client,permitted:{self.photosAuthorized && !self.updateRequested &&
-                    !self.previewLoading && (!local || self.localReviewAvailable)})
+                // An update closes admission, but drains already claimed work.
+                // Worker authority, source identity and cancellation remain enforced.
+                try await RenderSourceWorker.process(job,client:client,permitted:{
+                    RenderAdmissionPolicy.canContinue(photosAuthorized:self.photosAuthorized,previewLoading:self.previewLoading,requiresLocalReview:local,localReviewAvailable:self.localReviewAvailable)})
             } catch {
                 if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({"0123456789abcdef".contains($0)}) {
                     let reason=local ? RenderSourceWorker.failureCode(error) : "unavailable"
