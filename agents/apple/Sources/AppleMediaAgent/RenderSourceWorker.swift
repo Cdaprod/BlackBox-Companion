@@ -57,6 +57,7 @@ import AppleMediaCore
         // Older bridges and non-JIT modes retain their existing wire behavior.
         let largeJITChunks=jit && job["chunk_max_bytes"] as? Int == 2*1024*1024
         let chunkMaximum=largeJITChunks ? 2*1024*1024 : 512*1024
+        let binaryTransfer=jit && job["binary_source_transfer"] as? Bool == true
         let route="api/media/agent/render-sources/"+key
         func current() -> PHAsset? {
             let auth=PHPhotoLibrary.authorizationStatus(for:.readWrite)
@@ -125,6 +126,9 @@ import AppleMediaCore
             let file=try FileHandle(forReadingFrom:url)
             defer {try? file.close()}
             var digest=SHA256(),offset=0
+            if binaryTransfer {
+                guard try await client.sourceOffset(route)==0 else {throw Failure.inactive}
+            }
             while offset<size {
                 if largeJITChunks {
                     // The authenticated chunk handler performs the same server
@@ -134,10 +138,16 @@ import AppleMediaCore
                 } else {try await active()}
                 guard let bytes=try file.read(upToCount:min(chunkMaximum,size-offset)),!bytes.isEmpty
                 else {throw Failure.unavailable}
+                let expected=offset+bytes.count
+                if binaryTransfer {
+                    let received=try await client.uploadSourceChunk(route,offset:offset,data:bytes)
+                    guard received==expected else {throw Failure.inactive}
+                } else {
+                    let reply=try await client.post(route+"/chunk",["offset":offset,"data":bytes.base64EncodedString()],timeout:15)
+                    guard reply["offset"] as? Int == expected else {throw Failure.inactive}
+                }
                 digest.update(data:bytes)
-                let reply=try await client.post(route+"/chunk",["offset":offset,"data":bytes.base64EncodedString()],timeout:15)
-                offset+=bytes.count
-                guard reply["offset"] as? Int == offset else {throw Failure.inactive}
+                offset=expected
             }
             guard (try file.read(upToCount:1) ?? Data()).isEmpty else {throw Failure.invalid}
             try file.close()
