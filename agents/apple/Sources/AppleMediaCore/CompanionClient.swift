@@ -82,3 +82,39 @@ public struct CompanionClient: Equatable {
 private final class NoRedirect:NSObject,URLSessionTaskDelegate {
     func urlSession(_ session:URLSession,task:URLSessionTask,willPerformHTTPRedirection response:HTTPURLResponse,newRequest request:URLRequest,completionHandler:@escaping(URLRequest?)->Void) {completionHandler(nil)}
 }
+
+/// Recovery policy shared by the native worker and deterministic fault tests.
+public enum SourceChunkRecovery {
+    public enum Failure: Error { case unexpectedOffset }
+    @MainActor public static func upload(offset:Int, bytes:Data,
+        validate:() throws -> Void, active:() async throws -> Void,
+        send:(Int,Data) async throws -> Int, query:() async throws -> Int,
+        delay:(UInt64) async throws -> Void = {try await Task.sleep(nanoseconds:$0)}
+    ) async throws -> Int {
+        let expected=offset+bytes.count
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            try validate()
+            do {
+                let received=try await send(offset,bytes)
+                guard received==expected else {throw Failure.unexpectedOffset}
+                return received
+            } catch {
+                let transient:Bool
+                if let network=error as? URLError {
+                    transient=[.timedOut,.networkConnectionLost,.cannotConnectToHost,.notConnectedToInternet].contains(network.code)
+                } else if let response=error as? CompanionClient.ClientError,case .response(let status)=response {
+                    transient=[409,502,503,504].contains(status)
+                } else {transient=false}
+                guard transient else {throw error}
+                try Task.checkCancellation()
+                try await active()
+                let received=try await query()
+                if received==expected {return received}
+                guard received==offset,attempt<2 else {throw error}
+                try await delay(UInt64(attempt+1)*200_000_000)
+            }
+        }
+        throw Failure.unexpectedOffset
+    }
+}
