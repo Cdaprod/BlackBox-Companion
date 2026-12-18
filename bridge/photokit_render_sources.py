@@ -836,6 +836,14 @@ class PhotoKitRenderSources:
             lease.state='failed'
             lease.failure_reason='Transfer expired: '+expired
             raise HTTPException(410,lease.failure_reason)
+        try:
+            lease.check()
+            if not lease.native_output and lease.acquisition and not self.acquisition.active(lease.owner,lease.acquisition['id']):
+                raise ValueError('Acquisition lease inactive')
+        except Exception:
+            lease.state='failed'
+            lease.failure_reason='Transfer authority lost during write'
+            raise HTTPException(410,lease.failure_reason) from None
         lease.idle_deadline=min(now+TRANSFER_IDLE_SECONDS,lease.transfer_deadline,lease.expires,
                                 lease.authorization_deadline if lease.authorization_deadline is not None else float('inf'))
         return receipt
