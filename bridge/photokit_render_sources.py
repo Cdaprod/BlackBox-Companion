@@ -749,6 +749,7 @@ class PhotoKitRenderSources:
                     return {'job':{**lease.scope,'session_id':key,'local_identifier':lease.local,
                         'jit_source_transfer':True,'max_bytes':lease.maximum,
                         'chunk_max_bytes':JIT_CHUNK,
+                        'binary_source_transfer':True,
                         'network_approved':pair in self.grant['managed_approved'],
                         'execution_grant':self.grant['id']}}
                 return {'job': {**lease.scope,'session_id':key,'local_identifier':lease.local,
