@@ -68,10 +68,22 @@ import AppleMediaCore
             return asset
         }
         func active() async throws {
-            try Task.checkCancellation()
-            guard current() != nil,
-                  try await client.post(route+"/active",timeout:5)["active"] as? Bool == true
-            else {throw Failure.inactive}
+            // Retry only the idempotent authority query, never acquisition or receipts.
+            for attempt in 0..<2 {
+                try Task.checkCancellation()
+                guard current() != nil else {throw Failure.inactive}
+                do {
+                    guard try await client.post(route+"/active",timeout:5)["active"] as? Bool == true
+                    else {throw Failure.inactive}
+                    try Task.checkCancellation()
+                    guard current() != nil else {throw Failure.inactive}
+                    return
+                } catch let error as URLError where attempt==0 &&
+                    [.timedOut,.networkConnectionLost].contains(error.code) {
+                    try await Task.sleep(nanoseconds:100_000_000)
+                }
+            }
+            throw Failure.inactive
         }
         // Retain the same bytes until the server confirms their exact end offset.
         // A lost response may mean the write committed; never blindly replay it.

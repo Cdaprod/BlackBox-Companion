@@ -958,12 +958,20 @@ class RenderExecutor:
         for index,segment in enumerate(segments):
             source=segment['source'];identity=(source['asset_id'],source['revision'])
             identities.setdefault(identity,[]).append((index,segment))
-        stage.mkdir(mode=0o700)
+        # Reserve before creating the stage: a rejected admission must not
+        # leave unaccounted temporary storage behind. Keep the existing 96 MiB
+        # safety ceiling until measured interval working sets justify a change.
+        reserved=False;created=False
         try:
+            if stage.exists() or stage.is_symlink():
+                raise ValueError('Scoped staging workspace already exists')
             if accounting:
                 with self.r.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     accounting.reserve_buffer(db,stage_id,self.root,budget,'render-stage')
+                reserved=True
+            stage.mkdir(mode=0o700)
+            created=True
             for identity,items in identities.items():
                 check()
                 intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end']) for _,s in items}))
@@ -985,7 +993,14 @@ class RenderExecutor:
                         if duration*1000000+1<segment['source_interval']['end']:
                             raise ValueError('Source interval exceeds measured duration')
                         fidelity.collect(index,segment,'picture' if index<len(picture) else 'dialogue',original,sha,check)
-                        remaining=budget-sum(x.stat().st_size for x in stage.iterdir())
+                        # Count only regular staged artifacts; reject directory or
+                        # symlink substitution before sizing the remaining budget.
+                        staged_bytes=0
+                        for entry in stage.iterdir():
+                            if entry.is_symlink() or not entry.is_file():
+                                raise ValueError('Unexpected scoped staging artifact')
+                            staged_bytes+=entry.stat().st_size
+                        remaining=budget-staged_bytes
                         if remaining<=0:raise ValueError('Bounded interval staging capacity exhausted')
                         command=['ffmpeg','-v','error','-xerror','-nostdin','-threads','2','-i',str(original)]
                         if index<len(picture):
@@ -1003,7 +1018,13 @@ class RenderExecutor:
                                 f'atrim=start={start:.6f}:duration={length:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={length:.6f}',
                                 '-c:a','pcm_f32le']
                         checked_process(command+['-fs',str(remaining),'-y',str(target)],check,timeout=120)
-                        if target.stat().st_size>remaining:raise ValueError('Bounded interval staging capacity exceeded')
+                        # Reconcile the actual output with the outstanding stage
+                        # reservation. A breached ceiling must fail before any
+                        # further source acquisition or downstream encoding.
+                        if target.is_symlink() or not target.is_file():
+                            raise ValueError('Staged interval artifact unavailable')
+                        if target.stat().st_size>remaining:
+                            raise ValueError('Bounded interval staging capacity exceeded')
                         if index<len(picture):
                             measured=json.loads(checked_process(['ffprobe','-v','error','-count_frames','-select_streams','v:0',
                                 '-show_entries','stream=nb_read_frames,width,height','-of','json',str(target)],
@@ -1030,8 +1051,13 @@ class RenderExecutor:
             command+=['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
             yield command,hashes,staged_hashes,fidelity
         finally:
-            shutil.rmtree(stage)
-            if accounting:self._release_output_reservation(stage_id)
+            try:
+                if created and (stage.exists() or stage.is_symlink()):shutil.rmtree(stage)
+            finally:
+                # Never remove another workspace or release a reservation that
+                # this execution did not acquire. Keep accounting on cleanup failure.
+                if reserved and not stage.exists() and not stage.is_symlink():
+                    self._release_output_reservation(stage_id)
 
 
     def _run(self, job, preflight, request, cancelled):
@@ -1093,6 +1119,8 @@ class RenderExecutor:
                 self._check(preflight, request, cancelled)
                 width=plan['output']['width'];height=plan['output']['height']
                 audio=plan['audio']=='preserve'
+                # Originals from scoped staging have been released. Reserve
+                # output against the remaining staged working set before encoding.
                 maximum_output=self._reserve_output(key)
                 if not staged:command=encoding_command(plan,inputs,infos)
                 command += ['-fs',str(maximum_output),'-y','-movflags','+faststart','-progress','pipe:1','-nostats',str(work/'video.mp4')]

@@ -584,6 +584,54 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
                 (a,'completed',paths[a].stat().st_size) for a in cloud)
 
 
+@pytest.mark.parametrize('cancel',[False,True])
+def test_scoped_stage_reservation_released_on_interruption_and_retry(provider,cancel):
+    from bridge.multitrack_render import build_track_render_plan
+    from bridge.render_executor import RenderCancelled
+    from test_multitrack_render import draft
+    native,composition,service,app,paths,sources,owner=provider
+    plan=build_track_render_plan(draft(paths),dict(container='mp4',width=320,height=180,fit='contain'))
+    job={'job_id':'fixture','revision':'fixture'}
+    request={'request_id':'fixture'}
+    seen=[]
+    def interrupt():
+        with native.r.db() as db:
+            rows=db.execute('SELECT id,reserved FROM render_source_buffers').fetchall()
+            assert len(rows)==1 and rows[0][1]==96*1024**2
+            assert (service.root/('.work-'+rows[0][0])).is_dir()
+            seen.append(rows[0][0])
+        if cancel:raise RenderCancelled()
+        raise RuntimeError('fixture interruption')
+    for _ in range(2):
+        with pytest.raises(RenderCancelled if cancel else RuntimeError):
+            with service._stage_scoped_tracks(job,plan,request,interrupt):
+                pytest.fail('Interrupted stage must not yield')
+        assert not list(service.root.glob('.work-*'))
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+    assert len(set(seen))==2
+
+
+def test_scoped_stage_admission_rejection_does_not_release_unowned_reservation(provider,monkeypatch):
+    from bridge.multitrack_render import build_track_render_plan
+    from test_multitrack_render import draft
+    native,composition,service,app,paths,sources,owner=provider
+    plan=build_track_render_plan(draft(paths),dict(container='mp4',width=320,height=180,fit='contain'))
+    accounting=service._output_accounting()
+    assert accounting is not None
+    def reject(*args):
+        assert not list(service.root.glob('.work-*'))
+        raise ValueError('fixture capacity rejection')
+    def unexpected_release(*args):
+        pytest.fail('Rejected admission must not release an unowned reservation')
+    monkeypatch.setattr(accounting,'reserve_buffer',reject)
+    monkeypatch.setattr(service,'_release_output_reservation',unexpected_release)
+    with pytest.raises(ValueError,match='fixture capacity rejection'):
+        with service._stage_scoped_tracks({'job_id':'fixture','revision':'fixture'},plan,{'request_id':'fixture'},lambda:None):
+            pytest.fail('Rejected stage must not yield')
+    assert not list(service.root.glob('.work-*'))
+
+
 def test_short_dialogue_keeps_minimum_pcm_window(monkeypatch):
     from bridge import render_executor as renderer
     import random
