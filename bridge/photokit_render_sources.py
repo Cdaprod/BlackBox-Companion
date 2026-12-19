@@ -32,6 +32,8 @@ except ImportError:
     from multitrack_render import build_track_render_plan
 
 TOKEN = r'[a-f0-9]{48}'
+SOURCE_PARTIAL = 'source.mov.partial'
+SOURCE_VERIFIED = 'source.mov'
 CHUNK = 512 * 1024
 JIT_CHUNK = 2 * 1024 * 1024
 LEASE_SECONDS = 180
@@ -344,11 +346,25 @@ class PhotoKitRenderSources:
         for entry in self.root.iterdir():
             if not re.fullmatch(TOKEN, entry.name) or entry.is_symlink() or not entry.is_dir():
                 raise ValueError('Unexpected private source spool entry')
-            source = entry/'source.mov'
-            if source.is_symlink():
-                raise ValueError('Private render source replaced by symlink')
-            source.unlink(missing_ok=True)
-            entry.rmdir()
+            self._remove_source_directory(entry)
+
+    def _remove_source_directory(self, directory):
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError('Private source directory changed')
+
+        entries = list(directory.iterdir())
+        for entry in entries:
+            if (
+                entry.name not in (SOURCE_PARTIAL, SOURCE_VERIFIED)
+                or entry.is_symlink()
+                or not entry.is_file()
+            ):
+                raise ValueError('Unexpected private source buffer entry')
+
+        for entry in entries:
+            entry.unlink()
+
+        directory.rmdir()
 
     def _source(self, db, identity, owner=None, local=None):
         asset, revision = identity
@@ -592,12 +608,8 @@ class PhotoKitRenderSources:
         if path.is_symlink():
             raise ValueError('Render source directory changed')
         if path.exists():
-            # Never follow symlinks or recursively remove unknown files.
-            original=path/'source.mov'
-            if original.is_symlink():
-                raise ValueError('Render buffer was replaced by a symlink')
-            original.unlink(missing_ok=True)
-            path.rmdir()
+            # Remove only recognized private source artifacts.
+            self._remove_source_directory(path)
         # An unacknowledged native failure retains its reservation until expiry.
         if acquisition and state in ('completed','unused'):
             self.acquisition.finish(owner, acquisition, actual, state)
@@ -650,7 +662,7 @@ class PhotoKitRenderSources:
                     try:
                         directory = self.root/key
                         directory.mkdir(mode=0o700)
-                        path = directory/'source.mov'
+                        path = directory/SOURCE_PARTIAL
                         fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
                         os.close(fd)
                         lease = Lease(key,dict(scope),owner,local,acquisition,path,check,
@@ -903,6 +915,35 @@ class PhotoKitRenderSources:
         lease.received=expected
         return {'offset':lease.received}
 
+    def _verify_partial_source(self, lease):
+        partial = lease.path
+        verified = partial.parent/SOURCE_VERIFIED
+
+        if (
+            partial.name != SOURCE_PARTIAL
+            or partial.parent != self.root/lease.key
+            or partial.parent.is_symlink()
+            or partial.is_symlink()
+            or not partial.is_file()
+            or verified.exists()
+            or verified.is_symlink()
+        ):
+            raise ValueError('Invalid private source promotion state')
+
+        if (
+            lease.received <= 0
+            or partial.stat().st_size != lease.received
+            or file_digest(partial, lease.check)
+                != lease.checksum.hexdigest()
+        ):
+            raise ValueError('Private source integrity verification failed')
+
+        # Verification may take time. Revalidate authority
+        # immediately before publication.
+        self._active(lease.owner, lease.key)
+
+        return partial, verified
+
     def complete(self, owner, key, body):
         with self.lock:
             lease = self._active(owner,key)
@@ -932,31 +973,63 @@ class PhotoKitRenderSources:
             if body.source_hashes is not None or body.fidelity is not None:
                 lease.state='failed'
                 raise HTTPException(409,'Unexpected native provenance for source transfer')
-            with self.r.db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                if lease.jit and not lease.acquisition:
-                    # Network-disabled original was read directly; no local
-                    # acquisition reservation or source-byte charge is created.
-                    updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition IS NULL',
-                                       (body.bytes,key,str(self.root)))
-                    if updated.rowcount!=1:raise ValueError('Missing local JIT transfer reservation')
-                else:
-                    # Native posts an active actual-byte receipt before transfer.
-                    row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
-                                     (lease.acquisition['id'],owner)).fetchone()
-                    if (not row or row[0]!=body.bytes
-                            or not self.acquisition.active_in(db,owner,lease.acquisition['id'])):
+            try:
+                partial, verified = self._verify_partial_source(lease)
+            except HTTPException:
+                lease.state='failed'
+                lease.failure_reason='Private source promotion authority lost'
+                raise
+            except (OSError, ValueError) as exc:
+                lease.state='failed'
+                lease.failure_reason='Private source promotion failed'
+                raise HTTPException(409,lease.failure_reason) from exc
+            promoted = False
+            try:
+                with self.r.db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if lease.jit and not lease.acquisition:
+                        # Network-disabled original was read directly; no local
+                        # acquisition reservation or source-byte charge is created.
+                        updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition IS NULL',
+                                           (body.bytes,key,str(self.root)))
+                        if updated.rowcount!=1:raise ValueError('Missing local JIT transfer reservation')
+                    else:
+                        # Native posts an active actual-byte receipt before transfer.
+                        row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
+                                         (lease.acquisition['id'],owner)).fetchone()
+                        if (not row or row[0]!=body.bytes
+                                or not self.acquisition.active_in(db,owner,lease.acquisition['id'])):
+                            lease.state='failed'
+                            raise HTTPException(409,'Missing matching acquisition byte receipt')
+                        # Transfer the existing reservation atomically. Releasing it in
+                        # a separate transaction lets another scheduler admit bytes
+                        # before this retained processing copy is accounted for.
+                        updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition=?',
+                                           (body.bytes,key,str(self.root),lease.acquisition['id']))
+                        if updated.rowcount!=1:
+                            raise ValueError('Missing retained source reservation')
+                        db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
+                                   (lease.acquisition['id'],owner))
+                    # No independent SQLite connection while
+                    # the writer transaction is held.
+                    lease.check()
+                    if lease.deadline_failure(time.monotonic()):
+                        raise HTTPException(410,'Source promotion authority expired')
+
+                    os.replace(partial, verified)
+                    promoted = True
+
+            except BaseException:
+                if promoted:
+                    try:
+                        os.replace(verified, partial)
+                    except OSError:
                         lease.state='failed'
-                        raise HTTPException(409,'Missing matching acquisition byte receipt')
-                    # Transfer the existing reservation atomically. Releasing it in
-                    # a separate transaction lets another scheduler admit bytes
-                    # before this retained processing copy is accounted for.
-                    updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition=?',
-                                       (body.bytes,key,str(self.root),lease.acquisition['id']))
-                    if updated.rowcount!=1:
-                        raise ValueError('Missing retained source reservation')
-                    db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
-                               (lease.acquisition['id'],owner))
+                        lease.failure_reason='Source promotion rollback failed'
+                        raise
+                raise
+
+            lease.path = verified
             lease.state='ready'
             return {'state':'ready','bytes':body.bytes}
 

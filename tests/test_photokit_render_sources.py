@@ -391,18 +391,32 @@ def test_source_completion_retains_reservation_atomically(provider):
             BEGIN SELECT RAISE(ABORT,'fixture handoff failure'); END""")
     raw=b'generated source receipt'
     native.acquisition.finish(owner,acquisition['id'],len(raw),'active')
-    lease=Lease(key,{},owner,'fixture',acquisition,sources.root/'unused',lambda:None,
+    directory=sources.root/key
+    directory.mkdir(mode=0o700)
+    partial=directory/'source.mov.partial'
+    partial.write_bytes(raw)
+    verified=directory/'source.mov'
+    lease=Lease(key,{},owner,'fixture',acquisition,partial,lambda:None,
                 time.monotonic()+30,2,state='claimed',received=len(raw))
     lease.checksum.update(raw)
     sources.sessions[key]=lease
     receipt=Complete(bytes=len(raw),sha256=lease.checksum.hexdigest(),native_copy_removed=True)
     with pytest.raises(sqlite3.IntegrityError,match='fixture handoff failure'):
         sources.complete(owner,key,receipt)
+    assert partial.read_bytes()==raw
+    assert not verified.exists()
+    assert lease.state=='claimed'
     with native.r.db() as db:
         assert db.execute('SELECT state FROM acquisition_leases WHERE id=?',(acquisition['id'],)).fetchone()[0]=='active'
         assert db.execute('SELECT reserved FROM render_source_buffers WHERE id=?',(key,)).fetchone()[0]==0
         db.execute('DROP TRIGGER fail_retained_buffer')
     assert sources.complete(owner,key,receipt)=={'state':'ready','bytes':len(raw)}
+    assert not partial.exists()
+    assert verified.read_bytes()==raw
+    assert lease.path==verified
+    with pytest.raises(HTTPException) as duplicate:
+        sources.complete(owner,key,receipt)
+    assert duplicate.value.status_code==410
     with native.r.db() as db:
         assert db.execute('SELECT state FROM acquisition_leases WHERE id=?',(acquisition['id'],)).fetchone()[0]=='completed'
         assert db.execute('SELECT reserved FROM render_source_buffers WHERE id=?',(key,)).fetchone()[0]==len(raw)
@@ -494,7 +508,8 @@ def test_scoped_multitrack_stages_intervals_and_releases_originals(provider,monk
             assert source['chunk_max_bytes']==JIT_CHUNK==4*CHUNK
         else:source=claim(sources,owner)
         # At acquisition of the next source, no previous original may remain.
-        assert len(list(sources.root.glob('*/source.mov')))==1
+        assert len(list(sources.root.glob('*/source.mov.partial')))==1
+        assert not list(sources.root.glob('*/source.mov'))
         if jit:
             pair=ManagedSourceApproval(asset_id=source['asset_id'],revision=source['revision'])
             raw=paths[source['asset_id']].read_bytes()
@@ -1109,3 +1124,211 @@ def test_progress_clock_faults(tmp_path,monkeypatch,fault):
         assert lease.transfer_deadline==280
         assert lease.deadline_failure(lease.idle_deadline) == (
             'idle' if fault=='success' else 'authorization' if fault=='authorization' else 'lease')
+
+
+@pytest.mark.parametrize("fault", ["corrupt", "rename"])
+def test_source_promotion_fault_preserves_reservation(
+        provider, monkeypatch, fault):
+    import os
+    from pathlib import Path
+    from bridge.photokit_render_sources import Lease
+
+    native,composition,service,app,paths,sources,owner=provider
+    plan=native.production.render_plan(composition['revision_id'])
+    identity=plan['plan']['segments'][0]['source']
+    key='c'*48
+    raw=b'generated synthetic source content'
+
+    with native.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        acquisition=native.acquisition.reserve(
+            db,owner,identity['asset_id'],
+            identity['revision'],'render_source')
+        assert acquisition
+        db.execute(
+            'INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
+            (key,str(sources.root),len(raw),
+             owner,acquisition['id']))
+
+    native.acquisition.finish(
+        owner,acquisition['id'],len(raw),'active')
+
+    directory=sources.root/key
+    directory.mkdir(mode=0o700)
+    partial=directory/'source.mov.partial'
+    verified=directory/'source.mov'
+
+    partial.write_bytes(raw)
+
+    lease=Lease(
+        key,{},owner,'fixture',acquisition,partial,
+        lambda:None,time.monotonic()+30,2,
+        state='claimed',received=len(raw))
+
+    lease.checksum.update(raw)
+    sources.sessions[key]=lease
+
+    receipt=Complete(
+        bytes=len(raw),
+        sha256=lease.checksum.hexdigest(),
+        native_copy_removed=True)
+
+    try:
+        if fault=='corrupt':
+            partial.write_bytes(b'x'*len(raw))
+
+            with pytest.raises(HTTPException) as error:
+                sources.complete(owner,key,receipt)
+
+            assert error.value.status_code==409
+            assert lease.state=='failed'
+
+        else:
+            original_replace=os.replace
+
+            def reject_promotion(src,dst,*args,**kwargs):
+                if Path(src)==partial and Path(dst)==verified:
+                    raise OSError('fixture promotion failure')
+                return original_replace(src,dst,*args,**kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os,'replace',reject_promotion)
+
+                with pytest.raises(OSError):
+                    sources.complete(owner,key,receipt)
+
+            assert lease.state=='claimed'
+
+        assert partial.exists()
+        assert not verified.exists()
+
+        with native.r.db() as db:
+            assert db.execute(
+                'SELECT state FROM acquisition_leases WHERE id=?',
+                (acquisition['id'],)).fetchone()[0]=='active'
+
+            assert db.execute(
+                'SELECT reserved FROM render_source_buffers WHERE id=?',
+                (key,)).fetchone()[0]==len(raw)
+
+        if fault=='rename':
+            assert sources.complete(owner,key,receipt)=={
+                'state':'ready','bytes':len(raw)}
+            assert verified.read_bytes()==raw
+            assert not partial.exists()
+
+    finally:
+        sources._release(
+            key,owner,acquisition['id'],0,
+            'completed' if lease.state=='ready' else 'failed')
+        sources.sessions.pop(key,None)
+
+
+def test_partial_source_startup_cleanup(provider):
+    from bridge.photokit_render_sources import PhotoKitRenderSources
+
+    native,composition,service,app,paths,sources,owner=provider
+    directory=sources.root/('d'*48)
+    directory.mkdir(mode=0o700)
+
+    (directory/'source.mov.partial').write_bytes(
+        b'interrupted synthetic source')
+
+    PhotoKitRenderSources(native,sources.root,service.root)
+
+    assert not directory.exists()
+
+
+def test_source_promotion_post_rename_transaction_failure(
+        provider, monkeypatch):
+    from contextlib import contextmanager
+    from bridge.photokit_render_sources import Lease
+
+    native,composition,service,app,paths,sources,owner=provider
+    plan=native.production.render_plan(composition['revision_id'])
+    identity=plan['plan']['segments'][0]['source']
+    key='e'*48
+    raw=b'synthetic transaction rollback fixture'
+
+    with native.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        acquisition=native.acquisition.reserve(
+            db,owner,identity['asset_id'],
+            identity['revision'],'render_source')
+        assert acquisition
+        db.execute(
+            'INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
+            (key,str(sources.root),len(raw),
+             owner,acquisition['id']))
+
+    native.acquisition.finish(
+        owner,acquisition['id'],len(raw),'active')
+
+    directory=sources.root/key
+    directory.mkdir(mode=0o700)
+    partial=directory/'source.mov.partial'
+    verified=directory/'source.mov'
+    partial.write_bytes(raw)
+
+    lease=Lease(
+        key,{},owner,'fixture',acquisition,partial,
+        lambda:None,time.monotonic()+30,2,
+        state='claimed',received=len(raw))
+
+    lease.checksum.update(raw)
+    sources.sessions[key]=lease
+
+    receipt=Complete(
+        bytes=len(raw),
+        sha256=lease.checksum.hexdigest(),
+        native_copy_removed=True)
+
+    original_db=native.r.db
+    observed=[]
+
+    @contextmanager
+    def failing_db(*args,**kwargs):
+        with original_db(*args,**kwargs) as db:
+            yield db
+            if verified.exists():
+                observed.append(True)
+                raise RuntimeError(
+                    'fixture post-promotion transaction failure')
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(native.r,'db',failing_db)
+
+            with pytest.raises(
+                RuntimeError,
+                match='fixture post-promotion transaction failure'
+            ):
+                sources.complete(owner,key,receipt)
+
+        assert observed==[True]
+        assert partial.read_bytes()==raw
+        assert not verified.exists()
+        assert lease.path==partial
+        assert lease.state=='claimed'
+
+        with native.r.db() as db:
+            assert db.execute(
+                'SELECT state FROM acquisition_leases WHERE id=?',
+                (acquisition['id'],)).fetchone()[0]=='active'
+
+            assert db.execute(
+                'SELECT reserved FROM render_source_buffers WHERE id=?',
+                (key,)).fetchone()[0]==len(raw)
+
+        assert sources.complete(owner,key,receipt)=={
+            'state':'ready','bytes':len(raw)}
+
+        assert verified.read_bytes()==raw
+        assert not partial.exists()
+        assert lease.path==verified
+
+    finally:
+        sources._release(
+            key,owner,acquisition['id'],0,
+            'completed' if lease.state=='ready' else 'failed')
+        sources.sessions.pop(key,None)
