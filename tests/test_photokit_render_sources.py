@@ -1622,3 +1622,482 @@ def test_source_cleanup_waits_for_durable_write(
     finally:
         release.set()
         sources._cleanup_source_lease(lease)
+
+
+@pytest.mark.parametrize(
+    "authority", ["active", "revoked", "expired"])
+def test_terminal_failure_reporting_preserves_authority(
+        provider, authority):
+    from fastapi import HTTPException
+    from bridge.photokit_render_sources import Lease
+
+    native, composition, service, app, paths, sources, owner = provider
+
+    key = "a" * 48
+    directory = sources.root / key
+    directory.mkdir(mode=0o700)
+    partial = directory / "source.mov.partial"
+    partial.write_bytes(b"")
+
+    def check():
+        if authority == "revoked":
+            raise PermissionError("Fixture grant revoked")
+
+    lease = Lease(
+        key, {}, owner, "fixture", {}, partial,
+        check,
+        time.monotonic() + (-1 if authority == "expired" else 30),
+        2,
+        state="claimed",
+        maximum=8 * 1024**2,
+        jit=True,
+    )
+
+    sources.sessions[key] = lease
+
+    try:
+        # Another owner cannot report terminal state.
+        with pytest.raises(HTTPException) as error:
+            sources.fail("other-owner", key, "forged_failure")
+
+        assert error.value.status_code == 404
+        assert lease.state == "claimed"
+
+        # Failure reporting remains available after authority loss.
+        assert sources.fail(
+            owner, key, "http_410"
+        ) == {"state": "failed"}
+
+        assert lease.state == "failed"
+        assert lease.failure_reason == "http_410"
+
+        # Duplicate reporting cannot replace the original evidence.
+        assert sources.fail(
+            owner, key, "unavailable"
+        ) == {"state": "failed"}
+
+        assert lease.failure_reason == "http_410"
+
+        # Terminal reporting must never restore execution authority.
+        for operation in (sources.active, sources.offset):
+            with pytest.raises(HTTPException) as error:
+                operation(owner, key)
+
+            assert error.value.status_code == 410
+
+        with pytest.raises(HTTPException) as error:
+            sources.binary_chunk(owner, key, 0, b"fixture")
+
+        assert error.value.status_code == 410
+        assert partial.stat().st_size == 0
+
+    finally:
+        sources._cleanup_source_lease(lease)
+
+    assert key not in sources.sessions
+    assert not directory.exists()
+
+
+@pytest.mark.parametrize("state", ["queued", "ready"])
+def test_terminal_failure_rejects_nonclaimed_session(
+        provider, state):
+    from fastapi import HTTPException
+    from bridge.photokit_render_sources import Lease
+
+    native, composition, service, app, paths, sources, owner = provider
+
+    key = "b" * 48
+    directory = sources.root / key
+    directory.mkdir(mode=0o700)
+    partial = directory / "source.mov.partial"
+    partial.write_bytes(b"")
+
+    lease = Lease(
+        key, {}, owner, "fixture", {}, partial,
+        lambda: None, time.monotonic() + 30, 2,
+        state=state,
+        maximum=8 * 1024**2,
+        jit=True,
+    )
+
+    sources.sessions[key] = lease
+
+    try:
+        with pytest.raises(HTTPException) as error:
+            sources.fail(owner, key, "unavailable")
+
+        assert error.value.status_code == 409
+        assert lease.state == state
+
+    finally:
+        sources._cleanup_source_lease(lease)
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("missing", "grant_missing"),
+        ("revoked", "grant_state_changed"),
+        ("identity", "grant_identity_changed"),
+        ("expired", "grant_expired"),
+        ("maintenance", "maintenance_active"),
+        ("epoch", "acquisition_epoch_changed"),
+    ],
+)
+def test_authority_rejection_diagnostics(
+        provider, caplog, fault, reason):
+    native, composition, service, app, paths, sources, owner = provider
+
+    plan_id = "a" * 64
+    request_id = "b" * 64
+
+    with native.r.db() as db:
+        epoch = native.acquisition.read(db)["epoch"]
+
+    grant = {
+        "state": "executing",
+        "plan_id": plan_id,
+        "request_id": request_id,
+        "expires": time.monotonic() + 30,
+        "epoch": epoch,
+    }
+
+    original_maintenance = native.maintenance
+    original_grant = sources.grant
+
+    try:
+        sources.grant = grant
+
+        if fault == "missing":
+            sources.grant = None
+        elif fault == "revoked":
+            grant["state"] = "revoked"
+        elif fault == "identity":
+            grant["plan_id"] = "c" * 64
+        elif fault == "expired":
+            grant["expires"] = time.monotonic() - 1
+        elif fault == "maintenance":
+            native.maintenance = True
+        elif fault == "epoch":
+            grant["epoch"] = epoch + 1
+
+        assert sources.authorize(plan_id, request_id) is False
+
+        assert any(
+            "render_authority_rejected" in record.getMessage()
+            and f"reason={reason}" in record.getMessage()
+            for record in caplog.records
+        )
+
+    finally:
+        native.maintenance = original_maintenance
+        sources.grant = original_grant
+
+
+def test_source_promotion_cancellation_rolls_back(
+        provider, monkeypatch):
+    from contextlib import contextmanager
+    from bridge.photokit_render_sources import Lease
+
+    native,composition,service,app,paths,sources,owner=provider
+    plan=native.production.render_plan(composition['revision_id'])
+    identity=plan['plan']['segments'][0]['source']
+    key='e'*48
+    raw=b'synthetic transaction rollback fixture'
+
+    with native.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        acquisition=native.acquisition.reserve(
+            db,owner,identity['asset_id'],
+            identity['revision'],'render_source')
+        assert acquisition
+        db.execute(
+            'INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
+            (key,str(sources.root),len(raw),
+             owner,acquisition['id']))
+
+    native.acquisition.finish(
+        owner,acquisition['id'],len(raw),'active')
+
+    directory=sources.root/key
+    directory.mkdir(mode=0o700)
+    partial=directory/'source.mov.partial'
+    verified=directory/'source.mov'
+    partial.write_bytes(raw)
+
+    lease=Lease(
+        key,{},owner,'fixture',acquisition,partial,
+        lambda:None,time.monotonic()+30,2,
+        state='claimed',received=len(raw))
+
+    lease.checksum.update(raw)
+    sources.sessions[key]=lease
+
+    receipt=Complete(
+        bytes=len(raw),
+        sha256=lease.checksum.hexdigest(),
+        native_copy_removed=True)
+
+    from bridge.render_executor import RenderCancelled
+
+    original_check = lease.check
+    observed = []
+
+    def cancelled_check():
+        observed.append(True)
+
+        # The final checkpoint must reject cancellation after
+        # transactional changes but before filesystem promotion.
+        if len(observed) == 4:
+            raise RenderCancelled()
+
+    try:
+        lease.check = cancelled_check
+
+        with pytest.raises(RenderCancelled):
+            sources.complete(owner,key,receipt)
+
+        lease.check = original_check
+
+        assert partial.read_bytes()==raw
+        assert not verified.exists()
+        assert lease.path==partial
+        assert lease.state=='claimed'
+
+        with native.r.db() as db:
+            assert db.execute(
+                'SELECT state FROM acquisition_leases WHERE id=?',
+                (acquisition['id'],)).fetchone()[0]=='active'
+
+            assert db.execute(
+                'SELECT reserved FROM render_source_buffers WHERE id=?',
+                (key,)).fetchone()[0]==len(raw)
+
+        assert sources.complete(owner,key,receipt)=={
+            'state':'ready','bytes':len(raw)}
+
+        assert verified.read_bytes()==raw
+        assert not partial.exists()
+        assert lease.path==verified
+
+    finally:
+        sources._release(
+            key,owner,acquisition['id'],0,
+            'completed' if lease.state=='ready' else 'failed')
+        sources.sessions.pop(key,None)
+
+
+def test_jit_second_source_failure_preserves_reason(
+        provider, monkeypatch):
+    from bridge.multitrack_render import build_track_render_plan
+    from bridge.photokit_render_sources import (
+        TrackConfirm, ManagedSourceApproval,
+    )
+    from test_multitrack_render import draft
+
+    native,composition,service,app,paths,sources,owner=provider
+
+    d=draft(paths)
+    d.update(draft_id='d'*64,revision_id='e'*64)
+    d['content']['profile']='personal_story'
+
+    monkeypatch.setattr(
+        native.production,'get_track_draft',lambda *args:d)
+    monkeypatch.setattr(
+        native.production,'_read_track_revision',lambda *args:d)
+
+    with native.r.db() as db:
+        db.execute(
+            'INSERT INTO editorial_track_drafts VALUES(?,?,?,?)',
+            (d['draft_id'],'fixture',d['revision_id'],time.time()))
+
+    output=dict(
+        container='mp4',width=320,height=180,fit='contain')
+
+    plan=build_track_render_plan(d,output)
+
+    before={
+        asset:file_digest(path)
+        for asset,path in paths.items()
+    }
+
+    approval=TrackConfirm(
+        plan_id=plan['plan_id'],
+        revision=d['revision_id'],
+        confirmed=True,
+        mode='source_transfer',
+        managed_confirmed=True,
+        managed_sources=[
+            ManagedSourceApproval(asset_id=a,revision='r1')
+            for a in sorted(paths)
+        ],
+        managed_max_source_bytes=8*1024**2,
+        managed_total_bytes=len(paths)*8*1024**2,
+    )
+
+    sources.claim(owner,jit_source_transfer=True)
+
+    grant=sources.issue(
+        plan,True,'source_transfer',approval)
+
+    assert grant['jit_source_transfer']
+
+    job=service.submit_tracks(
+        d['draft_id'],d['revision_id'],
+        plan['plan_id'],True,output)
+
+    def claim_jit():
+        deadline=time.monotonic()+10
+
+        while time.monotonic()<deadline:
+            work=sources.claim(
+                owner,jit_source_transfer=True)['job']
+
+            if work:
+                return work
+
+            time.sleep(.05)
+
+        pytest.fail('JIT source was not claimed')
+
+    def reserve(work):
+        assert work['network_approved']
+
+        identity=ManagedSourceApproval(
+            asset_id=work['asset_id'],
+            revision=work['revision'])
+
+        return sources.reserve_managed(
+            owner,work['session_id'],identity)
+
+    # Complete the first original successfully.
+    first=claim_jit()
+    first_lease=reserve(first)
+    raw=paths[first['asset_id']].read_bytes()
+
+    native.acquisition.finish(
+        owner,first_lease['id'],len(raw),'active')
+
+    for offset in range(0,len(raw),JIT_CHUNK):
+        sources.binary_chunk(
+            owner,first['session_id'],offset,
+            raw[offset:offset+JIT_CHUNK])
+
+    receipt=Complete(
+        bytes=len(raw),
+        sha256=hashlib.sha256(raw).hexdigest(),
+        native_copy_removed=True)
+
+    assert sources.complete(
+        owner,first['session_id'],receipt)['state']=='ready'
+
+    # The first original must be released before the second.
+    second=claim_jit()
+
+    assert first['asset_id']!=second['asset_id']
+    assert first['session_id'] not in sources.sessions
+    assert not list(sources.root.glob('*/source.mov'))
+
+    second_lease=reserve(second)
+    raw=paths[second['asset_id']].read_bytes()
+
+    native.acquisition.finish(
+        owner,second_lease['id'],len(raw),'active')
+
+    partial=raw[:min(4096,len(raw)//2)]
+    assert partial
+
+    key=second['session_id']
+
+    sources.binary_chunk(owner,key,0,partial)
+
+    assert sources.offset(owner,key)=={
+        'offset':len(partial)}
+
+    reason='http_410'
+    route='/api/media/agent/render-sources/'+key
+
+    # Exercise the actual authenticated HTTP failure endpoint.
+    def authenticate(req):
+        identity=req.headers.get('x-test-agent')
+
+        if not identity:
+            raise HTTPException(401)
+
+        return identity
+
+    monkeypatch.setattr(native,'authenticate',authenticate)
+
+    with TestClient(app) as client:
+        assert client.post(
+            route+'/fail',
+            json={'reason':reason}
+        ).status_code==401
+
+        assert client.post(
+            route+'/fail',
+            headers={'x-test-agent':'other-agent'},
+            json={'reason':reason}
+        ).status_code==404
+
+        response=client.post(
+            route+'/fail',
+            headers={'x-test-agent':owner},
+            json={'reason':reason})
+
+        assert response.status_code==200,response.text
+        assert response.json()=={'state':'failed'}
+
+        # Match the corrected native worker receipt ordering.
+        # This fixture installs render-source HTTP routes but
+        # exercises acquisition receipts through the broker.
+        native.acquisition.finish(
+            owner,second_lease['id'],len(raw),'failed')
+
+    result=wait(service,job['job_id'])
+
+    assert result['state']=='failed',result
+    assert reason in result['error'],result
+
+    assert not result.get('artifact')
+    assert not result.get('artifact_present',False)
+    assert not result.get('media_written',False)
+
+    # No source transfer can resume after terminal failure.
+    with pytest.raises(HTTPException) as denied:
+        sources.binary_chunk(owner,key,len(partial),b'x')
+
+    assert denied.value.status_code in (404,410)
+
+    assert not sources.sessions
+    assert not list(sources.root.iterdir())
+    assert not list(service.root.glob('.work-*'))
+
+    with native.r.db() as db:
+        assert db.execute(
+            'SELECT count(*) FROM render_source_buffers'
+        ).fetchone()[0]==0
+
+        rows={
+            row[0]:(row[1],row[2])
+            for row in db.execute(
+                'SELECT id,state,actual FROM acquisition_leases')
+        }
+
+        assert rows[first_lease['id']]==(
+            'completed',
+            paths[first['asset_id']].stat().st_size)
+
+        assert rows[second_lease['id']]==(
+            'failed',
+            paths[second['asset_id']].stat().st_size)
+
+        assert db.execute(
+            "SELECT count(*) FROM acquisition_leases "
+            "WHERE state IN ('active','retained')"
+        ).fetchone()[0]==0
+
+    assert before=={
+        asset:file_digest(path)
+        for asset,path in paths.items()
+    }

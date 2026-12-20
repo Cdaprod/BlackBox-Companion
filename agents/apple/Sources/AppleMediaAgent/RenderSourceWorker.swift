@@ -189,6 +189,13 @@ import AppleMediaCore
             guard result["state"] as? String == "ready",result["bytes"] as? Int == offset
             else {throw Failure.inactive}
         } catch {
+            if jit {
+                // Preserve the initiating failure before a terminal
+                // acquisition receipt invalidates execution authority.
+                _=try? await client.post(
+                    route+"/fail",
+                    ["reason":failureCode(error)],timeout:5)
+            }
             if jit,let id=acquisitionID {
                 if ManagedAcquisition.removeRenderCopy(id) {
                     _=try? await client.post("api/media/agent/acquisition/"+id+"/receipt",

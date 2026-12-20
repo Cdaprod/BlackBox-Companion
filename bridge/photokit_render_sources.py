@@ -498,29 +498,71 @@ class PhotoKitRenderSources:
                     'publication_allowed': False, 'original_modification_allowed': False}
 
     def _valid(self, plan_id, request_id, state):
+        import logging
+
+        def reject(reason):
+            logging.getLogger(__name__).warning(
+                'render_authority_rejected reason=%s '
+                'plan_id=%s request_id=%s expected_state=%s',
+                reason, plan_id, request_id, state)
+            return False
+
         g = self.grant
-        if not g or g['state'] != state or (g['plan_id'],g['request_id']) != (plan_id,request_id):
-            return False
-        if g['expires']<=time.monotonic() or self.native.maintenance:
-            return False
+
+        if not g:
+            return reject('grant_missing')
+
+        if g['state'] != state:
+            return reject('grant_state_changed')
+
+        if (g['plan_id'],g['request_id']) != (plan_id,request_id):
+            return reject('grant_identity_changed')
+
+        if g['expires'] <= time.monotonic():
+            return reject('grant_expired')
+
+        if self.native.maintenance:
+            return reject('maintenance_active')
+
         with self.r.db() as db:
             cap = self.acquisition.read(db)
-            if cap['epoch'] != g['epoch'] or not self.acquisition.enabled(db):
-                return False
+
+            if cap['epoch'] != g['epoch']:
+                return reject('acquisition_epoch_changed')
+
+            if not self.acquisition.enabled(db):
+                return reject('acquisition_disabled')
+
             if g['mode'] in ('native_local','native_managed') or g.get('jit'):
                 try:
                     self._native_report(db,g['native_plan'])
-                except ValueError:return False
+                except ValueError:
+                    return reject('native_plan_changed')
+
             for pair,acquisition in g.get('managed_attempts',{}).items():
-                if not (self.acquisition.active_in(db,g['native_owner'],acquisition)
-                        or self._managed_released(db,g,pair,acquisition)):
-                    return False
+                if not (
+                    self.acquisition.active_in(
+                        db,g['native_owner'],acquisition)
+                    or self._managed_released(
+                        db,g,pair,acquisition)
+                ):
+                    return reject('managed_acquisition_inactive')
+
             for identity, spans in g['intervals'].items():
                 bound = g['agents'].get(identity)
-                rows = self._source(db, identity, *bound) if bound else self._source(db, identity)
-                if not any(type(d) in (int,float) and max(b for _,b in spans)<=d*1e6+1
-                           and d<=cap['policy']['max_source_seconds'] for _,_,d in rows):
-                    return False
+                rows = (
+                    self._source(db,identity,*bound)
+                    if bound else self._source(db,identity)
+                )
+
+                if not any(
+                    type(d) in (int,float)
+                    and max(b for _,b in spans)<=d*1e6+1
+                    and d<=cap['policy']['max_source_seconds']
+                    for _,_,d in rows
+                ):
+                    return reject('source_identity_or_duration_changed')
+
         return True
 
     @staticmethod
@@ -706,11 +748,13 @@ class PhotoKitRenderSources:
         try:
             while True:
                 with lease.io_lock, self.lock:
+                    # Preserve terminal evidence before checking
+                    # authority for further execution.
+                    if lease.state=='failed':
+                        raise ValueError('Native render source failed: '+lease.failure_reason)
                     check()
                     if lease.state=='ready':
                         break
-                    if lease.state=='failed':
-                        raise ValueError('Native render source failed: '+lease.failure_reason)
                     if (expired:=lease.deadline_failure(time.monotonic())):
                         raise ValueError(f'Native render source expired: phase={expired}, state={lease.state}, '
                                          f'received_bytes={lease.received}')
@@ -1053,6 +1097,17 @@ class PhotoKitRenderSources:
                 try:
                     with self.r.db() as db:
                         db.execute('BEGIN IMMEDIATE')
+
+                        # Validate the committed source and execution
+                        # authority before changing acquisition state.
+                        # The registry lock and SQLite writer transaction
+                        # protect the subsequent promotion.
+                        lease.check()
+
+                        if lease.deadline_failure(time.monotonic()):
+                            raise HTTPException(
+                                410,'Source promotion authority expired')
+
                         if lease.jit and not lease.acquisition:
                             # Network-disabled original was read directly; no local
                             # acquisition reservation or source-byte charge is created.
@@ -1076,8 +1131,9 @@ class PhotoKitRenderSources:
                                 raise ValueError('Missing retained source reservation')
                             db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
                                        (lease.acquisition['id'],owner))
-                        # No independent SQLite connection while
-                        # the writer transaction is held.
+                        # Revalidate cancellation, maintenance and
+                        # committed execution authority immediately
+                        # before filesystem promotion.
                         lease.check()
                         if lease.deadline_failure(time.monotonic()):
                             raise HTTPException(410,'Source promotion authority expired')
@@ -1100,11 +1156,18 @@ class PhotoKitRenderSources:
                 return {'state':'ready','bytes':body.bytes}
 
     def fail(self, owner, key, reason='unavailable'):
-        with self._locked_lease(owner, key):
+        # Terminal reporting is not execution authorization.
+        # Ownership remains mandatory, but revoked or expired
+        # execution authority must not suppress failure evidence.
+        with self._locked_lease(owner, key) as lease:
             with self.lock:
-                lease = self._active(owner,key)
-                lease.failure_reason=reason
-                lease.state='failed'
+                if lease.state == 'failed':
+                    return {'state':'failed'}
+                if lease.state != 'claimed':
+                    raise HTTPException(
+                        409, 'Render source cannot report failure')
+                lease.failure_reason = reason
+                lease.state = 'failed'
                 return {'state':'failed'}
 
 
