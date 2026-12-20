@@ -156,7 +156,7 @@ def main():
                         shutil.copy2(concept, folder / 'concept-reference.png')
                         comparison(concept, folder / 'viewport.png', folder / 'concept-comparison.png',
                                    'Owner responsive concept')
-                targets = ['.mf-action-primary', '.mf-tile-select', '.mf-transport',
+                targets = ['.mf-action-primary', '.mf-pick-bar .mf-primary', '.mf-review .mf-transport',
                            '.edit-save', '.mf-destination']
                 page.locator(targets[index]).first.scroll_into_view_if_needed()
                 page.screenshot(path=str(folder / 'actions.png'), animations='disabled')
@@ -165,14 +165,14 @@ def main():
             capture(0)
             page.get_by_role('button', name='Create a production').click()
             page.locator('.mf-grid img:not([hidden])').first.wait_for()
-            page.locator('.mf-tile-select').nth(0).click()
             page.locator('.mf-tile-select').nth(1).click()
+            page.mouse.move(0, 0)
             capture(1)
             page.get_by_role('button', name=photos[0].stem.title(), exact=True).click()
-            page.get_by_role('button', name='Play selected interval').click()
+            page.get_by_role('button', name='Play video').click()
             page.locator('.mf-review video:not([hidden])').wait_for()
             page.wait_for_function("document.querySelector('.mf-review video').readyState >= 2")
-            page.get_by_role('button', name='Pause playback').click()
+            page.get_by_role('button', name='Pause video').click()
             capture(2)
             page.get_by_role('button', name='Add to project').click()
             page.locator('.edit-commit').click()

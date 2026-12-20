@@ -267,12 +267,27 @@ def test_spatial_review_and_contextual_navigation(surface):
     media = page.locator('.mf-review-media').bounding_box()
     inspector = page.locator('.mf-review-context').bounding_box()
     assert media['x'] + media['width'] < inspector['x']
-    page.get_by_role('button', name='Play selected interval').click()
-    expect(page.get_by_role('button', name='Pause playback')).to_be_visible()
-    page.get_by_role('button', name='Pause playback').click()
+    page.get_by_role('button', name='Play video').click()
+    expect(page.get_by_role('button', name='Pause video')).to_be_visible()
+    page.get_by_role('button', name='Pause video').click()
+    expect(page.locator('.mf-review video')).to_have_js_property('controls', False)
+    page.get_by_role('button', name='Unmute audio').click()
+    expect(page.locator('.mf-review video')).to_have_js_property('muted', False)
+    page.get_by_role('button', name='Mute audio').click()
+    page.get_by_label('Playback position').fill('1.5')
+    assert abs(page.locator('.mf-review video').evaluate('(v) => v.currentTime') - 1.5) < .2
+    page.locator('.mf-review video').evaluate('(v) => {window.reviewVideo = v}')
+    page.get_by_role('button', name='Expand video').click()
+    page.wait_for_function('!!document.fullscreenElement')
+    page.get_by_role('button', name='Exit fullscreen').click()
+    page.wait_for_function('!document.fullscreenElement')
+    assert page.locator('.mf-review video').evaluate('(v) => v === window.reviewVideo && v.paused')
     page.get_by_role('button', name='Add to project').click()
     expect(page.get_by_label('Sequence sources')).to_be_visible()
     expect(page.get_by_label('Selected clip')).to_be_visible()
+    page.evaluate('window.scrollTo(0, 0)')
+    toolbar = page.locator('#view-media-first .edit-toolbar').bounding_box()
+    assert toolbar['y'] + toolbar['height'] <= 900
     page.set_viewport_size({'width': 390, 'height': 844})
     assert not page.get_by_label('Sequence sources').is_visible()
     assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
@@ -322,10 +337,45 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     preview = page.locator('.mf-delivery-preview video')
     expect(preview).to_be_visible()
     expect(page.get_by_text('Validated render preview')).to_be_visible()
+    expect(preview).to_have_js_property('controls', False)
+    expect(page.locator('.mf-deliverable-surface').get_by_label('Playback position')).to_be_visible()
+    expect(page.get_by_role('heading', name='Production readiness')).to_be_visible()
+    assert not page.get_by_label('Saved render history').is_visible()
     page.get_by_text('Review saved sequence on Mac', exact=True).click()
     expect(page.get_by_role('button', name='Check native sequence preparation')).to_be_visible()
     assert not page.get_by_label('Saved production').count()
     assert not any(method == 'POST' and '/renders' in p for method, p in requests)
+    page.locator('.mf-production-panel').evaluate('(p) => {window.savedPanel = p}')
     page.get_by_role('button', name='Go back').click()
     assert not preview.count()
+    assert page.evaluate("""() => {
+      const panel = window.savedPanel;
+      return !panel.classList.contains('mf-production-panel') &&
+        [...panel.querySelectorAll(':scope > details > summary')].some(s => s.textContent === 'Render & deliver' && !s.hidden) &&
+        panel.querySelector('video')?.controls === true;
+    }""")
+    assert not errors
+
+
+def test_poster_selection_and_kept_category(surface):
+    page, requests, errors = surface
+    page.get_by_role('button', name='Create a production').click()
+    poster = page.locator('.mf-grid .media-visual').first
+    poster.click(position={'x': 40, 'y': 40})
+    expect(page.get_by_role('button', name='Select Workshop footage')).to_have_attribute('aria-pressed', 'true')
+    expect(page.get_by_role('button', name='Review selected footage')).to_be_visible()
+    poster.click(position={'x': 40, 'y': 40})
+    assert not page.get_by_role('button', name='Review selected footage').is_visible()
+    page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': [
+        dict(asset_id=ASSET, revision=REV, start=.5, end=2.5, name='Saved moment')]}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': [
+        dict(asset_id=ASSET, revision=REV, filename='Workshop.mov', media_type='video',
+             source='apple_photos', duration=4, context={'description': 'Workshop footage'})]}))
+    page.get_by_role('button', name='Kept intervals', exact=True).click()
+    expect(page.get_by_text('1 saved interval', exact=False)).to_be_visible()
+    page.get_by_role('button', name='Workshop footage', exact=True).click()
+    page.get_by_text('Precise times', exact=True).click()
+    expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('0.5')
+    expect(page.get_by_role('spinbutton', name='Out (seconds)')).to_have_value('2.5')
+    assert not any(path == '/api/media/browser-previews' for _, path in requests)
     assert not errors

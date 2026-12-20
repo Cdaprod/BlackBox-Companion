@@ -160,3 +160,31 @@ does not establish production validation or rights clearance.
 
 Browser qualification remains distinct from physical-device and production
 acceptance. No production render, acquisition or deployment was performed.
+
+## PR 51: shared presentation refinement
+
+The parallel architecture and spatial layout remain in place. Visual acceptance
+is still open.
+
+| Presentation | Implementation |
+|---|---|
+| Media surface and transport | `companionMediaSurface` binds the same accessible play, seek, audio and fullscreen controls to existing source, editor and validated output videos. It does not acquire media. The existing playback owner remains responsible for authorization and source lifetime. |
+| Selection and discovery | Poster interaction selects the exact revision; compact hover/focus playback and selection controls remain keyboard accessible. Search, category tabs, current-page counts and the contextual review action share the photographic grid. Kept intervals use the existing saved clips and current source revisions. |
+| Review | The same player moves into review and back. Trim handles and precise times use the existing interval state. |
+| Composition | The existing editor shares the transport. Desktop budgets viewer height against the viewport and places source timing in the clip inspector; mobile restores the stacked layout. |
+| Delivery | Production readiness groups status, validated download actions and contextual inspection. Render authorization and history remain in the advanced disclosure. The legacy panel is restored on exit. |
+
+Local capture instructions remain in `tests/capture_media_first_visuals.py`.
+The refinement review gallery is in the maintained checkout at
+`.runtime/media-first-visuals/refinement-captures/index.html`. It includes
+viewport, full-page and action captures beside the available earlier owner
+reference crops at 390×844 and 1440×900. The latest schematic was supplied in
+chat; its file was not available on the checkout host for a separate crop.
+Photographic fixtures and screenshots remain local. API responses and the
+validated delivery receipt are simulated.
+
+Browser coverage checks poster selection, saved interval binding, same-element
+playback through review and fullscreen, seek, absence of native controls,
+desktop editor action visibility and delivery history isolation. These checks
+do not establish physical-device acceptance. Review the captures against the
+references before granting visual acceptance; PR 51 remains draft.
