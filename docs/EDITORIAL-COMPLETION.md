@@ -1,5 +1,36 @@
 # Editorial intelligence completion register
 
+### Live acceptance · 2026-12-20 UTC
+
+EDIT-03 passed the single freshly authorized diagnostic on bridge
+`24b1df0`: render `1f711cce1cc544078f2c46496a8b06db` completed with
+four exact source revisions. Four source outcomes were ready; one managed
+acquisition completed (5,121,073 bytes). The artifact SHA-256 is
+`c8316378875849dd5cd718a8cf3d304f7d0efd01fb40e788282e9bb8760c177a`.
+Full decode passed: 1280×720 H.264, 3.000 s, AAC 2.988 s. Nine picture
+samples matched (maximum RGB MAE 29,432 ppm); three dialogue samples
+matched at zero lag (minimum correlation 998,860 ppm). This is sampled
+fidelity evidence, not a comparison of every frame or audio sample.
+
+EDIT-04 reviewed the same artifact locally. Personal and YouTube long-form
+exports decoded at 1280×720; Shorts adaptation decoded at 720×1280 with
+audio preserved. All were outside their preferred duration. Stock export
+was blocked because this is a multitrack composition, not an independent
+single interval. Rights remain unverified. No destination delivery occurred.
+
+MCP-01: live operator HTTP MCP exposed 48 tools; plan and exact draft recall
+and production recall succeeded. The connected client still exposes only its
+six portfolio tools, so connected editorial registration remains open.
+UI-01: the deployed review component, mounted by the browser harness with
+service-authenticated reads, played the real artifact at desktop and touch
+emulation sizes. Click-to-first-frame was 547/226 ms and seek 19/19 ms,
+with no page errors. Destination controls showed duration and stock blockers.
+Operator navigation and physical iPhone acceptance remain open.
+
+Private receipts: `.runtime/editorial-24b1df0-acceptance/`. The completed
+temporary artifact remains available for review with its accounted reservation.
+No further acquisition or publication was authorized or performed.
+
 ### EDIT-03 · bounded production diagnostic, 2026-12-20 UTC
 
 Commissioned `e341576` with the existing signing identity, Compose services,
@@ -53,12 +84,12 @@ Metrics for this snapshot: 20/20 gates mapped, 14/20 originally verified, 6/20 p
 | DISC-02 | Policy-bounded demand replenishment | Cooldown, stop and duplicate suppression checks | Actual event-attributed recital progress and reuse in register | Verified |
 | EDIT-01 | Speech-led multitrack plans | Exact source timing and compiled-track checks | Actual four-source saved plan 6636270f | Verified |
 | EDIT-02 | Immutable editable track revisions | Revision change, denial and revalidation checks | Actual edited revision evidence in register | Verified |
-| EDIT-03 | Scoped JIT render and short-dialogue verifier | 109 focused checks and 33 after Swift sampling parity | Live 14d5db9a: four originals, nine frames, two dialogue matches, full decode and cleanup | Partial — corrected 468 ms dialogue measurement needs one fresh scoped real-media run |
-| EDIT-04 | Local downloads and optional format adaptation | Generated-media MP4 decode, dimensions, checksum and browser workflow in ec4a5bd2 | Actual original-format download 7f834fd2, production adaptation deployed | Partial — actual profile-fit personal, YouTube long/short and single-interval stock outputs with quality and rights review |
-| UI-01 | Web and Swift review, playback and recall surfaces | Responsive browser checks and archived recall | Mac Chrome headless production HTTPS 4ac807e3 and current dashboard cutover | Partial — physical iPhone and interactive Mac authenticated workflow and native UI parity still need evidence |
+| EDIT-03 | Scoped JIT render and short-dialogue verifier | 921 Python tests and 206 subtests passed for bridge 24b1df0 | Live 1f711cce: four sources, nine picture samples, three dialogue matches, full decode | Verified at sampled fidelity scope |
+| EDIT-04 | Local downloads and optional format adaptation | Generated-media MP4 decode, dimensions, checksum and browser workflow | Live 1f711cce: personal, long-form and Shorts exports decoded; stock blocked | Partial — duration fit, independent stock and rights review remain open |
+| UI-01 | Web and Swift review, playback and recall surfaces | Responsive browser checks and archived recall | Live 1f711cce review component and playback at desktop and touch sizes | Partial — physical iPhone and interactive Mac operator workflow and native UI parity still need evidence |
 | MEM-01 | Durable creator decisions, series and recall | Deduplication and stale-plan guards | Owner-approved decision and series persisted in f6ed351b | Verified |
 | MEM-02 | Provider-scoped publication observations | Provider identity and lineage integrity audit | Seven Facebook and fifteen YouTube observations as recorded Dec 12 | Verified |
-| MCP-01 | Server operator and scoped editorial tools | Server registration and authorization evidence | Prior server catalog twelve, actual connected catalog six portfolio tools | Partial — refresh owner connector registration and verify actual plan, recall and scoped permissions |
+| MCP-01 | Server operator and scoped editorial tools | Server registration and authorization evidence | Live operator HTTP catalog 48; plan and exact draft recall succeeded; connected catalog still six | Partial — refresh owner connector registration and verify connected plan, recall and scoped permissions |
 | MCP-02 | Bounded storyline review and handoff | Evidence-bound orchestration and no routine Codex dependency | Accepted review handoff in register | Verified |
 | QA-01 | Regression and four real source cases | Fixture corrections and retained regression receipts | Recital, cross-date, speech and stock case audit 6b49876c | Verified |
 
