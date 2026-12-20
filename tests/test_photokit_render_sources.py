@@ -14,6 +14,65 @@ from bridge.render_executor import probe, file_digest
 from test_render_executor import studio, wait
 
 
+def test_promotion_hash_bounds_authority_checks_without_extending_lease(tmp_path,monkeypatch):
+    from types import SimpleNamespace
+    import bridge.photokit_render_sources as module
+    from bridge.photokit_render_sources import Lease, PhotoKitRenderSources
+    root=tmp_path/'spool'
+    directory=root/('a'*48)
+    directory.mkdir(parents=True)
+    partial=directory/'source.mov.partial'
+    partial.write_bytes(b'synthetic source')
+    clock=[100.0]
+    checks=[]
+    lease=Lease('a'*48,{},'owner','fixture',{},partial,
+                lambda:checks.append(clock[0]),110,1,state='claimed',
+                received=partial.stat().st_size)
+    lease.checksum.update(partial.read_bytes())
+    sources=PhotoKitRenderSources.__new__(PhotoKitRenderSources)
+    sources.root=root
+    boundary=[]
+    monkeypatch.setattr(sources,'_active',lambda owner,key:boundary.append((owner,key)))
+    monkeypatch.setattr(module,'time',SimpleNamespace(monotonic=lambda:clock[0]))
+    def digest(path,check):
+        for _ in range(240):
+            clock[0]+=0.01
+            check()
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(module,'file_digest',digest)
+    assert sources._verify_partial_source(lease)==(partial,directory/'source.mov')
+    assert 2<=len(checks)<=3
+    assert boundary==[('owner',lease.key)]
+    assert lease.expires==110
+    lease.expires=clock[0]+0.1
+    with pytest.raises(HTTPException) as error:
+        sources._verify_partial_source(lease)
+    assert error.value.status_code==410
+    assert len(boundary)==1
+
+
+def test_promotion_revalidates_authority_after_hash(tmp_path,monkeypatch):
+    import bridge.photokit_render_sources as module
+    from bridge.photokit_render_sources import Lease, PhotoKitRenderSources
+    directory=tmp_path/('b'*48)
+    directory.mkdir()
+    partial=directory/'source.mov.partial'
+    partial.write_bytes(b'fixture')
+    lease=Lease('b'*48,{},'owner','fixture',{},partial,lambda:None,
+                time.monotonic()+30,1,state='claimed',received=7)
+    lease.checksum.update(b'fixture')
+    sources=PhotoKitRenderSources.__new__(PhotoKitRenderSources)
+    sources.root=tmp_path
+    def revoked(owner,key):
+        raise HTTPException(410,'Revoked')
+    monkeypatch.setattr(sources,'_active',revoked)
+    with pytest.raises(HTTPException) as error:
+        sources._verify_partial_source(lease)
+    assert error.value.status_code==410
+    assert partial.exists()
+    assert not (directory/'source.mov').exists()
+
+
 @pytest.fixture
 def provider(studio,tmp_path):
     native,composition,old,app,allowed,paths=studio

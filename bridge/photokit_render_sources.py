@@ -1093,10 +1093,25 @@ class PhotoKitRenderSources:
         ):
             raise ValueError('Invalid private source promotion state')
 
+        # Hashing a large source may visit hundreds of blocks. Rebuilding the
+        # complete render plan for every block can consume the remaining lease
+        # while doing no useful I/O. Check the local clocks on every block,
+        # and revalidate the full authority at a bounded cadence and at the
+        # promotion boundary. No deadline is extended by verification.
+        next_authority_check = 0.0
+        def verify_check():
+            nonlocal next_authority_check
+            now = time.monotonic()
+            if lease.deadline_failure(now) or lease.state != 'claimed':
+                raise HTTPException(410, 'Source promotion authority expired')
+            if now >= next_authority_check:
+                lease.check()
+                next_authority_check = time.monotonic() + 1.0
+
         if (
             lease.received <= 0
             or partial.stat().st_size != lease.received
-            or file_digest(partial, lease.check)
+            or file_digest(partial, verify_check)
                 != lease.checksum.hexdigest()
         ):
             raise ValueError('Private source integrity verification failed')
@@ -1158,6 +1173,10 @@ class PhotoKitRenderSources:
                     lease.state='failed'
                     lease.failure_reason='Private source promotion authority lost'
                     raise
+                except PermissionError:
+                    lease.state='failed'
+                    lease.failure_reason='Private source promotion authority lost'
+                    raise HTTPException(410,lease.failure_reason) from None
                 except (OSError, ValueError) as exc:
                     lease.state='failed'
                     lease.failure_reason='Private source promotion failed'

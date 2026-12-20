@@ -1,5 +1,27 @@
 # Editorial intelligence completion register
 
+### EDIT-03 · bounded production diagnostic, 2026-12-20 UTC
+
+Commissioned `e341576` with the existing signing identity, Compose services,
+policy limits and rollback artifacts preserved. The single authorized four-source
+submission failed before encoding: two sources reached ready; the third
+transferred 240273061 bytes. Its final active check succeeded, then the
+acquisition reached its 180-second expiry during completion verification.
+The bridge rejected authority with `managed_acquisition_inactive`; the native
+terminal receipt recorded a completion transport timeout. No output was produced.
+The bridge previously rebuilt full render authority for every MiB of the
+verification digest. Verification now checks lease clocks per block, revalidates
+authority at most once per second, and revalidates at promotion. Deadlines and
+policy epochs remain unchanged. Regression coverage exercises expiry and
+revocation during verification.
+The source lease suite passed 84 tests. A generated 240273061-byte file
+verified in 0.43 seconds with two simulated authority checks (150 ms each).
+This measures the verification path only.
+
+The diagnostic authorization is consumed. A fresh bounded authorization is
+required to establish four-source production output and fidelity. Offline
+qualification and commissioning alone do not close EDIT-03.
+
 ## Acceptance evidence matrix · audited at b52d471
 
 The original 20 gate definitions and statuses below remain authoritative. Each row records implementation observed, qualification evidence, production or actual-use evidence, and original acceptance independently. Historical receipts are carried forward at their recorded scope. Current commissioning observations cover bridge and dashboard identity and health, and do not replay earlier empirical checks.
