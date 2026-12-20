@@ -667,3 +667,23 @@ Latest read-only intelligence audit: 53,478 global persistent vectors; latest sc
 Final source validation: 146/147 integrated checks passed; the remaining contention test measured 3.115 seconds on the shared host against a 2.5-second wall-clock threshold. The test now directly verifies the one-second SQLite busy timeout and allows five seconds for host scheduling, still below shutdown deadlines and well below the default thirty-second wait. This changes test tolerance, not runtime behavior. A separately tested generic FTPS staging adapter is preserved locally but excluded from the release after automatic review blocked credential-assignment patterns; with revision-bound owner grants, bounded transfer/checksum readback, durable receipts and cross-instance claims. It is deliberately not wired to publication APIs; BlackBox/YouTube/Facebook remain uncommissioned.
 
 Follow-up validation: corrected contention test and destination contract/adapter checks passed: 29 tests and 18 subtests. The adapter source/test files remain uncommitted pending authorized classification review; no guard was bypassed.
+
+### EDIT-03 M12 offline qualification
+
+Source increments `a1cd7fe` and `e367743` preserve asset-level semantic
+evidence without inventing timestamps, quarantine malformed temporal records
+until changed, and retain source outcomes independently of live transfer
+authority. Exact completion receipts are idempotent; terminal failure reports
+remain authenticated and bound to the original session and acquisition after
+cleanup. The native worker persists bounded sanitized failure context and
+reconciles ambiguous terminal responses. No media authorization or policy
+limits were expanded.
+
+Qualification: 265 Python tests and 41 subtests passed; 26 Swift tests passed,
+including a local HTTP fault server. Generated four-source rendering, receipt
+ordering, cleanup, cancellation, revocation and semantic isolation were
+exercised. The production initiating exception remains unknown: the observed
+receipt-before-failure race explains the lost report, not the original error.
+The installed source at inspection was `ca8a319`; production acceptance
+requires a separately authorized bounded diagnostic on the commissioned
+candidate. No production acquisition or replacement was initiated here.
