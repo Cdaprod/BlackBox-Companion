@@ -19,7 +19,8 @@ was blocked because this is a multitrack composition, not an independent
 single interval. Rights remain unverified. No destination delivery occurred.
 
 MCP-01: live operator HTTP MCP exposed 48 tools; plan and exact draft recall
-and production recall succeeded. The connected client still exposes only its
+and production recall succeeded. The read token exposed 12 scoped tools and
+was rejected by the operator endpoint. The connected client still exposes only its
 six portfolio tools, so connected editorial registration remains open.
 UI-01: the deployed review component, mounted by the browser harness with
 service-authenticated reads, played the real artifact at desktop and touch
