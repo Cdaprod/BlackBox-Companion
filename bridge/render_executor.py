@@ -413,7 +413,7 @@ def encoding_command(plan, inputs, infos):
     return command
 
 
-def destination_bundle_bytes(path, sha, width, height, review, captions, check):
+def destination_bundle_bytes(path, sha, width, height, review, captions, check, validation=None, receipt_id=None):
     """Stream a local review package without creating another media copy."""
     class Sink:
         def __init__(self):self.parts=[];self.position=0
@@ -434,7 +434,10 @@ def destination_bundle_bytes(path, sha, width, height, review, captions, check):
         raise ValueError('Destination captions unavailable')
     metadata={'schema_version':1,'review':review,'local_video':{
         'name':'video.mp4','sha256':sha,'bytes':path.stat().st_size,'width':width,'height':height},
-        'publication_authorized':False,'rights_cleared':False,'destination_delivery_verified':False}
+        'publication_authorized':False,'rights_cleared':review.get('rights_cleared',False),
+        'rights_basis':'operator_attestation_not_independent_verification','output_validation':validation,
+        'delivery_receipt_id':receipt_id,
+        'destination_delivery_verified':False}
     sink=Sink()
     with zipfile.ZipFile(sink,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as archive:
         with archive.open('video.mp4','w',force_zip64=True) as entry, path.open('rb') as source:
@@ -573,7 +576,7 @@ class RenderExecutor:
         return getattr(getattr(self.r,'native',None),'acquisition',None) if self.ephemeral else None
 
     @contextmanager
-    def destination_export(self,key,review,check):
+    def destination_export(self,key,review,check,validation=None):
         """Keep only one bounded derivative until its HTTP response finishes."""
         checks=review['checks']
         if (review['job_id']!=key or not checks['independent_stock_interval']
@@ -589,7 +592,20 @@ class RenderExecutor:
                     raise ValueError('Reviewed artifact changed')
                 width,height=artifact['width'],artifact['height']
                 path=source
-                if not checks['aspect_preference_met']:
+                selected=review.get('selected_stock_interval')
+                if selected:
+                    limit=self._reserve_output(token)
+                    if shutil.disk_usage(self.root).free<limit+4*1024**2:
+                        raise ValueError('Insufficient temporary output space')
+                    work.mkdir(mode=0o700)
+                    path=work/'video.mp4'
+                    checked_process(['ffmpeg','-nostdin','-v','error','-xerror','-threads','2','-i',str(source),
+                        '-ss',str(selected['timeline_start']/1e6),'-t',str(selected['duration']/1e6),
+                        '-map','0:v:0','-an','-map_metadata','-1','-map_chapters','-1',
+                        '-c:v','libx264','-threads','2','-preset','veryfast','-crf','18',
+                        '-pix_fmt','yuv420p','-fs',str(limit),str(path)],check,timeout=300)
+                    if path.stat().st_size>=limit:raise ValueError('Output exceeded reservation')
+                elif not checks['aspect_preference_met']:
                     width,height=((1280,720) if review['aspect_preference']=='landscape' else (720,1280))
                     limit=self._reserve_output(token)
                     if shutil.disk_usage(self.root).free<limit+4*1024**2:
@@ -608,17 +624,27 @@ class RenderExecutor:
                 video=[s for s in result['streams'] if s['codec_type']=='video']
                 audio=[s for s in result['streams'] if s['codec_type']=='audio']
                 original=result if path==source else probe(source,check)
-                duration=artifact['duration_us']/1e6
+                duration=(selected['duration'] if selected else artifact['duration_us'])/1e6
+                expected_audio=0 if selected else sum(s['codec_type']=='audio' for s in original['streams'])
                 if (len(video)!=1 or video[0]['codec_name']!='h264'
                     or (video[0]['width'],video[0]['height'])!=(width,height)
                     or abs(float(video[0]['duration'])-duration)>.06
                     or abs(float(result['format']['duration'])-duration)>.06
-                    or len(audio)!=sum(s['codec_type']=='audio' for s in original['streams'])
+                    or len(audio)!=expected_audio
                     or any(s['codec_name']!='aac' or abs(float(s['duration'])-duration)>.06
                            or abs(float(s.get('start_time',0)))>.034 for s in audio)):
                     raise ValueError('Destination media validation failed')
                 validate_decode(path,check)
-                yield path,file_digest(path,check),width,height
+                sha=file_digest(path,check)
+                if validation is not None:
+                    validation.update(schema_version=1,sha256=sha,bytes=path.stat().st_size,
+                        duration_seconds=float(result['format']['duration']),full_decode=True,
+                        video={'codec':video[0]['codec_name'],'width':width,'height':height,
+                               'pixel_format':video[0].get('pix_fmt')},
+                        audio=[{'codec':s['codec_name'],'duration_seconds':float(s['duration'])} for s in audio],
+                        original_quality_verified=False,rights_cleared=review.get('rights_cleared',False),
+                        publication_authorized=False)
+                yield path,sha,width,height
         finally:
             try:
                 if work.exists():shutil.rmtree(work)

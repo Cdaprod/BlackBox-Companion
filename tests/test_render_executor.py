@@ -94,6 +94,21 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
         route=f"/api/media/renders/{job['job_id']}/destination-review"
         assert client.get(route,params={'profile':'personal_story'}).status_code==401
         assert client.get(route,headers=headers,params={'profile':'unknown'}).status_code==422
+        rights_route=route.replace('destination-review','destination-rights')
+        review=client.get(route,headers=headers,params={'profile':'personal_story'}).json()
+        decisions=[dict(s,decision='permitted',evidence_ref='fixture:owner-record') for s in review['source_lineage']]
+        rights_body=dict(profile='personal_story',review_id=review['review_id'],decisions=decisions,confirmed=True)
+        assert client.post(rights_route,json=rights_body).status_code==401
+        assert client.post(rights_route,headers=headers,json={**rights_body,'confirmed':False}).status_code==403
+        assert client.post(rights_route,headers=headers,json={**rights_body,'review_id':'0'*64}).status_code==409
+        assert client.post(rights_route,headers=headers,json={**rights_body,'decisions':decisions[:1]}).status_code==422
+        attested=client.post(rights_route,headers=headers,json=rights_body)
+        assert attested.status_code==200 and attested.json()['state']=='owner_attested'
+        reread=client.get(route,headers=headers,params={'profile':'personal_story'}).json()
+        assert reread['rights_cleared'] and not reread['publication_authorized']
+        assert not client.get(route,headers=headers,params={'profile':'cdaprod_youtube_long_form'}).json()['rights_cleared']
+        revoked=client.delete(rights_route,headers=headers,params={'profile':'personal_story','review_id':review['review_id'],'confirmed':'true'})
+        assert revoked.status_code==200 and not revoked.json()['rights_cleared']
         for profile in ('personal_story','cdaprod_youtube_long_form','cdaprod_youtube_shorts',
                         'davidcannan_facebook_reels','davidcannan_facebook_stories','blackbox_stock'):
             response=client.get(route,headers=headers,params={'profile':profile})
@@ -115,6 +130,12 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
         assert client.post(export,headers=headers,json={**shorts,'confirmed':False}).status_code==403
         assert client.post(export,headers=headers,json={**shorts,'profile':'personal_story'}).status_code==409
         assert client.post(export,headers=headers,json=body('blackbox_stock')).status_code==409
+        stock=client.get(route,headers=headers,params={'profile':'blackbox_stock','stock_segment_index':1}).json()
+        assert stock['checks']['independent_stock_interval'] and len(stock['source_lineage'])==1
+        assert stock['selected_stock_interval']['index']==1 and stock['captions'] is None
+        stock_spec=dict(profile='blackbox_stock',review_id=stock['review_id'],stock_segment_index=1,confirmed=True)
+        assert client.post(export,headers=headers,json={**stock_spec,'stock_segment_index':0}).status_code==409
+        assert client.get(route,headers=headers,params={'profile':'blackbox_stock','stock_segment_index':99}).status_code==409
         import io,zipfile
         bundle=route.replace('destination-review','destination-bundle')
         spec=body('cdaprod_youtube_shorts')
@@ -123,14 +144,29 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
         assert client.post(bundle,headers=headers,json=body('blackbox_stock')).status_code==409
         packaged=client.post(bundle,headers=headers,json=spec)
         assert packaged.status_code==200 and packaged.headers['x-review-id']==spec['review_id']
+        receipt_id=packaged.headers['x-delivery-receipt']
+        receipt_route='/api/media/destination-receipts/'+receipt_id
+        assert client.get(receipt_route).status_code==401
+        durable=client.get(receipt_route,headers=headers).json()
+        assert durable['state']=='response_sent' and durable['temporary_released']
+        assert not durable['download_saved_verified'] and not durable['publication_authorized']
         with zipfile.ZipFile(io.BytesIO(packaged.content)) as archive:
             assert set(archive.namelist())=={'video.mp4','captions.vtt','review.json'}
             receipt=json.loads(archive.read('review.json'))
+            assert receipt['delivery_receipt_id']==receipt_id
             assert receipt['review']['review_id']==spec['review_id']
             assert receipt['local_video']['sha256']==hashlib.sha256(archive.read('video.mp4')).hexdigest()
             assert receipt['review']['captions']['sha256']==hashlib.sha256(archive.read('captions.vtt')).hexdigest()
             assert receipt['publication_authorized'] is False and receipt['rights_cleared'] is False
+            assert receipt['output_validation']['full_decode'] and receipt['output_validation']['sha256']==receipt['local_video']['sha256']
             assert archive.testzip() is None
+        stock_package=client.post(bundle,headers=headers,json=stock_spec)
+        assert stock_package.status_code==200
+        with zipfile.ZipFile(io.BytesIO(stock_package.content)) as archive:
+            assert set(archive.namelist())=={'video.mp4','review.json'}
+            receipt=json.loads(archive.read('review.json'))
+            assert receipt['output_validation']['audio']==[]
+            assert receipt['review']['stock_quality_basis']=='rendered_excerpt_original_quality_unverified'
         assert not list(service.root.glob('.work-*')) and not service.lock.locked()
         for profile in ('cdaprod_youtube_shorts','davidcannan_facebook_reels','davidcannan_facebook_stories',
                         'cdaprod_youtube_long_form','personal_story'):
@@ -138,6 +174,9 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
             result=client.post(export,headers=headers,json=spec)
             assert result.status_code==200,result.text[:100] if result.status_code!=200 else ''
             assert result.headers['x-review-id']==spec['review_id']
+            receipt=client.get('/api/media/destination-receipts/'+result.headers['x-delivery-receipt'],headers=headers).json()
+            assert receipt['output_validation']['sha256']==result.headers['x-video-sha256']
+            assert receipt['state']=='response_sent' and receipt['temporary_released']
             assert result.headers['x-video-sha256']==hashlib.sha256(result.content).hexdigest()
             assert result.headers['x-duration-preference']=='outside'
             with tempfile.TemporaryDirectory() as root:
