@@ -17,6 +17,11 @@ REV = 'b' * 64
 SESSION = 'c' * 48
 
 
+def navigate(page, stage):
+    page.get_by_label('Open workspace menu').click()
+    page.locator('#mf-nav').get_by_role('button', name=stage, exact=True).click()
+
+
 @pytest.fixture(scope='module')
 def media(tmp_path_factory):
     folder = tmp_path_factory.mktemp('media-first')
@@ -86,7 +91,7 @@ def test_media_first_responsive_and_legacy_navigation(surface):
         expect(page.get_by_role('heading', name='Discover footage')).to_be_visible()
         expect(page.get_by_role('button', name='Workshop footage', exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
-        page.locator('#mf-nav').get_by_role('button', name='Home').click()
+        navigate(page, 'Home')
     page.get_by_label('Open workspace menu').click()
     page.locator('#view-media-first [data-view="library"]').click()
     expect(page.locator('#view-library')).to_be_visible()
@@ -120,7 +125,7 @@ def test_inline_play_review_keep_and_compose(surface):
     page.get_by_role('spinbutton', name='Out (seconds)').fill('2.5')
     page.get_by_role('button', name='Keep interval').click()
     expect(page.get_by_text('Interval kept in saved selections.')).to_be_visible()
-    page.get_by_role('button', name='Back to discovery').click()
+    page.get_by_role('button', name='Go back').click()
     expect(page.get_by_role('heading', name='Discover footage')).to_be_visible()
     page.get_by_role('button', name='Workshop footage', exact=True).click()
     page.get_by_role('button', name='Add to project').click()
@@ -154,7 +159,7 @@ def test_selection_survives_paging_and_review(surface):
     page.get_by_role('button', name='Previous', exact=True).click()
     page.get_by_text('Precise times', exact=True).click()
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('0.75')
-    page.get_by_role('button', name='Back to discovery').click()
+    page.get_by_role('button', name='Go back').click()
     expect(page.get_by_text('2 selected')).to_be_visible()
     assert not any(path == '/api/media/browser-previews' for _, path in requests)
     assert not errors
@@ -180,9 +185,9 @@ def test_kept_interval_and_saved_delivery_recall(surface):
     page.get_by_role('button', name='Add to project').click()
     expect(page.locator('#view-media-first #composition-builder')).to_be_visible()
     expect(page.get_by_text('Kept interval added to sequence')).to_be_visible()
-    page.locator('#mf-nav').get_by_role('button', name='Deliver').click()
+    navigate(page, 'Deliver')
+    page.get_by_role('button', name='Saved workshop').click()
     page.get_by_role('button', name='YouTube Shorts').click()
-    page.get_by_role('button', name='Open production').click()
     expect(page.locator('#view-media-first .mf-render')).to_be_visible()
     assert page.get_by_role('button', name='YouTube Shorts').get_attribute('aria-pressed') == 'true'
     assert not any(method == 'POST' and '/renders' in path for method, path in requests)
@@ -250,4 +255,77 @@ def test_related_discovery_uses_current_evidence_intervals(surface):
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('1')
     expect(page.get_by_role('spinbutton', name='Out (seconds)')).to_have_value('3')
     assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not errors
+
+
+def test_spatial_review_and_contextual_navigation(surface):
+    page, requests, errors = surface
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    page.get_by_role('button', name='Create a production').click()
+    assert not page.locator('#mf-nav').is_visible()
+    page.get_by_role('button', name='Workshop footage', exact=True).click()
+    media = page.locator('.mf-review-media').bounding_box()
+    inspector = page.locator('.mf-review-context').bounding_box()
+    assert media['x'] + media['width'] < inspector['x']
+    page.get_by_role('button', name='Play selected interval').click()
+    expect(page.get_by_role('button', name='Pause playback')).to_be_visible()
+    page.get_by_role('button', name='Pause playback').click()
+    page.get_by_role('button', name='Add to project').click()
+    expect(page.get_by_label('Sequence sources')).to_be_visible()
+    expect(page.get_by_label('Selected clip')).to_be_visible()
+    page.set_viewport_size({'width': 390, 'height': 844})
+    assert not page.get_by_label('Sequence sources').is_visible()
+    assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
+    assert not errors
+
+
+def test_discovery_filter_uses_existing_search_contract(surface):
+    page, requests, errors = surface
+    searches = []
+    def search(route):
+        searches.append(route.request.url)
+        route.fulfill(json={'matches': []})
+    page.route('**/api/media/search?*', search)
+    page.get_by_role('button', name='Create a production').click()
+    page.get_by_label('Search footage').fill('forest')
+    page.get_by_label('Search filters').click()
+    page.locator('#view-media-first').get_by_label('Search orientation').select_option('portrait')
+    expect(page.get_by_text('No matching footage.', exact=False)).to_be_visible()
+    from urllib.parse import parse_qs
+    assert parse_qs(urlsplit(searches[-1]).query)['orientation'] == ['portrait']
+    assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not errors
+
+
+def test_selected_production_opens_validated_preview_without_reselection(surface, media):
+    page, requests, errors = surface
+    video, _ = media
+    revision, job_id = 'f' * 64, '1' * 32
+    timeline = [dict(selection_id='d' * 64, source=dict(asset_id=ASSET, revision=REV),
+                     source_interval=dict(start=0, end=4000000, rate=1000000),
+                     timeline_start=0, duration=4000000)]
+    composition = dict(name='Saved workshop', composition_id='e' * 64, revision_id=revision,
+        source_stale=False, source_names={ASSET: 'Workshop.mov'}, content=dict(timeline=timeline, duration=4000000, captions=[],
+        audio='preserve', output=dict(width=1920, height=1080, container='mp4', fit='contain')))
+    path = '/api/media/renders/' + job_id + '/files/video'
+    job = dict(job_id=job_id, revision=revision, state='completed', progress=1,
+        artifact_present=True, playback_url=path, download_url=path + '?download=true',
+        artifact=dict(sha256='a' * 64, bytes=len(video), width=320, height=180, duration_us=4000000))
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [composition]}))
+    page.route('**/api/media/compositions/*/renders?*', lambda r: r.fulfill(json={
+        'revision': revision, 'jobs': [job], 'executor_available': True}))
+    page.route('**/api/media/renders/' + job_id, lambda r: r.fulfill(json=job))
+    page.route('**' + path + '*', lambda r: r.fulfill(body=video, content_type='video/mp4'))
+    page.get_by_role('button', name='Create a production').click()
+    navigate(page, 'Home')
+    page.get_by_role('button', name='Saved workshop').click()
+    preview = page.locator('.mf-delivery-preview video')
+    expect(preview).to_be_visible()
+    expect(page.get_by_text('Validated render preview')).to_be_visible()
+    page.get_by_text('Review saved sequence on Mac', exact=True).click()
+    expect(page.get_by_role('button', name='Check native sequence preparation')).to_be_visible()
+    assert not page.get_by_label('Saved production').count()
+    assert not any(method == 'POST' and '/renders' in p for method, p in requests)
+    page.get_by_role('button', name='Go back').click()
+    assert not preview.count()
     assert not errors

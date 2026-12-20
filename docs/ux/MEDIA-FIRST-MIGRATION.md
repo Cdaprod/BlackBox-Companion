@@ -129,3 +129,34 @@ The combined browser and OAuth regression run passed 25 tests:
 The OAuth HTTP fixture uses an in-memory account boundary for upload protocol
 tests and exercises rejected OAuth exchange and consumed state separately. It
 does not fabricate a provider token response or use real credentials.
+
+## PR 51: spatial visual review
+
+The focused stages now use contextual header navigation. Workspace shortcuts and
+legacy routes remain in the menu. Desktop discovery uses a wider grid; review
+places the player and range beside a contextual inspector. Desktop composition
+uses the existing sequence editor with a bounded source rail and clip inspector;
+mobile stacks the same editor. Only actual clip imagery and timing are shown.
+Delivery carries the saved revision forward automatically. When the existing
+render history supplies a verified output, its player occupies the dominant
+preview; otherwise the source poster is explicitly labeled.
+Saved sequence review exposes the existing Mac playback controls and their
+separate confirmation and status checks. This does not start native playback
+or imply browser sequence playback.
+
+For local visual review, use `tests/capture_media_first_visuals.py` with four
+local JPG/MP4 pairs and an output directory. Optional reference files are
+`01.png` through `05.png` and `02-mobile.png` / `02-desktop.png` (likewise
+03 and 04). The script captures 390×844 and 1440×900 viewports, full pages,
+action viewports and reference comparisons for each surface, with an
+`index.html` for browsing the results. It intercepts all
+requests and uses only local fixtures. The review run used locally generated
+playback from system photographic imagery; screenshots and source images stay
+in the local `.runtime/media-first-visuals/captures` review directory because
+the system imagery is not cleared for repository distribution. Reference crops
+come from the owner’s chat screenshots, not original design files.
+The delivery capture uses a simulated render receipt for a local video; it
+does not establish production validation or rights clearance.
+
+Browser qualification remains distinct from physical-device and production
+acceptance. No production render, acquisition or deployment was performed.

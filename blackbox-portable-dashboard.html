@@ -456,7 +456,6 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 #view-media-first button{cursor:pointer}
 #view-media-first button:disabled{opacity:.5;cursor:not-allowed}
 #view-media-first :focus-visible{outline:2px solid var(--mf-accent);outline-offset:3px}
-#mf-nav{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--mf-line);padding:0 0 12px;margin-bottom:24px}
 #mf-nav button,#view-media-first .mf-link{border:0;background:transparent;color:var(--mf-muted);padding:10px 12px;min-height:44px;white-space:nowrap;border-radius:10px}
 #mf-nav button[aria-current=page]{background:var(--mf-panel);color:var(--mf-accent)}
 #view-media-first .mf-home-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:20px}
@@ -490,12 +489,7 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 #view-media-first .mf-pager,#view-media-first .mf-review-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:16px 0}
 #view-media-first .mf-button{background:var(--mf-panel);color:inherit;border:1px solid var(--mf-line);border-radius:11px;min-height:44px;padding:10px 16px;font-weight:600}
 #view-media-first .mf-primary{background:var(--mf-accent);color:#17221d;border-color:transparent}
-#view-media-first .mf-review{max-width:1120px;margin:auto}
-@media(min-width:901px){
- #view-media-first .mf-review{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(280px,1fr);gap:12px 24px;align-items:start}
- #view-media-first .mf-review>.mf-link,#view-media-first .mf-review>.mf-review-queue{grid-column:1/-1;justify-self:start}
- #view-media-first .mf-composer .composition-editor{max-width:900px;margin-inline:auto}
-}
+#view-media-first .mf-review{margin:auto}
 #view-media-first .mf-delivery-preview{margin:12px 0;display:grid;gap:5px}
 #view-media-first .mf-delivery-preview img{width:100%;max-height:260px;aspect-ratio:16/9;object-fit:contain;background:var(--mf-panel);border-radius:12px}
 #view-media-first .mf-delivery-preview figcaption{color:var(--mf-muted);font-size:.85rem}
@@ -524,7 +518,7 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 #view-media-first .mf-destination[aria-pressed=true]{border-color:var(--mf-accent)}
 #view-media-first .mf-destination small{display:block;color:var(--mf-muted);margin-top:3px}
 @media(max-width:900px){#view-media-first .mf-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
-@media(max-width:540px){#view-media-first .mf-grid{gap:14px 10px}#view-media-first .mf-action{padding:13px;min-height:110px}#view-media-first .mf-action strong{font-size:1.05rem}#view-media-first .mf-action-primary{min-height:135px}#mf-nav button{padding:8px 9px;font-size:.85rem}#view-media-first .mf-search .mf-button{padding:8px}}
+@media(max-width:540px){#view-media-first .mf-action{padding:13px;min-height:110px}#view-media-first .mf-action strong{font-size:1.05rem}#view-media-first .mf-action-primary{min-height:135px}#view-media-first .mf-search .mf-button{padding:8px}}
 @media(prefers-reduced-motion:reduce){#view-media-first *{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
 /* The media workspace has its own shell. Legacy navigation remains in its menu. */
 body:has(#view-media-first:not(.hidden):not([hidden])){background:#141817}
@@ -551,14 +545,102 @@ body:has(#view-media-first:not(.hidden):not([hidden])){background:#141817}
 #view-media-first .mf-keep-row>.mf-button{justify-self:start}
 #view-media-first .mf-action-primary strong{font-size:1.4rem}
 #view-media-first .mf-grid .mf-media .media-visual{aspect-ratio:4/3!important}
-@media(max-width:750px){
- #view-media-first{padding-bottom:calc(72px + env(safe-area-inset-bottom))}
- #mf-nav{position:fixed;bottom:0;left:0;right:0;z-index:20;margin:0;padding:5px 8px calc(5px + env(safe-area-inset-bottom));background:#191e1c;border-top:1px solid var(--mf-line);border-bottom:0;justify-content:space-around;overflow:visible}
- #mf-nav button{flex:1;min-width:0;padding:7px 2px;display:grid;justify-items:center;gap:3px;font-size:.72rem;line-height:1.2}
- #mf-nav button::before{content:attr(data-icon);font-size:1.15rem;line-height:1.2}
- #view-media-first .mf-header{margin-bottom:22px}
-}
 
+/* Focused media stages: navigation lives in the header, not a fixed stage bar. */
+#view-media-first{max-width:1440px}
+#view-media-first [hidden]{display:none!important}
+#view-media-first .mf-header{margin-bottom:clamp(16px,2.5vw,36px)}
+#view-media-first .mf-context-title{display:flex;align-items:center;gap:10px;min-width:0}
+#view-media-first .mf-context-title h1{font-size:clamp(1.2rem,2vw,1.7rem);letter-spacing:-.025em;margin:0}
+#view-media-first .mf-back{border:0;background:transparent;color:var(--mf-accent);min-width:44px;min-height:44px;font-size:2rem;line-height:1}
+#view-media-first .mf-menu-items{width:220px;max-height:75vh;overflow:auto}
+#view-media-first #mf-nav{position:static;display:grid;gap:2px;padding:0 0 6px;margin:0;border:0;border-bottom:1px solid var(--mf-line);background:transparent;justify-content:stretch}
+#view-media-first #mf-nav button{display:block;text-align:left;min-height:44px;padding:8px 10px;font-size:1rem}
+#view-media-first #mf-nav button::before{content:none}
+#view-media-first .mf-grid{grid-template-columns:repeat(auto-fill,minmax(min(245px,100%),1fr));gap:24px 18px}
+#view-media-first .mf-grid .media-visual{border-radius:12px!important}
+#view-media-first .mf-grid .mf-media .media-visual{aspect-ratio:16/10!important}
+#view-media-first .mf-tile-title{font-size:1.05rem;min-height:30px;padding:2px 0}
+#view-media-first .mf-tile small{font-size:.86rem}
+#view-media-first .mf-search{max-width:850px;margin:0 0 18px}
+#view-media-first .mf-search{align-items:start}
+#view-media-first .mf-search-filter{position:relative}
+#view-media-first .mf-search-filter summary{display:grid;place-items:center;list-style:none;cursor:pointer;min-width:44px;min-height:44px;border:1px solid var(--mf-line);border-radius:10px;background:var(--mf-panel)}
+#view-media-first .mf-search-filter summary::-webkit-details-marker{display:none}
+#view-media-first .mf-filter-panel{position:absolute;right:0;z-index:6;width:210px;display:grid;gap:8px;padding:12px;background:var(--mf-panel);border:1px solid var(--mf-line);border-radius:10px}
+#view-media-first .mf-filter-panel label{display:grid;gap:6px}
+#view-media-first .mf-pick-bar{position:sticky;bottom:12px;z-index:5;justify-content:flex-end;background:#202524;border:1px solid var(--mf-line);padding:10px;border-radius:12px}
+#view-media-first .mf-pick-bar strong{margin-right:auto}
+#view-media-first .mf-review{max-width:none}
+#view-media-first .mf-review-media .mf-media .media-visual{border-radius:12px!important}
+#view-media-first .mf-review-media .immersive-tools{display:none!important}
+#view-media-first .mf-transport{display:flex;align-items:center;justify-content:center;gap:12px;margin:8px 0}
+#view-media-first .mf-transport button{border:0;background:transparent;color:var(--mf-accent);min-width:44px;min-height:44px;border-radius:50%;font-size:1.15rem}
+#view-media-first .mf-transport button:nth-child(2){background:var(--mf-panel)}
+#view-media-first .mf-review-media:fullscreen{background:#111615;display:flex;flex-direction:column;justify-content:center;padding:16px}
+#view-media-first .mf-review-media:fullscreen .media-visual{max-height:75vh}
+#view-media-first .mf-review-context h2{margin:0 0 8px;font-size:1.35rem}
+#view-media-first .mf-review-actions{display:grid;grid-template-columns:1fr 1fr}
+#view-media-first .mf-composer .composition-editor{max-width:none;margin:0;border:0;background:transparent;padding:0;gap:20px}
+#view-media-first .mf-composer .edit-heading small{display:none}
+#view-media-first .mf-composer .edit-project-name{background:transparent;border:0;padding:4px 0;font-size:clamp(1.25rem,2.2vw,1.8rem);min-height:44px}
+#view-media-first .mf-composer .edit-workspace{display:grid;gap:16px}
+#view-media-first .mf-source-bin,#view-media-first .mf-clip-inspector{display:none}
+#view-assets :is(.mf-source-bin,.mf-clip-inspector){display:none}
+#view-media-first .mf-delivery-preview{margin:0;position:relative}
+#view-media-first .mf-delivery-preview img,#view-media-first .mf-delivery-preview video{display:block;width:100%;height:auto;max-height:none;aspect-ratio:16/9;object-fit:contain;background:#111615;border-radius:12px}
+#view-media-first .mf-delivery-preview .mf-placeholder{aspect-ratio:16/9}
+#view-media-first .mf-delivery-preview img[hidden],#view-media-first .mf-delivery-preview video[hidden]{display:none!important}
+#view-media-first .mf-delivery{display:grid;gap:16px;align-items:start}
+#view-media-first .mf-delivery-main,#view-media-first .mf-delivery-options{min-width:0}
+#view-media-first .mf-delivery-options h2{margin:0 0 12px}
+#view-media-first .mf-delivery-preview figcaption{margin-top:4px}
+#view-media-first .mf-production-picker{margin:8px 0;color:var(--mf-muted)}
+#view-media-first .mf-production-picker summary{cursor:pointer;min-height:44px;padding:10px 0}
+#view-media-first .mf-production-picker button{display:block;width:100%;text-align:left;margin:4px 0}
+#view-media-first .mf-draft{grid-column:1/-1;width:100%;margin:0}
+#view-media-first .mf-production-panel{border:0;background:transparent;padding:0}
+#view-media-first .mf-production-panel>summary{display:none}
+#view-media-first .mf-production-panel>details.mf-native-review{display:block!important}
+#view-media-first .mf-native-review>:not(summary):not(.media-body){display:none}
+#view-media-first .mf-native-review>summary{cursor:pointer;min-height:44px;padding:10px 0}
+#view-media-first .mf-render{border:0;background:transparent;padding:0}
+#view-media-first .mf-render-options{margin:12px 0;padding:12px;background:var(--mf-panel);border-radius:12px}
+#view-media-first .mf-render-options>summary{cursor:pointer;min-height:44px}
+#view-media-first .mf-saved-delivery{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:16px 0}
+@media(min-width:901px){
+ #view-media-first .mf-grid{grid-template-columns:repeat(4,minmax(0,1fr))}
+ #view-media-first .mf-home-actions{grid-template-columns:1.7fr 1fr;gap:14px}
+ #view-media-first .mf-action-primary{grid-column:1;grid-row:span 2}
+ #view-media-first .mf-action{min-height:110px;padding:20px;justify-content:center}
+ #view-media-first .mf-action-primary{min-height:240px;justify-content:space-between;padding:26px}
+ #view-media-first .mf-recent{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px}
+ #view-media-first .mf-recent-row{grid-template-columns:1fr auto;align-items:start;gap:6px;padding:0 0 12px}
+ #view-media-first .mf-recent-row .mf-placeholder{grid-column:1/-1;grid-row:auto;aspect-ratio:16/9;overflow:hidden}
+ #view-media-first .mf-recent-row .mf-chevron{grid-column:2;grid-row:2/4}
+ #view-media-first .mf-recent-row small{grid-column:1}
+ #view-media-first .mf-review{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(260px,.85fr);gap:24px;align-items:start}
+ #view-media-first .mf-review-context{padding:4px 0}
+ #view-media-first .mf-review-actions{grid-template-columns:1fr}
+ #view-media-first .mf-review-queue{grid-column:1/-1;justify-self:start}
+ #view-media-first .mf-composer .edit-workspace{grid-template-columns:minmax(120px,.55fr) minmax(0,2.5fr) minmax(150px,.75fr);align-items:start}
+ #view-media-first .mf-source-bin,#view-media-first .mf-clip-inspector{display:grid;gap:8px;min-width:0}
+ #view-media-first .mf-source-bin{max-height:55vh;overflow:auto;overscroll-behavior:contain}
+ #view-media-first .mf-source-bin button{display:grid;gap:4px;text-align:left;padding:6px;border:1px solid transparent;border-radius:9px;background:var(--mf-panel);color:inherit;min-width:0;overflow-wrap:anywhere}
+ #view-media-first .mf-source-bin button[aria-pressed=true]{border-color:var(--mf-accent)}
+ #view-media-first .mf-source-bin img{width:100%;aspect-ratio:16/10;object-fit:cover;border-radius:6px}
+ #view-media-first .mf-clip-inspector{background:var(--mf-panel);padding:12px;border-radius:12px;overflow-wrap:anywhere}
+ #view-media-first .mf-delivery{grid-template-columns:minmax(0,2.2fr) minmax(260px,.85fr);gap:24px}
+}
+@media(min-width:751px) and (max-width:1100px){#view-media-first .mf-grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:750px){
+ #view-media-first{padding-bottom:20px}
+ #view-media-first .mf-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:16px 10px}
+ #view-media-first .mf-grid .mf-media .media-visual{aspect-ratio:4/3!important}
+ #view-media-first .mf-pick-bar{bottom:8px}
+ #view-media-first .mf-review-actions{margin:12px 0}
+ #view-media-first .mf-review-context{display:flex;flex-direction:column}
+}
 </style>
 </head>
 <body>
@@ -594,8 +676,14 @@ body:has(#view-media-first:not(.hidden):not([hidden])){background:#141817}
 <section id="view-media-first" class="hidden" hidden aria-label="Media workspace">
 <header class="mf-header">
  <div class="mf-brand"><span class="mf-logo" aria-hidden="true">B</span> BlackBox Companion</div>
+ <div class="mf-context-title" hidden><button type="button" class="mf-back" aria-label="Go back">‹</button><h1></h1></div>
  <details class="mf-menu"><summary aria-label="Open workspace menu">⚙</summary>
-  <div class="mf-menu-items" aria-label="Other workspaces">
+  <div class="mf-menu-items" aria-label="Workspace navigation">
+   <nav id="mf-nav" aria-label="Media workspace shortcuts">
+    <button type="button" data-stage="home">Home</button><button type="button" data-stage="discover">Discover</button>
+    <button type="button" data-stage="review">Review</button><button type="button" data-stage="compose">Compose</button>
+    <button type="button" data-stage="deliver">Deliver</button>
+   </nav>
    <button data-view="portfolio">Portfolio</button><button data-view="assets">Asset tools</button>
    <button data-view="library">Media Library</button><button data-view="workspace">Preparation</button>
    <button data-view="transfers">Transfers</button><button data-view="account">Account</button>
@@ -603,11 +691,7 @@ body:has(#view-media-first:not(.hidden):not([hidden])){background:#141817}
   </div>
  </details>
 </header>
-<nav id="mf-nav" aria-label="Media workflow">
-<button type="button" data-stage="home" data-icon="⌂">Home</button><button type="button" data-stage="discover" data-icon="⌕">Discover</button>
-<button type="button" data-stage="review" data-icon="▷">Review</button><button type="button" data-stage="compose" data-icon="▤">Compose</button>
-<button type="button" data-stage="deliver" data-icon="⇧">Deliver</button>
-</nav><div id="mf-content" aria-live="off"></div></section>
+<div id="mf-content" aria-live="off"></div></section>
 <section id="view-assets" class="hidden"><div class="hero"><div><div class="eyebrow">Intelligence workspace</div><h1>Assets</h1><p>Discover moments. Connect scenes. Shape a story.</p></div></div><div class="asset-search-panel"><div class="portfolio-search"><input class="input" id="assets-query" placeholder="Search what happens in your footage" aria-label="Search assets"><select id="assets-orientation" aria-label="Search orientation"><option value="">All orientations</option><option value="landscape">Landscape</option><option value="portrait">Portrait</option><option value="square">Square</option></select><select id="assets-search-mode" aria-label="Search method"><option value="semantic">Descriptions</option><option value="visual">Visual frames — experimental</option><option value="sequence">Video sequences — experimental</option></select><button class="btn primary" id="assets-search">Search</button></div><details><summary>Link existing footage</summary><p>Select a configured source and enter a path relative to it. No file is uploaded.</p><select id="assets-source" aria-label="Source"></select><input class="input" id="assets-locator" placeholder="Folder/clip.mov" aria-label="Source path"><button class="btn" id="assets-add">Link footage</button></details><p id="assets-coverage" class="muted"></p></div><nav class="asset-nav" aria-label="Media collections"><a href="#asset-discoveries">Discoveries</a><a href="#asset-library" onclick="event.preventDefault();document.getElementById('asset-library').scrollIntoView({block:'start'})">Find footage</a><a href="#asset-intervals" onclick="event.preventDefault();document.getElementById('asset-intervals').scrollIntoView({block:'start'})">Suggested intervals</a><a href="#asset-related-section" onclick="event.preventDefault();document.getElementById('asset-related-section').scrollIntoView({block:'start'})">Related</a><a href="#asset-narrative-section" onclick="event.preventDefault();document.getElementById('asset-narrative-section').scrollIntoView({block:'start'})">Narratives</a><a href="#asset-workbench" onclick="event.preventDefault();document.getElementById('asset-workbench').scrollIntoView({block:'start'})">Projects</a></nav><section id="asset-discoveries" class="discovery-overview" aria-labelledby="discovery-heading"><div class="eyebrow">Your footage, understood</div><h2 id="discovery-heading">Discoveries</h2><p>Evidence-backed moments, related recordings and production drafts — not a mirror of your Photos library.</p><div class="discovery-summary"><button class="discovery-stat" data-discovery-target="asset-intervals"><strong id="discovery-moments">—</strong><span>Suggested moments</span></button><button class="discovery-stat" data-discovery-target="asset-related-section"><strong id="discovery-related">—</strong><span>Related groups</span></button><button class="discovery-stat" data-discovery-target="asset-narrative-section"><strong id="discovery-narratives">—</strong><span>Speech-backed stories</span></button><button class="discovery-stat" data-discovery-target="asset-workbench"><strong id="discovery-stock">—</strong><span>Stock drafts</span></button></div><div id="discovery-topics" class="discovery-topics" aria-label="Discovered themes"></div><div class="discovery-controls"><button id="discovery-refresh" class="btn primary" type="button">Refresh discoveries</button><small id="discovery-status" role="status">Loading saved evidence. No new analysis is requested.</small></div></section><button class="btn" id="asset-compare" type="button">Compare selected (0)</button><section class="asset-section" id="asset-library"><header><h2>Find footage</h2><p>Search video intelligence or look up a source when needed.</p></header><p id="assets-status" role="status"></p><video hidden id="assets-player" controls preload="none" playsinline style="max-width:100%;width:100%"></video><div id="assets-results" class="asset-shelf"></div><button id="assets-more" class="btn" hidden>Show more footage</button><pre id="assets-analysis" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section><section class="asset-section" id="asset-intervals"><header><div class="eyebrow">01 / Moments worth reviewing</div><h2>Suggested intervals</h2><p>Source-bound selections based on sampled evidence. Continuity, quality and licensing are not yet cleared.</p><button class="btn" id="discovery-interval-filter" hidden type="button"></button></header><div id="assets-suggestions" class="asset-shelf"></div></section><section class="asset-section" id="asset-related-section"><header><div class="eyebrow">02 / Connections</div><h2>Related recordings</h2><p>Explore shared visual concepts and compare source intervals before drafting a composition.</p></header><div id="assets-related" class="asset-shelf opportunity-collection"></div></section><section class="asset-section" id="asset-narrative-section"><header><div class="eyebrow">03 / Stories</div><h2>Narrative recordings</h2><p>Speech-backed excerpts that may support a standalone story or captioned composition.</p></header><div id="assets-narratives" class="asset-shelf media-grid"></div></section><section class="asset-section" id="asset-workbench"><header><div class="eyebrow">04 / Make something</div><h2>Guided compilation &amp; preparation</h2><p>Continue saved edit plans and review separately scoped commercial opportunities.</p></header><div class="notice"><strong>Saved narrative discoveries</strong><p class="muted">Evidence-backed draft sequences; chronology and creative continuity require review.</p><button class="btn" id="discovery-save-plans" type="button">Discover &amp; save new sequences</button><div id="discovery-plans" class="asset-shelf" role="status"></div></div><div id="assets-compositions"></div><details id="assets-stock"><summary>Stock preparation — separate licensing scope</summary><p>Only explicitly designated commercial candidates appear here. Technical and rights approval remain separate.</p><div id="assets-stock-items"></div></details><details><summary>Library indexing</summary><p>Hydrate eligible video references in a bounded local queue. Previously computed evidence is retained; screen recordings remain subject to the indexing policy. Pausing stops new jobs; active jobs may finish.</p><label><input type="checkbox" id="assets-enrichment"> Hydrate eligible videos with descriptions and keywords</label><button class="btn" id="assets-index-start">Start progressive indexing</button><button class="btn" id="assets-index-pause">Pause indexing</button><p id="assets-index-state" role="status"></p></details><details><summary>Saved selections &amp; plans</summary><button class="btn" id="assets-saved-load">Load saved selections</button><div id="assets-saved"></div></details></section></section>
 <section id="view-library" class="hidden"><div class="hero"><div><div class="eyebrow">Federated source browser</div><h1>Media Library</h1><p>Browse registered photos and videos at their original sources. Use Assets for video intelligence and guided production.</p></div></div><div id="library-grid-host"></div><div id="library-grid-status" role="status"></div></section>
 <section id="view-portfolio" class="hidden"><div class="hero"><div><div class="eyebrow">Your footage library</div><h1>My Portfolio</h1><p id="portfolio-updated">Your submitted footage, together in one place.</p></div></div><div id="portfolio-banner" class="notice session-banner hidden"></div><div class="stats" style="grid-template-columns:repeat(2,minmax(0,1fr))"><div class="stat"><div class="label">Submitted videos</div><div class="value" id="portfolio-total">—</div></div><div class="stat"><div class="label">Lifetime earnings</div><div class="value" id="portfolio-earnings">—</div></div></div><section class="panel"><div class="panelhead"><h2>Submitted content</h2></div><div class="panelbody">
@@ -2991,6 +3075,28 @@ function openCompositionSource(asset,interval,poster=null,host=null){
   (host||workbench).prepend(panel);
   const $e=s=>panel.querySelector(s), el=(tag,cls)=>{const n=document.createElement(tag);n.className=cls;return n};
   const surface=$e('.edit-surface'),strip=$e('.edit-source-strip'),samples=$e('.edit-samples'),track=$e('.edit-track'),ruler=$e('.edit-ruler'),inner=$e('.edit-track-inner'),scroll=$e('.edit-scroll');
+  const workspace=$e('.edit-workspace'),bin=el('aside','mf-source-bin'),inspector=el('aside','mf-clip-inspector');
+  bin.setAttribute('aria-label','Sequence sources');inspector.setAttribute('aria-label','Selected clip');
+  workspace.prepend(bin);workspace.append(inspector);
+  function paintSpatial(){
+   if(!panel.closest('#view-media-first'))return;
+   bin.replaceChildren();inspector.replaceChildren();
+   const label=el('strong','');label.textContent='Sources';bin.append(label);
+   for(const x of [...compositionTray.slice(selectionPage*pageSize,(selectionPage+1)*pageSize),...(pending?[pending]:[])]){
+    const b=el('button','');b.type='button';b.setAttribute('aria-pressed',String(x===chosen()));
+    if(validPoster(x.poster)){const im=el('img','');im.src=x.poster;im.alt='';b.append(im)}
+    const name=el('span','');name.textContent=x.name;b.append(name);
+    b.onclick=()=>{if(x!==pending)select(x)};bin.append(b)
+   }
+   const x=chosen(),title=el('strong','');title.textContent='Clip inspector';inspector.append(title);
+   if(!x){const empty=el('p','');empty.textContent='Select a clip on the timeline.';inspector.append(empty);return}
+   const name=el('span',''),range=el('small','');name.textContent=x.name;range.textContent=fmt(x.start)+' – '+fmt(x.end);inspector.append(name,range);
+   for(const [text,selector] of [['Trim',' .edit-trim'],['Split','.edit-split'],['Remove','.edit-remove']]){
+    const b=el('button','mf-button');b.type='button';b.textContent=text;
+    const original=$e(selector.trim());b.dataset.editAction=selector.trim();b.disabled=!!original?.disabled;b.onclick=()=>original?.click();inspector.append(b)
+   }
+  }
+  panel.refreshSpatial=paintSpatial;
   let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,selectionPage=0;
   const pageSize=12;
   const frameCache=new Map();
@@ -3047,7 +3153,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    $e('.edit-duplicate').disabled=busy||!!pending||!current;
    $e('.edit-save').disabled=busy||!!pending||compositionTray.length<2||new Set(compositionTray.map(i=>i.asset.asset_id)).size<2;
    $e('.edit-requirement').textContent=new Set(compositionTray.map(i=>i.asset.asset_id)).size<2?'Save requires at least two distinct source recordings.':'';
-   $e('.edit-precision').hidden=!x;
+   $e('.edit-precision').hidden=!x;paintSpatial();
    strip.hidden=!pending;
    positionTrimOverlay();
    if(!x)return;
@@ -3071,6 +3177,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    ruler.setAttribute('aria-valuemin','0');ruler.setAttribute('aria-valuemax',String(t));ruler.setAttribute('aria-valuenow',String(p));
    if(x&&pending){const b=bounds(x);strip.style.setProperty('--source-pos',100*clamp((position-b.start)/(b.end-b.start),0,1)+'%')}
    if($e('.edit-split'))$e('.edit-split').disabled=busy||!!pending||!current||position-current.start<.01||current.end-position<.01;
+   inspector.querySelectorAll('[data-edit-action]').forEach(b=>{b.disabled=!!$e(b.dataset.editAction)?.disabled});
    $e('.edit-time').textContent=pending?'Source '+fmt(position):fmt(range.start+p)+' / '+fmt(total());
   }
   function paintTrack(){
@@ -3139,7 +3246,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
     };
     button.addEventListener('pointerup',finish);button.addEventListener('pointercancel',finish);track.append(button)
    }
-   cursor();positionTrimOverlay()
+   cursor();positionTrimOverlay();paintSpatial()
   }
   function reorder(i,j){
    if(busy||i===j||i<0||j<0||i>=compositionTray.length||j>=compositionTray.length)return;
@@ -3875,7 +3982,8 @@ function savedCompositionReview(composition,owner){
  prev.onclick=()=>{if(page>0){page--;renderPage()}};
  next.onclick=()=>{if((page+1)*pageSize<timeline.length){page++;renderPage()}};
  chooser.onchange=()=>select(Number(chooser.value));renderPage();
- const visible=()=>wrapper.isConnected&&wrapper.open&&owner.open&&!document.hidden&&!$('view-assets').classList.contains('hidden');
+ const visible=()=>wrapper.isConnected&&wrapper.open&&owner.open&&!document.hidden&&
+  (!owner.closest('#view-assets')||!$('view-assets').classList.contains('hidden'));
  wrapper.addEventListener('toggle',()=>{if(!wrapper.open)reset()});owner.addEventListener('toggle',()=>{if(!owner.open)reset()});
  action.onclick=async()=>{
   closeCompositionReview();reset();activeCompositionReview=reset;const token=++generation;
@@ -3917,6 +4025,7 @@ function savedCompositionReview(composition,owner){
  };
  if(composition.source_stale)message.textContent='Source changed; saved sequence review unavailable until rebased.';
  const playback=nativePlaybackControls(composition,visible);
+ wrapper.disposePlayback=playback.clear;
  wrapper.addEventListener('toggle',()=>{if(!wrapper.open)playback.clear()});owner.addEventListener('toggle',()=>{if(!owner.open)playback.clear()});
  wrapper.append(summary,note,pages,track,cueTrack,chooser,action,message,visual,cue,strip,playback.block);return wrapper
 }
@@ -4659,7 +4768,7 @@ if(!window.PREVIEW_MODE && /^https?:$/.test(location.protocol)){showStage(setupT
 const MediaFirst=(()=>{
  const root=$('view-media-first'),content=$('mf-content'),nav=$('mf-nav');
  const picks=new Map(),reviewRanges=new Map();let reviewQueue=[],queueIndex=0,cardSlots=new Map(),relatedRows=null,pendingReview=false;
- let stage='home',active=false,epoch=0,query='',page=0,items=[],selected=null,
+ let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
  const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
  function moveMedia(parent,node,before=null){
@@ -4679,16 +4788,26 @@ const MediaFirst=(()=>{
   for(const [key,value] of Object.entries({d:paths[name],fill:'none',stroke:'currentColor','stroke-width':'1.7','stroke-linecap':'round','stroke-linejoin':'round'}))path.setAttribute(key,value);
   svg.append(path);return svg
  }
- const heading=(kicker,title,description)=>{content.append(el('p','mf-kicker',kicker),el('h1','',title));if(description)content.append(el('p','mf-muted',description))};
+ const titles={home:'Home',discover:'Discover footage',review:'Review footage',compose:'Production',deliver:'Prepare delivery',keeps:'Kept intervals'};
+ function chrome(next){
+  root.dataset.stage=next;
+  root.querySelector('.mf-brand').hidden=next!=='home';
+  const title=root.querySelector('.mf-context-title');title.hidden=next==='home';title.querySelector('h1').textContent=titles[next]||'';
+  nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage===(next==='keeps'?'home':next)?'page':'false'));
+ }
+ const heading=(kicker,title,description)=>{if(stage==='home'){content.append(el('p','mf-kicker',kicker),el('h1','',title));if(description)content.append(el('p','mf-muted',description))}};
+ let previewOwner=null,openSequence=false;
  function disposeDraft(){
   draftEpoch++;
-  if(draftPanel){draftPanel.querySelectorAll('video').forEach(v=>v.pause());draftPanel.querySelectorAll('.mf-render').forEach(d=>d.open=false)}
+  if(previewOwner){previewOwner.observer.disconnect();previewOwner.video.pause();previewOwner.marker.replaceWith(previewOwner.video);previewOwner=null}
+  if(draftPanel){draftPanel.querySelectorAll('video').forEach(v=>v.pause());draftPanel.querySelectorAll('.mf-render').forEach(d=>d.open=false);
+   draftPanel.querySelectorAll('.mf-native-review').forEach(d=>{d.disposePlayback?.();d.open=false})}
   if(draftPanel&&draftHome?.isConnected)draftHome.replaceWith(draftPanel);
   draftPanel=null;draftHome=null
  }
  function returnCard(){
   reviewEvents?.abort();reviewEvents=null;
-  if(reviewCard&&origin?.isConnected){moveMedia(origin.parentNode,reviewCard,origin);origin.remove()}
+  if(reviewCard&&origin?.isConnected){reviewCard.querySelectorAll('video').forEach(v=>v.controls=true);moveMedia(origin.parentNode,reviewCard,origin);origin.remove()}
   else if(reviewCard){reviewCard.stopImmersive?.();lazyMediaObserver.unobserve(reviewCard);visibleMediaCards.delete(reviewCard);reviewCard.clearMedia?.()}
   reviewCard=null;origin=null
  }
@@ -4707,8 +4826,7 @@ const MediaFirst=(()=>{
   const card=reviewCard;returnCard();content.querySelector('.mf-review')?.remove();
   const temporary=card?.closest('[data-queue-temp]');if(temporary){resetMediaCollection(temporary);temporary.remove()}
   for(const [node,wasHidden] of discoveryNodes)node.hidden=wasHidden;
-  const h=content.querySelector('h1');if(h)h.textContent='Discover footage';
-  stage='discover';epoch++;nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage==='discover'?'page':'false'));
+  stage='discover';epoch++;chrome(stage);
   window.scrollTo({top:discoveryScroll,behavior:'instant'});card?.closest('.mf-tile')?.querySelector('button.mf-tile-title')?.focus({preventScroll:true})
  }
  const pickKey=a=>[a.asset_id,a.revision,a.observation?.start_seconds??'',a.observation?.end_seconds??''].join(':');
@@ -4743,12 +4861,13 @@ const MediaFirst=(()=>{
   openReview(a,slot.card,slot.host,true)
  }
  function go(next){
+  if(next!=='deliver')openSequence=false;
   if(next==='discover'&&stage==='review'){backToDiscovery();return}
   if(next==='review'&&stage==='review')return;
   parkComposer();
   if(stage==='review'&&next!=='review'){reviewCard?.stopImmersive?.();returnCard()}
   disposeDraft();clearGrid();stage=next;epoch++;content.replaceChildren();
-  nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage===(next==='keeps'?'home':next)?'page':'false'));
+  chrome(next);root.querySelector('.mf-menu').open=false;
   if(next==='home')home();else if(next==='discover')void discover();
   else if(next==='review')review();else if(next==='compose')compose();else if(next==='deliver')void deliver();else if(next==='keeps')void keeps();
   window.scrollTo({top:0,behavior:'instant'})
@@ -4762,7 +4881,7 @@ const MediaFirst=(()=>{
   actions.append(action('Create a production','Find recordings and build a video.','production',()=>{destination='personal_story';relatedRows=null;go('discover')},true),
    action('Monetize footage','Prepare stock clips','stock',()=>{destination='blackbox_stock';query='';page=0;relatedRows=null;go('discover')}),
    action('Explore library','Rediscover media','library',()=>{query='';page=0;relatedRows=null;go('discover')}));
-  const section=el('div','mf-section-heading');section.append(el('h2','','Continue working'),button('All projects',()=>go('deliver'),'mf-link'));
+  const section=el('div','mf-section-heading');section.append(el('h2','','Continue working'),button('All projects',()=>{savedRevision=null;go('deliver')},'mf-link'));
   content.append(actions,section);
   const list=el('div','mf-recent');content.append(list);status(list,'Loading saved productions…');const g=epoch;
   content.append(button('Kept intervals',()=>go('keeps'),'mf-link'));
@@ -4799,6 +4918,14 @@ const MediaFirst=(()=>{
   heading('Workspace / Discover','Discover footage','Browse recordings or search their indexed evidence.');
   const form=el('form','mf-search'),input=el('input');input.type='search';input.placeholder='Search what happens in your footage';input.value=query;input.setAttribute('aria-label','Search footage');
   const submit=el('button','mf-button','Search');submit.type='submit';form.append(input,submit);content.append(form);
+  const filter=el('details','mf-search-filter'),toggle=el('summary','','☷'),filterPanel=el('div','mf-filter-panel');
+  toggle.setAttribute('aria-label','Search filters');
+  const label=el('label','','Search orientation'),select=el('select');select.setAttribute('aria-label','Search orientation');
+  for(const [value,text] of [['','All orientations'],['landscape','Landscape'],['portrait','Portrait'],['square','Square']]){
+   const option=el('option','',text);option.value=value;select.append(option)
+  }
+  select.value=orientation;select.onchange=()=>{orientation=select.value;query=input.value.trim();page=0;relatedRows=null;go('discover')};
+  label.append(select);filterPanel.append(label,el('small','mf-muted','Applies to indexed searches.'));filter.append(toggle,filterPanel);form.append(filter);
   form.onsubmit=e=>{e.preventDefault();query=input.value.trim();page=0;relatedRows=null;go('discover')};
   const info=status(content,'Loading footage…'),grid=el('div','mf-grid');content.append(grid);
   const pager=el('nav','mf-pager');pager.setAttribute('aria-label','Footage pages');content.append(pager);
@@ -4812,7 +4939,7 @@ const MediaFirst=(()=>{
     rows=relatedRows;info.textContent=rows.length+' related candidates · shared evidence, event unverified';
     const clear=button('Return to library',()=>{relatedRows=null;query='';page=0;go('discover')},'mf-link');form.after(clear);
    }else if(query){
-    const r=await requestBridge('/api/media/search?media_type=video&query='+encodeURIComponent(query));
+    const r=await requestBridge('/api/media/search?media_type=video&query='+encodeURIComponent(query)+(orientation?'&orientation='+encodeURIComponent(orientation):''));
     rows=(r.matches||[]).map(m=>({asset_id:m.asset_id,revision:m.revision,filename:m.filename,
       source:m.provider,media_type:'video',duration:m.duration,geometry:m.geometry,
       context:{description:typeof m.observation?.value==='string'?m.observation.value:''},observation:m.observation}));
@@ -4857,20 +4984,34 @@ const MediaFirst=(()=>{
   stage='review';epoch++;content.hidden=false;
   discoveryNodes=[...content.children].filter(n=>n.tagName!=='H1').map(n=>[n,n.hidden]);
   discoveryNodes.forEach(([n])=>n.hidden=true);
-  const h=content.querySelector('h1');if(h)h.textContent='Review footage';
-  nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage==='review'?'page':'false'));
+  chrome('review');
   review()
  }
  function review(){
   if(!selected||!reviewCard){go('discover');return}
   const shell=el('section','mf-review');content.append(shell);
-  const back=button('‹ Back to discovery',backToDiscovery,'mf-link');shell.append(back);
   if(reviewQueue.length>1){
    const nav=el('div','mf-review-queue'),prev=button('Previous',()=>openQueue(queueIndex-1)),next=button('Next',()=>openQueue(queueIndex+1));
    prev.disabled=queueIndex===0;next.disabled=queueIndex===reviewQueue.length-1;
    nav.append(prev,el('span','mf-muted',(queueIndex+1)+' / '+reviewQueue.length),next);shell.append(nav)
   }
   const slot=el('div','mf-review-media');shell.append(slot);moveMedia(slot,reviewCard);
+  let sourceTime=selection.start;
+  const transport=el('div','mf-transport'),play=button('▶',()=>{
+   const video=reviewCard?.querySelector('video:not([hidden])');
+   if(video&&!video.paused){reviewCard.pauseImmersive();return}
+   if(video&&video.paused){if(sourceTime>=selection.end)reviewCard.seekImmersive(selection.start);void video.play().catch(()=>{});return}
+   if(valid())reviewCard?.playImmersiveAt?.(selection.start,selection.end)
+  });
+  play.setAttribute('aria-label','Play selected interval');
+  const backStep=button('−1s',()=>step(-1)),forwardStep=button('+1s',()=>step(1));
+  backStep.setAttribute('aria-label','Seek back one second');forwardStep.setAttribute('aria-label','Seek forward one second');
+  function step(delta){reviewCard?.seekImmersive?.(Math.max(selection.start,Math.min(selection.end,sourceTime+delta)))}
+  transport.append(backStep,play,forwardStep);slot.append(transport);
+  if(document.fullscreenEnabled){
+   const expand=button('⛶',()=>{if(document.fullscreenElement===slot)void document.exitFullscreen();else void slot.requestFullscreen().catch(()=>{})});
+   expand.setAttribute('aria-label','Toggle review fullscreen');transport.append(expand)
+  }
   const total=Number(selected.duration);
   const title=semanticMediaTitle(selected.context,selected.filename);
   const context=el('div','mf-review-context');shell.append(context);
@@ -4912,13 +5053,19 @@ const MediaFirst=(()=>{
   }
   reviewEvents=new AbortController();reviewCard.addEventListener('companion:playback',onPlayback,{signal:reviewEvents.signal});
   function onPlayback(e){if(e.detail?.asset_id===selected?.asset_id&&Number.isFinite(e.detail.source_seconds)){
-   scrub.hidden=['closed','error'].includes(e.detail.state);scrub.value=String(e.detail.source_seconds);
+   const video=reviewCard.querySelector('video');if(video)video.controls=false;
+   sourceTime=e.detail.source_seconds;scrub.hidden=['closed','error'].includes(e.detail.state);scrub.value=String(e.detail.source_seconds);
+   const playing=e.detail.state==='playing'||(e.detail.state==='time'&&!reviewCard.querySelector('video')?.paused);
+   if(['playing','paused','ended','closed','error'].includes(e.detail.state)||playing){
+    play.textContent=playing?'Ⅱ':'▶';play.setAttribute('aria-label',playing?'Pause playback':'Play selected interval')
+   }
    if(e.detail.state==='time'&&e.detail.source_seconds>=selection.end)reviewCard?.pauseImmersive?.()
   }}
   // Remove this view's listener when leaving; the shared card keeps its own owner.
-  const playRange=button('Play selected interval',()=>{if(valid())reviewCard?.playImmersiveAt?.(selection.start,selection.end)});
+  const playRange=play;
   const precision=el('details','mf-precision');precision.append(el('summary','','Precise times'),fields);
-  context.append(range,rangeLabels,scrub,note,actions,message,precision);actions.append(add,keep,playRange);update()
+  slot.append(range,rangeLabels,scrub);
+  context.append(note,actions,message,precision);actions.append(add,keep);update()
   const details=el('details','mf-precision'),related=button('Find related footage',()=>void findRelated(message));
   details.append(el('summary','','Source details & evidence'),el('p','mf-muted',selected.filename),
    el('p','mf-muted','Revision '+selected.revision),el('p','mf-muted',selected.observation?.coverage==='poster_only'?'Poster evidence only; no timestamp.':'Related results are candidates, not verified events.'));
@@ -4956,36 +5103,42 @@ const MediaFirst=(()=>{
    const clip=pendingSaved;pendingSaved=null;openCompositionSource(null,null,null,host);composePanel=$('composition-builder');composePanel.addSaved(clip)
   }else if(pendingAdd&&selected&&selection){
    pendingAdd=false;openCompositionSource(selected,selection,selectedPoster,host);composePanel=$('composition-builder')
-  }else if(composePanel){host.append(composePanel)}
-  else if($('composition-builder')){composePanel=$('composition-builder');host.append(composePanel)}
+  }else if(composePanel){host.append(composePanel);composePanel.refreshSpatial?.()}
+  else if($('composition-builder')){composePanel=$('composition-builder');host.append(composePanel);composePanel.refreshSpatial?.()}
   else status(host,'Discover and review footage to add a source.');
-  const controls=el('div','mf-pager');controls.append(button('Discover more footage',()=>go('discover')),button('Saved productions',()=>go('deliver')));content.append(controls)
+  const controls=el('div','mf-pager');controls.append(button('Discover more footage',()=>go('discover')),button('Saved productions',()=>{savedRevision=null;go('deliver')}));content.append(controls)
  }
  async function deliver(){
   heading('Workspace / Delivery','Prepare delivery','Review a saved production and its destination before exporting.');
   const host=el('div','mf-delivery');content.append(host);const g=epoch;
   try{
    const r=await requestBridge('/api/media/compositions');if(g!==epoch)return;
-   const list=el('select','mf-select');list.setAttribute('aria-label','Saved production');
-   for(const c of r.compositions||[]){const option=el('option','',c.name+' · '+((c.content?.duration||0)/1e6).toFixed(1)+'s');option.value=c.revision_id;list.append(option)}
-   if(!list.options.length){status(host,'Save a composition before preparing a delivery.');return}
-   if(savedRevision&&[...list.options].some(o=>o.value===savedRevision))list.value=savedRevision;
+   const productions=r.compositions||[];
+   if(!productions.length){status(host,'Save a composition before preparing a delivery.');return}
+   const selectedProduction=productions.find(c=>c.revision_id===savedRevision);
+   const picker=el('details','mf-production-picker'),pickTitle=el('summary','','Choose another production');picker.append(pickTitle);
+   for(const c of productions){
+    if(c===selectedProduction)continue;
+    picker.append(button(c.name+' · '+((c.content?.duration||0)/1e6).toFixed(1)+'s',()=>{savedRevision=c.revision_id;go('deliver')}))
+   }
+   if(!selectedProduction){picker.open=true;pickTitle.textContent='Select a saved production';host.append(picker);return}
+   const main=el('div','mf-delivery-main'),options=el('div','mf-delivery-options');host.append(main,options);
+   main.append(el('h2','',selectedProduction.name));
    const preview=el('figure','mf-delivery-preview'),image=el('img'),placeholder=el('div','mf-placeholder','Preview unavailable');
    image.alt='Source poster for saved production';image.hidden=true;
    preview.append(image,placeholder,el('figcaption','','Source poster · not a rendered deliverable'));
    let previewEpoch=0;
    function paintPreview(){
     const ticket=++previewEpoch;image.hidden=true;image.removeAttribute('src');placeholder.hidden=false;
-    const c=r.compositions.find(x=>x.revision_id===list.value),source=c?.content?.timeline?.[0]?.source;
+    const c=selectedProduction,source=c?.content?.timeline?.[0]?.source;
     if(c?.source_stale||!/^[a-f0-9]{64}$/.test(source?.asset_id||'')||typeof source.revision!=='string')return;
     void photoPoster(source.asset_id,source.revision).then(p=>{
      if(ticket!==previewEpoch||g!==epoch||p.state!=='ready'||!p.jpeg)return;
      image.src='data:image/jpeg;base64,'+p.jpeg;image.hidden=false;placeholder.hidden=true
     }).catch(()=>{})
    }
-   const load=button('Open production',()=>void openDraft(list.value,g),'mf-button mf-primary');
-   host.append(preview,list,load);paintPreview();
-   const choices=el('div','mf-destinations');host.append(el('h2','','Choose destination'),choices);
+   main.append(preview);if(productions.length>1)main.append(picker);paintPreview();
+   const choices=el('div','mf-destinations');options.append(el('h2','','Choose destination'),choices);
    for(const [id,title,desc,icon] of [
     ['personal_story','Export video','Save a local landscape deliverable','▣'],
     ['cdaprod_youtube_long_form','YouTube long-form','Landscape · separate upload approval','▷'],
@@ -5002,7 +5155,7 @@ const MediaFirst=(()=>{
     if(select&&select.value!==destination){select.value=destination;select.dispatchEvent(new Event('change'))}
    }
    host.syncDestination=syncDestination;
-   list.onchange=()=>{paintPreview();disposeDraft();host.querySelector('.mf-draft')?.remove()};
+   void openDraft(selectedProduction.revision_id,g)
   }catch(e){if(g===epoch)status(host,e.message)}
  }
  async function openDraft(revision,g){
@@ -5015,15 +5168,36 @@ const MediaFirst=(()=>{
    if(!panel)throw Error('Saved production unavailable');
    draftHome=document.createComment('Saved production return');panel.before(draftHome);draftPanel=panel;
    box.replaceChildren(panel);panel.classList.add('mf-production-panel');panel.open=true;
+   const review=panel.querySelector(':scope > .composition-review');
+   if(review){review.classList.add('mf-native-review');review.querySelector('summary').textContent='Review saved sequence on Mac';
+    if(openSequence){review.open=true;openSequence=false}}
    const render=[...panel.querySelectorAll(':scope > details')].find(d=>d.firstElementChild?.textContent==='Render & deliver');
    if(render){render.classList.add('mf-render');render.open=true;
+    const options=el('details','mf-render-options'),summary=el('summary','','Render options');options.append(summary);
+    for(const child of [...render.children]){
+     if(child.matches('summary,select,p[role=status],video,.row'))continue;
+     options.append(child)
+    }
+    render.append(options);
     const sync=()=>content.querySelector('.mf-delivery')?.syncDestination?.();
     const observer=new MutationObserver(sync);observer.observe(render,{childList:true,subtree:true});
+    const video=render.querySelector(':scope > video'),preview=content.querySelector('.mf-delivery-preview');
+    if(video&&preview){
+     const marker=document.createComment('Render preview return');video.before(marker);
+     const update=()=>{
+      const ready=!video.hidden&&!!video.getAttribute('src');
+      if(ready&&video.parentNode!==preview){preview.prepend(video);preview.querySelector('img').hidden=true;preview.querySelector('.mf-placeholder').hidden=true;preview.querySelector('figcaption').textContent='Validated render preview'}
+      else if(!ready&&video.parentNode===preview){marker.after(video);preview.querySelector('figcaption').textContent='Source poster · not a rendered deliverable';const img=preview.querySelector('img');if(img.getAttribute('src'))img.hidden=false;else preview.querySelector('.mf-placeholder').hidden=false}
+     };
+     const videoObserver=new MutationObserver(update);videoObserver.observe(video,{attributes:true,attributeFilter:['hidden','src']});
+     previewOwner={video,marker,observer:videoObserver};update()
+    }
     render.addEventListener('toggle',()=>{if(!render.open)observer.disconnect()});sync()
    }
   }catch(e){if(g===epoch){box.replaceChildren();status(box,e.message)}}
  }
  nav.querySelectorAll('[data-stage]').forEach(b=>b.onclick=()=>{
+  root.querySelector('.mf-menu').open=false;
   const next=b.dataset.stage;
   if(next==='review'&&stage!=='review'){
    reviewQueue=picks.size?[...picks.values()]:selected?[selected]:[];
@@ -5033,9 +5207,23 @@ const MediaFirst=(()=>{
   go(next)
  });
  const menu=root.querySelector('.mf-menu');
+ root.querySelector('.mf-back').onclick=()=>{
+  if(stage==='review'){backToDiscovery();return}
+  if(stage==='compose'&&selected){go('discover');return}
+  go('home')
+ };
  document.addEventListener('click',e=>{if(menu.open&&!menu.contains(e.target))menu.open=false});
  menu.addEventListener('keydown',e=>{if(e.key==='Escape'){menu.open=false;menu.querySelector('summary').focus()}});
- return {show,hide,go,saved:r=>{if(r?.revision_id)savedRevision=r.revision_id},isActive:()=>active};
+ return {show,hide,go,saved:r=>{
+  if(!r?.revision_id)return;savedRevision=r.revision_id;
+  if(stage==='compose'){
+   content.querySelector('.mf-saved-delivery')?.remove();
+   const notice=el('div','mf-saved-delivery');
+   notice.append(el('span','','Production saved'),
+    button('Review saved sequence',()=>{openSequence=true;go('deliver')}),
+    button('Prepare delivery',()=>go('deliver'),'mf-button mf-primary'));content.append(notice)
+  }
+ },isActive:()=>active};
 })();
 
 window.CompanionLibraryHost=Object.freeze({requestBridge,bridgeConfig,resetMediaCollection,mediaAssetCard,assetContextEditor,enqueueMediaCard});
