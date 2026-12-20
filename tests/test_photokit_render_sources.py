@@ -896,6 +896,7 @@ def test_four_managed_sources_are_sequential_and_cumulatively_bounded(provider):
 
 def test_four_source_jit_http_render(provider,tmp_path,monkeypatch):
     import subprocess
+    import json,struct,math
     from bridge.native_agents import Discovery
     from bridge.multitrack_render import build_track_render_plan
     from bridge.photokit_render_sources import TrackConfirm,ManagedSourceApproval
@@ -961,7 +962,27 @@ def test_four_source_jit_http_render(provider,tmp_path,monkeypatch):
     result=wait(service,job['job_id'])
     assert result['state']=='completed',result
     assert set(seen)==set(paths) and len(seen)==4
-    assert probe(service.output(job['job_id'],'video'))['streams']
+    rendered=service.output(job['job_id'],'video')
+    streams=probe(rendered)['streams']
+    assert {s['codec_type'] for s in streams}=={'video','audio'}
+    subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(rendered),'-f','null','-'],
+                   check=True,capture_output=True)
+    def pixel(path,seconds):
+        return subprocess.check_output(['ffmpeg','-v','error','-ss',str(seconds),'-i',str(path),
+            '-frames:v','1','-vf','scale=1:1','-f','rawvideo','-pix_fmt','rgb24','-'])
+    for stamp,asset in zip((.25,.75,2.25,3.25),paths):
+        expected=pixel(paths[asset],.25)
+        actual=pixel(rendered,stamp)
+        assert len(actual)==len(expected)==3
+        assert max(abs(a-b) for a,b in zip(actual,expected))<25,(stamp,actual,expected)
+    for stamp in (.25,.75,2.25,3.25):
+        pcm=subprocess.check_output(['ffmpeg','-v','error','-ss',str(stamp),'-t','0.15','-i',str(rendered),
+            '-vn','-ac','1','-ar','48000','-f','s16le','-'])
+        samples=struct.unpack('<'+'h'*(len(pcm)//2),pcm)
+        assert samples and math.sqrt(sum(x*x for x in samples)/len(samples))>1000
+    manifest=json.loads(service.output(job['job_id'],'metadata').read_text())
+    assert manifest['lineage']['source_content_sha256']==before
+    assert manifest['publishing_allowed'] is False
     assert before=={a:file_digest(p) for a,p in paths.items()}
     assert not sources.sessions and not list(sources.root.iterdir())
     service.release_temporary(job['job_id'])

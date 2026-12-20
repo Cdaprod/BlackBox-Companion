@@ -684,6 +684,9 @@ including a local HTTP fault server. Generated four-source rendering, receipt
 ordering, cleanup, cancellation, revocation and semantic isolation were
 exercised. The production initiating exception remains unknown: the observed
 receipt-before-failure race explains the lost report, not the original error.
+The four-source HTTP render also passed full FFmpeg decode, decoded picture
+comparisons for all four sources, audio checks across the timeline, and exact
+source hash lineage checks. Its temporary output was released.
 The installed source at inspection was `ca8a319`; production acceptance
 requires a separately authorized bounded diagnostic on the commissioned
 candidate. No production acquisition or replacement was initiated here.
