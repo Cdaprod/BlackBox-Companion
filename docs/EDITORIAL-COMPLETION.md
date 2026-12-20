@@ -22,6 +22,17 @@ The diagnostic authorization is consumed. A fresh bounded authorization is
 required to establish four-source production output and fidelity. Offline
 qualification and commissioning alone do not close EDIT-03.
 
+Bridge correction `24b1df0101179558cdeebbde6d2874fe2047b318` passed the
+consolidated Python suite (921 tests and 206 subtests). Image
+`sha256:ba8f8cceed3aced86428cdc6e4fcb7b54bc0c8df42d5e2ed5da74ac3a3145e71`
+was verified against 44 committed overlay files and commissioned with the
+existing Compose configuration. The bridge is healthy; other containers and
+the signed native executable were unchanged. The prior bridge image remains
+available for rollback. Post-cutover policy epoch 9 retained the original
+limits; active acquisitions, render jobs and source buffers were all zero.
+Commissioning evidence and rollback configuration are under
+`.runtime/editorial-24b1df0/`. No additional production diagnostic was run.
+
 ## Acceptance evidence matrix · audited at b52d471
 
 The original 20 gate definitions and statuses below remain authoritative. Each row records implementation observed, qualification evidence, production or actual-use evidence, and original acceptance independently. Historical receipts are carried forward at their recorded scope. Current commissioning observations cover bridge and dashboard identity and health, and do not replay earlier empirical checks.
