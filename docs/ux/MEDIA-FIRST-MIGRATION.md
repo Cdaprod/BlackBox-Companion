@@ -222,3 +222,53 @@ Browser tests cover gesture cancellation, committed trim serialization,
 keyboard and touch input, viewport containment, same-element playback
 scrubbing, and rejection of mismatched audio evidence. Physical-device and
 owner visual acceptance remain open.
+
+## PR 51: authoritative Assets migration
+
+Status: implementation in progress; visual and physical acceptance remain open.
+
+The parallel workspace now presents a shared asset model and photographic tiles
+in spatial rails or a paged grid. Contextual discovery, the composition source
+drawer, Library and Projects use the same presentation and existing authenticated
+catalog contracts. Library retains its existing organization tools. The player
+moves the existing media element between the tile and expanded view; changing
+presentation preserves an active element when its asset is in the new window,
+or keeps it in a compact player until it can be restored. Selection is keyed
+by exact source revision and interval. Legacy routes remain available.
+
+Search uses the existing text/semantic and visual endpoints separately. Timed
+speech and sampled evidence are distinguished from untimed metadata. A saved
+production uses source artwork and can play an independently verified existing
+render; browsing never submits a render or authorizes source acquisition.
+Reference-only compositions without a validated browser output still require
+the existing preparation/native review workflow. No poster sequence is presented
+as continuous video.
+
+The available catalog contracts bound saved compositions to 50, kept
+intervals to 200 and search results to 50; the UI cannot enumerate beyond
+those server responses. Search pages window the returned results locally.
+Related discovery is contextual. Continue-watching history, automatic thematic
+rails, album membership presentation and continuous browser playback of
+unrendered compositions are not yet qualified. Existing organization and
+native review routes remain available.
+
+Local interaction evidence can be regenerated with
+`tests/capture_media_first_visuals.py --assets-only --fixtures DIR --output DIR
+--chromium PATH`. The fixture directory must contain four matching JPEG/MP4
+pairs. The script records mobile emulation and desktop interactions, uses a
+locally concatenated two-source video with a simulated validation receipt, and
+reports mounted tiles, video elements, requests and JavaScript heap. These
+measurements do not measure hardware decoder allocation or establish production
+or physical device acceptance. Keep private media and generated recordings out
+of Git.
+
+Revision evidence: dashboard SHA-256
+`400725e3cbf1a645577b659e9dcc2af758c1ca99cb8ee151d8bdb0db83f98117`.
+Local Chrome 159 fixture gallery: `.runtime/media-assets-visuals-final-revision/index.html`.
+At simulated catalog sizes 50, 500 and 5,000, both desktop and mobile
+mounted 11 tiles and zero videos before playback; one video was mounted
+during expanded playback. Desktop spatial JS heap samples were 6.1–7.1 MB;
+mobile samples were 5.3–6.2 MB. Request totals are cumulative across navigation,
+not per-query measurements. The gallery includes desktop wheel and emulated
+mobile touch recordings, screenshots, and per-step measurements. No hardware
+decoder count was measured.

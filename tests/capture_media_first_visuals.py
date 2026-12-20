@@ -7,6 +7,9 @@ No network or Photos access is used; output is for local review.
 import argparse
 import base64
 import hashlib
+import json
+import subprocess
+import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -77,6 +80,7 @@ def demonstrate_timeline(page, device):
     page.get_by_role('button', name='Split', exact=True).click()
     assert clips.count() == 3, 'split did not create a clip'
     page.wait_for_timeout(450)
+
     page.get_by_role('button', name='Remove', exact=True).click()
     assert clips.count() == 2, 'remove did not remove a clip'
     page.wait_for_timeout(450)
@@ -96,6 +100,110 @@ def demonstrate_timeline(page, device):
     page.wait_for_timeout(450)
 
 
+def demonstrate_assets(page, device, folder, catalog_size, requests):
+    """Exercise native scrolling and the same media element across presentation changes."""
+    folder.mkdir(parents=True, exist_ok=True)
+    page.get_by_label('Open workspace menu').click()
+    page.locator('#mf-nav').get_by_role('button', name='Assets', exact=True).click()
+    rail = page.locator('[data-rail=recordings]')
+    rail.locator('.mf-tile').first.wait_for()
+    page.locator('.mf-rail-scroll img:not([hidden])').first.wait_for()
+    page.screenshot(path=str(folder / 'spatial.png'))
+    cdp = page.context.new_cdp_session(page)
+    cdp.send('Performance.enable')
+    samples = []
+
+    def measure(label):
+        values = page.evaluate("""() => ({
+          tiles: document.querySelectorAll('#mf-content .mf-tile').length,
+          videos: document.querySelectorAll('#view-media-first video').length,
+          images: document.querySelectorAll('#mf-content img:not([hidden])').length,
+          scrollY, rail: document.querySelector('[data-rail=recordings]')?.scrollLeft ?? null
+        })""")
+        metrics = {m['name']: m['value'] for m in cdp.send('Performance.getMetrics')['metrics']}
+        samples.append(dict(label=label, catalogSize=catalog_size[0], requests=len(requests),
+                            **values, jsHeapBytes=metrics.get('JSHeapUsedSize')))
+
+    measure('spatial')
+    for size in (500, 5000):
+        catalog_size[0] = size
+        page.get_by_label('Open workspace menu').click()
+        page.locator('#mf-nav').get_by_role('button', name='Home', exact=True).click()
+        page.get_by_label('Open workspace menu').click()
+        page.locator('#mf-nav').get_by_role('button', name='Assets', exact=True).click()
+        rail.locator('.mf-tile').first.wait_for()
+        page.wait_for_timeout(400)
+        measure('spatial')
+    # Exercise the vertical workspace independently of the horizontal rail.
+    if device == 'mobile':
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': 180, 'y': 650}]})
+        for i in range(1, 11):
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': 180, 'y': 650-i*30}]})
+            page.wait_for_timeout(20)
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    else:
+        page.mouse.move(500, 600)
+        page.mouse.wheel(0, 450)
+    page.wait_for_function('scrollY > 0')
+    measure('vertical browse')
+    page.evaluate('window.scrollTo({top:0,behavior:"instant"})')
+    rail.scroll_into_view_if_needed()
+    box = rail.bounding_box()
+    x, y = box['x'] + box['width'] * .75, box['y'] + min(65, box['height'] / 2)
+    if device == 'mobile':
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+        for i in range(1, 13):
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': x - i * 13, 'y': y}]})
+            page.wait_for_timeout(20)
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    else:
+        page.mouse.move(x, y)
+        page.mouse.wheel(550, 0)
+    page.wait_for_function("document.querySelector('[data-rail=recordings]').scrollLeft > 0")
+    page.wait_for_timeout(600)
+    measure('horizontal browse')
+    rail.evaluate('(n) => n.scrollTo({left: 0, behavior: "instant"})')
+    rail.locator('.mf-asset-grow').first.click()
+    page.get_by_role('button', name='Play video').click()
+    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
+    page.wait_for_timeout(450)
+    page.locator('[role=dialog] video').evaluate('(v) => {window.fixtureAssetVideo = v}')
+    page.screenshot(path=str(folder / 'expanded.png'))
+    page.get_by_role('button', name='‹ Back to browsing').click()
+    assert rail.locator('video').evaluate('(v) => v === window.fixtureAssetVideo')
+    measure('restored playback')
+    page.locator('[data-rail=compilations]').get_by_role('button', name='Expand Landscape study').click()
+    page.get_by_role('button', name='Check playback for Landscape study').click()
+    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
+    page.locator('[role=dialog] video').evaluate('(v) => {window.fixtureSequenceVideo = v}')
+    page.screenshot(path=str(folder / 'compilation.png'))
+    page.get_by_role('button', name='‹ Back to browsing').click()
+    assert page.locator('[data-rail=compilations] video').evaluate('(v) => v === window.fixtureSequenceVideo')
+    measure('validated compilation')
+    page.get_by_role('button', name='Grid browsing').click()
+    page.locator('.mf-grid .mf-tile').first.wait_for()
+    page.screenshot(path=str(folder / 'grid.png'))
+    measure('grid')
+    page.get_by_role('button', name='Recordings', exact=True).click()
+    if page.get_by_role('button', name='Close playback').is_visible():
+        page.get_by_role('button', name='Close playback').click()
+    page.locator('#mf-content .mf-tile').first.wait_for()
+    page.locator('#mf-content .mf-tile-select').first.click()
+    page.get_by_role('button', name='Next', exact=True).click()
+    page.locator('#mf-content .mf-tile').first.wait_for()
+    assert page.get_by_text('1 selected').is_visible()
+    measure('selection across pages')
+    page.locator('#mf-content').get_by_label('Search assets').fill('landscape')
+    page.locator('#mf-content').get_by_label('Search assets').press('Enter')
+    page.get_by_text('Indexed interval').first.wait_for()
+    measure('indexed search')
+    cdp.detach()
+    (folder / 'measurements.json').write_text(json.dumps(dict(
+        sourceSha256=hashlib.sha256((ROOT / 'blackbox-portable-dashboard.html').read_bytes()).hexdigest(),
+        browser=page.context.browser.version, environment='local fixtures and simulated API',
+        samples=samples), indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--fixtures', type=Path, required=True)
@@ -103,6 +211,8 @@ def main():
     parser.add_argument('--references', type=Path)
     parser.add_argument('--chromium')
     parser.add_argument('--record-interactions', action='store_true')
+    parser.add_argument('--assets-only', action='store_true')
+    parser.add_argument('--assets-reference', type=Path)
     args = parser.parse_args()
     photos = sorted(args.fixtures.glob('*.jpg'))[:4]
     if len(photos) != 4 or not all(p.with_suffix('.mp4').exists() for p in photos):
@@ -115,6 +225,16 @@ def main():
               for id_, p in zip(ids, photos)]
     posters = [base64.b64encode(p.read_bytes()).decode() for p in photos]
     videos = [p.with_suffix('.mp4').read_bytes() for p in photos]
+    # A local, actual two-source fixture. Its receipt below is simulated.
+    sequence = None
+    if args.assets_only:
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest = Path(tmp) / 'concat.txt'
+            manifest.write_text(''.join("file '" + str(p.with_suffix('.mp4').resolve()) + "'\n" for p in photos[:2]))
+            out = Path(tmp) / 'sequence.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-f', 'concat', '-safe', '0', '-i', str(manifest),
+                            '-c', 'copy', '-movflags', '+faststart', str(out)], check=True)
+            sequence = out.read_bytes()
     args.output.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as pw:
@@ -122,7 +242,7 @@ def main():
         for device, size in [('mobile', (390, 844)), ('desktop', (1440, 900))]:
             viewport = dict(width=size[0], height=size[1])
             options = dict(viewport=viewport, reduced_motion='reduce')
-            if args.record_interactions:
+            if args.record_interactions or args.assets_only:
                 options.update(record_video_dir=str(args.output / 'recordings'), record_video_size=viewport)
             context = browser.new_context(**options)
             page = context.new_page()
@@ -134,6 +254,15 @@ def main():
                     audio='preserve', output=dict(width=1920, height=1080, container='mp4',
                     fit='contain', crop_confirmed=False)))
             saved, clips, errors = [initial], [], []
+            if args.assets_only:
+                initial['content']['timeline'].append(dict(source=dict(asset_id=ids[1], revision=REV),
+                    selection_id='6'*64, source_interval=dict(start=0, end=6000000, rate=1000000),
+                    timeline_start=6000000, duration=6000000))
+                initial['content']['duration'] = 12000000
+                initial['source_names'][ids[1]] = assets[1]['filename']
+            catalog_size = [50]
+            requests = []
+            page.on('request', lambda r: requests.append((r.method, urlsplit(r.url).path)))
             job_id = '1' * 32
             video_path = '/api/media/renders/' + job_id + '/files/video'
             # A simulated receipt for the local fixture, never a production result.
@@ -141,6 +270,10 @@ def main():
                 artifact_present=True, playback_url=video_path, download_url=video_path + '?download=true',
                 artifact=dict(sha256=hashlib.sha256(videos[0]).hexdigest(), bytes=len(videos[0]),
                               width=640, height=360, duration_us=6000000, container='mp4'))
+            asset_job_id = '2' * 32
+            asset_video_path = '/api/media/renders/' + asset_job_id + '/files/video'
+            asset_job = dict(job_id=asset_job_id, revision='9'*64, state='completed', artifact_present=True,
+                playback_url=asset_video_path, artifact=dict(sha256=hashlib.sha256(sequence or b'').hexdigest()))
             on_error = lambda e: errors.append(str(e))
             page.on('pageerror', on_error)
 
@@ -152,18 +285,28 @@ def main():
                 if path.endswith('.js'):
                     return r.fulfill(body='', content_type='application/javascript')
                 if path == '/api/assets':
+                    if args.assets_only:
+                        from urllib.parse import parse_qs
+                        offset = int(parse_qs(urlsplit(r.request.url).query).get('offset', ['0'])[0])
+                        rows = [dict(assets[i % 4], asset_id=ids[i] if i < 4 else f'{i:064x}',
+                                     context=assets[i % 4]['context'] if i < 4 else dict(description=f'Study {i}'),
+                                     filename=assets[i % 4]['filename'] if i < 4 else f'Study {i}.mov')
+                                for i in range(offset, min(offset + 50, catalog_size[0]))]
+                        return r.fulfill(json=dict(assets=rows, sources=[]))
                     return r.fulfill(json=dict(assets=assets, sources=[]))
                 if path.endswith('/thumbnail'):
-                    i = ids.index(path.split('/')[3])
+                    asset_id = path.split('/')[3]
+                    i = ids.index(asset_id) if asset_id in ids else int(asset_id, 16) % 4
                     return r.fulfill(json=dict(state='ready', jpeg=posters[i], quality='full',
                                                width=1280, height=720))
                 if path.endswith('/preview-frames'):
                     return r.fulfill(json=dict(frames=[]))
                 if path == '/api/media/browser-previews':
                     body = r.request.post_data_json
-                    i = ids.index(body['asset_id'])
+                    asset_id = body['asset_id']
+                    i = ids.index(asset_id) if asset_id in ids else int(asset_id, 16) % 4
                     session = ids[i][:48]
-                    return r.fulfill(json=dict(session_id=session, asset_id=ids[i], revision=REV,
+                    return r.fulfill(json=dict(session_id=session, asset_id=asset_id, revision=REV,
                         start=body['start'], end=body['end'], source_duration=6, state='ready',
                         network_allowed=False, policy_managed=True, original_export=False,
                         url='/api/media/browser-previews/' + session + '/video'))
@@ -195,6 +338,21 @@ def main():
                             container='mp4', fit='contain', crop_confirmed=False)))]
                         return r.fulfill(json=saved[0])
                     return r.fulfill(json=dict(compositions=saved))
+                if path == '/api/media/search' and args.assets_only:
+                    return r.fulfill(json=dict(matches=[dict(assets[0], provider='apple_photos',
+                        observation=dict(coverage='evidence_interval', start_seconds=1,
+                                         end_seconds=3, value='Landscape study'))]))
+                if path == '/api/media/clips' and args.assets_only:
+                    return r.fulfill(json=dict(clips=[dict(clip_id='7'*64, asset_id=ids[0],
+                        revision=REV, start=1, end=3, name='Landscape interval')]))
+                if path == '/api/media/card-context' and args.assets_only:
+                    return r.fulfill(json=dict(assets=assets))
+                if args.assets_only and path == '/api/media/compositions/' + '9'*64 + '/renders':
+                    return r.fulfill(json=dict(revision='9'*64, jobs=[asset_job]))
+                if args.assets_only and path == '/api/media/renders/' + asset_job_id:
+                    return r.fulfill(json=asset_job)
+                if args.assets_only and path == asset_video_path:
+                    return r.fulfill(body=sequence, content_type='video/mp4', headers={'Accept-Ranges':'bytes'})
                 if path.endswith('/renders'):
                     return r.fulfill(json=dict(revision='f' * 64, jobs=[job], executor_available=True))
                 if path == '/api/media/renders/' + job_id:
@@ -207,6 +365,18 @@ def main():
             page.goto('https://companion.test/')
             page.get_by_role('button', name='Open media library').click()
             page.locator('[data-view="media-first"]').click()
+
+            if args.assets_only:
+                folder = args.output / device / 'assets'
+                demonstrate_assets(page, device, folder, catalog_size, requests)
+                if args.assets_reference:
+                    comparison(args.assets_reference, folder / 'spatial.png', folder / 'comparison.png',
+                               'Owner reference')
+                video = page.video
+                context.close()
+                if video:
+                    Path(video.path()).rename(args.output / 'recordings' / f'{device}-assets.webm')
+                continue
 
             def capture(index):
                 folder = args.output / device / f'{index + 1:02}-{NAMES[index]}'
@@ -252,7 +422,7 @@ def main():
             page.get_by_role('button', name='Add to project').click()
             page.locator('.edit-commit').click()
             page.get_by_role('button', name='Add source').click()
-            page.locator('.edit-media-drawer').get_by_role('button', name=assets[1]['filename']).click()
+            page.locator('.edit-media-drawer').get_by_role('button', name=assets[1]['filename'], exact=True).click()
             page.locator('.edit-commit').click()
             page.get_by_role('textbox', name='Production name').fill('Local visual study')
             capture(3)
@@ -274,6 +444,14 @@ def main():
                 Path(video.path()).rename(args.output / 'recordings' / f'{device}-interactions.webm')
         browser.close()
     sections = []
+    if args.assets_only:
+        for device in ('mobile', 'desktop'):
+            folder = f'{device}/assets'
+            sections.append(f'<section><h2>{device.title()} Assets</h2>'
+                f'<p><a href="recordings/{device}-assets.webm">Interaction recording</a> · '
+                f'<a href="{folder}/measurements.json">Measurements</a></p>'
+                + ''.join(f'<p>{name.title()}</p><img src="{folder}/{name}.png">'
+                          for name in ('spatial', 'expanded', 'compilation', 'grid')) + '</section>')
     for device in ('mobile', 'desktop'):
         for i, name in enumerate(NAMES, 1):
             folder = f'{device}/{i:02}-{name}'
