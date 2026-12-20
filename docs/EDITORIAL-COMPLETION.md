@@ -814,6 +814,53 @@ is bounded; rolling quota waits can retain a stage through the next window plus
 a bounded response period. The fixed 96 MiB stage ceiling remains independent of
 composition cardinality and authorization.
 
+### Incremental output assembly
+
+For tracks whose dialogue visits each exact source in one contiguous run, the
+bridge encodes each picture interval to its final H.264 representation once.
+An indexed Annex B output checkpoint permits timeline ordering without keeping
+lossless video intermediates. Audio is encoded on the 1,024 sample AAC grid,
+with bounded PCM preroll, carry and lookahead at each cut. Encoder priming is
+preserved for the MP4 edit list. Interval scratch is deleted immediately;
+the final mux copies encoded streams and verifies decoded picture hashes and
+frame boundaries against the encoded intervals. Checkpoints bind stream hashes,
+offsets, exact revisions, fidelity evidence and the existing acquisition ledger.
+The two checkpoint slots retain at most a few AAC frames of PCM.
+
+The encoded output checkpoint and the final MP4 can coexist during muxing.
+Both are accounted against the existing storage ledger; they are output sized,
+not part of the bounded scratch allowance. The final MP4 is retained under the
+existing temporary artifact policy. Scratch includes PCM carry slots and
+per interval files. Source copies and process memory are separate resources.
+Checkpoint metadata and the saved editorial plan grow with the number of cuts.
+
+When dialogue revisits a source after another source, the existing managed
+grant permits only one acquisition of that exact revision. This case retains
+the previous bounded staging implementation, which can exhaust its 96 MiB
+stage capacity. The bridge does not silently acquire the same source twice or
+expand its grant. Older retained checkpoints also use their original path.
+
+Variable interval offline qualification used three generated video/audio
+fixtures with different dimensions and durations, assigned to distinct source
+identities. All six runs completed, decoded, passed fidelity checks and left
+the source hashes unchanged. The eight-source run also compared waveforms at
+every cut. Peaks below are sampled logical file bytes and process-tree RSS;
+decoder contexts are inferred from active FFmpeg/FFprobe commands. Samples can
+miss short peaks. The local fixture corpus occupied 208,214 bytes in each run.
+The assembly column is encoded checkpoint essence, separate from the MP4.
+
+| Sources | Scratch bytes | Assembly bytes | MP4 bytes | RSS bytes | Decoder contexts |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 277,174 | 138,629 | 141,844 | 150,863,872 | 2 |
+| 16 | 279,078 | 276,149 | 281,192 | 157,319,168 | 2 |
+| 32 | 279,078 | 550,692 | 557,587 | 175,112,192 | 2 |
+| 64 | 279,061 | 1,099,880 | 1,106,660 | 183,336,960 | 2 |
+| 128 | 283,145 | 2,198,510 | 2,205,045 | 163,299,328 | 2 |
+| 256 | 284,865 | 4,394,957 | 4,401,068 | 177,700,864 | 2 |
+
+These are offline measurements, not production capacity guarantees. Separate
+managed HTTP scale tests cover 8 through 64 sources and acquisition accounting.
+
 Offline resource sample (generated 320×180 output, 100 ms sampling):
 
 | Sources | Peak stage bytes | Peak source bytes | Peak render-root bytes | Peak process-tree RSS bytes | Peak media processes / input contexts |

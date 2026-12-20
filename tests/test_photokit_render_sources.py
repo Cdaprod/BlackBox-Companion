@@ -708,7 +708,8 @@ def test_scoped_stage_reservation_released_on_interruption_and_retry(provider,ca
     def interrupt():
         with native.r.db() as db:
             rows=db.execute('SELECT id,reserved FROM render_source_buffers').fetchall()
-            assert len(rows)==1 and rows[0][1]==96*1024**2
+            assert len(rows)==1 and rows[0][1]==96*1024**2+min(256*1024**2,
+                native.acquisition.status()['policy']['temporary_budget_bytes']//4)
             assert (service.root/('.work-'+rows[0][0])).is_dir()
             seen.append(rows[0][0])
         if cancel:raise RenderCancelled()
@@ -1462,8 +1463,9 @@ def test_checkpoint_restart_requires_fresh_grant_and_preserves_charges(provider,
         # Model a process loss after writing the next interval but before its
         # checkpoint transaction. Recovery must retain only committed work.
         stage=service.root/('.stage-'+job['job_id'])
-        (stage/'1.mkv').write_bytes(b'uncommitted interval')
-        with (stage/'fidelity.bin').open('ab') as spool:spool.write(b'uncommitted samples')
+        (stage/'part.mp4').write_bytes(b'uncommitted interval')
+        for name in ('video.h264','audio.aac'):
+            with (stage/name).open('ab') as spool:spool.write(b'uncommitted output')
         service._save(state,state='rendering')
     # Reconstruct the existing services against the same database and stage.
     recovered=PhotoKitRenderSources(native,sources.root,service.root)
@@ -1513,7 +1515,8 @@ def test_checkpoint_restart_requires_fresh_grant_and_preserves_charges(provider,
     if recovered.grant is None:new_grant=recovered.issue(plan,True,'source_transfer',fresh)
     if outcome=='tamper':
         stage=service.root/('.stage-'+job['job_id'])
-        (stage/'0.mkv').write_bytes(b'changed fixture')
+        path=stage/'video.h264'
+        with path.open('r+b') as stream:stream.write(b'changed fixture')
     with TestClient(app) as client:
         body=dict(plan_id=plan['plan_id'],grant_id=new_grant['grant_id'],confirmed=True)
         assert client.post('/api/media/renders/'+job['job_id']+'/resume',json=body).status_code==401
@@ -1527,7 +1530,7 @@ def test_checkpoint_restart_requires_fresh_grant_and_preserves_charges(provider,
             state=restarted.status(job['job_id'])
             if state['state'] in ('failed','cancelled','completed'):break
             time.sleep(.05)
-        assert state['state']=='failed' and 'Checkpoint stage content changed' in state['error']
+        assert state['state']=='failed' and 'Encoded checkpoint content changed' in state['error']
         assert not recovered.sessions and not list(service.root.glob('.stage-*'))
         with native.r.db() as db:
             assert native.acquisition.render_charged(db,job['job_id'])==expected_charge
@@ -1566,11 +1569,11 @@ def test_grant_expiry_during_output_validation_keeps_stage(provider,monkeypatch,
     sources.issue(plan,True,'source_transfer',approval)
     original=module.validate_decode
     injected=[]
-    def expire_at_validation(path,check):
+    def expire_at_validation(path,check,**kwargs):
         if not injected:
             injected.append(True)
             with sources.lock:sources.grant['expires']=time.monotonic()-1
-        return original(path,check)
+        return original(path,check,**kwargs)
     monkeypatch.setattr(module,'validate_decode',expire_at_validation)
     job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
     for asset in assets:
@@ -1603,6 +1606,167 @@ def test_grant_expiry_during_output_validation_keeps_stage(provider,monkeypatch,
     with native.r.db() as db:
         assert native.acquisition.render_charged(db,job['job_id'])==2*len(raw)
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+
+
+def test_incremental_reordered_repeated_dialogue(provider,monkeypatch,tmp_path):
+    from bridge.multitrack_render import build_track_render_plan
+    from bridge.photokit_render_sources import ManagedSourceApproval
+    native,_,service,_,_,sources,owner=provider
+    d,_,approval,output,assets,_,raw=scaled_track_scope(provider,monkeypatch,3,tmp_path)
+    dialogue=d['content']['tracks']['dialogue']
+    for row,asset in zip(dialogue,[assets[1],assets[0],assets[1]]):row['asset_id']=asset
+    plan=build_track_render_plan(d,output)
+    approval=approval.model_copy(update={'plan_id':plan['plan_id']})
+    sources.claim(owner,jit_source_transfer=True);sources.issue(plan,True,'source_transfer',approval)
+    job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+    seen=[]
+    for asset in assets:
+        deadline=time.monotonic()+20;work=None
+        while not work and time.monotonic()<deadline:
+            work=sources.claim(owner,jit_source_transfer=True)['job']
+            if not work:time.sleep(.05)
+        assert work and work['asset_id']==asset
+        seen.append(asset)
+        lease=sources.reserve_managed(owner,work['session_id'],ManagedSourceApproval(asset_id=asset,revision='r1'))
+        native.acquisition.finish(owner,lease['id'],len(raw),'active')
+        sources.chunk(owner,work['session_id'],Chunk(offset=0,data=base64.b64encode(raw).decode()))
+        sources.complete(owner,work['session_id'],Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))
+    result=wait(service,job['job_id'])
+    assert result['state']=='completed',result.get('error',result)
+    assert result['multitrack_fidelity']['status']=='sampled_match'
+    service.release_temporary(job['job_id'])
+    with native.r.db() as db:
+        assert native.acquisition.render_charged(db,job['job_id'])==len(seen)*len(raw)
+
+
+@pytest.mark.parametrize('source_count',[8,16,32,64,128,256])
+def test_incremental_variable_source_scale(provider,monkeypatch,tmp_path,source_count):
+    """Exercise the real encoder and mux with local synthetic media only."""
+    from contextlib import contextmanager
+    import json,os,subprocess,threading
+    from pathlib import Path
+    from bridge.render_executor import RenderExecutor
+    from bridge.multitrack_render import build_track_render_plan
+    from test_multitrack_render import draft
+    native,_,service,_,paths,_,_=provider
+    fixtures=[]
+    for j,(w,h,duration) in enumerate(((160,90,1.5),(240,136,2),(320,180,2.5))):
+        path=tmp_path/('variable-'+str(j)+'.mp4')
+        subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i',f'testsrc2=s={w}x{h}:r=30:d={duration}',
+            '-f','lavfi','-i',f'anoisesrc=color=pink:sample_rate=48000:duration={duration}:seed={42+j}',
+            '-c:v','libx264','-threads','1','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(path)],check=True)
+        fixtures.append(path)
+    original_hashes=[file_digest(p) for p in fixtures]
+    d=draft(paths);rows=[];sources={};cursor=0
+    durations=(300000,333333,466667,566667)
+    for i in range(source_count):
+        asset=f'{i+1:064x}';sources[asset]=fixtures[i%len(fixtures)]
+        length=durations[i%len(durations)];start=100000+(i%3)*100000
+        rows.append(dict(asset_id=asset,revision='r1',start_us=start,end_us=start+length,
+            timeline_start_us=cursor,duration_us=length,evidence_id='scene'+str(i)))
+        cursor+=length
+    d.update(draft_id='d'*64,revision_id='e'*64)
+    d['content'].update(profile='personal_story',duration_us=cursor,
+        tracks=dict(picture=rows,dialogue=[dict(r) for r in rows],broll=[]))
+    monkeypatch.setattr(native.production,'get_track_draft',lambda *args:d)
+    monkeypatch.setattr(native.production,'_read_track_revision',lambda *args:d)
+    @contextmanager
+    def local(scope,check):
+        check()
+        yield sources[scope['asset_id']]
+    # This test injects an explicitly local fixture resolver. Managed HTTP
+    # authorization and restart are covered by the adjacent protocol tests.
+    monkeypatch.setattr(service,'resolve_scoped',local)
+    monkeypatch.setattr(service,'authorize',lambda *args:True)
+    monkeypatch.setattr(service,'checkpoint_budget',lambda key:{})
+    output=dict(container='mp4',width=160,height=90,fit='contain')
+    plan=build_track_render_plan(d,output)
+    peak=dict(scratch_bytes=0,assembly_bytes=0,output_bytes=0,source_bytes=0,rss_bytes=0,decoder_contexts=0)
+    stop=threading.Event()
+    processes=[];process_lock=threading.Lock();popen=subprocess.Popen
+    def observed_popen(args,*a,**kw):
+        process=popen(args,*a,**kw)
+        if isinstance(args,(list,tuple)) and Path(str(args[0])).name in ('ffmpeg','ffprobe'):
+            command=list(map(str,args));name=Path(command[0]).name
+            if name=='ffprobe':contexts=int('-count_frames' in command)
+            elif '-c' in command and command[command.index('-c')+1]=='copy':contexts=0
+            elif '-c:v' in command and command[command.index('-c:v')+1]=='copy':contexts=0
+            elif '-map' in command:contexts=command.count('-map')
+            elif '-an' in command or '-vn' in command:contexts=1
+            elif '-f' in command and 'null' in command:contexts=2
+            else:contexts=1
+            with process_lock:processes.append((process,contexts))
+        return process
+    monkeypatch.setattr(subprocess,'Popen',observed_popen)
+    def sample():
+        while not stop.is_set():
+            try:
+                root=service.root
+                scratch=assembly=output_bytes=0
+                for p in root.rglob('*'):
+                    if p.is_symlink() or not p.is_file():continue
+                    size=p.stat().st_size
+                    if p.name in ('video.h264','audio.aac'):assembly+=size
+                    elif p.name in ('part.mp4','part.pcm','part.aac','clean.aac','encoder.log',
+                                    'carry-0.pcm','carry-1.pcm'):scratch+=size
+                    elif p.name=='video.mp4':output_bytes+=size
+                listing=subprocess.check_output(['ps','-axo','pid=,ppid=,rss=,comm='],text=True)
+                procs={}
+                for line in listing.splitlines():
+                    pid,ppid,rss,cmd=line.strip().split(None,3)
+                    procs[int(pid)]=(int(ppid),int(rss)*1024,Path(cmd).name)
+                children={os.getpid()}
+                while True:
+                    more={p for p,(parent,_,_) in procs.items() if parent in children}
+                    if more<=children:break
+                    children.update(more)
+                rss=sum(procs[p][1] for p in children if p in procs)
+                with process_lock:
+                    processes[:]=[(p,n) for p,n in processes if p.poll() is None]
+                    media=sum(n for _,n in processes)
+                for k,v in [('scratch_bytes',scratch),('assembly_bytes',assembly),('output_bytes',output_bytes),
+                            ('source_bytes',sum(p.stat().st_size for p in fixtures)),('rss_bytes',rss),
+                            ('decoder_contexts',media)]:peak[k]=max(peak[k],v)
+            except (OSError,ValueError,subprocess.SubprocessError):pass
+            stop.wait(.05)
+    thread=threading.Thread(target=sample,daemon=True);thread.start()
+    try:
+        job=RenderExecutor.submit_tracks(service,d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+        deadline=time.monotonic()+3600
+        while time.monotonic()<deadline:
+            result=service.status(job['job_id'])
+            if result['state'] in ('completed','failed','cancelled'):break
+            time.sleep(.2)
+        assert result['state']=='completed',result.get('error',result)
+        assert result['multitrack_fidelity']['status']=='sampled_match'
+        video=service.output(job['job_id'],'video')
+        subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(video),'-f','null','-'],check=True)
+        if source_count==8:
+            from array import array
+            import math
+            def pcm(path):
+                data=subprocess.check_output(['ffmpeg','-v','error','-i',str(path),'-map','0:a:0',
+                    '-ac','2','-ar','48000','-f','f32le','pipe:1'])
+                samples=array('f');samples.frombytes(data);return samples
+            actual=pcm(video);reference=[pcm(p) for p in fixtures];position=0
+            for i,row in enumerate(rows):
+                # Check the first audio frame after each cut against the
+                # corresponding source, including non AAC aligned boundaries.
+                start=round(row['start_us']*48000/1000000)
+                boundary=(position*48000+500000)//1000000
+                ref=reference[i%len(fixtures)]
+                def correlation(lag):
+                    a=[ref[2*(start+k)] for k in range(64,576)]
+                    b=[actual[2*(boundary+k+lag)] for k in range(64,576)]
+                    return sum(x*y for x,y in zip(a,b))/math.sqrt(sum(x*x for x in a)*sum(y*y for y in b))
+                assert max(correlation(lag) for lag in range(-4,5))>.70
+                position+=row['duration_us']
+        assert [file_digest(p) for p in fixtures]==original_hashes
+        service.release_temporary(job['job_id'])
+    finally:stop.set();thread.join(timeout=5)
+    print('INCREMENTAL_PEAK '+json.dumps(dict(sources=source_count,**peak)))
+    assert peak['scratch_bytes']<2*1024**2 and peak['assembly_bytes']>0
+    assert peak['decoder_contexts']<=2
 
 
 def test_managed_native_two_sequential_leases_and_output(provider,tmp_path):
