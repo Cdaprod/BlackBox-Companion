@@ -344,106 +344,221 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 #view-assets .scene-preview[data-presentation=spatial]>.media-body{display:none}
 
 /* Composition editor: viewer + direct-manipulation sequence; pending source preparation is contextual. */
-#view-assets .composition-editor{container:composition-editor / inline-size;display:grid;gap:16px;min-width:0;padding:18px;background:#111112;border:1px solid #303033;border-radius:12px;color:#e9e7e1}
-#view-assets .composition-editor :is(button,input,summary):focus-visible{outline:2px solid #e2c482;outline-offset:2px}
-#view-assets .composition-editor button{cursor:pointer;color:inherit}
-#view-assets .composition-editor button:disabled{opacity:.42;cursor:default}
-#view-assets .edit-heading,#view-assets .edit-viewer-bar,#view-assets .edit-boundaries,#view-assets .edit-sequence-head,#view-assets .edit-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px}
-#view-assets .edit-heading h3{margin:2px 0 0;font-size:23px;letter-spacing:-.035em}
-#view-assets .composition-editor :is(small,.edit-total,.edit-viewer-bar,.edit-boundaries,.edit-status){font-size:12px;color:#a8a6a0}
-#view-assets .edit-heading small{letter-spacing:.14em;font-size:10px}
-#view-assets .edit-workspace{display:block;min-width:0}
-#view-assets .edit-viewer{min-width:0}
-#view-assets .edit-surface{background:#080809;border-radius:8px;overflow:visible;aspect-ratio:16/9;display:grid;place-items:center}
-#view-assets .edit-viewer-card{position:relative;display:block;width:100%;height:100%;min-height:0}
-#view-assets .edit-viewer-card>.media-visual{position:relative;inset:auto;width:100%;height:100%;aspect-ratio:auto;display:grid;place-items:center;background:#080809;overflow:hidden}
-#view-assets .edit-viewer-card .media-visual>img,#view-assets .edit-viewer-card .media-visual>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#080809}
-#view-assets .edit-viewer-card .media-visual>video{z-index:2}
-#view-assets .edit-viewer-card .immersive-motion-label,#view-assets .edit-viewer-card .immersive-tools button:not(:first-child),#view-assets .edit-viewer-card .preview-resolution{display:none}
-#view-assets .edit-viewer-card .immersive-tools{position:absolute;right:8px;bottom:8px;z-index:4}
-#view-assets .edit-viewer-card .immersive-tools button{background:#151516de;border:1px solid #ffffff33;border-radius:50%;width:44px;height:44px;color:white}
-#view-assets .edit-viewer-card[data-preview-motion=video] .immersive-tools{bottom:48px}
-#view-assets .edit-viewer-card .media-authorization-prompt{grid-template-columns:1fr 1fr;gap:8px}
-#view-assets .edit-viewer-card .media-authorization-prompt p{grid-column:1/-1;margin:0}
+:is(#view-assets,#view-media-first) .composition-editor{container:composition-editor / inline-size;display:grid;gap:16px;min-width:0;padding:18px;background:#111112;border:1px solid #303033;border-radius:12px;color:#e9e7e1}
+:is(#view-assets,#view-media-first) .composition-editor :is(button,input,summary):focus-visible{outline:2px solid #e2c482;outline-offset:2px}
+:is(#view-assets,#view-media-first) .composition-editor button{cursor:pointer;color:inherit}
+:is(#view-assets,#view-media-first) .composition-editor button:disabled{opacity:.42;cursor:default}
+:is(#view-assets,#view-media-first) .edit-heading,:is(#view-assets,#view-media-first) .edit-viewer-bar,:is(#view-assets,#view-media-first) .edit-boundaries,:is(#view-assets,#view-media-first) .edit-sequence-head,:is(#view-assets,#view-media-first) .edit-toolbar{display:flex;align-items:center;justify-content:space-between;gap:10px}
+:is(#view-assets,#view-media-first) .edit-heading h3{margin:2px 0 0;font-size:23px;letter-spacing:-.035em}
+:is(#view-assets,#view-media-first) .composition-editor :is(small,.edit-total,.edit-viewer-bar,.edit-boundaries,.edit-status){font-size:12px;color:#a8a6a0}
+:is(#view-assets,#view-media-first) .edit-heading small{letter-spacing:.14em;font-size:10px}
+:is(#view-assets,#view-media-first) .edit-workspace{display:block;min-width:0}
+:is(#view-assets,#view-media-first) .edit-viewer{min-width:0}
+:is(#view-assets,#view-media-first) .edit-surface{background:#080809;border-radius:8px;overflow:visible;aspect-ratio:16/9;display:grid;place-items:center}
+:is(#view-assets,#view-media-first) .edit-viewer-card{position:relative;display:block;width:100%;height:100%;min-height:0}
+:is(#view-assets,#view-media-first) .edit-viewer-card>.media-visual{position:relative;inset:auto;width:100%;height:100%;aspect-ratio:auto;display:grid;place-items:center;background:#080809;overflow:hidden}
+:is(#view-assets,#view-media-first) .edit-viewer-card .media-visual>img,:is(#view-assets,#view-media-first) .edit-viewer-card .media-visual>video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#080809}
+:is(#view-assets,#view-media-first) .edit-viewer-card .media-visual>video{z-index:2}
+:is(#view-assets,#view-media-first) .edit-viewer-card .immersive-motion-label,:is(#view-assets,#view-media-first) .edit-viewer-card .immersive-tools button:not(:first-child),:is(#view-assets,#view-media-first) .edit-viewer-card .preview-resolution{display:none}
+:is(#view-assets,#view-media-first) .edit-viewer-card .immersive-tools{position:absolute;right:8px;bottom:8px;z-index:4}
+:is(#view-assets,#view-media-first) .edit-viewer-card .immersive-tools button{background:#151516de;border:1px solid #ffffff33;border-radius:50%;width:44px;height:44px;color:white}
+:is(#view-assets,#view-media-first) .edit-viewer-card[data-preview-motion=video] .immersive-tools{bottom:48px}
+:is(#view-assets,#view-media-first) .edit-viewer-card .media-authorization-prompt{grid-template-columns:1fr 1fr;gap:8px}
+:is(#view-assets,#view-media-first) .edit-viewer-card .media-authorization-prompt p{grid-column:1/-1;margin:0}
 
-#view-assets .edit-view-empty,#view-assets .edit-empty{font-size:12px;color:#aaa8a1;text-align:center}
-#view-assets .edit-viewer-bar{padding:8px 1px;font-variant-numeric:tabular-nums}
-#view-assets .edit-context{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 0 0}
-#view-assets .edit-context[hidden],#view-assets .edit-pending[hidden],#view-assets .edit-trim-overlay[hidden]{display:none}
-#view-assets .edit-pending{flex:1 1 100%;display:grid;gap:8px;min-width:0}
-#view-assets .edit-pending small{font-size:11px;letter-spacing:.08em;text-transform:uppercase}
-#view-assets .edit-name{font-size:13px;overflow-wrap:anywhere}
-#view-assets .edit-context .edit-boundaries{flex:1 1 160px;max-width:280px}
-#view-assets .edit-context .edit-precision{flex:0 0 auto;position:relative}
-#view-assets .edit-context .edit-precision[open]{flex:1 1 100%}
-#view-assets .edit-context .edit-precision>summary{display:inline-flex;align-items:center;min-height:40px;padding:8px 10px;border:1px solid #38383a;border-radius:6px}
-#view-assets .edit-trim-overlay{position:absolute;top:32px;height:92px;z-index:7;pointer-events:none;left:0;width:0}
-#view-assets .edit-trim-overlay .edit-handle{pointer-events:auto;cursor:ew-resize}
-#view-assets .edit-trim-overlay .edit-in{left:0}
-#view-assets .edit-trim-overlay .edit-out{left:100%}
-#view-assets .edit-source-strip{position:relative;height:62px;margin:0 10px;touch-action:none;isolation:isolate;background:#252526;border-radius:5px}
-#view-assets .edit-samples{position:absolute;inset:0;display:flex;overflow:hidden;border-radius:5px}
-#view-assets .edit-sample{width:0;flex:1;min-width:0;height:100%;object-fit:cover}
-#view-assets .edit-empty{margin:auto}
-#view-assets .edit-range{position:absolute;inset:0 calc(100% - var(--out,100%)) 0 var(--in,0%);border:2px solid #e2c482;background:#e2c48219;pointer-events:none;box-shadow:0 0 0 100vmax #09090965;clip-path:inset(0);border-radius:3px}
-#view-assets .edit-handle{position:absolute;top:0;bottom:0;width:32px;padding:0;border:0;background:transparent;z-index:3;touch-action:none}
-#view-assets .edit-handle::after{content:"";position:absolute;top:0;bottom:0;width:6px;border-radius:3px;background:#e2c482;box-shadow:0 0 5px #0007}
-#view-assets .edit-in{left:var(--in,0%);transform:translateX(-50%)}
-#view-assets .edit-out{left:var(--out,100%);transform:translateX(-50%)}
-#view-assets .edit-handle::after{left:13px}
-#view-assets .edit-source-cursor{position:absolute;left:var(--source-pos,0%);top:0;bottom:0;width:2px;background:#fff;pointer-events:none;z-index:2}
-#view-assets .edit-boundaries{font-variant-numeric:tabular-nums}
-#view-assets .edit-precision summary{font-size:12px;color:#c0beb7;cursor:pointer;min-height:32px}
-#view-assets .edit-precision>div{display:flex;gap:6px;align-items:end;flex-wrap:wrap}
-#view-assets .edit-precision label{display:grid;flex:1;min-width:65px;font-size:12px}
-#view-assets .edit-precision input{width:100%;min-width:0;background:#101011;color:#eee;border:1px solid #464646;border-radius:5px;padding:6px}
-#view-assets .edit-sequence{min-width:0;border-top:1px solid #303033;padding-top:12px}
-#view-assets .edit-sequence-head{margin-bottom:8px}
-#view-assets .edit-zoom{display:flex;gap:4px}
-#view-assets .edit-zoom button,#view-assets .edit-toolbar button,#view-assets .edit-apply{border:1px solid #39393b;background:#242426;border-radius:6px;min-height:40px;padding:6px 12px}
-#view-assets .edit-zoom button{min-width:40px;font-size:18px;padding:4px}
-#view-assets .edit-scroll{overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;padding:0 2px 5px}
-#view-assets .edit-track-inner{position:relative;width:calc(var(--zoom,1)*100%);min-width:100%;padding-top:2px}
-#view-assets .edit-ruler{position:relative;height:30px;touch-action:none;cursor:crosshair;overflow:hidden}
-#view-assets .edit-tick{position:absolute;top:0;font-size:10px;color:#a8a6a0;white-space:nowrap;font-variant-numeric:tabular-nums}
-#view-assets .edit-tick::after{content:"";display:block;height:7px;border-left:1px solid #777;margin-top:3px}
-#view-assets .edit-track{position:relative;height:92px;background:#1c1c1e;border-radius:6px}
-#view-assets .edit-clip{user-select:none;-webkit-user-drag:none;position:absolute;top:0;height:100%;min-width:0;overflow:hidden;border:1px solid #121213;border-radius:5px;background:#29292b;padding:0;touch-action:pan-y;isolation:isolate;text-align:left}
-#view-assets .edit-clip-frames{position:absolute;inset:0;display:flex;overflow:hidden;z-index:0}
-#view-assets .edit-clip-frames .edit-clip-image{position:static;flex:1;width:0;height:100%;min-width:0;object-fit:cover}
-#view-assets .edit-clip-image{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:0}
-#view-assets .edit-clip::after{content:"";position:absolute;inset:0;background:linear-gradient(transparent 35%,#000b);z-index:1;pointer-events:none}
-#view-assets .edit-clip[aria-pressed=true]{outline:2px solid #e2c482;outline-offset:-2px;z-index:1}
-#view-assets .edit-clip.is-dragging{z-index:5;opacity:.85;box-shadow:0 6px 18px #0008;cursor:grabbing}
-#view-assets .edit-clip-caption,#view-assets .edit-no-image{position:absolute;left:6px;right:4px;bottom:6px;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff;z-index:2}
-#view-assets .edit-no-image{top:8px;bottom:auto;color:#aaa}
-#view-assets .edit-pan{display:none}
-#view-assets .edit-track-inner[data-zoomed=true] .edit-pan{display:block;height:20px;touch-action:pan-x;background:linear-gradient(transparent 8px,#343436 8px,#343436 10px,transparent 10px)}
-#view-assets .edit-track-inner[data-zoomed=true] .edit-cursor{bottom:20px}
-#view-assets .edit-cursor{position:absolute;left:var(--cursor,0%);top:22px;bottom:0;width:2px;background:#f6f0df;box-shadow:0 0 4px #000;pointer-events:none;z-index:6}
-#view-assets .edit-cursor::before{content:"";position:absolute;top:0;left:-4px;border:5px solid transparent;border-top-color:#f6f0df}
-#view-assets .edit-toolbar{justify-content:flex-start;flex-wrap:wrap;border-top:1px solid #303033;padding-top:12px}
-#view-assets .edit-toolbar .edit-save{margin-left:auto;background:#d9c38f;color:#171411;border-color:transparent;font-weight:600}
-#view-assets .edit-toolbar .edit-commit{background:#383126;border-color:#776541}
-#view-assets .edit-status:empty{display:none}
-#view-assets .edit-status{margin:0}
+:is(#view-assets,#view-media-first) .edit-view-empty,:is(#view-assets,#view-media-first) .edit-empty{font-size:12px;color:#aaa8a1;text-align:center}
+:is(#view-assets,#view-media-first) .edit-viewer-bar{padding:8px 1px;font-variant-numeric:tabular-nums}
+:is(#view-assets,#view-media-first) .edit-context{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:8px 0 0}
+:is(#view-assets,#view-media-first) .edit-context[hidden],:is(#view-assets,#view-media-first) .edit-pending[hidden],:is(#view-assets,#view-media-first) .edit-trim-overlay[hidden]{display:none}
+:is(#view-assets,#view-media-first) .edit-pending{flex:1 1 100%;display:grid;gap:8px;min-width:0}
+:is(#view-assets,#view-media-first) .edit-pending small{font-size:11px;letter-spacing:.08em;text-transform:uppercase}
+:is(#view-assets,#view-media-first) .edit-name{font-size:13px;overflow-wrap:anywhere}
+:is(#view-assets,#view-media-first) .edit-context .edit-boundaries{flex:1 1 160px;max-width:280px}
+:is(#view-assets,#view-media-first) .edit-context .edit-precision{flex:0 0 auto;position:relative}
+:is(#view-assets,#view-media-first) .edit-context .edit-precision[open]{flex:1 1 100%}
+:is(#view-assets,#view-media-first) .edit-context .edit-precision>summary{display:inline-flex;align-items:center;min-height:40px;padding:8px 10px;border:1px solid #38383a;border-radius:6px}
+:is(#view-assets,#view-media-first) .edit-trim-overlay{position:absolute;top:32px;height:92px;z-index:7;pointer-events:none;left:0;width:0}
+:is(#view-assets,#view-media-first) .edit-trim-overlay .edit-handle{pointer-events:auto;cursor:ew-resize}
+:is(#view-assets,#view-media-first) .edit-trim-overlay .edit-in{left:0}
+:is(#view-assets,#view-media-first) .edit-trim-overlay .edit-out{left:100%}
+:is(#view-assets,#view-media-first) .edit-source-strip{position:relative;height:62px;margin:0 10px;touch-action:none;isolation:isolate;background:#252526;border-radius:5px}
+:is(#view-assets,#view-media-first) .edit-samples{position:absolute;inset:0;display:flex;overflow:hidden;border-radius:5px}
+:is(#view-assets,#view-media-first) .edit-sample{width:0;flex:1;min-width:0;height:100%;object-fit:cover}
+:is(#view-assets,#view-media-first) .edit-empty{margin:auto}
+:is(#view-assets,#view-media-first) .edit-range{position:absolute;inset:0 calc(100% - var(--out,100%)) 0 var(--in,0%);border:2px solid #e2c482;background:#e2c48219;pointer-events:none;box-shadow:0 0 0 100vmax #09090965;clip-path:inset(0);border-radius:3px}
+:is(#view-assets,#view-media-first) .edit-handle{position:absolute;top:0;bottom:0;width:32px;padding:0;border:0;background:transparent;z-index:3;touch-action:none}
+:is(#view-assets,#view-media-first) .edit-handle::after{content:"";position:absolute;top:0;bottom:0;width:6px;border-radius:3px;background:#e2c482;box-shadow:0 0 5px #0007}
+:is(#view-assets,#view-media-first) .edit-in{left:var(--in,0%);transform:translateX(-50%)}
+:is(#view-assets,#view-media-first) .edit-out{left:var(--out,100%);transform:translateX(-50%)}
+:is(#view-assets,#view-media-first) .edit-handle::after{left:13px}
+:is(#view-assets,#view-media-first) .edit-source-cursor{position:absolute;left:var(--source-pos,0%);top:0;bottom:0;width:2px;background:#fff;pointer-events:none;z-index:2}
+:is(#view-assets,#view-media-first) .edit-boundaries{font-variant-numeric:tabular-nums}
+:is(#view-assets,#view-media-first) .edit-precision summary{font-size:12px;color:#c0beb7;cursor:pointer;min-height:32px}
+:is(#view-assets,#view-media-first) .edit-precision>div{display:flex;gap:6px;align-items:end;flex-wrap:wrap}
+:is(#view-assets,#view-media-first) .edit-precision label{display:grid;flex:1;min-width:65px;font-size:12px}
+:is(#view-assets,#view-media-first) .edit-precision input{width:100%;min-width:0;background:#101011;color:#eee;border:1px solid #464646;border-radius:5px;padding:6px}
+:is(#view-assets,#view-media-first) .edit-sequence{min-width:0;border-top:1px solid #303033;padding-top:12px}
+:is(#view-assets,#view-media-first) .edit-sequence-head{margin-bottom:8px}
+:is(#view-assets,#view-media-first) .edit-zoom{display:flex;gap:4px}
+:is(#view-assets,#view-media-first) .edit-zoom button,:is(#view-assets,#view-media-first) .edit-toolbar button,:is(#view-assets,#view-media-first) .edit-apply{border:1px solid #39393b;background:#242426;border-radius:6px;min-height:40px;padding:6px 12px}
+:is(#view-assets,#view-media-first) .edit-zoom button{min-width:40px;font-size:18px;padding:4px}
+:is(#view-assets,#view-media-first) .edit-scroll{overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:thin;padding:0 2px 5px}
+:is(#view-assets,#view-media-first) .edit-track-inner{position:relative;width:calc(var(--zoom,1)*100%);min-width:100%;padding-top:2px}
+:is(#view-assets,#view-media-first) .edit-ruler{position:relative;height:30px;touch-action:none;cursor:crosshair;overflow:hidden}
+:is(#view-assets,#view-media-first) .edit-tick{position:absolute;top:0;font-size:10px;color:#a8a6a0;white-space:nowrap;font-variant-numeric:tabular-nums}
+:is(#view-assets,#view-media-first) .edit-tick::after{content:"";display:block;height:7px;border-left:1px solid #777;margin-top:3px}
+:is(#view-assets,#view-media-first) .edit-track{position:relative;height:92px;background:#1c1c1e;border-radius:6px}
+:is(#view-assets,#view-media-first) .edit-clip{user-select:none;-webkit-user-drag:none;position:absolute;top:0;height:100%;min-width:0;overflow:hidden;border:1px solid #121213;border-radius:5px;background:#29292b;padding:0;touch-action:pan-y;isolation:isolate;text-align:left}
+:is(#view-assets,#view-media-first) .edit-clip-frames{position:absolute;inset:0;display:flex;overflow:hidden;z-index:0}
+:is(#view-assets,#view-media-first) .edit-clip-frames .edit-clip-image{position:static;flex:1;width:0;height:100%;min-width:0;object-fit:cover}
+:is(#view-assets,#view-media-first) .edit-clip-image{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:0}
+:is(#view-assets,#view-media-first) .edit-clip::after{content:"";position:absolute;inset:0;background:linear-gradient(transparent 35%,#000b);z-index:1;pointer-events:none}
+:is(#view-assets,#view-media-first) .edit-clip[aria-pressed=true]{outline:2px solid #e2c482;outline-offset:-2px;z-index:1}
+:is(#view-assets,#view-media-first) .edit-clip.is-dragging{z-index:5;opacity:.85;box-shadow:0 6px 18px #0008;cursor:grabbing}
+:is(#view-assets,#view-media-first) .edit-clip-caption,:is(#view-assets,#view-media-first) .edit-no-image{position:absolute;left:6px;right:4px;bottom:6px;font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#fff;z-index:2}
+:is(#view-assets,#view-media-first) .edit-no-image{top:8px;bottom:auto;color:#aaa}
+:is(#view-assets,#view-media-first) .edit-pan{display:none}
+:is(#view-assets,#view-media-first) .edit-track-inner[data-zoomed=true] .edit-pan{display:block;height:20px;touch-action:pan-x;background:linear-gradient(transparent 8px,#343436 8px,#343436 10px,transparent 10px)}
+:is(#view-assets,#view-media-first) .edit-track-inner[data-zoomed=true] .edit-cursor{bottom:20px}
+:is(#view-assets,#view-media-first) .edit-cursor{position:absolute;left:var(--cursor,0%);top:22px;bottom:0;width:2px;background:#f6f0df;box-shadow:0 0 4px #000;pointer-events:none;z-index:6}
+:is(#view-assets,#view-media-first) .edit-cursor::before{content:"";position:absolute;top:0;left:-4px;border:5px solid transparent;border-top-color:#f6f0df}
+:is(#view-assets,#view-media-first) .edit-toolbar{justify-content:flex-start;flex-wrap:wrap;border-top:1px solid #303033;padding-top:12px}
+:is(#view-assets,#view-media-first) .edit-toolbar .edit-save{margin-left:auto;background:#d9c38f;color:#171411;border-color:transparent;font-weight:600}
+:is(#view-assets,#view-media-first) .edit-toolbar .edit-commit{background:#383126;border-color:#776541}
+:is(#view-assets,#view-media-first) .edit-status:empty{display:none}
+:is(#view-assets,#view-media-first) .edit-status{margin:0}
 @container composition-editor (max-width:650px){
- #view-assets .composition-editor{display:flex;flex-direction:column}
- #view-assets .edit-workspace{display:contents}
- #view-assets .edit-heading{order:0}
- #view-assets .edit-viewer{order:1}
- #view-assets .edit-sequence{order:2}
- #view-assets .edit-toolbar{order:3}
- #view-assets .edit-status{order:4}
- #view-assets .edit-track,#view-assets .edit-trim-overlay{height:76px}
- #view-assets .edit-toolbar button{min-height:44px}
- #view-assets .edit-toolbar .edit-save{margin-left:0}
+ :is(#view-assets,#view-media-first) .composition-editor{display:flex;flex-direction:column}
+ :is(#view-assets,#view-media-first) .edit-workspace{display:contents}
+ :is(#view-assets,#view-media-first) .edit-heading{order:0}
+ :is(#view-assets,#view-media-first) .edit-viewer{order:1}
+ :is(#view-assets,#view-media-first) .edit-sequence{order:2}
+ :is(#view-assets,#view-media-first) .edit-toolbar{order:3}
+ :is(#view-assets,#view-media-first) .edit-status{order:4}
+ :is(#view-assets,#view-media-first) .edit-track,:is(#view-assets,#view-media-first) .edit-trim-overlay{height:76px}
+ :is(#view-assets,#view-media-first) .edit-toolbar button{min-height:44px}
+ :is(#view-assets,#view-media-first) .edit-toolbar .edit-save{margin-left:0}
 }
 @media(max-width:450px){
- #view-assets .composition-editor{padding:10px;gap:12px}
- #view-assets .edit-context{gap:8px}
- #view-assets .edit-context .edit-boundaries{max-width:none}
+ :is(#view-assets,#view-media-first) .composition-editor{padding:10px;gap:12px}
+ :is(#view-assets,#view-media-first) .edit-context{gap:8px}
+ :is(#view-assets,#view-media-first) .edit-context .edit-boundaries{max-width:none}
 }
+/* The parallel media workspace owns its layout; legacy routes keep their styles. */
+#view-media-first[hidden],#view-media-first [hidden]{display:none!important}
+#view-media-first{max-width:1120px;margin:0 auto;color:var(--text,#edf2f0);--mf-panel:#202524;--mf-muted:#a4afaa;--mf-accent:#c6d9cf;--mf-line:#343c38}
+#view-media-first *{box-sizing:border-box}
+#view-media-first h1{font-size:clamp(2rem,4.5vw,3.5rem);line-height:1.08;letter-spacing:-.045em;margin:.3em 0}
+#view-media-first h2{font-size:clamp(1.3rem,2.5vw,1.8rem);letter-spacing:-.025em;margin:1.1em 0 .5em}
+#view-media-first .mf-kicker{color:var(--mf-muted);font-size:.78rem;letter-spacing:.09em;text-transform:uppercase;margin:0}
+#view-media-first .mf-muted{color:var(--mf-muted);font-size:.95rem;line-height:1.5}
+#view-media-first button,#view-media-first input,#view-media-first select{font:inherit}
+#view-media-first button{cursor:pointer}
+#view-media-first button:disabled{opacity:.5;cursor:not-allowed}
+#view-media-first :focus-visible{outline:2px solid var(--mf-accent);outline-offset:3px}
+#mf-nav{display:flex;gap:4px;overflow-x:auto;border-bottom:1px solid var(--mf-line);padding:0 0 12px;margin-bottom:24px}
+#mf-nav button,#view-media-first .mf-link{border:0;background:transparent;color:var(--mf-muted);padding:10px 12px;min-height:44px;white-space:nowrap;border-radius:10px}
+#mf-nav button[aria-current=page]{background:var(--mf-panel);color:var(--mf-accent)}
+#view-media-first .mf-home-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:20px}
+#view-media-first .mf-action{border:0;text-align:left;background:var(--mf-panel);color:inherit;border-radius:16px;min-height:125px;padding:18px;display:flex;flex-direction:column;align-items:flex-start;gap:7px}
+#view-media-first .mf-action-primary{grid-column:1/-1;min-height:148px}
+#view-media-first .mf-action strong{font-size:1.25rem;letter-spacing:-.02em}
+#view-media-first .mf-action small,#view-media-first .mf-tile small,#view-media-first .mf-recent-row small{color:var(--mf-muted)}
+#view-media-first .mf-action-icon{font-size:1.5rem;color:var(--mf-accent);line-height:1}
+#view-media-first .mf-recent-row{display:grid;grid-template-columns:76px 1fr auto;column-gap:12px;align-items:center;width:100%;border:0;border-bottom:1px solid var(--mf-line);background:transparent;color:inherit;text-align:left;padding:10px 0}
+#view-media-first .mf-placeholder{grid-row:span 2;display:grid;place-items:center;background:var(--mf-panel);border-radius:10px;aspect-ratio:4/3;color:var(--mf-accent)}
+#view-media-first .mf-recent-row small{grid-column:2}#view-media-first .mf-chevron{grid-column:3;grid-row:1/3}
+#view-media-first .mf-search{display:flex;gap:8px;margin:16px 0}
+#view-media-first input:not([type=checkbox]),#view-media-first select{min-width:0;color:inherit;background:var(--mf-panel);border:1px solid var(--mf-line);border-radius:10px;padding:10px 12px;min-height:44px}
+#view-media-first .mf-search input{flex:1}
+#view-media-first .mf-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px 14px}
+#view-media-first .mf-tile{min-width:0;display:flex;flex-direction:column;gap:5px}
+#view-media-first .mf-tile-select{position:absolute;top:8px;right:8px;z-index:2;border:1px solid #b9c9c0;background:#17211fdc;color:#fff;border-radius:50%;width:44px;height:44px;line-height:1}
+#view-media-first .mf-tile-select[aria-pressed=true]{background:var(--mf-accent);color:#17221d}
+#view-media-first .mf-review-queue{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#view-media-first .mf-media{position:relative!important;display:block!important;margin:0!important;padding:0!important;border:0!important;background:transparent!important;box-shadow:none!important;overflow:visible!important}
+#view-media-first .mf-media .media-visual{position:relative!important;display:block!important;width:100%!important;height:auto!important;aspect-ratio:16/10!important;border:0!important;padding:0!important;margin:0!important;border-radius:14px!important;overflow:hidden!important;background:var(--mf-panel);transform:none!important}
+#view-media-first .mf-media .media-visual img,#view-media-first .mf-media .media-visual video{position:absolute!important;inset:0!important;width:100%!important;height:100%!important;object-fit:cover!important;border:0!important;border-radius:inherit!important}
+#view-media-first .mf-media .media-visual video{object-fit:contain!important;background:transparent}
+#view-media-first .mf-grid .mf-media .media-visual video{object-fit:cover!important}
+#view-media-first .mf-review-media .mf-media .media-visual img{object-fit:contain!important}
+#view-media-first .mf-media .media-body,#view-media-first .mf-media .media-caption,#view-media-first .mf-media .immersive-motion-label{display:none!important}
+#view-media-first .mf-media .immersive-tools{position:absolute!important;top:auto!important;bottom:8px!important;left:8px!important;right:auto!important;display:flex!important;gap:4px}
+#view-media-first .mf-media .immersive-tools button{border:0;border-radius:50%;width:42px;height:42px;min-width:42px;background:#17211fdf;color:#fff}
+#view-media-first .mf-media .immersive-tools button:not([aria-label^="Play original"]){display:none!important}
+#view-media-first .mf-tile-title{background:none;border:0;color:inherit;text-align:left;padding:4px 0;min-height:36px;font-weight:650;overflow-wrap:anywhere}
+#view-media-first .mf-pager,#view-media-first .mf-review-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:16px 0}
+#view-media-first .mf-button{background:var(--mf-panel);color:inherit;border:1px solid var(--mf-line);border-radius:11px;min-height:44px;padding:10px 16px;font-weight:600}
+#view-media-first .mf-primary{background:var(--mf-accent);color:#17221d;border-color:transparent}
+#view-media-first .mf-review{max-width:1120px;margin:auto}
+@media(min-width:901px){
+ #view-media-first .mf-review{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(280px,1fr);gap:12px 24px;align-items:start}
+ #view-media-first .mf-review>.mf-link,#view-media-first .mf-review>.mf-review-queue{grid-column:1/-1;justify-self:start}
+ #view-media-first .mf-composer .composition-editor{max-width:900px;margin-inline:auto}
+}
+#view-media-first .mf-delivery-preview{margin:12px 0;display:grid;gap:5px}
+#view-media-first .mf-delivery-preview img{width:100%;max-height:260px;aspect-ratio:16/9;object-fit:contain;background:var(--mf-panel);border-radius:12px}
+#view-media-first .mf-delivery-preview figcaption{color:var(--mf-muted);font-size:.85rem}
+#view-media-first .mf-review-media .media-visual{aspect-ratio:16/9!important}
+#view-media-first .mf-review-media .mf-tile-select{display:none}
+#view-media-first .mf-interval{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+#view-media-first .mf-interval label{display:grid;gap:4px;color:var(--mf-muted);font-size:.9rem}
+#view-media-first .mf-precision summary{cursor:pointer;color:var(--mf-muted);min-height:44px;display:list-item;padding:10px 0}
+#view-media-first .mf-scrub{width:100%;accent-color:var(--mf-accent);margin:12px 0}
+#view-media-first .mf-range{position:relative;height:44px;margin:12px 0 0;background:linear-gradient(to right,#343b38 0 var(--in),#72998a var(--in) var(--out),#343b38 var(--out) 100%);border-radius:8px}
+#view-media-first .mf-range input{position:absolute;inset:0;width:100%;margin:0!important;padding:0!important;border:0!important;background:transparent!important;appearance:none;pointer-events:none}
+#view-media-first .mf-range input::-webkit-slider-thumb{appearance:none;width:22px;height:40px;border-radius:6px;background:var(--mf-accent);border:5px solid #343b38;pointer-events:auto;cursor:ew-resize}
+#view-media-first .mf-range input::-moz-range-thumb{width:12px;height:30px;border-radius:6px;background:var(--mf-accent);border:5px solid #343b38;pointer-events:auto;cursor:ew-resize}
+#view-media-first .mf-range-labels{display:flex;justify-content:space-between;color:var(--mf-muted);font-size:.8rem}
+#view-media-first .mf-composer,#view-media-first .mf-delivery{min-width:0}
+#view-media-first .mf-composer .composition-editor{margin:12px 0;min-width:0}
+#view-assets .edit-project-name{display:none}
+#view-media-first .edit-project-name{width:100%;font-size:1.2rem;font-weight:650}
+#view-media-first .edit-heading h3{display:none}
+#view-media-first .mf-select{display:block;width:100%;margin:12px 0}
+#view-media-first .mf-draft{margin-top:16px;overflow-wrap:anywhere}
+#view-media-first .mf-draft .mf-render{border-radius:12px;background:var(--mf-panel);padding:12px}
+#view-media-first .mf-production-panel>:not(summary):not(.mf-render){display:none!important}
+#view-media-first .mf-destinations{display:grid;gap:8px;margin:16px 0}
+#view-media-first .mf-destination{display:grid;grid-template-columns:36px 1fr auto;align-items:center;gap:10px;text-align:left;border:1px solid var(--mf-line);border-radius:12px;background:var(--mf-panel);color:inherit;padding:12px;min-height:64px}
+#view-media-first .mf-destination[aria-pressed=true]{border-color:var(--mf-accent)}
+#view-media-first .mf-destination small{display:block;color:var(--mf-muted);margin-top:3px}
+@media(max-width:900px){#view-media-first .mf-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:540px){#view-media-first .mf-grid{gap:14px 10px}#view-media-first .mf-action{padding:13px;min-height:110px}#view-media-first .mf-action strong{font-size:1.05rem}#view-media-first .mf-action-primary{min-height:135px}#mf-nav button{padding:8px 9px;font-size:.85rem}#view-media-first .mf-search .mf-button{padding:8px}}
+@media(prefers-reduced-motion:reduce){#view-media-first *{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
+/* The media workspace has its own shell. Legacy navigation remains in its menu. */
+body:has(#view-media-first:not(.hidden):not([hidden])){background:#141817}
+.shell:has(#view-media-first:not(.hidden):not([hidden])){display:block;max-width:none}
+.shell:has(#view-media-first:not(.hidden):not([hidden]))>.side,
+.shell:has(#view-media-first:not(.hidden):not([hidden]))>.main>.topbar,
+.shell:has(#view-media-first:not(.hidden):not([hidden]))>.main>footer{display:none}
+.shell:has(#view-media-first:not(.hidden):not([hidden]))>.main{padding:0 clamp(16px,3vw,40px) 40px}
+#view-media-first .mf-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-bottom:1px solid var(--mf-line);margin-bottom:16px}
+#view-media-first .mf-brand{display:flex;align-items:center;gap:10px;font-size:1.05rem;font-weight:650;letter-spacing:-.025em}
+#view-media-first .mf-logo{display:grid;place-items:center;width:40px;height:40px;border-radius:11px;background:#304b4d;color:#e1eee7;font-size:1.3rem}
+#view-media-first .mf-menu{position:relative}
+#view-media-first .mf-menu summary{cursor:pointer;list-style:none;display:grid;place-items:center;min-width:44px;min-height:44px;border-radius:10px;color:var(--mf-accent);font-size:1.3rem}
+#view-media-first .mf-menu summary::-webkit-details-marker{display:none}
+#view-media-first .mf-menu-items{position:absolute;right:0;top:100%;z-index:30;min-width:180px;display:grid;background:#202524;border:1px solid var(--mf-line);border-radius:12px;padding:6px;box-shadow:0 8px 24px #0006}
+#view-media-first .mf-menu-items button{border:0;background:transparent;color:inherit;text-align:left;padding:10px;min-height:44px;border-radius:8px}
+#view-media-first .mf-menu-items button:hover{background:#303b36}
+#view-media-first .mf-action{gap:9px}
+#view-media-first .mf-action-icon svg,#view-media-first .mf-brand svg{width:24px;height:24px}
+#view-media-first .mf-section-heading{display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+#view-media-first .mf-section-heading .mf-link{padding:6px}
+#view-media-first .mf-placeholder img{width:100%;height:100%;object-fit:cover;border-radius:inherit}
+#view-media-first .mf-keep-row{display:grid;gap:8px;padding:14px 0;border-bottom:1px solid var(--mf-line)}
+#view-media-first .mf-keep-row>.mf-button{justify-self:start}
+#view-media-first .mf-action-primary strong{font-size:1.4rem}
+#view-media-first .mf-grid .mf-media .media-visual{aspect-ratio:4/3!important}
+@media(max-width:750px){
+ #view-media-first{padding-bottom:calc(72px + env(safe-area-inset-bottom))}
+ #mf-nav{position:fixed;bottom:0;left:0;right:0;z-index:20;margin:0;padding:5px 8px calc(5px + env(safe-area-inset-bottom));background:#191e1c;border-top:1px solid var(--mf-line);border-bottom:0;justify-content:space-around;overflow:visible}
+ #mf-nav button{flex:1;min-width:0;padding:7px 2px;display:grid;justify-items:center;gap:3px;font-size:.72rem;line-height:1.2}
+ #mf-nav button::before{content:attr(data-icon);font-size:1.15rem;line-height:1.2}
+ #view-media-first .mf-header{margin-bottom:22px}
+}
+
 </style>
 </head>
 <body>
@@ -463,6 +578,7 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 <aside class="side">
   <div class="brand"><div class="brand-logo">B</div><div><div class="brand-main">BlackBox <span style="font-weight:450">Companion</span></div><div class="brand-sub">PORTABLE STUDIO</div></div></div>
   <div><div class="nav-caption">Workspace</div><nav class="nav" aria-label="Primary">
+    <button data-view="media-first"><span class="symbol">◈</span> Media workspace</button>
     <button data-view="portfolio"><span class="symbol">▦</span> Portfolio</button>
     <button data-view="assets"><span class="symbol">▦</span> Assets</button>
     <button data-view="library"><span class="symbol">▧</span> Media Library</button>
@@ -475,6 +591,23 @@ body:has(#view-assets:not(.hidden)) .topbar .actions{display:none}
 </aside>
 <main class="main">
 <header class="topbar"><div class="trail">Creator workspace <span style="color:#536d83">/</span> <strong id="breadcrumb">Dashboard</strong></div><div class="actions"><span class="pill">Independent companion</span><span class="pill" id="connection-label">Private portfolio</span></div></header>
+<section id="view-media-first" class="hidden" hidden aria-label="Media workspace">
+<header class="mf-header">
+ <div class="mf-brand"><span class="mf-logo" aria-hidden="true">B</span> BlackBox Companion</div>
+ <details class="mf-menu"><summary aria-label="Open workspace menu">⚙</summary>
+  <div class="mf-menu-items" aria-label="Other workspaces">
+   <button data-view="portfolio">Portfolio</button><button data-view="assets">Asset tools</button>
+   <button data-view="library">Media Library</button><button data-view="workspace">Preparation</button>
+   <button data-view="transfers">Transfers</button><button data-view="account">Account</button>
+   <button data-view="settings">Settings</button>
+  </div>
+ </details>
+</header>
+<nav id="mf-nav" aria-label="Media workflow">
+<button type="button" data-stage="home" data-icon="⌂">Home</button><button type="button" data-stage="discover" data-icon="⌕">Discover</button>
+<button type="button" data-stage="review" data-icon="▷">Review</button><button type="button" data-stage="compose" data-icon="▤">Compose</button>
+<button type="button" data-stage="deliver" data-icon="⇧">Deliver</button>
+</nav><div id="mf-content" aria-live="off"></div></section>
 <section id="view-assets" class="hidden"><div class="hero"><div><div class="eyebrow">Intelligence workspace</div><h1>Assets</h1><p>Discover moments. Connect scenes. Shape a story.</p></div></div><div class="asset-search-panel"><div class="portfolio-search"><input class="input" id="assets-query" placeholder="Search what happens in your footage" aria-label="Search assets"><select id="assets-orientation" aria-label="Search orientation"><option value="">All orientations</option><option value="landscape">Landscape</option><option value="portrait">Portrait</option><option value="square">Square</option></select><select id="assets-search-mode" aria-label="Search method"><option value="semantic">Descriptions</option><option value="visual">Visual frames — experimental</option><option value="sequence">Video sequences — experimental</option></select><button class="btn primary" id="assets-search">Search</button></div><details><summary>Link existing footage</summary><p>Select a configured source and enter a path relative to it. No file is uploaded.</p><select id="assets-source" aria-label="Source"></select><input class="input" id="assets-locator" placeholder="Folder/clip.mov" aria-label="Source path"><button class="btn" id="assets-add">Link footage</button></details><p id="assets-coverage" class="muted"></p></div><nav class="asset-nav" aria-label="Media collections"><a href="#asset-discoveries">Discoveries</a><a href="#asset-library" onclick="event.preventDefault();document.getElementById('asset-library').scrollIntoView({block:'start'})">Find footage</a><a href="#asset-intervals" onclick="event.preventDefault();document.getElementById('asset-intervals').scrollIntoView({block:'start'})">Suggested intervals</a><a href="#asset-related-section" onclick="event.preventDefault();document.getElementById('asset-related-section').scrollIntoView({block:'start'})">Related</a><a href="#asset-narrative-section" onclick="event.preventDefault();document.getElementById('asset-narrative-section').scrollIntoView({block:'start'})">Narratives</a><a href="#asset-workbench" onclick="event.preventDefault();document.getElementById('asset-workbench').scrollIntoView({block:'start'})">Projects</a></nav><section id="asset-discoveries" class="discovery-overview" aria-labelledby="discovery-heading"><div class="eyebrow">Your footage, understood</div><h2 id="discovery-heading">Discoveries</h2><p>Evidence-backed moments, related recordings and production drafts — not a mirror of your Photos library.</p><div class="discovery-summary"><button class="discovery-stat" data-discovery-target="asset-intervals"><strong id="discovery-moments">—</strong><span>Suggested moments</span></button><button class="discovery-stat" data-discovery-target="asset-related-section"><strong id="discovery-related">—</strong><span>Related groups</span></button><button class="discovery-stat" data-discovery-target="asset-narrative-section"><strong id="discovery-narratives">—</strong><span>Speech-backed stories</span></button><button class="discovery-stat" data-discovery-target="asset-workbench"><strong id="discovery-stock">—</strong><span>Stock drafts</span></button></div><div id="discovery-topics" class="discovery-topics" aria-label="Discovered themes"></div><div class="discovery-controls"><button id="discovery-refresh" class="btn primary" type="button">Refresh discoveries</button><small id="discovery-status" role="status">Loading saved evidence. No new analysis is requested.</small></div></section><button class="btn" id="asset-compare" type="button">Compare selected (0)</button><section class="asset-section" id="asset-library"><header><h2>Find footage</h2><p>Search video intelligence or look up a source when needed.</p></header><p id="assets-status" role="status"></p><video hidden id="assets-player" controls preload="none" playsinline style="max-width:100%;width:100%"></video><div id="assets-results" class="asset-shelf"></div><button id="assets-more" class="btn" hidden>Show more footage</button><pre id="assets-analysis" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section><section class="asset-section" id="asset-intervals"><header><div class="eyebrow">01 / Moments worth reviewing</div><h2>Suggested intervals</h2><p>Source-bound selections based on sampled evidence. Continuity, quality and licensing are not yet cleared.</p><button class="btn" id="discovery-interval-filter" hidden type="button"></button></header><div id="assets-suggestions" class="asset-shelf"></div></section><section class="asset-section" id="asset-related-section"><header><div class="eyebrow">02 / Connections</div><h2>Related recordings</h2><p>Explore shared visual concepts and compare source intervals before drafting a composition.</p></header><div id="assets-related" class="asset-shelf opportunity-collection"></div></section><section class="asset-section" id="asset-narrative-section"><header><div class="eyebrow">03 / Stories</div><h2>Narrative recordings</h2><p>Speech-backed excerpts that may support a standalone story or captioned composition.</p></header><div id="assets-narratives" class="asset-shelf media-grid"></div></section><section class="asset-section" id="asset-workbench"><header><div class="eyebrow">04 / Make something</div><h2>Guided compilation &amp; preparation</h2><p>Continue saved edit plans and review separately scoped commercial opportunities.</p></header><div class="notice"><strong>Saved narrative discoveries</strong><p class="muted">Evidence-backed draft sequences; chronology and creative continuity require review.</p><button class="btn" id="discovery-save-plans" type="button">Discover &amp; save new sequences</button><div id="discovery-plans" class="asset-shelf" role="status"></div></div><div id="assets-compositions"></div><details id="assets-stock"><summary>Stock preparation — separate licensing scope</summary><p>Only explicitly designated commercial candidates appear here. Technical and rights approval remain separate.</p><div id="assets-stock-items"></div></details><details><summary>Library indexing</summary><p>Hydrate eligible video references in a bounded local queue. Previously computed evidence is retained; screen recordings remain subject to the indexing policy. Pausing stops new jobs; active jobs may finish.</p><label><input type="checkbox" id="assets-enrichment"> Hydrate eligible videos with descriptions and keywords</label><button class="btn" id="assets-index-start">Start progressive indexing</button><button class="btn" id="assets-index-pause">Pause indexing</button><p id="assets-index-state" role="status"></p></details><details><summary>Saved selections &amp; plans</summary><button class="btn" id="assets-saved-load">Load saved selections</button><div id="assets-saved"></div></details></section></section>
 <section id="view-library" class="hidden"><div class="hero"><div><div class="eyebrow">Federated source browser</div><h1>Media Library</h1><p>Browse registered photos and videos at their original sources. Use Assets for video intelligence and guided production.</p></div></div><div id="library-grid-host"></div><div id="library-grid-status" role="status"></div></section>
 <section id="view-portfolio" class="hidden"><div class="hero"><div><div class="eyebrow">Your footage library</div><h1>My Portfolio</h1><p id="portfolio-updated">Your submitted footage, together in one place.</p></div></div><div id="portfolio-banner" class="notice session-banner hidden"></div><div class="stats" style="grid-template-columns:repeat(2,minmax(0,1fr))"><div class="stat"><div class="label">Submitted videos</div><div class="value" id="portfolio-total">—</div></div><div class="stat"><div class="label">Lifetime earnings</div><div class="value" id="portfolio-earnings">—</div></div></div><section class="panel"><div class="panelhead"><h2>Submitted content</h2></div><div class="panelbody">
@@ -551,7 +684,7 @@ function statePill(c){if(c.state==='transferred')return'<span class="pill good">
 function render(){const count=clips.filter(c=>c.metadata?.description).length;const done=clips.filter(c=>c.state==='transferred').length;$('stat-clips').textContent=clips.length;$('stat-meta').textContent=count;$('stat-done').textContent=done;$('stat-size').textContent=formatSize(clips.reduce((s,c)=>s+c.size,0));$('queue-description').textContent=clips.length+' clip(s) · '+count+' with metadata';$('empty-state').classList.toggle('hidden',clips.length!==0);
 $('clip-list').innerHTML=clips.map(c=>{const m=c.metadata||metaDefault();const note=c.file?(c.duration?(Math.round(c.duration)+' sec · '):'')+(c.width?c.width+'×'+c.height+' · ':'')+formatSize(c.size):'Reattach '+formatSize(c.size)+' source file';const pct=(c.progress||0);return `<div class="clip" data-id="${clean(c.id)}"><div class="thumb">${c.poster?`<img src="${c.poster}" alt="Video frame preview">`:'▶'}</div><div style="min-width:0"><h3>${clean(c.name)}</h3><div class="clip-meta">${clean(note)}</div><div class="clip-desc">${clean(m.description||'Metadata has not been generated yet.')}</div><div class="clip-bottom">${statePill(c)}${m.editorial_review_recommended&&!m.reviewed?'<span class="pill warning">Rights review</span>':''}<div class="clip-actions"><button class="btn" data-action="edit">Edit</button><button class="btn" data-action="analyze" ${c.file?'':'disabled'}>✦ AI</button><button class="btn danger" data-action="remove">✕</button></div></div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${pct}%"></span></div>`:''}${c.error?`<div class="small-text" style="color:var(--red)">${clean(c.error)}</div>`:''}</div></div>`}).join('');$('transfers-list').innerHTML=clips.length?clips.map(c=>`<div class="transfer"><div class="row space"><div><strong>${clean(c.name)}</strong><div class="small-text">${clean(formatSize(c.size))} · ${clean(c.info||'No transfer started')}</div></div>${statePill(c)}</div>${['sending','transferring'].includes(c.state)?`<div class="progress"><span style="width:${c.progress||0}%"></span></div>`:''}</div>`).join(''):'<div class="empty">No footage added yet.</div>';$('schema-badge').textContent=templateHeaders?'Template loaded':'Draft mode';$('template-warning').classList.toggle('hidden',!!templateHeaders);$('schema-state').textContent=templateHeaders?`Imported ${templateHeaders.length} CSV columns: ${templateHeaders.join(' · ')}`:'No template imported. Draft CSV only; compatibility is not guaranteed.';renderMapping();persist();}
 function renderMapping(){const el=$('schema-mapper');if(!templateHeaders){el.innerHTML='';return}el.innerHTML=keys.map(k=>`<div class="field-wrap"><label class="field">${displayNames[k]}</label><select data-key="${k}"><option value="">— No mapping —</option>${templateHeaders.map(h=>`<option value="${clean(h)}" ${schemaMap[k]===h?'selected':''}>${clean(h)}</option>`).join('')}</select></div>`).join('')}
-function switchView(view){if(view!=='assets')$('composition-builder')?.querySelector('.edit-viewer-card')?.stopImmersive?.();activeCutReview?.();closeMetadataInspector();closeCompositionReview();clearCapabilityPanels();clearPlaybackPanels();if(view==='assets'){selectAssetSection('asset-discoveries');void loadAssets()}else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['portfolio','assets','library','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={portfolio:'My Portfolio',assets:'Assets',library:'Media Library',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];if(view==='library')window.CompanionLibraryGrid?.show();if(view==='transfers')void loadLocalDestinationReceipts();if(view==='account')void loadYouTubeDestinationStatus();window.scrollTo({top:0,behavior:'smooth'})}
+function switchView(view){if(view!=='media-first')MediaFirst.hide();if(view!=='assets'&&view!=='media-first')$('composition-builder')?.querySelector('.edit-viewer-card')?.stopImmersive?.();activeCutReview?.();closeMetadataInspector();closeCompositionReview();clearCapabilityPanels();clearPlaybackPanels();if(view==='assets'){selectAssetSection('asset-discoveries');void loadAssets()}else if($('assets-player')){$('assets-player').pause();$('assets-player').removeAttribute('src');$('assets-player').load()}for(const x of ['media-first','portfolio','assets','library','workspace','transfers','account','settings'])$('view-'+x).classList.toggle('hidden',x!==view);document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===view));$('breadcrumb').textContent={'media-first':'Media workspace',portfolio:'My Portfolio',assets:'Assets',library:'Media Library',workspace:'Prepare footage',transfers:'Transfers',account:'Account',settings:'Preparation settings'}[view];if(view==='media-first')MediaFirst.show();if(view==='library')window.CompanionLibraryGrid?.show();if(view==='transfers')void loadLocalDestinationReceipts();if(view==='account')void loadYouTubeDestinationStatus();window.scrollTo({top:0,behavior:'smooth'})}
 async function addFiles(files){const videos=Array.from(files).filter(f=>f.type.startsWith('video/')||/\.(mov|mp4|m4v|mxf|webm)$/i.test(f.name));if(!videos.length){toast('No video files found.',true);return}for(const file of videos){let c=clips.find(existing=>existing.name===file.name&&existing.size===file.size&&!existing.file);if(c){c.file=file;c.state=c.state==='transferred'?'transferred':'ready';c.error=''}else{c=defaultClip(file.name,file.size);c.file=file;clips.push(c)}probeVideo(c).then(async()=>{if(/^https?:$/.test(location.protocol)&&companionAuthorized&&$('auto-metadata').checked&&!c.metadata.description){try{await analyzeClip(c)}catch(e){toast(e.message,true)}}}).catch(()=>{});}render();toast(videos.length+' video(s) added or reattached.');}
 async function probeVideo(c){try{const result=await framesFromVideo(c.file,[0.5],true);c.duration=result.duration;c.width=result.width;c.height=result.height;c.poster=result.frames[0]||'';}catch(e){c.info='Video preview unavailable on this browser';}render()}
 async function framesFromVideo(file,fractions,previewOnly=false){const v=document.createElement('video');v.muted=true;v.playsInline=true;v.preload='auto';v.style.cssText='position:fixed;width:2px;height:2px;left:-9999px;top:0;opacity:0;pointer-events:none';const url=URL.createObjectURL(file);document.body.appendChild(v);v.src=url;
@@ -993,7 +1126,7 @@ function diversifySuggestions(suggestions,limit=12){
 // END shared preview lifecycle
 function resetMediaCollection(container){if(activeMetadataInspector&&container.contains(activeMetadataInspector.card))closeMetadataInspector();for(const card of container.querySelectorAll('article')){lazyMediaObserver.unobserve(card);visibleMediaCards.delete(card);if(card.mediaRetryTimer)clearTimeout(card.mediaRetryTimer);card.clearImmersive?.();card.clearMedia?.()}container.replaceChildren()}
 const visibleMediaCards=new Set(),lazyMediaQueue=[];let lazyMediaActive=0;
-function mediaHostVisible(card){const host=card.closest('#view-assets,#view-library,#view-portfolio');return !!host&&!host.classList.contains('hidden')&&!card.closest('[hidden]')}
+function mediaHostVisible(card){const host=card.closest('#view-assets,#view-library,#view-portfolio,#view-media-first');return !!host&&!host.classList.contains('hidden')&&!card.closest('[hidden]')}
 function enqueueMediaCard(card){
  if(card.isConnected&&card.mediaVisible&&!card.mediaQueued&&!document.hidden&&mediaHostVisible(card)){
   card.mediaQueued=true;lazyMediaQueue.push(card);runLazyMedia()
@@ -2527,11 +2660,11 @@ function attachImmersiveMedia(card,visual,image,options={}){
   sharedSampleOwner?.stopImmersive?.();
   activeInlineMedia?.();stop();
   const epoch=++inlineEpoch;
-  inline={transport:resume?.transport||null,stream:resume?.stream||null};
+  inline={transport:resume?.transport||null,stream:resume?.stream||null,limit:resume?.windowEnd};
   activeInlineMedia=endInline;
   try{
    if(!inline.stream){
-    if(options.openStream){inline.transport=options.openStream(inlineAsk,resume?.windowStart);inline.stream=await inline.transport.ready}
+    if(options.openStream){inline.transport=options.openStream(inlineAsk,resume?.windowStart,resume?.windowEnd);inline.stream=await inline.transport.ready}
     else if(options.resolveStream)inline.stream=await options.resolveStream();
    }
    if(epoch!==inlineEpoch||!inline)return;
@@ -2545,7 +2678,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
    playable.controls=true;playable.loop=false;
    playable.onended=()=>{
     if(!inline||!stream.temporary)return;
-    const limit=options.bounds?.end??stream.duration;
+    const limit=inline.limit??options.bounds?.end??stream.duration;
     if(Number.isFinite(limit)&&stream.end<limit-.001&&nextInline){
      nextInline.hidden=false;inlineStatus.textContent='Preview window ended · '+stream.end.toFixed(2)+'s';
     }
@@ -2555,7 +2688,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   }catch{if(epoch===inlineEpoch)endInline()}
  }
  function start(){
-  if(options.editorSurface)return;
+  if(options.editorSurface||card.classList.contains('mf-media'))return;
   if(sampleSequence||sharedSampleOwner||activeInlineMedia)return;
   if(!card.isConnected||document.hidden||card.dataset.frameState==='stale')return;
   if(playable.dataset.authorized==='true'&&playable.getAttribute('src')){
@@ -2722,7 +2855,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   if(options.openStream||options.resolveStream){
    inlineStatus=document.createElement('small');inlineStatus.className='inline-playback-status';inlineStatus.setAttribute('role','status');inlineStatus.hidden=true;card.append(inlineStatus);
    nextInline=document.createElement('button');nextInline.type='button';nextInline.className='btn small inline-playback-next';nextInline.textContent='Play next window';nextInline.hidden=true;
-   nextInline.onclick=()=>{const at=inline?.stream?.end;if(!Number.isFinite(at))return;endInline();void playInline({windowStart:at})};
+   nextInline.onclick=()=>{const at=inline?.stream?.end,limit=inline?.limit;if(!Number.isFinite(at))return;endInline();void playInline({windowStart:at,windowEnd:limit})};
    card.append(nextInline);
    const playButton=document.createElement('button');playButton.type='button';playButton.textContent='▶';
    playButton.title='Play original video';playButton.setAttribute('aria-label','Play original video: '+label);
@@ -2784,6 +2917,10 @@ function attachImmersiveMedia(card,visual,image,options={}){
  card.stopImmersive=()=>{endInline();stop()};
  // Seek only within an already authorized inline stream; never acquire on scrub.
  card.pauseImmersive=()=>{if(inline&&!playable.paused)playable.pause()};
+ card.playImmersiveAt=(seconds,end)=>{
+  if(!Number.isFinite(seconds)||seconds<0||(!options.openStream&&!options.resolveStream))return;
+  endInline();void playInline({windowStart:seconds,windowEnd:end,time:options.openStream?0:seconds})
+ };
  card.seekImmersive=seconds=>{
   if(!inline?.stream||playable.hidden||!Number.isFinite(seconds)||!Number.isFinite(playable.duration))return false;
   const start=inline.stream.temporary?inline.stream.start:0;
@@ -2833,12 +2970,12 @@ function signalMediaInterest(asset,action){
 }
 // Local review tray: only explicit saved source selections become composition inputs.
 const compositionTray=[];
-function openCompositionSource(asset,interval,poster=null){
+function openCompositionSource(asset,interval,poster=null,host=null){
  const workbench=$('asset-workbench');if(!workbench)return;
  let panel=$('composition-builder');
  if(!panel){
   panel=document.createElement('section');panel.id='composition-builder';panel.className='composition-editor';
-  panel.innerHTML='<header class="edit-heading"><div><small>EDITORIAL WORKSPACE</small><h3>Composition</h3></div><span class="edit-total"></span></header>'+
+  panel.innerHTML='<header class="edit-heading"><div><small>EDITORIAL WORKSPACE</small><h3>Composition</h3><input class="edit-project-name" aria-label="Production name" maxlength="120" value="My composition"></div><span class="edit-total"></span></header>'+
    '<div class="edit-workspace"><div class="edit-viewer"><div class="edit-surface"></div><div class="edit-viewer-bar"><span class="edit-time"></span><span class="edit-mode"></span></div></div></div>'+
    '<div class="edit-sequence"><div class="edit-sequence-head"><strong>Sequence</strong><div class="edit-zoom"><button type="button" aria-label="Zoom out">−</button><button type="button" aria-label="Zoom in">+</button></div></div>'+
    '<nav class="edit-pages" aria-label="Sequence pages"><button type="button" class="edit-prev">Previous</button><span class="edit-page-label" role="status"></span><button type="button" class="edit-next">Next</button></nav>'+
@@ -2850,8 +2987,8 @@ function openCompositionSource(asset,interval,poster=null){
    '<button type="button" class="edit-handle edit-in" role="slider" aria-label="Source in"></button><button type="button" class="edit-handle edit-out" role="slider" aria-label="Source out"></button></div></div>'+
    '<div class="edit-boundaries"><span class="edit-start"></span><span class="edit-end"></span></div>'+
    '<details class="edit-precision"><summary>Precise times</summary><div><label>In <input type="number" step="0.01" min="0" aria-label="Precise source in"></label><label>Out <input type="number" step="0.01" min="0" aria-label="Precise source out"></label><button type="button" class="edit-apply">Apply</button></div></details></div></div>'+
-   '<footer class="edit-toolbar"><button type="button" class="edit-trim">Trim</button><button type="button" class="edit-split">Split</button><button type="button" class="edit-duplicate">Duplicate</button><button type="button" class="edit-remove">Remove</button><button type="button" class="edit-add-source">Add source</button><button type="button" class="edit-commit">Add to sequence</button><button type="button" class="edit-save">Save composition</button></footer><p class="edit-status" role="status"></p>';
-  workbench.prepend(panel);
+   '<footer class="edit-toolbar"><button type="button" class="edit-trim">Trim</button><button type="button" class="edit-split">Split</button><button type="button" class="edit-duplicate">Duplicate</button><button type="button" class="edit-remove">Remove</button><button type="button" class="edit-add-source">Add source</button><button type="button" class="edit-commit">Add to sequence</button><button type="button" class="edit-discard">Discard pending source</button><button type="button" class="edit-save">Save composition</button></footer><p class="edit-requirement"></p><p class="edit-status" role="status"></p>';
+  (host||workbench).prepend(panel);
   const $e=s=>panel.querySelector(s), el=(tag,cls)=>{const n=document.createElement(tag);n.className=cls;return n};
   const surface=$e('.edit-surface'),strip=$e('.edit-source-strip'),samples=$e('.edit-samples'),track=$e('.edit-track'),ruler=$e('.edit-ruler'),inner=$e('.edit-track-inner'),scroll=$e('.edit-scroll');
   let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,selectionPage=0;
@@ -2903,11 +3040,13 @@ function openCompositionSource(asset,interval,poster=null){
    $e('.edit-start').textContent=x?fmt(x.start)+' IN':'';
    $e('.edit-end').textContent=x?fmt(x.end)+' OUT':'';
    $e('.edit-commit').hidden=!pending;$e('.edit-commit').disabled=busy;
+   $e('.edit-discard').hidden=!pending;$e('.edit-discard').disabled=busy;
    $e('.edit-remove').disabled=busy||!current||!!pending;
    $e('.edit-trim').disabled=busy||!x;
    $e('.edit-split').disabled=busy||!!pending||!current||position-current.start<.01||current.end-position<.01;
    $e('.edit-duplicate').disabled=busy||!!pending||!current;
    $e('.edit-save').disabled=busy||!!pending||compositionTray.length<2||new Set(compositionTray.map(i=>i.asset.asset_id)).size<2;
+   $e('.edit-requirement').textContent=new Set(compositionTray.map(i=>i.asset.asset_id)).size<2?'Save requires at least two distinct source recordings.':'';
    $e('.edit-precision').hidden=!x;
    strip.hidden=!pending;
    positionTrimOverlay();
@@ -3159,7 +3298,9 @@ function openCompositionSource(asset,interval,poster=null){
    if(next)select(next);else{++epoch;viewer?.clearImmersive?.();viewer=null;current=null;surface.replaceChildren();const n=el('span','edit-view-empty');n.textContent='Add a source to begin';surface.append(n);frames=[];controls();paintTrack()}
    status('Clip removed')
   };
-  $e('.edit-add-source').onclick=()=>{selectAssetSection('asset-library');$('asset-library').scrollIntoView({block:'start'})};
+  $e('.edit-add-source').onclick=()=>{if(panel.closest('#view-media-first')){MediaFirst.go('discover');return}selectAssetSection('asset-library');$('asset-library').scrollIntoView({block:'start'})};
+  $e('.edit-discard').onclick=()=>{if(!pending||busy)return;pending=null;const next=compositionTray[0];
+   if(next)select(next);else{++epoch;viewer?.clearImmersive?.();viewer=null;current=null;surface.replaceChildren();frames=[];controls();paintTrack()}status('Pending source discarded')};
   $e('.edit-commit').onclick=async()=>{
    const x=pending;if(!x||busy)return;
    busy=true;controls();
@@ -3172,10 +3313,11 @@ function openCompositionSource(asset,interval,poster=null){
   };
   $e('.edit-save').onclick=async()=>{
    if(busy||pending||compositionTray.length<2)return;
+   const name=$e('.edit-project-name').value.trim();if(!name){status('Enter a production name before saving');return}
    busy=true;controls();
    try{
     const source_trims=compositionTray.map(x=>x.start===x.baseStart&&x.end===x.baseEnd?null:{start:Math.round(x.start*1e6),end:Math.round(x.end*1e6)});
-    await requestBridge('/api/media/compositions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'My composition',selection_ids:compositionTray.map(x=>x.id),source_trims})});
+    const saved=await requestBridge('/api/media/compositions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,selection_ids:compositionTray.map(x=>x.id),source_trims})});if(panel.closest('#view-media-first'))MediaFirst.saved(saved);
     compositionTray.splice(0);pending=null;current=null;++epoch;viewer?.clearImmersive?.();viewer=null;surface.replaceChildren();frames=[];paintTrack();status('Draft saved');await loadCompositionDrafts()
    }catch(error){status('Draft could not be saved: '+error.message)}
    finally{busy=false;controls()}
@@ -3186,12 +3328,18 @@ function openCompositionSource(asset,interval,poster=null){
     zoom=clamp(zoom+change,1,8);paintTrack();scroll.scrollLeft=center*inner.clientWidth-scroll.clientWidth/2}
   }
   document.addEventListener('visibilitychange',()=>{if(document.hidden)viewer?.stopImmersive?.()});
-  panel.select=(a,range,p)=>{if(busy)return;const duration=Number(a.duration);if(!(duration>0))return;
+  panel.addSaved=(clip)=>{
+   if(busy||pending||!clip?.clip_id||!clip.asset_id||!clip.revision||!(clip.end>clip.start)){if(pending)status('Add or discard the pending source first');return}
+   const x={id:clip.clip_id,asset:{asset_id:clip.asset_id,revision:clip.revision,source:'apple_photos',media_type:'video',filename:clip.name},
+    name:clip.name,start:clip.start,end:clip.end,baseStart:clip.start,baseEnd:clip.end,poster:null};
+   compositionTray.push(x);select(x);status('Kept interval added to sequence')
+  };
+  panel.select=(a,range,p)=>{if(busy)return;if(pending){status('Add or discard the pending source first');return}const duration=Number(a.duration);if(!(duration>0))return;
    const start=clamp(Number(range?.start??0),0,duration),end=clamp(Number(range?.end??Math.min(duration,30)),start,duration);
    if(end<=start)return;select({asset:{...a},name:a.filename,start,end,poster:validPoster(p)?p:null},true);status('Review source interval')
   };
  }
- panel.select(asset,interval,poster);selectAssetSection('asset-workbench');panel.scrollIntoView({block:'start',behavior:'smooth'});
+ if(host){host.prepend(panel);if(asset)panel.select(asset,interval,poster)}else{if(panel.closest('#view-media-first'))workbench.prepend(panel);if(asset)panel.select(asset,interval,poster);selectAssetSection('asset-workbench');panel.scrollIntoView({block:'start',behavior:'smooth'})}
 }
 function addSeedDiscovery(body,asset,card){
  const button=document.createElement('button');button.type='button';button.className='btn small';button.textContent='Find related scenes';
@@ -3254,7 +3402,7 @@ function mediaAssetCard(asset,selection=null,presentation='browse'){
   }
   card.contextLongText.textContent=desc;card.contextDetails.hidden=false
  }else if(card.contextDetails)card.contextDetails.hidden=true;concepts.textContent=data.context?.keywords?.length?'Generated descriptive keywords · '+data.context.keywords.join(' · '):data.context?.concept_candidates?.length?'Inferred candidates · '+data.context.concept_candidates.slice(0,6).join(' · ')+' · not publication keywords':'';concepts.hidden=!concepts.textContent;coverage.textContent=asset.coverage_label||(data.context?.description?'Semantic context available':data.context?.concept_candidates?.length?'Visual concepts available':data.perception_state==='completed'?'Visual indexed · concepts inconclusive':'Visual: '+(data.perception_state||'metadata available')+' · deeper context not yet requested');if(card.semanticEvidence)card.semanticEvidence.remove();if(review||historical){const evidence=document.createElement('details');evidence.className='media-evidence';const label=document.createElement('summary');label.textContent=review?'Sampled description · alternatives require review':'Previous revision · not verified against current video';evidence.append(label);if(review){for(const candidate of data.context.description_candidates||[]){const p=document.createElement('p');p.textContent=candidate.value;evidence.append(p)}}if(historical){const p=document.createElement('p');p.textContent=historical.description;const k=document.createElement('p');k.textContent='Historical keywords · '+(historical.keywords||[]).join(' · ');evidence.append(p,k);if(!desc)evidence.open=true}body.append(evidence);card.semanticEvidence=evidence;if(review)coverage.textContent='Sampled context · review competing descriptions';if(historical&&!desc)coverage.textContent='Prior description retained · current revision awaiting hydration'} };card.updateContext(asset);if(asset.media_type!=='image'){const total=Number(asset.duration);if(Number.isFinite(total)&&total>0){const timeline=makeStoryTimeline({start:interval?.start??0,end:interval?.end??total,duration:total,full_source:!interval});body.insertBefore(timeline,description);card.sourceTimeline=timeline}}card.append(visual,body);card.mediaBody=body;attachImmersiveMedia(card,visual,image,{variant:asset.media_type==='image'?'image':'asset',label:asset.filename,bounds:interval||(asset.duration>0?{start:0,end:asset.duration}:null),source:{asset_id:asset.asset_id,revision:asset.revision},semanticTitle:()=>title.textContent,
-  openStream:asset.source==='apple_photos'&&asset.media_type!=='image'?(ask,at)=>{const start=at??interval?.start??0,end=interval?.end??(Number(asset.duration)>0?Number(asset.duration):null);return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
+  openStream:asset.source==='apple_photos'&&asset.media_type!=='image'?(ask,at,until)=>{const start=at??interval?.start??0,maximum=Number(asset.duration)>0?Number(asset.duration):null,limit=interval?.end??maximum,end=Number.isFinite(until)?Math.min(maximum??until,until):limit;return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
   acquireFrames:asset.source==='apple_photos'&&asset.media_type!=='image'?async()=>{
    const data=await sharedPreviewFrames(mediaPreviewKey('asset',asset.asset_id,asset.revision),'/api/assets/'+asset.asset_id+'/preview-frames?revision='+encodeURIComponent(asset.revision));
    if(card.isConnected&&data.frames?.length)card.setPreviewFrames(selectedFrames(data.frames))
@@ -3388,7 +3536,7 @@ function mediaAssetCard(asset,selection=null,presentation='browse'){
   lazyMediaObserver.observe(card);return card
 }
 let refreshingMediaContext=false;
-setInterval(async()=>{if(refreshingMediaContext||document.hidden||($('view-assets').classList.contains('hidden')&&$('view-library').classList.contains('hidden')))return;const cards=[...visibleMediaCards].filter(c=>c.isConnected&&c.sourceId).slice(0,16);if(!cards.length)return;refreshingMediaContext=true;try{const data=await requestBridge('/api/media/card-context?asset_ids='+[...new Set(cards.map(c=>c.sourceId))].join(','));for(const asset of data.assets)for(const card of cards)if(card.isConnected&&card.sourceId===asset.asset_id)card.updateContext(asset)}catch{}finally{refreshingMediaContext=false}},15000);
+setInterval(async()=>{if(refreshingMediaContext||document.hidden||($('view-assets').classList.contains('hidden')&&$('view-library').classList.contains('hidden')&&$('view-media-first').classList.contains('hidden')))return;const cards=[...visibleMediaCards].filter(c=>c.isConnected&&c.sourceId).slice(0,16);if(!cards.length)return;refreshingMediaContext=true;try{const data=await requestBridge('/api/media/card-context?asset_ids='+[...new Set(cards.map(c=>c.sourceId))].join(','));for(const asset of data.assets)for(const card of cards)if(card.isConnected&&card.sourceId===asset.asset_id)card.updateContext(asset)}catch{}finally{refreshingMediaContext=false}},15000);
 function semanticMatchCard(match){
  const asset={asset_id:match.asset_id,revision:match.revision,filename:match.filename,source:match.provider,coverage_label:match.observation.coverage==='poster_only'?(match.observation.predicate==='visible_poster_description'?'Poster description match · no known timestamp':'Poster visual match · no known timestamp'):match.observation.coverage==='ordered_sampled_frames'?'Sampled video sequence match · experimental':match.observation.coverage==='metadata_only'?'Source metadata match':'Indexed semantic observation',geometry:match.geometry,duration:match.duration,media_type:'video',context:{description:match.observation.coverage!=='ordered_sampled_frames'&&typeof match.observation.value==='string'?match.observation.value:''},privacy:{visibility:match.visibility}};
  const card=mediaAssetCard(asset);card.dataset.variant='semantic';const contents=card.mediaBody;const total=Number(match.duration),start=Number(match.observation.start_seconds),end=Number(match.observation.end_seconds);if(Number.isFinite(total)&&total>0&&Number.isFinite(start)&&Number.isFinite(end)&&start>=0&&end>start&&end<=total&&['sampled_frames','ordered_sampled_frames'].includes(match.observation.coverage)){const timeline=makeStoryTimeline({start,end,duration:total});if(card.sourceTimeline)card.sourceTimeline.replaceWith(timeline);else contents.prepend(timeline);card.sourceTimeline=timeline;
@@ -4450,7 +4598,7 @@ const stageIds=['signin','enroll','connect','waiting','sync','error'];
 let setupToken=new URLSearchParams(location.hash.slice(1)).get('setup')||'';
 if(setupToken)history.replaceState(null,'',location.pathname+location.search);
 function showStage(stage){closeMetadataInspector();$('onboarding-settings').classList.toggle('hidden',stage==='signin'||stage==='enroll');document.documentElement.classList.add('onboarding-active');for(const id of stageIds)$(id+'-stage').classList.toggle('hidden',id!==stage);if(stage!=='waiting'){$('portal-browser').removeAttribute('src')}if(stage==='signin'||stage==='enroll')document.documentElement.classList.add('locked');else document.documentElement.classList.remove('locked')}
-function showApp(){document.documentElement.classList.remove('locked','onboarding-active');if(initialLanding){switchView('portfolio');initialLanding=false;void testBridge()}}
+function showApp(){document.documentElement.classList.remove('locked','onboarding-active');if(initialLanding){switchView('media-first');initialLanding=false;void testBridge()}}
 function showError(text){$('onboarding-error').textContent=text;$('onboarding-error').classList.remove('hidden')}
 function clearError(){$('onboarding-error').classList.add('hidden')}
 async function openLogin(){settingsMode=false;clearError();try{const r=await requestBridge('/auth/login',{method:'POST'});applyPortalState(r);if(r.state!=='awaiting_login'){toast(r.message||'BlackBox connection is paused',true);return}showStage('waiting');$('portal-browser').src=r.browser_url;$('portal-browser-link').href=r.browser_url}catch(e){showError(e.message)}}
@@ -4507,6 +4655,389 @@ $('portal-config-load').onclick=async()=>{try{$('portal-config').value=JSON.stri
 $('portal-config-save').onclick=async()=>{try{await requestBridge('/api/portal/config',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(JSON.parse($('portal-config').value))});toast('Settings saved')}catch(e){toast(e.message,true)}};
 $('create-invitation').onclick=async()=>{try{const r=await requestBridge('/auth/operator/invitations',{method:'POST'});$('invitation-link').value=location.origin+'/#setup='+encodeURIComponent(r.token);$('invitation-link').classList.remove('hidden');$('invitation-link').select();try{await navigator.clipboard.writeText($('invitation-link').value);toast('Private invitation copied. It expires in thirty minutes.')}catch{toast('Copy this private invitation. It expires in thirty minutes.')}}catch(e){toast(e.message,true)}};
 if(!window.PREVIEW_MODE && /^https?:$/.test(location.protocol)){showStage(setupToken?'enroll':'signin');if(!setupToken)refreshPortal();let nextPoll;async function pollPortal(){if(!setupToken&&!document.hidden&&companionAuthorized&&!authSubmitting)await refreshPortal();nextPoll=setTimeout(pollPortal,['synchronizing','awaiting_login'].includes(portalStatus?.state)?3000:30000)}nextPoll=setTimeout(pollPortal,3000);document.addEventListener('visibilitychange',()=>{if(!document.hidden&&companionAuthorized&&!authSubmitting)refreshPortal()})}
+// Parallel presentation. The legacy workspace and its media owners remain available.
+const MediaFirst=(()=>{
+ const root=$('view-media-first'),content=$('mf-content'),nav=$('mf-nav');
+ const picks=new Map(),reviewRanges=new Map();let reviewQueue=[],queueIndex=0,cardSlots=new Map(),relatedRows=null,pendingReview=false;
+ let stage='home',active=false,epoch=0,query='',page=0,items=[],selected=null,
+     origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
+ const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
+ function moveMedia(parent,node,before=null){
+  if(parent.moveBefore&&node.isConnected&&parent.isConnected){parent.moveBefore(node,before);return}
+  const video=node.querySelector('video:not([hidden])'),wasPlaying=video&&!video.paused;
+  parent.insertBefore(node,before);
+  if(wasPlaying)void video.play().catch(()=>{})
+ }
+ const button=(text,action,cls='mf-button')=>{const n=el('button',cls,text);n.type='button';n.onclick=action;return n};
+ const status=(parent,text)=>{const n=el('p','mf-muted',text);n.setAttribute('role','status');parent.append(n);return n};
+ function icon(name){
+  const paths={production:'M3 9h18v11H3z M3 9l16-5-1-3L2 6z M7 5l3 3 M13 3l3 3',
+   stock:'M3 20h18 M5 16v-4 M10 16V9 M15 16v-5 M20 16V6 M4 9l6-4 5 3 6-6',
+   library:'M3 4h4v16H3z M9 4h4v16H9z M15 5l4-1 4 15-4 1z'};
+  const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
+  svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
+  for(const [key,value] of Object.entries({d:paths[name],fill:'none',stroke:'currentColor','stroke-width':'1.7','stroke-linecap':'round','stroke-linejoin':'round'}))path.setAttribute(key,value);
+  svg.append(path);return svg
+ }
+ const heading=(kicker,title,description)=>{content.append(el('p','mf-kicker',kicker),el('h1','',title));if(description)content.append(el('p','mf-muted',description))};
+ function disposeDraft(){
+  draftEpoch++;
+  if(draftPanel){draftPanel.querySelectorAll('video').forEach(v=>v.pause());draftPanel.querySelectorAll('.mf-render').forEach(d=>d.open=false)}
+  if(draftPanel&&draftHome?.isConnected)draftHome.replaceWith(draftPanel);
+  draftPanel=null;draftHome=null
+ }
+ function returnCard(){
+  reviewEvents?.abort();reviewEvents=null;
+  if(reviewCard&&origin?.isConnected){moveMedia(origin.parentNode,reviewCard,origin);origin.remove()}
+  else if(reviewCard){reviewCard.stopImmersive?.();lazyMediaObserver.unobserve(reviewCard);visibleMediaCards.delete(reviewCard);reviewCard.clearMedia?.()}
+  reviewCard=null;origin=null
+ }
+ function clearGrid(){
+  returnCard();
+  for(const box of content.querySelectorAll('.mf-card-host'))resetMediaCollection(box)
+  cardSlots.clear()
+ }
+ function parkComposer(){
+  if(composePanel&&$('asset-workbench')&&composePanel.parentElement!==$('asset-workbench')){
+   composePanel.querySelector('.edit-viewer-card')?.stopImmersive?.();$('asset-workbench').prepend(composePanel)
+  }
+ }
+ function backToDiscovery(){
+  if(stage!=='review')return go('discover');
+  const card=reviewCard;returnCard();content.querySelector('.mf-review')?.remove();
+  const temporary=card?.closest('[data-queue-temp]');if(temporary){resetMediaCollection(temporary);temporary.remove()}
+  for(const [node,wasHidden] of discoveryNodes)node.hidden=wasHidden;
+  const h=content.querySelector('h1');if(h)h.textContent='Discover footage';
+  stage='discover';epoch++;nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage==='discover'?'page':'false'));
+  window.scrollTo({top:discoveryScroll,behavior:'instant'});card?.closest('.mf-tile')?.querySelector('button.mf-tile-title')?.focus({preventScroll:true})
+ }
+ const pickKey=a=>[a.asset_id,a.revision,a.observation?.start_seconds??'',a.observation?.end_seconds??''].join(':');
+ function makeCard(a){
+  const o=a.observation,temporal=['sampled_frames','ordered_sampled_frames','evidence_interval'].includes(o?.coverage)&&
+   Number.isFinite(a.duration)&&Number.isFinite(o.start_seconds)&&Number.isFinite(o.end_seconds)&&o.start_seconds>=0&&o.end_seconds>o.start_seconds&&o.end_seconds<=a.duration;
+  const range=temporal?{asset_id:a.asset_id,revision:a.revision,start_us:Math.round(o.start_seconds*1e6),end_us:Math.round(o.end_seconds*1e6)}:null;
+  const card=mediaAssetCard(a,range);card.classList.add('mf-media');
+  const play=card.querySelector('.immersive-tools button[aria-label^="Play original"]');
+  card.addEventListener('click',e=>{if(e.target.closest('button,video,input,summary,a'))return;e.preventDefault();e.stopImmediatePropagation();play?.click()},true);
+  const key=pickKey(a),pick=button('',()=>{
+   if(picks.has(key))picks.delete(key);else picks.set(key,a);
+   paintPicks()
+  },'mf-tile-select');
+  pick.dataset.pickKey=key;pick.textContent=picks.has(key)?'✓':'+';pick.setAttribute('aria-pressed',String(picks.has(key)));pick.setAttribute('aria-label','Select '+semanticMediaTitle(a.context,a.filename));
+  card.querySelector('.media-visual').append(pick);return card
+ }
+ function paintPicks(){
+  content.querySelectorAll('.mf-tile-select').forEach(b=>{const on=picks.has(b.dataset.pickKey);b.textContent=on?'✓':'+';b.setAttribute('aria-pressed',String(on))});
+  const bar=content.querySelector('.mf-pick-bar');if(bar){bar.hidden=!picks.size;bar.querySelector('strong').textContent=picks.size+' selected'}
+ }
+ function openQueue(index){
+  if(index<0||index>=reviewQueue.length)return;
+  if(stage==='review')backToDiscovery();
+  queueIndex=index;const a=reviewQueue[index],key=pickKey(a);
+  let slot=cardSlots.get(key);
+  if(!slot?.card?.isConnected){
+   const host=el('div','mf-card-host');host.dataset.queueTemp='true';host.hidden=true;
+   const grid=content.querySelector('.mf-grid');if(!grid)return;
+   const card=makeCard(a);host.append(card);grid.append(host);slot={card,host}
+  }
+  openReview(a,slot.card,slot.host,true)
+ }
+ function go(next){
+  if(next==='discover'&&stage==='review'){backToDiscovery();return}
+  if(next==='review'&&stage==='review')return;
+  parkComposer();
+  if(stage==='review'&&next!=='review'){reviewCard?.stopImmersive?.();returnCard()}
+  disposeDraft();clearGrid();stage=next;epoch++;content.replaceChildren();
+  nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage===(next==='keeps'?'home':next)?'page':'false'));
+  if(next==='home')home();else if(next==='discover')void discover();
+  else if(next==='review')review();else if(next==='compose')compose();else if(next==='deliver')void deliver();else if(next==='keeps')void keeps();
+  window.scrollTo({top:0,behavior:'instant'})
+ }
+ function show(){if(active)return;active=true;root.hidden=false;go('home')}
+ function hide(){if(!active)return;root.querySelector('.mf-menu').open=false;parkComposer();active=false;epoch++;reviewCard?.stopImmersive?.();disposeDraft();clearGrid();root.hidden=true}
+ async function home(){
+  heading('Workspace / Home','What are we making?','Discover the possibilities within your footage.');
+  const actions=el('div','mf-home-actions');
+  const action=(title,desc,mark,fn,primary=false)=>{const b=button('',fn,'mf-action'+(primary?' mf-action-primary':'')),i=el('span','mf-action-icon');i.append(icon(mark));b.append(i,el('strong','',title),el('small','',desc));return b};
+  actions.append(action('Create a production','Find recordings and build a video.','production',()=>{destination='personal_story';relatedRows=null;go('discover')},true),
+   action('Monetize footage','Prepare stock clips','stock',()=>{destination='blackbox_stock';query='';page=0;relatedRows=null;go('discover')}),
+   action('Explore library','Rediscover media','library',()=>{query='';page=0;relatedRows=null;go('discover')}));
+  const section=el('div','mf-section-heading');section.append(el('h2','','Continue working'),button('All projects',()=>go('deliver'),'mf-link'));
+  content.append(actions,section);
+  const list=el('div','mf-recent');content.append(list);status(list,'Loading saved productions…');const g=epoch;
+  content.append(button('Kept intervals',()=>go('keeps'),'mf-link'));
+  try{const r=await requestBridge('/api/media/compositions');if(g!==epoch)return;list.replaceChildren();
+   if(!r.compositions?.length){status(list,'No saved productions yet. Start by discovering footage.');return}
+   for(const c of r.compositions.slice(0,8)){
+    const b=button('',()=>{savedRevision=c.revision_id;go('deliver')},'mf-recent-row');
+    const thumb=el('span','mf-placeholder','▤'),source=c.content?.timeline?.[0]?.source;
+    if(/^[a-f0-9]{64}$/.test(source?.asset_id||'')&&typeof source.revision==='string'){
+     void photoPoster(source.asset_id,source.revision).then(p=>{if(p.state==='ready'&&p.jpeg){const image=el('img');image.alt='';image.src='data:image/jpeg;base64,'+p.jpeg;thumb.replaceChildren(image)}}).catch(()=>{})
+    }
+    const count=new Set((c.content?.timeline||[]).map(x=>x.source?.asset_id).filter(Boolean)).size;
+    b.append(thumb,el('span','',c.name||'Saved production'),
+     el('small','',((c.content?.duration||0)/1e6).toFixed(1)+'s · '+count+' sources · '+(c.source_stale?'Source changed':'Saved draft')),el('span','mf-chevron','›'));list.append(b)
+   }
+  }catch(e){if(g===epoch){list.replaceChildren();status(list,e.message)}}
+ }
+ async function keeps(){
+  heading('Workspace / Home','Kept intervals','Saved source selections remain linked to their exact revisions.');
+  const list=el('div','mf-recent');content.append(list);status(list,'Loading kept intervals…');const g=epoch;
+  try{
+   const r=await requestBridge('/api/media/clips');if(g!==epoch)return;list.replaceChildren();
+   if(!r.clips?.length){status(list,'No intervals kept yet. Review footage to keep a selection.');return}
+   for(const clip of r.clips){
+    const row=el('div','mf-keep-row');row.append(el('strong','',clip.name),
+     el('small','mf-muted',Number(clip.start).toFixed(2)+'–'+Number(clip.end).toFixed(2)+'s'),
+     button('Add to project',()=>{pendingSaved=clip;go('compose')}));
+    row.append(editRecipeEditor(clip));list.append(row)
+   }
+  }catch(e){if(g===epoch){list.replaceChildren();status(list,e.message)}}
+ }
+ async function discover(){
+  cardSlots=new Map();
+  heading('Workspace / Discover','Discover footage','Browse recordings or search their indexed evidence.');
+  const form=el('form','mf-search'),input=el('input');input.type='search';input.placeholder='Search what happens in your footage';input.value=query;input.setAttribute('aria-label','Search footage');
+  const submit=el('button','mf-button','Search');submit.type='submit';form.append(input,submit);content.append(form);
+  form.onsubmit=e=>{e.preventDefault();query=input.value.trim();page=0;relatedRows=null;go('discover')};
+  const info=status(content,'Loading footage…'),grid=el('div','mf-grid');content.append(grid);
+  const pager=el('nav','mf-pager');pager.setAttribute('aria-label','Footage pages');content.append(pager);
+  const bar=el('div','mf-pager mf-pick-bar');bar.hidden=true;
+  bar.append(el('strong'),button('Clear selection',()=>{picks.clear();paintPicks()}),
+   button('Review selected footage',()=>{reviewQueue=[...picks.values()];openQueue(0)},'mf-button mf-primary'));content.append(bar);
+  const g=epoch;
+  try{
+   let rows,more=false;
+   if(relatedRows){
+    rows=relatedRows;info.textContent=rows.length+' related candidates · shared evidence, event unverified';
+    const clear=button('Return to library',()=>{relatedRows=null;query='';page=0;go('discover')},'mf-link');form.after(clear);
+   }else if(query){
+    const r=await requestBridge('/api/media/search?media_type=video&query='+encodeURIComponent(query));
+    rows=(r.matches||[]).map(m=>({asset_id:m.asset_id,revision:m.revision,filename:m.filename,
+      source:m.provider,media_type:'video',duration:m.duration,geometry:m.geometry,
+      context:{description:typeof m.observation?.value==='string'?m.observation.value:''},observation:m.observation}));
+    more=rows.length>12;info.textContent=rows.length+' indexed matches'+(r.degraded_reason?' · keyword results':'')
+   }else{
+    const r=await requestBridge('/api/assets?media_type=video&query=&offset='+page*12);
+    rows=r.assets||[];more=rows.length>12;info.textContent='Available recording references'
+   }
+   if(g!==epoch)return;
+   items=rows;
+   const visible=(query||relatedRows)?rows.slice(page*12,page*12+12):rows.slice(0,12);
+   if(!visible.length)status(grid,'No matching footage. Try another search or open the legacy library.');
+   for(const a of visible){
+    if(!a.asset_id||!a.revision||!a.filename)continue;
+    const host=el('div','mf-tile'),media=el('div','mf-card-host'),card=makeCard(a);
+    media.append(card);cardSlots.set(pickKey(a),{card,host:media});
+    const title=semanticMediaTitle(a.context,a.filename);
+    const open=button(title,()=>openReview(a,card,media), 'mf-tile-title');
+    host.append(media,open,el('small','mf-muted',a.observation?.coverage==='poster_only'?'Poster evidence · no timestamp':a.observation?.coverage==='evidence_interval'?'Indexed review interval':a.observation?'Indexed evidence':'Recording reference'));
+    grid.append(host);
+    // The shared observer only hydrates visible cards; no original is acquired.
+   }
+   paintPicks();
+   if(query||relatedRows){
+    const count=Math.ceil(rows.length/12);
+    pager.append(button('Previous',()=>{page--;go('discover')}),el('span','mf-muted',(page+1)+' / '+Math.max(1,count)),button('Next',()=>{page++;go('discover')}));
+    pager.firstChild.disabled=page===0;pager.lastChild.disabled=page+1>=count
+   }else{
+    pager.append(button('Previous',()=>{page--;go('discover')}),el('span','mf-muted','Page '+(page+1)),button('Next',()=>{page++;go('discover')}));
+    pager.firstChild.disabled=page===0;pager.lastChild.disabled=!more
+   }
+   if(pendingReview){pendingReview=false;reviewQueue=picks.size?[...picks.values()]:selected?[selected]:[];if(reviewQueue.length)openQueue(0)}
+  }catch(e){if(g===epoch)info.textContent='Footage unavailable · '+e.message}
+ }
+ function openReview(a,card,host,queued=false){
+  if(!queued){reviewQueue=[a];queueIndex=0}
+  discoveryScroll=window.scrollY;selected=a;reviewCard=card;selectedPoster=card.querySelector('.media-visual img')?.getAttribute('src')||null;origin=document.createComment('Return to discovery slot');card.before(origin);
+  const o=a.observation,total=Number(a.duration);
+  const temporal=['sampled_frames','ordered_sampled_frames','evidence_interval'].includes(o?.coverage)&&Number.isFinite(o.start_seconds)&&Number.isFinite(o.end_seconds)&&o.start_seconds>=0&&o.end_seconds>o.start_seconds&&o.end_seconds<=total;
+  selection={...(reviewRanges.get(pickKey(a))||{start:temporal?o.start_seconds:0,end:temporal?o.end_seconds:Math.min(total||0,30)})};
+  // Keep the discovery DOM mounted so the same player and source identity can return.
+  stage='review';epoch++;content.hidden=false;
+  discoveryNodes=[...content.children].filter(n=>n.tagName!=='H1').map(n=>[n,n.hidden]);
+  discoveryNodes.forEach(([n])=>n.hidden=true);
+  const h=content.querySelector('h1');if(h)h.textContent='Review footage';
+  nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage==='review'?'page':'false'));
+  review()
+ }
+ function review(){
+  if(!selected||!reviewCard){go('discover');return}
+  const shell=el('section','mf-review');content.append(shell);
+  const back=button('‹ Back to discovery',backToDiscovery,'mf-link');shell.append(back);
+  if(reviewQueue.length>1){
+   const nav=el('div','mf-review-queue'),prev=button('Previous',()=>openQueue(queueIndex-1)),next=button('Next',()=>openQueue(queueIndex+1));
+   prev.disabled=queueIndex===0;next.disabled=queueIndex===reviewQueue.length-1;
+   nav.append(prev,el('span','mf-muted',(queueIndex+1)+' / '+reviewQueue.length),next);shell.append(nav)
+  }
+  const slot=el('div','mf-review-media');shell.append(slot);moveMedia(slot,reviewCard);
+  const total=Number(selected.duration);
+  const title=semanticMediaTitle(selected.context,selected.filename);
+  const context=el('div','mf-review-context');shell.append(context);
+  context.append(el('h2','',title),el('p','mf-muted','Source preview · playback requires source permission'));
+  if(destination==='blackbox_stock')context.append(el('p','mf-muted','Stock requires an independent interval and separate commercial rights review.'));
+  const fields=el('div','mf-interval'),note=el('p','mf-muted');
+  const inputs=[];
+  for(const [key,label] of [['start','In (seconds)'],['end','Out (seconds)']]){
+   const wrap=el('label','',label),input=el('input');input.type='number';input.min='0';input.max=String(total);input.step='.01';input.value=String(selection[key]);wrap.append(input);fields.append(wrap);inputs.push(input);
+   input.oninput=()=>{selection[key]=input.valueAsNumber;reviewRanges.set(pickKey(selected),{...selection});update()}
+  }
+  const range=el('div','mf-range'),handles=[];
+  for(const [key,label] of [['start','Selection start'],['end','Selection end']]){
+   const handle=el('input');handle.type='range';handle.min='0';handle.max=String(total||0);handle.step='.01';handle.setAttribute('aria-label',label);
+   handle.oninput=()=>{
+    const value=handle.valueAsNumber;
+    if(key==='start')selection.start=Math.min(value,selection.end-.01);
+    else selection.end=Math.max(value,selection.start+.01);
+    selection.start=Math.max(0,selection.start);selection.end=Math.min(total,selection.end);
+    inputs[key==='start'?0:1].value=String(selection[key]);reviewRanges.set(pickKey(selected),{...selection});update()
+   };
+   range.append(handle);handles.push(handle)
+  }
+  const rangeLabels=el('div','mf-range-labels');rangeLabels.append(el('span','','0.00s'),el('span','',Number(total||0).toFixed(2)+'s'));
+  const scrub=el('input','mf-scrub');scrub.type='range';scrub.min='0';scrub.max=String(total||0);scrub.step='.01';scrub.value=String(selection.start);scrub.hidden=true;scrub.setAttribute('aria-label','Source playhead');
+  scrub.oninput=()=>{reviewCard?.seekImmersive?.(Number(scrub.value))};
+  const actions=el('div','mf-review-actions'),message=el('p','mf-muted');message.setAttribute('role','status');
+  const keep=button('Keep interval',async()=>{if(!valid())return;keep.disabled=true;
+   try{await requestBridge('/api/media/clips',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:selected.asset_id,revision:selected.revision,start:selection.start,end:selection.end,name:title.slice(0,100)})});message.textContent='Interval kept in saved selections.'}
+   catch(e){message.textContent=e.message}finally{keep.disabled=!valid()}
+  });
+  const add=button('Add to project',()=>{if(valid()){pendingAdd=true;go('compose')}},'mf-button mf-primary');
+  function valid(){return Number.isFinite(total)&&Number.isFinite(selection.start)&&Number.isFinite(selection.end)&&selection.start>=0&&selection.end>selection.start&&selection.end<=total&&!reviewCard?.sourceStale}
+  function update(){
+   keep.disabled=add.disabled=playRange.disabled=!valid();note.textContent=valid()?(selection.end-selection.start).toFixed(2)+' seconds selected':'Choose a valid source interval';
+   handles[0].value=String(selection.start||0);handles[1].value=String(selection.end||0);
+   range.style.setProperty('--in',(total>0?Math.max(0,Math.min(100,selection.start/total*100)):0)+'%');
+   range.style.setProperty('--out',(total>0?Math.max(0,Math.min(100,selection.end/total*100)):0)+'%')
+  }
+  reviewEvents=new AbortController();reviewCard.addEventListener('companion:playback',onPlayback,{signal:reviewEvents.signal});
+  function onPlayback(e){if(e.detail?.asset_id===selected?.asset_id&&Number.isFinite(e.detail.source_seconds)){
+   scrub.hidden=['closed','error'].includes(e.detail.state);scrub.value=String(e.detail.source_seconds);
+   if(e.detail.state==='time'&&e.detail.source_seconds>=selection.end)reviewCard?.pauseImmersive?.()
+  }}
+  // Remove this view's listener when leaving; the shared card keeps its own owner.
+  const playRange=button('Play selected interval',()=>{if(valid())reviewCard?.playImmersiveAt?.(selection.start,selection.end)});
+  const precision=el('details','mf-precision');precision.append(el('summary','','Precise times'),fields);
+  context.append(range,rangeLabels,scrub,note,actions,message,precision);actions.append(add,keep,playRange);update()
+  const details=el('details','mf-precision'),related=button('Find related footage',()=>void findRelated(message));
+  details.append(el('summary','','Source details & evidence'),el('p','mf-muted',selected.filename),
+   el('p','mf-muted','Revision '+selected.revision),el('p','mf-muted',selected.observation?.coverage==='poster_only'?'Poster evidence only; no timestamp.':'Related results are candidates, not verified events.'));
+  if(selected.observation?.excerpt)details.append(el('p','mf-muted',selected.observation.excerpt));
+  details.append(related);
+  context.append(details)
+ }
+ async function findRelated(message){
+  const seed=selected,g=epoch;message.textContent='Checking indexed source evidence…';
+  try{
+   const r=await requestBridge('/api/media/assets/'+encodeURIComponent(seed.asset_id)+'/seed-discovery?revision='+encodeURIComponent(seed.revision)+'&limit=6');
+   if(g!==epoch)return;
+   if(r.seed_asset_id!==seed.asset_id||r.seed_revision!==seed.revision)throw Error('Source revision changed');
+   const ids=(r.sources||[]).map(s=>s.asset_id).filter(id=>/^[a-f0-9]{64}$/.test(id)).slice(0,6);
+   if(!ids.length){message.textContent='No current related evidence · '+String(r.state||'unavailable').replaceAll('_',' ');return}
+   const current=await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.join(',')));
+   if(g!==epoch)return;
+   const rows=[];
+   for(const ref of r.sources.slice(0,6)){
+    const a=(current.assets||[]).find(x=>x.asset_id===ref.asset_id&&x.revision===ref.revision);
+    if(!a||a.media_type!=='video'||!a.filename||!Number.isFinite(a.duration)||a.duration<=0)continue;
+    const ranges=(r.scene_intervals||[]).filter(x=>x.asset_id===a.asset_id&&x.revision===a.revision&&
+     Number.isSafeInteger(x.start_us)&&Number.isSafeInteger(x.end_us)&&x.start_us>=0&&x.end_us>x.start_us&&x.end_us<=a.duration*1e6);
+    if(!ranges.length)rows.push(a);
+    else for(const x of ranges)rows.push({...a,observation:{coverage:'evidence_interval',start_seconds:x.start_us/1e6,end_seconds:x.end_us/1e6,excerpt:x.excerpt}});
+   }
+   if(!rows.length){message.textContent='Related source revisions are unavailable in the current catalog.';return}
+   backToDiscovery();relatedRows=rows;query='';page=0;go('discover')
+  }catch(e){if(g===epoch)message.textContent='Related footage unavailable · '+e.message}
+ }
+ function compose(){
+  heading('Workspace / Compose','Production workspace','Arrange the selected source intervals in the existing sequence editor.');
+  const host=el('div','mf-composer');content.append(host);
+  if(pendingSaved){
+   const clip=pendingSaved;pendingSaved=null;openCompositionSource(null,null,null,host);composePanel=$('composition-builder');composePanel.addSaved(clip)
+  }else if(pendingAdd&&selected&&selection){
+   pendingAdd=false;openCompositionSource(selected,selection,selectedPoster,host);composePanel=$('composition-builder')
+  }else if(composePanel){host.append(composePanel)}
+  else if($('composition-builder')){composePanel=$('composition-builder');host.append(composePanel)}
+  else status(host,'Discover and review footage to add a source.');
+  const controls=el('div','mf-pager');controls.append(button('Discover more footage',()=>go('discover')),button('Saved productions',()=>go('deliver')));content.append(controls)
+ }
+ async function deliver(){
+  heading('Workspace / Delivery','Prepare delivery','Review a saved production and its destination before exporting.');
+  const host=el('div','mf-delivery');content.append(host);const g=epoch;
+  try{
+   const r=await requestBridge('/api/media/compositions');if(g!==epoch)return;
+   const list=el('select','mf-select');list.setAttribute('aria-label','Saved production');
+   for(const c of r.compositions||[]){const option=el('option','',c.name+' · '+((c.content?.duration||0)/1e6).toFixed(1)+'s');option.value=c.revision_id;list.append(option)}
+   if(!list.options.length){status(host,'Save a composition before preparing a delivery.');return}
+   if(savedRevision&&[...list.options].some(o=>o.value===savedRevision))list.value=savedRevision;
+   const preview=el('figure','mf-delivery-preview'),image=el('img'),placeholder=el('div','mf-placeholder','Preview unavailable');
+   image.alt='Source poster for saved production';image.hidden=true;
+   preview.append(image,placeholder,el('figcaption','','Source poster · not a rendered deliverable'));
+   let previewEpoch=0;
+   function paintPreview(){
+    const ticket=++previewEpoch;image.hidden=true;image.removeAttribute('src');placeholder.hidden=false;
+    const c=r.compositions.find(x=>x.revision_id===list.value),source=c?.content?.timeline?.[0]?.source;
+    if(c?.source_stale||!/^[a-f0-9]{64}$/.test(source?.asset_id||'')||typeof source.revision!=='string')return;
+    void photoPoster(source.asset_id,source.revision).then(p=>{
+     if(ticket!==previewEpoch||g!==epoch||p.state!=='ready'||!p.jpeg)return;
+     image.src='data:image/jpeg;base64,'+p.jpeg;image.hidden=false;placeholder.hidden=true
+    }).catch(()=>{})
+   }
+   const load=button('Open production',()=>void openDraft(list.value,g),'mf-button mf-primary');
+   host.append(preview,list,load);paintPreview();
+   const choices=el('div','mf-destinations');host.append(el('h2','','Choose destination'),choices);
+   for(const [id,title,desc,icon] of [
+    ['personal_story','Export video','Save a local landscape deliverable','▣'],
+    ['cdaprod_youtube_long_form','YouTube long-form','Landscape · separate upload approval','▷'],
+    ['cdaprod_youtube_shorts','YouTube Shorts','Portrait · separate upload approval','▷'],
+    ['blackbox_stock','BlackBox stock','Independent interval · commercial rights review','▤']]){
+    const b=button('',()=>{destination=id;paintDestinations();syncDestination()},'mf-destination');
+    b.dataset.destination=id;b.append(el('span','',icon),el('span','',title),el('span','','›'));
+    b.children[1].append(el('small','',desc));choices.append(b)
+   }
+   function paintDestinations(){choices.querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.destination===destination)))}
+   paintDestinations();
+   function syncDestination(){
+    const select=draftPanel?.querySelector('[aria-label="Local delivery destination"]');
+    if(select&&select.value!==destination){select.value=destination;select.dispatchEvent(new Event('change'))}
+   }
+   host.syncDestination=syncDestination;
+   list.onchange=()=>{paintPreview();disposeDraft();host.querySelector('.mf-draft')?.remove()};
+  }catch(e){if(g===epoch)status(host,e.message)}
+ }
+ async function openDraft(revision,g){
+  disposeDraft();content.querySelector('.mf-draft')?.remove();
+  const attempt=++draftEpoch;
+  const box=el('div','mf-draft');content.querySelector('.mf-delivery').append(box);status(box,'Loading saved production…');
+  try{
+   await loadCompositionDrafts();if(g!==epoch||attempt!==draftEpoch)return;
+   const panel=[...$('assets-compositions').querySelectorAll(':scope > details')].find(p=>p.dataset.revisionId===revision);
+   if(!panel)throw Error('Saved production unavailable');
+   draftHome=document.createComment('Saved production return');panel.before(draftHome);draftPanel=panel;
+   box.replaceChildren(panel);panel.classList.add('mf-production-panel');panel.open=true;
+   const render=[...panel.querySelectorAll(':scope > details')].find(d=>d.firstElementChild?.textContent==='Render & deliver');
+   if(render){render.classList.add('mf-render');render.open=true;
+    const sync=()=>content.querySelector('.mf-delivery')?.syncDestination?.();
+    const observer=new MutationObserver(sync);observer.observe(render,{childList:true,subtree:true});
+    render.addEventListener('toggle',()=>{if(!render.open)observer.disconnect()});sync()
+   }
+  }catch(e){if(g===epoch){box.replaceChildren();status(box,e.message)}}
+ }
+ nav.querySelectorAll('[data-stage]').forEach(b=>b.onclick=()=>{
+  const next=b.dataset.stage;
+  if(next==='review'&&stage!=='review'){
+   reviewQueue=picks.size?[...picks.values()]:selected?[selected]:[];
+   if(stage==='discover'&&reviewQueue.length){openQueue(0);return}
+   pendingReview=reviewQueue.length>0;go('discover');return
+  }
+  go(next)
+ });
+ const menu=root.querySelector('.mf-menu');
+ document.addEventListener('click',e=>{if(menu.open&&!menu.contains(e.target))menu.open=false});
+ menu.addEventListener('keydown',e=>{if(e.key==='Escape'){menu.open=false;menu.querySelector('summary').focus()}});
+ return {show,hide,go,saved:r=>{if(r?.revision_id)savedRevision=r.revision_id},isActive:()=>active};
+})();
+
 window.CompanionLibraryHost=Object.freeze({requestBridge,bridgeConfig,resetMediaCollection,mediaAssetCard,assetContextEditor,enqueueMediaCard});
 })();
 </script>

@@ -88,4 +88,44 @@ For each illustration include layout, object semantics, actual query/selector, l
 
 Someone unfamiliar with the backend can open Companion, see meaningful media, play directly within poster bounds, expand without losing context, explore related footage, Keep, build a photographic multi-clip composition, Prepare a destination, review/download validated outputs and recall the work — without needing to learn backend engine vocabulary. All actions remain anchored to real media, existing authorization and revision-aware persistence. Preserve original UX investments. A technically passing backend is insufficient when button placement, shape, space, typography, or player continuity is visually wrong.
 
-**Implementation mandate:** This is a migration contract and initial PR review scaffold. Codex must implement and substantiate each slice through commits and evidence; do not represent this documentation-only seed as completed UI work.
+## PR 51 implementation checkpoint
+
+The hosted dashboard opens the parallel Media workspace after authentication. The
+workspace menu retains legacy routes. Existing APIs, authentication, render grants
+and the native service remain in use. This is not a production or device receipt.
+
+| Surface | Binding and behavior |
+|---|---|
+| Home | `MediaFirst.home` uses `GET /api/media/compositions` for saved productions and revision-bound source thumbnails. |
+| Discovery | `MediaFirst.discover` pages `GET /api/assets` and searches `GET /api/media/search`. Selection retains identities and evidence, not media elements, across pages. |
+| Review | `mediaAssetCard` and `attachImmersiveMedia` retain the same player in review. The bounded browser preview and approval path remain in use. In/out controls select a range; keeping it uses `POST /api/media/clips`. |
+| Composition | `openCompositionSource` moves the existing direct editor into the new surface. Its sequence, trim, reorder, playback and save contracts remain authoritative. Kept intervals can be added by clip ID. |
+| Delivery | Saved revisions and destination choices use existing composition history and `destinationArtifactReview`. Opening a destination does not authorize a render, upload, rights claim or download. |
+| Legacy | The workspace menu retains Portfolio, Asset tools, Media Library, Preparation, Transfers, Account and Settings. |
+
+### Reference and acceptance evidence
+
+The owner supplied five conceptual screen screenshots and a second set showing
+the same screens with binding placeholders. They establish the intended layout
+and interaction hierarchy. These are conversation screenshots, not the original
+cropped PNG package named above; no screenshot is used as product media.
+
+Browser qualification uses generated local video and mocked API responses.
+It checks 320, 390, 430, 768 and 1440 CSS pixels, legacy navigation, in-place
+playback geometry and playhead continuity, selection across pages, kept interval
+recall, and destination selection without execution. It does not establish
+physical iPhone acceptance, real source availability, output fidelity or provider
+upload. Existing rendering, rights and physical-device gates remain Partial.
+Stock eligibility and commercial approval remain separate from destination selection.
+
+Review sheets: [mobile](media-first-mobile-review.png) and
+[desktop](media-first-desktop-review.png). Both show the legacy surface and five
+new surfaces using generated test video and mocked API responses. They are
+browser evidence, not physical-device or production acceptance.
+
+The combined browser and OAuth regression run passed 25 tests:
+`python -m pytest -q tests/test_media_first_browser.py tests/test_youtube_transfer.py tests/test_composition_workspace_browser.py tests/test_spatial_refinement_browser.py tests/test_authentication_browser.py --tb=short`.
+
+The OAuth HTTP fixture uses an in-memory account boundary for upload protocol
+tests and exercises rejected OAuth exchange and consumed state separately. It
+does not fabricate a provider token response or use real credentials.
