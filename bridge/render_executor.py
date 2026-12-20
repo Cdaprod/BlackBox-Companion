@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 import re
+import zipfile
 from types import MappingProxyType
 
 try:
@@ -318,6 +319,45 @@ def encoding_command(plan, inputs, infos):
     command += (['-map','[a]','-c:a','aac','-ar','48000'] if audio else ['-an'])
     command += ['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
     return command
+
+
+def destination_bundle_bytes(path, sha, width, height, review, captions, check):
+    """Stream a local review package without creating another media copy."""
+    class Sink:
+        def __init__(self):self.parts=[];self.position=0
+        def write(self,data):
+            if data:self.parts.append(bytes(data));self.position+=len(data)
+            return len(data)
+        def tell(self):return self.position
+        def seek(self,*args):raise OSError('Streaming archive')
+        def flush(self):pass
+        def drain(self):
+            parts=self.parts;self.parts=[]
+            return parts
+    if captions is not None:
+        expected=review.get('captions')
+        if not expected or len(captions)!=expected['bytes'] or hashlib.sha256(captions).hexdigest()!=expected['sha256']:
+            raise ValueError('Destination caption identity changed')
+    elif review.get('captions') is not None:
+        raise ValueError('Destination captions unavailable')
+    metadata={'schema_version':1,'review':review,'local_video':{
+        'name':'video.mp4','sha256':sha,'bytes':path.stat().st_size,'width':width,'height':height},
+        'publication_authorized':False,'rights_cleared':False,'destination_delivery_verified':False}
+    sink=Sink()
+    with zipfile.ZipFile(sink,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as archive:
+        with archive.open('video.mp4','w',force_zip64=True) as entry, path.open('rb') as source:
+            for part in sink.drain():yield part
+            while True:
+                check()
+                chunk=source.read(64*1024)
+                if not chunk:break
+                entry.write(chunk)
+                for part in sink.drain():yield part
+        for part in sink.drain():yield part
+        if captions is not None:archive.writestr('captions.vtt',captions)
+        archive.writestr('review.json',json.dumps(metadata,sort_keys=True,indent=2,allow_nan=False))
+        for part in sink.drain():yield part
+    for part in sink.drain():yield part
 
 
 class RenderExecutor:

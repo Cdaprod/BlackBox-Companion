@@ -1235,7 +1235,9 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 result.append({'relationship_id':key,**relation,'assets':self.r.native.perception.enrich_cards(sources)})
             except (KeyError,ValueError):
                 continue
-        return {'relationships':result,'coverage':'bounded current indexed assets with saved selections','narrative_evidence':'transcription not implemented','temporal_relationships':'typed capture timestamps unavailable in the current registry'}
+        return {'relationships':result,'coverage':'bounded current indexed assets with saved selections',
+                'narrative_evidence':'Use current authorized speech records for narrative review',
+                'temporal_relationships':'Use capture timeline for provider timestamp comparisons; chronology requires review'}
 
     @staticmethod
     def _contextual_plan(db,key,profile=None,*,current=True,chapter_id=None):
@@ -2288,6 +2290,68 @@ def install(app,production,require_auth):
                     watcher.cancel()
                     await asyncio.gather(watcher,return_exceptions=True)
         return LocalExport()
+
+    @app.post('/api/media/renders/{key}/destination-bundle')
+    def destination_bundle(req:Request,key:str,body:DestinationExport):
+        """Download a reviewed local package. This grants no publication rights."""
+        require_auth(req)
+        if not body.confirmed:raise HTTPException(403,'Explicit local export confirmation required')
+        review=local_destination_review(req,key,body.profile)
+        if review['review_id']!=body.review_id:raise HTTPException(409,'Destination review changed')
+        from fastapi.responses import Response
+        from starlette.concurrency import run_in_threadpool
+        from contextlib import ExitStack
+        import asyncio,threading
+        try:from .render_executor import destination_bundle_bytes
+        except ImportError:from render_executor import destination_bundle_bytes
+        service=executor()
+        class LocalBundle(Response):
+            async def __call__(self,scope,receive,send):
+                stopped=threading.Event()
+                def check():
+                    if stopped.is_set() or service._closing:raise ValueError('Export cancelled')
+                async def disconnect():
+                    while True:
+                        if (await receive())['type']=='http.disconnect':
+                            stopped.set()
+                            return
+                watcher=asyncio.create_task(disconnect())
+                stack=ExitStack()
+                iterator=None
+                try:
+                    try:
+                        path,sha,w,h=await run_in_threadpool(stack.enter_context,
+                            service.destination_export(key,review,check))
+                        captions=None
+                        if review['captions'] is not None:
+                            cap=await run_in_threadpool(stack.enter_context,service.artifact_lease(key,'captions'))
+                            if cap.stat().st_size>4*1024**2:raise ValueError('Caption exceeds limit')
+                            captions=await run_in_threadpool(cap.read_bytes)
+                        iterator=destination_bundle_bytes(path,sha,w,h,review,captions,check)
+                        part=await run_in_threadpool(next,iterator,None)
+                        check()
+                    except (ValueError,OSError,TimeoutError,KeyError):
+                        if not stopped.is_set():await Response(status_code=409)(scope,receive,send)
+                        return
+                    headers=[(b'content-type',b'application/zip'),(b'cache-control',b'private, no-store'),
+                        (b'x-review-id',body.review_id.encode()),
+                        (b'content-disposition',('attachment; filename="'+body.profile+'-'+body.review_id[:12]+'.zip"').encode())]
+                    await send({'type':'http.response.start','status':200,'headers':headers})
+                    while part is not None:
+                        check()
+                        await send({'type':'http.response.body','body':part,'more_body':True})
+                        part=await run_in_threadpool(next,iterator,None)
+                    await send({'type':'http.response.body','body':b'','more_body':False})
+                finally:
+                    stopped.set()
+                    try:
+                        if iterator is not None:await run_in_threadpool(iterator.close)
+                    finally:
+                        try:await run_in_threadpool(stack.close)
+                        finally:
+                            watcher.cancel()
+                            await asyncio.gather(watcher,return_exceptions=True)
+        return LocalBundle()
 
     @app.get('/api/media/renders/{key}/files/{role}')
     def render_file(req:Request,key:str,role:str,download:bool=False):

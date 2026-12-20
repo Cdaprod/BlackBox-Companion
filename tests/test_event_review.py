@@ -94,6 +94,7 @@ def test_event_workspace_shows_private_review_modes():
         page.route('**/*',route)
         page.goto('https://companion.test/')
         page.locator('#open-media-library').click()
+        page.get_by_text('Discovery tools & saved themes',exact=True).click()
         page.get_by_role('button',name='Discover events',exact=True).click()
         card=page.locator('#event-reviews .event-deliverable')
         expect(card).to_have_count(1)

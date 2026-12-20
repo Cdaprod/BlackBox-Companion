@@ -3,6 +3,8 @@ Controlled audiovisual media verifies browser playback, not Photos commissioning
 """
 import os
 import subprocess
+import io
+import zipfile
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 
@@ -14,6 +16,10 @@ def test_splice_preview_save_grant_play_release(tmp_path):
     subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=s=160x90:r=30:d=3',
                     '-f','lavfi','-i','sine=frequency=440:sample_rate=48000:duration=3',
                     '-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-movflags','+faststart',str(media)],check=True)
+    package=io.BytesIO()
+    with zipfile.ZipFile(package,'w') as archive:
+        archive.writestr('video.mp4',media.read_bytes())
+        archive.writestr('review.json','{}')
     helper=(ROOT/'blackbox-portable-dashboard.html').read_text().split('// BEGIN saved multitrack playback')[1].split('// END saved multitrack playback')[0]
     draft_id,revision,plan,job,grant='a'*64,'b'*64,'c'*64,'d'*32,'e'*48
     receipt={'job_id':'f'*32,'audio_alignment':{'state':'matched','waveform_correspondence_verified':True,
@@ -51,6 +57,9 @@ def test_splice_preview_save_grant_play_release(tmp_path):
                     import hashlib
                     raw=media.read_bytes()
                     return r.fulfill(body=raw,content_type='video/mp4',headers={'X-Review-Id':'9'*64,'X-Video-SHA256':hashlib.sha256(raw).hexdigest(),'X-Video-Size':'720x1280','Content-Length':str(len(raw))})
+                elif path.endswith('/destination-bundle'):
+                    assert body==dict(profile='cdaprod_youtube_shorts',review_id='9'*64,confirmed=True)
+                    return r.fulfill(body=package.getvalue(),content_type='application/zip',headers={'X-Review-Id':'9'*64})
                 elif path.endswith('/renders') or path.endswith('/'+job):
                     result=dict(job_id=job,revision=revision,plan_id=plan,state='completed',temporary=True,artifact_present=not released,playback_url='/api/media/renders/'+job+'/files/video',artifact={'sha256':'8'*64})
                 else:result={}
@@ -87,6 +96,9 @@ def test_splice_preview_save_grant_play_release(tmp_path):
             with page.expect_download() as download:
                 page.get_by_role('button',name='Prepare and download MP4').click()
             assert download.value.path().read_bytes()==media.read_bytes()
+            with page.expect_download() as bundle:
+                page.get_by_role('button',name='Download local review bundle').click()
+            assert bundle.value.path().read_bytes()==package.getvalue()
             expect(page.get_by_role('button',name='Download destination review')).to_be_enabled()
             page.locator('video').evaluate('(v)=>{v.muted=true;return v.play()}')
             page.wait_for_function('document.querySelector("video").currentTime>0.25')

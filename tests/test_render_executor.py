@@ -115,6 +115,23 @@ def test_actual_render_registration_playback_download_and_lineage(studio):
         assert client.post(export,headers=headers,json={**shorts,'confirmed':False}).status_code==403
         assert client.post(export,headers=headers,json={**shorts,'profile':'personal_story'}).status_code==409
         assert client.post(export,headers=headers,json=body('blackbox_stock')).status_code==409
+        import io,zipfile
+        bundle=route.replace('destination-review','destination-bundle')
+        spec=body('cdaprod_youtube_shorts')
+        assert client.post(bundle,json=spec).status_code==401
+        assert client.post(bundle,headers=headers,json={**spec,'confirmed':False}).status_code==403
+        assert client.post(bundle,headers=headers,json=body('blackbox_stock')).status_code==409
+        packaged=client.post(bundle,headers=headers,json=spec)
+        assert packaged.status_code==200 and packaged.headers['x-review-id']==spec['review_id']
+        with zipfile.ZipFile(io.BytesIO(packaged.content)) as archive:
+            assert set(archive.namelist())=={'video.mp4','captions.vtt','review.json'}
+            receipt=json.loads(archive.read('review.json'))
+            assert receipt['review']['review_id']==spec['review_id']
+            assert receipt['local_video']['sha256']==hashlib.sha256(archive.read('video.mp4')).hexdigest()
+            assert receipt['review']['captions']['sha256']==hashlib.sha256(archive.read('captions.vtt')).hexdigest()
+            assert receipt['publication_authorized'] is False and receipt['rights_cleared'] is False
+            assert archive.testzip() is None
+        assert not list(service.root.glob('.work-*')) and not service.lock.locked()
         for profile in ('cdaprod_youtube_shorts','davidcannan_facebook_reels','davidcannan_facebook_stories',
                         'cdaprod_youtube_long_form','personal_story'):
             spec=body(profile)

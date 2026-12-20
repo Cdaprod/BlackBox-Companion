@@ -98,7 +98,7 @@ class MediaPresentationTests(unittest.TestCase):
             time.sleep(.1)
         self.assertEqual(response.status_code,200)
         with Image.open(io.BytesIO(response.content)) as im:self.assertLessEqual(max(im.size),320)
-        self.assertEqual(self.r.presentation.open(asset['asset_id'])[1],source)
+        self.assertEqual(self.r.presentation.open(asset['asset_id'])[1].resolve(),source.resolve())
         self.assertEqual(self.c.get('/api/media/library/index',headers=self.h).json()['total'],1)
         with self.r.db() as db:self.assertEqual(db.execute('SELECT count(*) FROM media_analysis').fetchone()[0],0)
     def test_atlas_bounds_and_script(self):

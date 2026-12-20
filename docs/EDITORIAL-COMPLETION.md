@@ -668,6 +668,18 @@ Final source validation: 146/147 integrated checks passed; the remaining content
 
 Follow-up validation: corrected contention test and destination contract/adapter checks passed: 29 tests and 18 subtests. The adapter source/test files remain uncommitted pending authorized classification review; no guard was bypassed.
 
+### EDIT-04 local review bundles
+
+The authenticated destination review workflow can download a local ZIP containing
+the validated destination video, the exact caption sidecar when present, and a
+review receipt with the output checksum and dimensions. The archive streams from
+leased artifacts and uses the same confirmation, fidelity and stock eligibility
+checks as the MP4 download. Cancellation releases leases and temporary output.
+The receipt explicitly denies publication authorization and rights clearance.
+Generated-media HTTP and desktop/mobile browser tests cover the local download.
+Real destination quality and rights review remain separate acceptance gates;
+no external delivery or production acquisition was performed.
+
 ### EDIT-03 M12 offline qualification
 
 Source increments `a1cd7fe` and `e367743` preserve asset-level semantic
