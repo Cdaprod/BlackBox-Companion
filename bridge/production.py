@@ -153,6 +153,7 @@ class DestinationExport(BaseModel):
     profile:str=Field(min_length=1,max_length=80)
     review_id:str=Field(pattern='^[a-f0-9]{64}$')
     confirmed:bool=Field(strict=True)
+    stock_segment_index:int|None=Field(default=None,ge=0,strict=True)
 
 class SaveSeedDiscovery(BaseModel):
     model_config=ConfigDict(extra='forbid')
@@ -165,6 +166,22 @@ class SpliceReview(BaseModel):
     model_config=ConfigDict(extra='forbid')
     cut_us:int=Field(ge=0,strict=True)
     confirmed:bool=Field(default=False,strict=True)
+
+class DestinationRightsDecision(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    asset_id:str=Field(min_length=1,max_length=256)
+    revision:str=Field(min_length=1,max_length=256)
+    sha256:str=Field(pattern='^[a-f0-9]{64}$')
+    decision:Literal['permitted','restricted','unknown']
+    evidence_ref:str=Field(max_length=128)
+
+class DestinationRightsReview(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    profile:str=Field(min_length=1,max_length=100)
+    review_id:str=Field(pattern='^[a-f0-9]{64}$')
+    decisions:list[DestinationRightsDecision]=Field(min_length=1,max_length=256)
+    confirmed:bool=Field(strict=True)
+    stock_segment_index:int|None=Field(default=None,ge=0,strict=True)
 
 class ExecuteStream(ExecuteRender):
     alignment_review:bool=Field(default=False,strict=True)
@@ -468,6 +485,10 @@ class CutReplace(BaseModel):
 class Production:
     def __init__(self,runtime):
         self.r=runtime;self.last_related_scan=0;self.last_neighbor_scan=0
+        try:from .destination_rights import DestinationRights,LocalDestinationReceipts
+        except ImportError:from destination_rights import DestinationRights,LocalDestinationReceipts
+        self.destination_rights=DestinationRights(runtime)
+        self.local_destination_receipts=LocalDestinationReceipts(runtime)
         with self.r.db() as db:db.executescript('''CREATE TABLE IF NOT EXISTS edit_recipes(id TEXT PRIMARY KEY,current_revision TEXT);
 CREATE TABLE IF NOT EXISTS production_opportunities(id TEXT PRIMARY KEY,asset_id TEXT,revision TEXT,profile TEXT,payload TEXT);
 CREATE TABLE IF NOT EXISTS media_relationships(id TEXT PRIMARY KEY,payload TEXT);
@@ -2046,8 +2067,22 @@ def install(app,production,require_auth):
             return {'configured':False,'commissioned':False,
                     'publication_authorized':False,'resumable_upload':False,
                     'supported_staging':['configured_ftps_staging'],
-                    'unsupported_destinations':['blackbox','youtube','facebook']}
+                    'unsupported_destinations':['blackbox','youtube','facebook'],
+                    'youtube':{'state':'not_connected','visibility':'private','upload_authorized':False,
+                               'commissioning':'protected_vault_and_owner_connection_required'}}
         return {**service.adapter.capabilities(),'publication_authorized':False}
+
+    @app.get('/api/media/destination-receipts')
+    def destination_receipts(req:Request,limit:int=20):
+        require_auth(req)
+        try:return {'receipts':production.local_destination_receipts.list(limit)}
+        except ValueError as error:raise HTTPException(422,str(error))
+
+    @app.get('/api/media/destination-receipts/{key}')
+    def destination_receipt(req:Request,key:str):
+        require_auth(req)
+        try:return production.local_destination_receipts.get(key)
+        except ValueError:raise HTTPException(404,'Local receipt unavailable')
 
     @app.post('/api/media/compositions/{revision}/renders')
     def start_render(req:Request,revision:str,body:ExecuteCompositionRender):
@@ -2201,7 +2236,7 @@ def install(app,production,require_auth):
         except ValueError as error:raise HTTPException(409,str(error))
 
     @app.get('/api/media/renders/{key}/destination-review')
-    def local_destination_review(req:Request,key:str,profile:str):
+    def local_destination_review(req:Request,key:str,profile:str,stock_segment_index:int|None=None):
         """Read-only destination review of the exact validated local artifact."""
         require_auth(req)
         if profile not in EDITORIAL_PROFILES or not re.fullmatch(r'[a-f0-9]{32}',key):
@@ -2228,8 +2263,21 @@ def install(app,production,require_auth):
                             'vertical_or_square':height>=width}.get(aspect,False)
                 checks={'aspect_preference_met':aspect_met,
                         'duration_preference_met':bounds[0]*1000000<=duration<=bounds[1]*1000000,
-                        'independent_stock_interval':profile!='blackbox_stock' or
-                            (len(lineage['segments'])==1 and not lineage.get('tracks'))}
+                        'independent_stock_interval':profile!='blackbox_stock'}
+                stock_intervals=[]
+                if profile=='blackbox_stock' and not lineage.get('tracks'):
+                    for i,segment in enumerate(lineage['segments']):
+                        source=segment['source'];interval=segment['source_interval']
+                        stock_intervals.append({'index':i,'source':source,'source_interval':interval,
+                            'timeline_start':segment['timeline_start'],'duration':segment['duration']})
+                selected=None
+                if stock_segment_index is not None:
+                    if profile!='blackbox_stock' or not 0<=stock_segment_index<len(stock_intervals):
+                        raise ValueError('Independent stock segment unavailable')
+                    selected=stock_intervals[stock_segment_index]
+                    checks['independent_stock_interval']=True
+                    duration=selected['duration']
+                    checks['duration_preference_met']=bounds[0]*1000000<=duration<=bounds[1]*1000000
                 fidelity=lineage.get('multitrack_fidelity') or lineage.get('native_fidelity')
                 if lineage.get('tracks'):
                     checks['sampled_track_fidelity_met']=bool(fidelity and fidelity.get('status')=='sampled_match'
@@ -2239,21 +2287,52 @@ def install(app,production,require_auth):
                     path=stack.enter_context(service.artifact_lease(key,'captions'))
                     if path.stat().st_size>4*1024**2:raise ValueError('Caption sidecar exceeds bounded review')
                     raw=path.read_bytes();captions={'sha256':hashlib.sha256(raw).hexdigest(),'bytes':len(raw)}
-                binding={'schema_version':1,'job_id':key,'revision':job['revision'],'plan_id':job['plan_id'],
+                try:from .destination_rights import source_lineage
+                except ImportError:from destination_rights import source_lineage
+                sources=source_lineage(lineage)
+                if selected:
+                    sources=[s for s in sources if s['asset_id']==selected['source']['asset_id']
+                             and s['revision']==selected['source']['revision']]
+                    if len(sources)!=1:raise ValueError('Stock source identity unavailable')
+                    captions=None  # Whole-composition captions do not describe an independent excerpt.
+                binding={'schema_version':2,'job_id':key,'revision':job['revision'],'plan_id':job['plan_id'],
                          'request_id':job['request_id'],'artifact':artifact,'profile':profile,
                          'profile_digest':digest(config),'aspect_preference':aspect,'preferred_output_seconds':bounds,
                          'checks':checks,'captions':captions,'artifact_verified':True,
-                         'local_review_ready':all(checks.values()),'rights_cleared':False,
+                         'source_lineage':sources,'requires_commercial_scope':config['requires_commercial_scope'],
+                         'stock_intervals':stock_intervals,'selected_stock_interval':selected,
+                         'stock_quality_basis':'rendered_excerpt_original_quality_unverified' if selected else None,
+                         'local_review_ready':all(checks.values()),
                          'publication_authorized':False,'destination_delivery_verified':False}
-                return {**binding,'review_id':digest(binding)}
+                review={**binding,'review_id':digest(binding)}
+                rights=production.destination_rights.current(review)
+                return {**review,'rights_review':rights,'rights_cleared':rights['rights_cleared']}
         except (ValueError,KeyError,TypeError,OSError) as error:
             raise HTTPException(409,'Validated local artifact or destination receipt unavailable') from None
+
+    @app.post('/api/media/renders/{key}/destination-rights')
+    def destination_rights_record(req:Request,key:str,body:DestinationRightsReview):
+        require_auth(req)
+        review=local_destination_review(req,key,body.profile,body.stock_segment_index)
+        if review['review_id']!=body.review_id:
+            raise HTTPException(409,'Destination review changed')
+        try:return production.destination_rights.record(review,[d.model_dump() for d in body.decisions],body.confirmed)
+        except PermissionError as error:raise HTTPException(403,str(error))
+        except ValueError as error:raise HTTPException(422,str(error))
+
+    @app.delete('/api/media/renders/{key}/destination-rights')
+    def destination_rights_revoke(req:Request,key:str,profile:str,review_id:str,confirmed:bool=False,stock_segment_index:int|None=None):
+        require_auth(req)
+        review=local_destination_review(req,key,profile,stock_segment_index)
+        if review['review_id']!=review_id:raise HTTPException(409,'Destination review changed')
+        try:return production.destination_rights.revoke(review,confirmed)
+        except PermissionError as error:raise HTTPException(403,str(error))
 
     @app.post('/api/media/renders/{key}/destination-export')
     def destination_export(req:Request,key:str,body:DestinationExport):
         require_auth(req)
         if not body.confirmed:raise HTTPException(403,'Explicit local export confirmation required')
-        review=local_destination_review(req,key,body.profile)
+        review=local_destination_review(req,key,body.profile,body.stock_segment_index)
         if review['review_id']!=body.review_id:
             raise HTTPException(409,'Destination review changed')
         from fastapi.responses import FileResponse,Response
@@ -2264,6 +2343,7 @@ def install(app,production,require_auth):
         class LocalExport(Response):
             async def __call__(self,scope,receive,send):
                 stopped=threading.Event()
+                receipt_id=None
                 def check():
                     if stopped.is_set() or service._closing:raise ValueError('Export cancelled')
                 async def disconnect():
@@ -2272,23 +2352,31 @@ def install(app,production,require_auth):
                             stopped.set()
                             return
                 watcher=asyncio.create_task(disconnect())
+                stack=ExitStack()
                 try:
-                    with ExitStack() as stack:
-                        try:
-                            path,sha,w,h=await run_in_threadpool(stack.enter_context,
-                                service.destination_export(key,review,check))
-                        except (ValueError,OSError,TimeoutError,KeyError):
-                            if not stopped.is_set():await Response(status_code=409)(scope,receive,send)
-                            return
-                        headers={'Cache-Control':'private, no-store','X-Review-Id':body.review_id,
-                            'X-Video-SHA256':sha,'X-Video-Size':f'{w}x{h}',
-                            'X-Duration-Preference':'met' if review['checks']['duration_preference_met'] else 'outside'}
-                        response=FileResponse(path,media_type='video/mp4',headers=headers,
-                            filename=f'{body.profile}-{sha[:12]}.mp4')
-                        await response({**scope,'headers':[(k,v) for k,v in scope['headers'] if k!=b'range']},receive,send)
+                    try:
+                        validation={}
+                        path,sha,w,h=await run_in_threadpool(stack.enter_context,
+                            service.destination_export(key,review,check,validation))
+                        receipt_id=await run_in_threadpool(production.local_destination_receipts.validated,
+                            review,validation,'local_mp4')
+                    except (ValueError,OSError,TimeoutError,KeyError):
+                        if not stopped.is_set():await Response(status_code=409)(scope,receive,send)
+                        return
+                    headers={'Cache-Control':'private, no-store','X-Review-Id':body.review_id,
+                        'X-Delivery-Receipt':receipt_id,'X-Video-SHA256':sha,'X-Video-Size':f'{w}x{h}',
+                        'X-Duration-Preference':'met' if review['checks']['duration_preference_met'] else 'outside'}
+                    response=FileResponse(path,media_type='video/mp4',headers=headers,
+                        filename=f'{body.profile}-{sha[:12]}.mp4')
+                    await response({**scope,'headers':[(k,v) for k,v in scope['headers'] if k!=b'range']},receive,send)
+                    await run_in_threadpool(production.local_destination_receipts.event,receipt_id,'response_sent')
                 finally:
-                    watcher.cancel()
-                    await asyncio.gather(watcher,return_exceptions=True)
+                    try:
+                        await run_in_threadpool(stack.close)
+                        if receipt_id:await run_in_threadpool(production.local_destination_receipts.event,receipt_id,'temporary_released')
+                    finally:
+                        watcher.cancel()
+                        await asyncio.gather(watcher,return_exceptions=True)
         return LocalExport()
 
     @app.post('/api/media/renders/{key}/destination-bundle')
@@ -2296,7 +2384,7 @@ def install(app,production,require_auth):
         """Download a reviewed local package. This grants no publication rights."""
         require_auth(req)
         if not body.confirmed:raise HTTPException(403,'Explicit local export confirmation required')
-        review=local_destination_review(req,key,body.profile)
+        review=local_destination_review(req,key,body.profile,body.stock_segment_index)
         if review['review_id']!=body.review_id:raise HTTPException(409,'Destination review changed')
         from fastapi.responses import Response
         from starlette.concurrency import run_in_threadpool
@@ -2318,16 +2406,20 @@ def install(app,production,require_auth):
                 watcher=asyncio.create_task(disconnect())
                 stack=ExitStack()
                 iterator=None
+                receipt_id=None
                 try:
                     try:
+                        validation={}
                         path,sha,w,h=await run_in_threadpool(stack.enter_context,
-                            service.destination_export(key,review,check))
+                            service.destination_export(key,review,check,validation))
                         captions=None
                         if review['captions'] is not None:
                             cap=await run_in_threadpool(stack.enter_context,service.artifact_lease(key,'captions'))
                             if cap.stat().st_size>4*1024**2:raise ValueError('Caption exceeds limit')
                             captions=await run_in_threadpool(cap.read_bytes)
-                        iterator=destination_bundle_bytes(path,sha,w,h,review,captions,check)
+                        receipt_id=await run_in_threadpool(production.local_destination_receipts.validated,
+                            review,validation,'local_bundle')
+                        iterator=destination_bundle_bytes(path,sha,w,h,review,captions,check,validation,receipt_id)
                         part=await run_in_threadpool(next,iterator,None)
                         check()
                     except (ValueError,OSError,TimeoutError,KeyError):
@@ -2335,6 +2427,7 @@ def install(app,production,require_auth):
                         return
                     headers=[(b'content-type',b'application/zip'),(b'cache-control',b'private, no-store'),
                         (b'x-review-id',body.review_id.encode()),
+                        (b'x-delivery-receipt',receipt_id.encode()),
                         (b'content-disposition',('attachment; filename="'+body.profile+'-'+body.review_id[:12]+'.zip"').encode())]
                     await send({'type':'http.response.start','status':200,'headers':headers})
                     while part is not None:
@@ -2342,12 +2435,15 @@ def install(app,production,require_auth):
                         await send({'type':'http.response.body','body':part,'more_body':True})
                         part=await run_in_threadpool(next,iterator,None)
                     await send({'type':'http.response.body','body':b'','more_body':False})
+                    await run_in_threadpool(production.local_destination_receipts.event,receipt_id,'response_sent')
                 finally:
                     stopped.set()
                     try:
                         if iterator is not None:await run_in_threadpool(iterator.close)
                     finally:
-                        try:await run_in_threadpool(stack.close)
+                        try:
+                            await run_in_threadpool(stack.close)
+                            if receipt_id:await run_in_threadpool(production.local_destination_receipts.event,receipt_id,'temporary_released')
                         finally:
                             watcher.cancel()
                             await asyncio.gather(watcher,return_exceptions=True)

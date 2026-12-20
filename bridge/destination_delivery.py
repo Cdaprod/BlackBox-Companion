@@ -211,8 +211,12 @@ class DestinationDeliveries:
             raise ValueError('Current completed staged artifact for this exact plan required')
         if type(artifact.get('bytes')) is not int or not 0 < artifact['bytes'] <= MAX_BYTES:
             raise ValueError('Artifact exceeds bounded delivery capacity')
-        return dict(schema_version=1, revision=revision, plan_id=plan['plan_id'], job_id=job_id,
+        binding=dict(schema_version=1, revision=revision, plan_id=plan['plan_id'], job_id=job_id,
                     destination=self.adapter.destination, target_fingerprint=self.adapter.target_fingerprint(), sha256=_identity(artifact.get('sha256')), bytes=artifact['bytes'])
+        if hasattr(self.adapter,'binding_fields'):
+            binding.update(self.adapter.binding_fields())
+            self.adapter.validate_binding(binding)
+        return binding
 
     def issue_grant(self, revision, job_id, *, owner_authorized=False, confirmed=False, ttl=300):
         if owner_authorized is not True or confirmed is not True:
@@ -291,9 +295,11 @@ class DestinationDeliveries:
                 db.execute('BEGIN IMMEDIATE')
                 row=db.execute('SELECT payload FROM destination_deliveries WHERE id=?',(key,)).fetchone()
                 old=json.loads(row[0]) if row else {}
-                if old.get('state')=='completed':return old
+                if old.get('state') in ('completed','private'):return old
                 if old.get('state')=='transferring' and old.get('lease_expires_at',0)>self.clock():
                     raise ValueError('Another delivery holds the bounded execution lease')
+                if 'provider_checkpoint' in old:
+                    value['provider_checkpoint']=old['provider_checkpoint']
                 self._save(db,key,value);claimed=True
             with self.executor.artifact_lease(job_id,'video') as path:
                 with path.open('rb') as source:
@@ -309,15 +315,25 @@ class DestinationDeliveries:
                     def progress(sent):
                         check();value['bytes_sent']=sent
                         with self.r.db() as db:self._save_claim(db,key,value)
-                    result=self.adapter.transfer(source,binding,check,progress)
+                    if hasattr(self.adapter,'transfer_checkpointed'):
+                        def checkpoint(state):
+                            value['provider_checkpoint']=dict(state)
+                            with self.r.db() as db:self._save_claim(db,key,value)
+                        result=self.adapter.transfer_checkpointed(source,binding,check,progress,
+                            checkpoint,value.get('provider_checkpoint'))
+                    else:
+                        result=self.adapter.transfer(source,binding,check,progress)
                     check()
                     # Do not promote an adapter return into verified delivery unless
                     # the readback receipt independently matches the exact artifact.
                     verification=result.get('verification') if isinstance(result,dict) else None
-                    if (not isinstance(verification,dict) or type(verification.get('bytes')) is not int
+                    if hasattr(self.adapter,'validate_receipt'):
+                        self.adapter.validate_receipt(binding,result)
+                    elif (not isinstance(verification,dict) or type(verification.get('bytes')) is not int
                             or verification['bytes']!=binding['bytes'] or verification.get('sha256')!=binding['sha256']):
                         raise ValueError('Destination readback receipt differs from artifact binding')
-                value.update(state='completed',remote_verification=True,remote=result,bytes_sent=binding['bytes'],retry='none')
+                state=('processing' if result.get('processing')=='processing' else 'private') if hasattr(self.adapter,'validate_receipt') else 'completed'
+                value.update(state=state,remote_verification=True,remote=result,bytes_sent=binding['bytes'],retry='none')
                 with self.r.db() as db:self._save_claim(db,key,value)
             return value
         except Exception as error:

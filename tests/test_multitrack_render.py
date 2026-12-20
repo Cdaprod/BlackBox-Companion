@@ -45,6 +45,8 @@ def test_independent_dialogue_survives_broll_and_exact_picture_timing(studio,mon
     frequency=crossings*48000/(2*len(samples))
     assert 420<frequency<460
     manifest=json.loads(executor.output(job['job_id'],'metadata').read_text())
+    from bridge.destination_rights import source_lineage
+    assert {s['asset_id'] for s in source_lineage(manifest['lineage'])}==set(paths)
     assert manifest['lineage']['audio_policy']=='independent_dialogue_only'
     assert manifest['lineage']['tracks']['broll'][0]['asset_id']==list(paths)[1]
     assert 'Synthetic spoken passage' in executor.output(job['job_id'],'captions').read_text()

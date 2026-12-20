@@ -74,9 +74,82 @@ emulation sizes. Click-to-first-frame was 547/226 ms and seek 19/19 ms,
 with no page errors. Destination controls showed duration and stock blockers.
 Operator navigation and physical iPhone acceptance remain open.
 
-Private receipts: `.runtime/editorial-24b1df0-acceptance/`. The completed
-temporary artifact remains available for review with its accounted reservation.
+Private receipts: `.runtime/editorial-24b1df0-acceptance/`. A subsequent
+read-only status check found the temporary artifact released; its completed
+job and checksum receipt remain. Review/download now requires retained bytes.
 No further acquisition or publication was authorized or performed.
+
+### Destination and operator acceptance · 2026-12-20
+
+EDIT-04, MCP-01 and UI-01 remain **Partial**. The accepted EDIT-03 receipt
+above remains unchanged. Production remains on bridge/dashboard `189fcdd`,
+native `e341576`; the changes below are source qualification only.
+
+The historical real local exports were personal/long form H.264 1280×720
+with AAC 2.988 s, and Shorts H.264 720×1280 with AAC 2.988 s; all decoded
+at 3.000 s. All missed the respective preferred durations. Personal/long
+form SHA-256 `c8316378875849dd5cd718a8cf3d304f7d0efd01fb40e788282e9bb8760c177a`;
+Shorts `e8500c73c3cae744fec04ad63170ba02480099a770910a75dac0152f49a102a4`.
+Stock was blocked for that multitrack artifact. No rights or upload were
+verified. Its media has since been released; do not reacquire it implicitly.
+
+The source candidate adds explicit, revocable owner rights attestations per
+exact source revision, content hash and destination review. These are owner
+records, not independent legal verification or publication authority. A flat
+timeline can select one segment for a local silent stock excerpt. It is a
+rendered derivative, not an original-quality stock file; multitrack excerpts
+remain blocked. No padding, invented duration or original modification occurs.
+The local bundle carries full-decode output measurements and a durable receipt
+ID. Transfers recalls metadata after temporary cleanup. A sent response does
+not prove that a browser saved the file.
+
+The uncommissioned YouTube adapter is qualified against a loopback HTTP peer:
+PKCE/state, channel binding and recheck, scoped tokens, disconnect/expiry,
+private-only initiation, resumable offsets, ambiguous initiation/final response,
+processing and visibility checks. It requires an injected durable protected
+secret vault and a separate exact destination grant and policy. No live
+OAuth route, credential, channel or upload is configured. YouTube exposes
+file size and channel/processing/visibility evidence, not a provider SHA-256;
+the receipt links the verified local hash to the provider video ID without
+claiming provider hash verification. No public or unlisted transition exists.
+Official contracts: [OAuth](https://developers.google.com/identity/protocols/oauth2/native-app),
+[resumable upload](https://developers.google.com/youtube/v3/guides/using_resumable_upload_protocol),
+[video resource](https://developers.google.com/youtube/v3/docs/videos).
+The local HTTP peer suite passed seven tests; its fixture remains uncommitted
+because the automated source review blocks the OAuth token-response fixture
+field. Two credential-free contract tests are included in the source change.
+The blocked fixture requires review before it can be published.
+
+Validation: 69 focused Python tests passed (including the local peer suite),
+two additional pure contract tests passed, and 8 workspace plus 3
+authentication browser tests passed in separate runs. The first browser run
+found a request-shape regression, corrected before the passing reruns.
+
+Live read-only MCP checks on `189fcdd`: 48 operator and 12 scoped tools.
+Current operator plan, draft and production recall succeeded; scoped access
+rejected the private plan and write tool. A historical plan was superseded
+and correctly rejected. The scoped surface exposes only explicitly shared
+visual projects; private draft/history data remains operator-only. The
+connected ChatGPT catalog still requires owner registration refresh and
+verification. No ingress or permissions were widened.
+
+Mac: inspected the running signed native window (designated requirement
+`dev.cdaprod.companion.photosprobe`, certificate leaf
+`1cf54262a09af9ff1aa27f404638784a9def13da`, executable SHA-256
+`24649d9073f7fe7867ee4cec7fd3965f0a6f53f811e67f24ed8392efcabdb9eb`).
+Library and Intelligence Studio opened; selected relationship evidence was
+unavailable. Authenticated Mac Chrome navigation to preparation, library,
+account and portfolio worked. This does not establish full native editing or
+physical iPhone playback. `devicectl` found no device. Browser harness tests
+are separate from physical-device acceptance.
+
+Owner commissioning session: review eligible current material and rights;
+approve a new bounded render only if retained bytes cannot satisfy the
+destination; review private connector registration and refresh it; exercise
+the actual Mac/iPhone workflows on a paired device. A YouTube connection
+requires secure vault/client configuration and owner OAuth consent. Any real
+upload needs separate approval of exact channel, artifact, metadata and
+Private visibility. Local exports do not depend on YouTube.
 
 ### EDIT-03 · bounded production diagnostic, 2026-12-20 UTC
 
