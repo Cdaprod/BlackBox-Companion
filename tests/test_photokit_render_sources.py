@@ -1096,6 +1096,8 @@ def test_progress_clock_faults(tmp_path,monkeypatch,fault):
                     authorization_deadline=grant_limit,deadline_phase='acquisition',
                     acquisition_deadline=200)
     service=object.__new__(mod.PhotoKitRenderSources)
+    import threading
+    service.lock = threading.RLock()
     clock=[100.]
     monkeypatch.setattr(mod.time,'monotonic',lambda:clock[0])
     assert service._transfer_chunk(lease,b'a')=={'offset':1}
@@ -1332,3 +1334,291 @@ def test_source_promotion_post_rename_transaction_failure(
             key,owner,acquisition['id'],0,
             'completed' if lease.state=='ready' else 'failed')
         sources.sessions.pop(key,None)
+
+
+@pytest.mark.parametrize(
+    "state", ["queued", "claimed", "ready", "failed"])
+def test_source_revision_exclusive_ownership(provider, state):
+    from bridge.photokit_render_sources import Lease
+
+    native,composition,service,app,paths,sources,owner=provider
+
+    identity=('a'*64,'r1')
+    key='f'*48
+
+    lease=Lease(
+        key,
+        {'asset_id':identity[0],'revision':identity[1]},
+        owner,
+        'fixture',
+        {},
+        sources.root/key/'source.mov.partial',
+        lambda:None,
+        time.monotonic()+30,
+        2,
+        state=state
+    )
+
+    with sources.lock:
+        sources._assert_source_available(identity)
+        sources.sessions[key]=lease
+
+        try:
+            with pytest.raises(
+                ValueError,
+                match='already has an active buffer owner'
+            ):
+                sources._assert_source_available(identity)
+
+            # Independent identities remain eligible.
+            sources._assert_source_available(('b'*64,'r1'))
+            sources._assert_source_available((identity[0],'r2'))
+
+            # Native output sessions do not own source buffers.
+            lease.native_output=True
+            sources._assert_source_available(identity)
+            lease.native_output=False
+
+        finally:
+            sources.sessions.pop(key,None)
+
+        # Ownership is available again following removal.
+        sources._assert_source_available(identity)
+
+
+@pytest.mark.parametrize(
+    "scenario", ["registry", "duplicate", "revocation"])
+def test_source_concurrent_transfer_synchronization(
+        provider, monkeypatch, scenario):
+    import os
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from bridge.photokit_render_sources import Lease
+
+    native,composition,service,app,paths,sources,owner=provider
+
+    key='f'*48
+    directory=sources.root/key
+    directory.mkdir(mode=0o700)
+
+    partial=directory/'source.mov.partial'
+    partial.touch(mode=0o600)
+
+    entered=threading.Event()
+    release=threading.Event()
+    revoked=threading.Event()
+
+    def check():
+        if revoked.is_set():
+            raise PermissionError('Fixture authorization revoked')
+
+    lease=Lease(
+        key,
+        {'asset_id':'a'*64,'revision':'r1'},
+        owner,
+        'fixture',
+        {},
+        partial,
+        check,
+        time.monotonic()+30,
+        2,
+        state='claimed',
+        maximum=1024,
+        jit=True,
+        deadline_phase='acquisition',
+        acquisition_deadline=time.monotonic()+30
+    )
+
+    with sources.lock:
+        sources.sessions[key]=lease
+
+    original_fsync=os.fsync
+
+    def blocked_fsync(fd):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError('Fixture synchronization timeout')
+        return original_fsync(fd)
+
+    def registry_probe():
+        with sources.lock:
+            return sources.sessions.get(key) is lease
+
+    def revoke_authority():
+        with sources.lock:
+            revoked.set()
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os,'fsync',blocked_fsync)
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                first=pool.submit(
+                    sources.binary_chunk,owner,key,0,b'abc')
+
+                try:
+                    assert entered.wait(5)
+
+                    if scenario=='registry':
+                        probe=pool.submit(registry_probe)
+                        assert probe.result(timeout=2) is True
+
+                    elif scenario=='duplicate':
+                        second=pool.submit(
+                            sources.binary_chunk,
+                            owner,key,0,b'xyz')
+
+                    elif scenario=='revocation':
+                        revocation=pool.submit(revoke_authority)
+                        revocation.result(timeout=2)
+
+                finally:
+                    release.set()
+
+                if scenario=='revocation':
+                    with pytest.raises(HTTPException) as error:
+                        first.result(timeout=5)
+
+                    assert error.value.status_code==410
+                    assert lease.state=='failed'
+
+                else:
+                    assert first.result(timeout=5)=={
+                        'offset':3}
+
+                    if scenario=='duplicate':
+                        with pytest.raises(HTTPException) as error:
+                            second.result(timeout=5)
+
+                        assert error.value.status_code==409
+
+                assert partial.read_bytes()==b'abc'
+                assert lease.received==3
+
+    finally:
+        release.set()
+
+        with lease.io_lock, sources.lock:
+            sources.sessions.pop(key,None)
+            sources._remove_source_directory(directory)
+
+
+def test_source_cleanup_waits_for_durable_write(
+        provider, monkeypatch):
+    import os
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from bridge.photokit_render_sources import Lease
+
+    native,composition,service,app,paths,sources,owner=provider
+
+    key='f'*48
+    directory=sources.root/key
+    directory.mkdir(mode=0o700)
+
+    partial=directory/'source.mov.partial'
+    partial.touch(mode=0o600)
+
+    entered=threading.Event()
+    release=threading.Event()
+    cleanup_started=threading.Event()
+    cleanup_entered=threading.Event()
+
+    lease=Lease(
+        key,
+        {'asset_id':'a'*64,'revision':'r1'},
+        owner,
+        'fixture',
+        {},
+        partial,
+        lambda:None,
+        time.monotonic()+30,
+        2,
+        state='claimed',
+        maximum=1024,
+        jit=True,
+        deadline_phase='acquisition',
+        acquisition_deadline=time.monotonic()+30
+    )
+
+    with native.r.db() as db:
+        db.execute(
+            'INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
+            (key,str(sources.root),1024,owner,None))
+
+    with sources.lock:
+        sources.sessions[key]=lease
+
+    original_fsync=os.fsync
+    original_release=sources._release
+
+    def blocked_fsync(fd):
+        entered.set()
+        if not release.wait(5):
+            raise TimeoutError('Fixture synchronization timeout')
+        return original_fsync(fd)
+
+    def observed_release(*args,**kwargs):
+        cleanup_entered.set()
+        return original_release(*args,**kwargs)
+
+    def cleanup():
+        cleanup_started.set()
+        sources._cleanup_source_lease(lease)
+
+    def registry_probe():
+        with sources.lock:
+            return sources.sessions.get(key) is lease
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os,'fsync',blocked_fsync)
+            patch.setattr(sources,'_release',observed_release)
+
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                transfer=pool.submit(
+                    sources.binary_chunk,owner,key,0,b'abc')
+
+                try:
+                    assert entered.wait(5)
+
+                    cleaning=pool.submit(cleanup)
+                    assert cleanup_started.wait(2)
+
+                    # Cleanup must not monopolize the registry
+                    # while waiting for the active writer.
+                    probe=pool.submit(registry_probe)
+                    assert probe.result(timeout=2) is True
+
+                    assert not cleanup_entered.is_set()
+                    assert partial.exists()
+                    assert not cleaning.done()
+
+                    with native.r.db() as db:
+                        assert db.execute(
+                            'SELECT reserved FROM render_source_buffers WHERE id=?',
+                            (key,)).fetchone()[0]==1024
+
+                finally:
+                    release.set()
+
+                assert transfer.result(timeout=5)=={'offset':3}
+                cleaning.result(timeout=5)
+
+                assert cleanup_entered.is_set()
+                assert not directory.exists()
+                assert key not in sources.sessions
+
+                with native.r.db() as db:
+                    assert db.execute(
+                        'SELECT count(*) FROM render_source_buffers WHERE id=?',
+                        (key,)).fetchone()[0]==0
+
+                with pytest.raises(HTTPException) as error:
+                    sources.binary_chunk(owner,key,3,b'def')
+
+                assert error.value.status_code==404
+
+    finally:
+        release.set()
+        sources._cleanup_source_lease(lease)

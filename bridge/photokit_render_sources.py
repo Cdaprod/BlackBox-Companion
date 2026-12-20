@@ -284,6 +284,11 @@ class Lease:
     failure_reason: str = 'unavailable'
     fidelity: dict|None=None
     jit: bool=False
+    io_lock: object = field(
+        default_factory=threading.RLock,
+        repr=False,
+        compare=False
+    )
     # Phase clocks are monotonic; expires is the immutable resource cap.
     authorization_deadline: float|None=None
     queue_deadline: float|None=None
@@ -529,41 +534,42 @@ class PhotoKitRenderSources:
 
     def reserve_managed(self, owner, key, identity):
         """Reserve once for an explicitly approved source of this executing job."""
-        with self.lock:
-            lease=self._active(owner,key)
-            g=self.grant
-            pair=(identity.asset_id,identity.revision)
-            jit=bool(g and g.get('jit') and lease.jit and not lease.native_output
-                     and lease.state=='claimed' and lease.received==0 and not lease.acquisition
-                     and pair==(lease.scope['asset_id'],lease.scope['revision']))
-            if (not g or not (jit or (lease.native_output and g['mode']=='native_managed'))
-                    or g['native_owner']!=owner or pair not in g['managed_approved']
-                    or pair in g['managed_attempts']):
-                raise PermissionError('Exact unused managed source approval required')
-            with self.r.db() as db:
-                db.execute('BEGIN IMMEDIATE')
-                if not self._source(db,pair,*g['agents'][pair]):
-                    raise ValueError('Managed source revision changed')
-                # Native originals are acquired sequentially. Retained copies remain
-                # on the shared storage ledger until their cleanup is acknowledged.
-                for previous_pair,previous in g['managed_attempts'].items():
-                    row=db.execute('SELECT state FROM acquisition_leases WHERE id=?',(previous,)).fetchone()
-                    retained=bool(row and row[0]=='retained' and self.acquisition.active_in(db,owner,previous))
-                    if not retained and not self._managed_released(db,g,previous_pair,previous):
-                        raise ValueError('Previous managed acquisition has not completed')
-                maximum=self.acquisition.read(db)['policy']['max_source_bytes']
-                if g['managed_reserved']+maximum>g['managed_total']:
-                    raise ValueError('Managed acquisition total exceeded')
-                reservation=self.acquisition.reserve(db,owner,*pair,'native_render')
-                if not reservation:raise ValueError('Shared acquisition admission unavailable')
-                if jit:
-                    updated=db.execute('UPDATE render_source_buffers SET acquisition=? WHERE id=? AND owner=? AND acquisition IS NULL',
-                                       (reservation['id'],key,owner))
-                    if updated.rowcount!=1:raise ValueError('Missing JIT transfer buffer reservation')
-            if jit:lease.acquisition=reservation
-            g['managed_attempts'][pair]=reservation['id']
-            g['managed_reserved']+=reservation['max_source_bytes']
-            return reservation
+        with self._locked_lease(owner, key):
+            with self.lock:
+                lease=self._active(owner,key)
+                g=self.grant
+                pair=(identity.asset_id,identity.revision)
+                jit=bool(g and g.get('jit') and lease.jit and not lease.native_output
+                         and lease.state=='claimed' and lease.received==0 and not lease.acquisition
+                         and pair==(lease.scope['asset_id'],lease.scope['revision']))
+                if (not g or not (jit or (lease.native_output and g['mode']=='native_managed'))
+                        or g['native_owner']!=owner or pair not in g['managed_approved']
+                        or pair in g['managed_attempts']):
+                    raise PermissionError('Exact unused managed source approval required')
+                with self.r.db() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    if not self._source(db,pair,*g['agents'][pair]):
+                        raise ValueError('Managed source revision changed')
+                    # Native originals are acquired sequentially. Retained copies remain
+                    # on the shared storage ledger until their cleanup is acknowledged.
+                    for previous_pair,previous in g['managed_attempts'].items():
+                        row=db.execute('SELECT state FROM acquisition_leases WHERE id=?',(previous,)).fetchone()
+                        retained=bool(row and row[0]=='retained' and self.acquisition.active_in(db,owner,previous))
+                        if not retained and not self._managed_released(db,g,previous_pair,previous):
+                            raise ValueError('Previous managed acquisition has not completed')
+                    maximum=self.acquisition.read(db)['policy']['max_source_bytes']
+                    if g['managed_reserved']+maximum>g['managed_total']:
+                        raise ValueError('Managed acquisition total exceeded')
+                    reservation=self.acquisition.reserve(db,owner,*pair,'native_render')
+                    if not reservation:raise ValueError('Shared acquisition admission unavailable')
+                    if jit:
+                        updated=db.execute('UPDATE render_source_buffers SET acquisition=? WHERE id=? AND owner=? AND acquisition IS NULL',
+                                           (reservation['id'],key,owner))
+                        if updated.rowcount!=1:raise ValueError('Missing JIT transfer buffer reservation')
+                if jit:lease.acquisition=reservation
+                g['managed_attempts'][pair]=reservation['id']
+                g['managed_reserved']+=reservation['max_source_bytes']
+                return reservation
 
     def authorize(self, plan_id, request_id):
         with self.lock:
@@ -616,6 +622,21 @@ class PhotoKitRenderSources:
         with self.r.db() as db:
             db.execute('DELETE FROM render_source_buffers WHERE id=? AND root=?',(key,str(self.root)))
 
+    def _assert_source_available(self, identity):
+        # Caller holds self.lock. Failed and ready sessions
+        # retain ownership until their cleanup completes.
+        for existing in self.sessions.values():
+            if existing.native_output:
+                continue
+            existing_identity = (
+                existing.scope.get('asset_id'),
+                existing.scope.get('revision'),
+            )
+            if existing_identity == identity:
+                raise ValueError(
+                    'Source revision already has an active buffer owner'
+                )
+
     @contextmanager
     def resolve(self, scope, check):
         identity = (scope['asset_id'],scope['revision'])
@@ -633,6 +654,11 @@ class PhotoKitRenderSources:
                         or g['intervals'].get(identity)!=scope['intervals_us']
                         or g['job_id']!=scope['job_id']):
                     raise PermissionError('Source outside exact execution grant')
+
+                # A source revision has one exclusive private-buffer
+                # owner until its physical cleanup succeeds.
+                self._assert_source_available(identity)
+
                 with self.r.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     cap = self.acquisition.read(db)['policy']
@@ -679,7 +705,7 @@ class PhotoKitRenderSources:
                 time.sleep(.25)
         try:
             while True:
-                with self.lock:
+                with lease.io_lock, self.lock:
                     check()
                     if lease.state=='ready':
                         break
@@ -700,11 +726,22 @@ class PhotoKitRenderSources:
             check()
             yield lease.path
         finally:
+            self._cleanup_source_lease(lease)
+
+    def _cleanup_source_lease(self, lease):
+        # Wait for durable I/O without holding the registry lock.
+        with lease.io_lock:
             with self.lock:
-                # Retain accounting until cleanup has actually succeeded.
-                self._release(key,lease.owner,lease.acquisition.get('id'),0,
-                              'completed' if lease.state=='ready' else 'failed')
-                self.sessions.pop(key,None)
+                if self.sessions.get(lease.key) is not lease:
+                    return
+
+                # Retain ownership and accounting until physical
+                # cleanup succeeds.
+                self._release(
+                    lease.key,lease.owner,
+                    lease.acquisition.get('id'),0,
+                    'completed' if lease.state=='ready' else 'failed')
+                self.sessions.pop(lease.key,None)
 
     def receive_native_output(self, job, plan, request, path, maximum, check):
         """Receive a derivative into the executor's already reserved private work dir."""
@@ -733,7 +770,7 @@ class PhotoKitRenderSources:
             self.sessions[key]=lease
         try:
             while True:
-                with self.lock:
+                with lease.io_lock, self.lock:
                     check()
                     if lease.state=='ready':break
                     if lease.state=='failed':
@@ -747,7 +784,24 @@ class PhotoKitRenderSources:
             if lease.fidelity is not None:job['native_fidelity']=lease.fidelity
             return {identity:(None,lease.source_hashes[identity[0]]) for identity in g['intervals']}
         finally:
-            with self.lock:self.sessions.pop(key,None)
+            with lease.io_lock:
+                with self.lock:
+                    self.sessions.pop(key,None)
+
+    @contextmanager
+    def _locked_lease(self, owner, key):
+        with self.lock:
+            lease = self.sessions.get(key)
+            if lease is None or lease.owner != owner:
+                raise HTTPException(
+                    404, 'Render source lease unavailable')
+
+        with lease.io_lock:
+            with self.lock:
+                if self.sessions.get(key) is not lease:
+                    raise HTTPException(
+                        404, 'Render source lease unavailable')
+            yield lease
 
     def _active(self, owner, key):
         lease = self.sessions.get(key)
@@ -808,32 +862,42 @@ class PhotoKitRenderSources:
             return {'job':None}
 
     def active(self, owner, key):
-        with self.lock:
-            return {'active':self._active(owner,key).state=='claimed'}
+        with self._locked_lease(owner, key):
+            with self.lock:
+                return {'active':self._active(owner,key).state=='claimed'}
 
     def offset(self, owner, key):
-        with self.lock:
-            lease = self._active(owner,key)
-            if lease.state!='claimed':
-                raise HTTPException(409,'Render source state changed')
-            return {'offset':lease.received}
+        with self._locked_lease(owner, key):
+            with self.lock:
+                lease = self._active(owner,key)
+                if lease.state!='claimed':
+                    raise HTTPException(409,'Render source state changed')
+                return {'offset':lease.received}
 
     def chunk(self, owner, key, body):
-        with self.lock:
-            lease = self._active(owner,key)
-            if lease.state!='claimed' or body.offset!=lease.received:
-                raise HTTPException(409,'Render source offset or state changed')
+        with self._locked_lease(owner,key):
+            with self.lock:
+                lease = self._active(owner,key)
+                if lease.state!='claimed' or body.offset!=lease.received:
+                    raise HTTPException(
+                        409,'Render source offset or state changed')
+
             try:
                 raw = base64.b64decode(body.data,validate=True)
             except ValueError:
-                raise HTTPException(422,'Invalid source chunk') from None
+                raise HTTPException(
+                    422,'Invalid source chunk') from None
+
             return self._transfer_chunk(lease,raw)
 
     def binary_chunk(self, owner, key, offset, raw):
-        with self.lock:
-            lease = self._active(owner,key)
-            if lease.state!='claimed' or offset!=lease.received:
-                raise HTTPException(409,'Render source offset or state changed')
+        with self._locked_lease(owner,key):
+            with self.lock:
+                lease = self._active(owner,key)
+                if lease.state!='claimed' or offset!=lease.received:
+                    raise HTTPException(
+                        409,'Render source offset or state changed')
+
             return self._transfer_chunk(lease,raw)
 
     def _transfer_chunk(self, lease, raw):
@@ -843,22 +907,23 @@ class PhotoKitRenderSources:
             if lease.execution_deadline is not None:
                 lease.transfer_deadline=min(lease.transfer_deadline,lease.execution_deadline)
         receipt=self._write_chunk(lease,raw)
-        now=time.monotonic()
-        if (expired:=lease.deadline_failure(now)):
-            lease.state='failed'
-            lease.failure_reason='Transfer expired: '+expired
-            raise HTTPException(410,lease.failure_reason)
-        try:
-            lease.check()
-            if not lease.native_output and lease.acquisition and not self.acquisition.active(lease.owner,lease.acquisition['id']):
-                raise ValueError('Acquisition lease inactive')
-        except Exception:
-            lease.state='failed'
-            lease.failure_reason='Transfer authority lost during write'
-            raise HTTPException(410,lease.failure_reason) from None
-        lease.idle_deadline=min(now+TRANSFER_IDLE_SECONDS,lease.transfer_deadline,lease.expires,
-                                lease.authorization_deadline if lease.authorization_deadline is not None else float('inf'))
-        return receipt
+        with self.lock:
+            now=time.monotonic()
+            if (expired:=lease.deadline_failure(now)):
+                lease.state='failed'
+                lease.failure_reason='Transfer expired: '+expired
+                raise HTTPException(410,lease.failure_reason)
+            try:
+                lease.check()
+                if not lease.native_output and lease.acquisition and not self.acquisition.active(lease.owner,lease.acquisition['id']):
+                    raise ValueError('Acquisition lease inactive')
+            except Exception:
+                lease.state='failed'
+                lease.failure_reason='Transfer authority lost during write'
+                raise HTTPException(410,lease.failure_reason) from None
+            lease.idle_deadline=min(now+TRANSFER_IDLE_SECONDS,lease.transfer_deadline,lease.expires,
+                                    lease.authorization_deadline if lease.authorization_deadline is not None else float('inf'))
+            return receipt
 
     def _write_chunk(self, lease, raw):
         maximum=lease.maximum if lease.native_output or lease.jit else lease.acquisition['max_source_bytes']
@@ -945,100 +1010,102 @@ class PhotoKitRenderSources:
         return partial, verified
 
     def complete(self, owner, key, body):
-        with self.lock:
-            lease = self._active(owner,key)
-            if (lease.state!='claimed' or body.native_copy_removed is not True
-                    or body.bytes!=lease.received or body.sha256!=lease.checksum.hexdigest()):
-                lease.state='failed'
-                raise HTTPException(409,'Render source receipt mismatch')
-            if lease.native_output:
-                wire=lease.scope.get('render') or lease.scope['playback']
-                expected={s['asset_id'] for s in wire['sources']}
-                hashes=body.source_hashes
-                if not hashes or set(hashes)!=expected or not all(re.fullmatch(r'[a-f0-9]{64}',h) for h in hashes.values()):
+        with self._locked_lease(owner, key):
+            with self.lock:
+                lease = self._active(owner,key)
+                if (lease.state!='claimed' or body.native_copy_removed is not True
+                        or body.bytes!=lease.received or body.sha256!=lease.checksum.hexdigest()):
                     lease.state='failed'
-                    raise HTTPException(409,'Native original provenance mismatch')
-                lease.source_hashes=dict(hashes)
-                if 'render' in lease.scope and body.fidelity is None:
-                    lease.state='failed'
-                    raise HTTPException(409,'Native independent track fidelity required')
-                if body.fidelity is not None:
-                    try:
-                        lease.fidelity=bound_fidelity(body.fidelity,wire['manifest'],body.sha256)
-                    except ValueError as exc:
+                    raise HTTPException(409,'Render source receipt mismatch')
+                if lease.native_output:
+                    wire=lease.scope.get('render') or lease.scope['playback']
+                    expected={s['asset_id'] for s in wire['sources']}
+                    hashes=body.source_hashes
+                    if not hashes or set(hashes)!=expected or not all(re.fullmatch(r'[a-f0-9]{64}',h) for h in hashes.values()):
                         lease.state='failed'
-                        raise HTTPException(409,str(exc)) from None
+                        raise HTTPException(409,'Native original provenance mismatch')
+                    lease.source_hashes=dict(hashes)
+                    if 'render' in lease.scope and body.fidelity is None:
+                        lease.state='failed'
+                        raise HTTPException(409,'Native independent track fidelity required')
+                    if body.fidelity is not None:
+                        try:
+                            lease.fidelity=bound_fidelity(body.fidelity,wire['manifest'],body.sha256)
+                        except ValueError as exc:
+                            lease.state='failed'
+                            raise HTTPException(409,str(exc)) from None
+                    lease.state='ready'
+                    return {'state':'ready','bytes':body.bytes}
+                if body.source_hashes is not None or body.fidelity is not None:
+                    lease.state='failed'
+                    raise HTTPException(409,'Unexpected native provenance for source transfer')
+                try:
+                    partial, verified = self._verify_partial_source(lease)
+                except HTTPException:
+                    lease.state='failed'
+                    lease.failure_reason='Private source promotion authority lost'
+                    raise
+                except (OSError, ValueError) as exc:
+                    lease.state='failed'
+                    lease.failure_reason='Private source promotion failed'
+                    raise HTTPException(409,lease.failure_reason) from exc
+                promoted = False
+                try:
+                    with self.r.db() as db:
+                        db.execute('BEGIN IMMEDIATE')
+                        if lease.jit and not lease.acquisition:
+                            # Network-disabled original was read directly; no local
+                            # acquisition reservation or source-byte charge is created.
+                            updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition IS NULL',
+                                               (body.bytes,key,str(self.root)))
+                            if updated.rowcount!=1:raise ValueError('Missing local JIT transfer reservation')
+                        else:
+                            # Native posts an active actual-byte receipt before transfer.
+                            row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
+                                             (lease.acquisition['id'],owner)).fetchone()
+                            if (not row or row[0]!=body.bytes
+                                    or not self.acquisition.active_in(db,owner,lease.acquisition['id'])):
+                                lease.state='failed'
+                                raise HTTPException(409,'Missing matching acquisition byte receipt')
+                            # Transfer the existing reservation atomically. Releasing it in
+                            # a separate transaction lets another scheduler admit bytes
+                            # before this retained processing copy is accounted for.
+                            updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition=?',
+                                               (body.bytes,key,str(self.root),lease.acquisition['id']))
+                            if updated.rowcount!=1:
+                                raise ValueError('Missing retained source reservation')
+                            db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
+                                       (lease.acquisition['id'],owner))
+                        # No independent SQLite connection while
+                        # the writer transaction is held.
+                        lease.check()
+                        if lease.deadline_failure(time.monotonic()):
+                            raise HTTPException(410,'Source promotion authority expired')
+
+                        os.replace(partial, verified)
+                        promoted = True
+
+                except BaseException:
+                    if promoted:
+                        try:
+                            os.replace(verified, partial)
+                        except OSError:
+                            lease.state='failed'
+                            lease.failure_reason='Source promotion rollback failed'
+                            raise
+                    raise
+
+                lease.path = verified
                 lease.state='ready'
                 return {'state':'ready','bytes':body.bytes}
-            if body.source_hashes is not None or body.fidelity is not None:
-                lease.state='failed'
-                raise HTTPException(409,'Unexpected native provenance for source transfer')
-            try:
-                partial, verified = self._verify_partial_source(lease)
-            except HTTPException:
-                lease.state='failed'
-                lease.failure_reason='Private source promotion authority lost'
-                raise
-            except (OSError, ValueError) as exc:
-                lease.state='failed'
-                lease.failure_reason='Private source promotion failed'
-                raise HTTPException(409,lease.failure_reason) from exc
-            promoted = False
-            try:
-                with self.r.db() as db:
-                    db.execute('BEGIN IMMEDIATE')
-                    if lease.jit and not lease.acquisition:
-                        # Network-disabled original was read directly; no local
-                        # acquisition reservation or source-byte charge is created.
-                        updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition IS NULL',
-                                           (body.bytes,key,str(self.root)))
-                        if updated.rowcount!=1:raise ValueError('Missing local JIT transfer reservation')
-                    else:
-                        # Native posts an active actual-byte receipt before transfer.
-                        row = db.execute('SELECT actual FROM acquisition_leases WHERE id=? AND owner=?',
-                                         (lease.acquisition['id'],owner)).fetchone()
-                        if (not row or row[0]!=body.bytes
-                                or not self.acquisition.active_in(db,owner,lease.acquisition['id'])):
-                            lease.state='failed'
-                            raise HTTPException(409,'Missing matching acquisition byte receipt')
-                        # Transfer the existing reservation atomically. Releasing it in
-                        # a separate transaction lets another scheduler admit bytes
-                        # before this retained processing copy is accounted for.
-                        updated=db.execute('UPDATE render_source_buffers SET reserved=? WHERE id=? AND root=? AND acquisition=?',
-                                           (body.bytes,key,str(self.root),lease.acquisition['id']))
-                        if updated.rowcount!=1:
-                            raise ValueError('Missing retained source reservation')
-                        db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
-                                   (lease.acquisition['id'],owner))
-                    # No independent SQLite connection while
-                    # the writer transaction is held.
-                    lease.check()
-                    if lease.deadline_failure(time.monotonic()):
-                        raise HTTPException(410,'Source promotion authority expired')
-
-                    os.replace(partial, verified)
-                    promoted = True
-
-            except BaseException:
-                if promoted:
-                    try:
-                        os.replace(verified, partial)
-                    except OSError:
-                        lease.state='failed'
-                        lease.failure_reason='Source promotion rollback failed'
-                        raise
-                raise
-
-            lease.path = verified
-            lease.state='ready'
-            return {'state':'ready','bytes':body.bytes}
 
     def fail(self, owner, key, reason='unavailable'):
-        with self.lock:
-            lease = self._active(owner,key)
-            lease.failure_reason=reason
-            lease.state='failed'
-            return {'state':'failed'}
+        with self._locked_lease(owner, key):
+            with self.lock:
+                lease = self._active(owner,key)
+                lease.failure_reason=reason
+                lease.state='failed'
+                return {'state':'failed'}
 
 
 class PhotoKitRenderExecutor(RenderExecutor):
