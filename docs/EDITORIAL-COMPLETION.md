@@ -1,5 +1,51 @@
 # Editorial intelligence completion register
 
+### Editorial scalability commissioning · 2026-12-20 UTC
+
+Bridge and dashboard source `189fcddb5daab1a7ebb0eda831ca7ed9ef75858c`
+were commissioned with the existing per-service Compose configurations.
+Only the image references changed; runtime settings, mounts, networks and
+other containers were preserved. Bridge image:
+`sha256:4f11a70068726dc92fb6cfd0a24bd29a470c23bb49acf0e26ea229fbb9932297`;
+dashboard image:
+`sha256:0ed6656a846865d11490b4925d67a9295c772ebefbfff43c5bf4cd54f48d5115`.
+The bridge is healthy and authenticated health responds. HTTPS serves the
+exact committed dashboard hash
+`a53b9d56b0bd6f049d6a4f7072b55750568dda2c01a41cba6ab306c774ca2116`;
+an unauthenticated API request returns 401. The unchanged signed native
+application remains at `e341576`, with its original designated requirement,
+executable hash and recent heartbeat verified.
+
+Rollback images are pinned locally as
+`blackbox-companion-bridge-candidate:rollback-before-189fcdd` and
+`blackbox-companion-dashboard-candidate:rollback-before-189fcdd`.
+The existing Compose rollback overlays and private receipts are in
+`.runtime/editorial-189fcdd/`. Postflight confirmed 66,807 assets, 4,358
+representations, nine track drafts, 30 render jobs and 5,466 acquisition
+leases. The acquisition policy was paused for cutover and restored at epoch
+11 with all limits unchanged; active acquisitions, renders and source buffers
+were zero. No production acquisition or publication was initiated.
+
+Offline qualification: 234 Python tests and 50 subtests, four managed HTTP
+scale runs, six variable-source runs through 256 sources, 26 Swift tests,
+11 browser tests, and 33 destination/contract/MCP tests with 18 subtests.
+The isolated bridge image also passed bit-exact WavPack and H.264 frame-copy
+smoke checks. Reordered dialogue still retains encoded intervals until
+validation and can exhaust the unchanged 96 MiB stage reservation. Ordered
+assembly's measured scratch remains near constant; output storage grows
+with the composition. These are offline measurements, not production scale
+acceptance.
+
+EDIT-03 retains its prior sampled-fidelity acceptance for render
+`1f711cce1cc544078f2c46496a8b06db`; this cutover does not re-run or broaden
+that evidence. Next gates: EDIT-04 needs destination fit and rights review
+with eligible material (destination delivery remains uncommissioned);
+MCP-01 needs the owner's connected-client registration refresh and scoped
+tool verification; UI-01 needs physical iPhone and interactive Mac review.
+AUD-04 requires independently captured overlap evidence under separate
+authorization. AUD-05 remains outside the owner's product scope. No
+additional media acquisition is authorized by this commissioning.
+
 ### Live acceptance · 2026-12-20 UTC
 
 EDIT-03 passed the single freshly authorized diagnostic on bridge
