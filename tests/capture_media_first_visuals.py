@@ -31,12 +31,78 @@ def comparison(reference, viewport, output, label):
     sheet.save(output)
 
 
+def demonstrate_timeline(page, device):
+    """Exercise the real editor against local media; never save or render."""
+    page.wait_for_timeout(500)
+    clips = page.locator('#composition-builder .edit-clip')
+    clips.nth(0).click(position={'x': 55, 'y': 20})
+    page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+    editor = page.locator('#composition-builder')
+    editor.get_by_role('button', name='Play video').click()
+    page.wait_for_function("document.querySelector('#composition-builder video:not([hidden])')?.readyState >= 2")
+    page.wait_for_timeout(500)
+    editor.get_by_role('button', name='Pause video').click()
+    page.wait_for_timeout(350)
+    cdp = page.context.new_cdp_session(page) if device == 'mobile' else None
+
+    def drag(locator, dx, at_top=False):
+        box = locator.bounding_box()
+        x = box['x'] + box['width'] / 2
+        y = box['y'] + (8 if at_top else box['height'] / 2)
+        if cdp:
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+        else:
+            page.mouse.move(x, y)
+            page.mouse.down()
+        for i in range(1, 13):
+            point = {'x': x + dx * i / 12, 'y': y}
+            if cdp:
+                cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [point]})
+            else:
+                page.mouse.move(point['x'], y)
+            page.wait_for_timeout(24)
+        if cdp:
+            cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+        else:
+            page.mouse.up()
+        page.wait_for_timeout(450)
+
+    drag(page.get_by_label('Drag composition playhead'), 32, at_top=True)
+    handle = page.locator('.edit-trim-overlay .edit-out')
+    before = float(handle.get_attribute('aria-valuenow'))
+    drag(handle, -28 if cdp else -90)
+    assert float(handle.get_attribute('aria-valuenow')) < before, 'trim gesture did not commit'
+    page.get_by_role('button', name='Undo edit').click()
+    page.wait_for_timeout(400)
+    page.get_by_role('button', name='Split', exact=True).click()
+    assert clips.count() == 3, 'split did not create a clip'
+    page.wait_for_timeout(450)
+    page.get_by_role('button', name='Remove', exact=True).click()
+    assert clips.count() == 2, 'remove did not remove a clip'
+    page.wait_for_timeout(450)
+    page.get_by_role('button', name='Undo edit').click()
+    assert clips.count() == 3, 'undo did not restore the clip'
+    page.wait_for_timeout(450)
+    first, last = clips.nth(0).bounding_box(), clips.nth(2).bounding_box()
+    first_label = clips.nth(0).get_attribute('aria-label')
+    drag(clips.nth(0), last['x'] + last['width'] * .8 - first['x'] - first['width'] / 2)
+    assert clips.nth(2).get_attribute('aria-label') == first_label, 'reorder did not move the clip'
+    page.get_by_role('button', name='Undo edit').click()
+    page.get_by_role('button', name='Zoom in').click()
+    page.wait_for_timeout(450)
+    page.get_by_role('button', name='Zoom out').click()
+    if cdp:
+        cdp.detach()
+    page.wait_for_timeout(450)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--fixtures', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--references', type=Path)
     parser.add_argument('--chromium')
+    parser.add_argument('--record-interactions', action='store_true')
     args = parser.parse_args()
     photos = sorted(args.fixtures.glob('*.jpg'))[:4]
     if len(photos) != 4 or not all(p.with_suffix('.mp4').exists() for p in photos):
@@ -53,9 +119,13 @@ def main():
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=args.chromium, headless=True)
-        page = browser.new_page(reduced_motion='reduce')
         for device, size in [('mobile', (390, 844)), ('desktop', (1440, 900))]:
-            page.set_viewport_size(dict(width=size[0], height=size[1]))
+            viewport = dict(width=size[0], height=size[1])
+            options = dict(viewport=viewport, reduced_motion='reduce')
+            if args.record_interactions:
+                options.update(record_video_dir=str(args.output / 'recordings'), record_video_size=viewport)
+            context = browser.new_context(**options)
+            page = context.new_page()
             initial = dict(name='Landscape study', revision_id='9' * 64, composition_id='8' * 64,
                 source_stale=False, source_names={ids[0]: assets[0]['filename']},
                 content=dict(timeline=[dict(source=dict(asset_id=ids[0], revision=REV),
@@ -172,16 +242,22 @@ def main():
             page.get_by_role('button', name='Play video').click()
             page.locator('.mf-review video:not([hidden])').wait_for()
             page.wait_for_function("document.querySelector('.mf-review video').readyState >= 2")
+            if args.record_interactions:
+                page.get_by_role('button', name='Expand video').click()
+                page.wait_for_timeout(600)
+                page.get_by_role('button', name='Exit fullscreen').click()
+                page.wait_for_timeout(400)
             page.get_by_role('button', name='Pause video').click()
             capture(2)
             page.get_by_role('button', name='Add to project').click()
             page.locator('.edit-commit').click()
-            page.get_by_role('button', name='Discover more footage').click()
-            page.get_by_role('button', name=photos[1].stem.title(), exact=True).click()
-            page.get_by_role('button', name='Add to project').click()
+            page.get_by_role('button', name='Add source').click()
+            page.locator('.edit-media-drawer').get_by_role('button', name=assets[1]['filename']).click()
             page.locator('.edit-commit').click()
             page.get_by_role('textbox', name='Production name').fill('Local visual study')
             capture(3)
+            if args.record_interactions:
+                demonstrate_timeline(page, device)
             page.get_by_role('button', name='Save composition').click()
             page.get_by_role('button', name='Prepare delivery').click()
             page.locator('.mf-delivery-preview video:not([hidden])').wait_for()
@@ -192,8 +268,10 @@ def main():
             capture(4)
             if errors:
                 raise RuntimeError(errors)
-            page.unroute('**/*')
-            page.remove_listener('pageerror', on_error)
+            video = page.video
+            context.close()
+            if video:
+                Path(video.path()).rename(args.output / 'recordings' / f'{device}-interactions.webm')
         browser.close()
     sections = []
     for device in ('mobile', 'desktop'):
@@ -214,6 +292,9 @@ def main():
         'a{color:#bcd6c9}section{border-top:1px solid #48534d;padding:12px 0}'
         'img{display:block;max-width:100%;max-height:700px;margin:12px 0}</style>'
         '<h1>Local visual review</h1><p>Fixture media and simulated API responses.</p>'
+        + ''.join(f'<p><a href="recordings/{device}-interactions.webm">{device.title()} interaction recording</a></p>'
+                  for device in ('mobile', 'desktop')
+                  if (args.output / 'recordings' / f'{device}-interactions.webm').exists())
         + ''.join(sections), encoding='utf-8')
 
 

@@ -188,3 +188,37 @@ playback through review and fullscreen, seek, absence of native controls,
 desktop editor action visibility and delivery history isolation. These checks
 do not establish physical-device acceptance. Review the captures against the
 references before granting visual acceptance; PR 51 remains draft.
+
+## PR 51: direct manipulation workspace
+
+The focused composer now uses a viewport shell with a flexible viewer, a
+locally scrolling timeline, contextual tools and a persistent save action.
+The legacy editor remains available. Timeline gestures use pointer capture:
+drag the playhead to scrub, drag the selected clip edges to trim, or drag a
+clip to reorder. Split, remove, duplicate and undo operate on the selected
+clip. Zoom and horizontal navigation stay within the timeline. Arrow keys
+adjust the playhead or trim handles; Alt+arrow moves a clip. Precise times
+remain available as a secondary control.
+
+Trim geometry and seeking are transient until release. Cancellation restores
+the prior interval. Edits are saved using the existing revision-bound
+composition contract; undo is local to the current editing session. Playback
+uses the existing media owner and seeks only an already authorized video.
+The optional Audio control reads measured evidence for at most 30 seconds of
+the selected source. Missing bins remain gaps; no waveform is synthesized.
+Saved caption cues remain visible in the existing saved-sequence review.
+The active draft editor does not yet edit caption tracks.
+
+For recordings, add `--record-interactions` to the existing
+`tests/capture_media_first_visuals.py` command. The script records browser
+playback, expansion, scrubbing, trimming, split, removal, undo, reorder and
+zoom against local playable fixtures. The local review gallery is
+`.runtime/media-first-visuals/immersive-captures/index.html`; recordings
+are under its `recordings` directory. The mobile recording uses emulated
+touch, not a physical iPhone. API responses and delivery receipts are
+simulated. No production acquisition, rendering or deployment was performed.
+
+Browser tests cover gesture cancellation, committed trim serialization,
+keyboard and touch input, viewport containment, same-element playback
+scrubbing, and rejection of mismatched audio evidence. Physical-device and
+owner visual acceptance remain open.

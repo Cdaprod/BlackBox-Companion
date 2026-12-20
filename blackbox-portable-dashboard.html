@@ -714,6 +714,70 @@ body:has(#view-media-first:not(.hidden):not([hidden])){background:#141817}
 #view-media-first .mf-render>h2{margin:0;font-size:1.15rem;letter-spacing:-.025em}
 #view-media-first .mf-render>button{justify-self:start}
 #view-media-first .mf-render .mf-receipt-actions:empty{display:none!important}
+/* Focused editor: the document stays still; only the source and timeline regions scroll. */
+body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overflow:hidden}
+.shell:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden]))>.main{height:100dvh;min-height:0;overflow:hidden;padding-bottom:max(8px,env(safe-area-inset-bottom))}
+#view-media-first[data-stage=compose]{height:100%;min-height:0;display:grid;grid-template-rows:auto minmax(0,1fr)}
+#view-media-first[data-stage=compose] .mf-header{margin-bottom:8px;padding:8px 0}
+#view-media-first[data-stage=compose] #mf-content,
+#view-media-first[data-stage=compose] .mf-composer{min-height:0;height:100%}
+#view-media-first[data-stage=compose] .mf-composer .composition-editor{display:grid;grid-template-rows:auto minmax(0,1fr) minmax(130px,18dvh) auto auto auto;gap:8px;height:100%;min-height:0;position:relative}
+#view-media-first[data-stage=compose] .composition-editor:has(.edit-audio-lane:not([hidden])){grid-template-rows:auto minmax(0,1fr) minmax(165px,22dvh) auto auto auto}
+#view-media-first[data-stage=compose] .edit-heading{min-height:0}
+#view-media-first[data-stage=compose] .mf-composer .edit-workspace{display:grid!important;grid-template-rows:minmax(0,1fr);min-height:0;position:relative;align-items:stretch}
+#view-media-first[data-stage=compose] .edit-viewer{display:grid;grid-template-rows:minmax(0,1fr) auto;min-height:0;min-width:0}
+#view-media-first[data-stage=compose] .edit-surface{height:100%;min-height:0;aspect-ratio:auto}
+#view-media-first[data-stage=compose] .edit-viewer-card .media-visual{height:100%;aspect-ratio:auto!important}
+#view-media-first[data-stage=compose] .mf-source-bin,
+#view-media-first[data-stage=compose] .mf-clip-inspector{min-height:0;max-height:none;overflow:auto;overscroll-behavior:contain}
+#view-media-first[data-stage=compose] .edit-sequence{display:grid;grid-template-rows:auto auto minmax(0,1fr);min-height:0;padding-top:4px}
+#view-media-first[data-stage=compose] .edit-sequence-head{margin:0}
+#view-media-first[data-stage=compose] .edit-scroll{min-height:0;overflow-x:auto;overflow-y:hidden;overscroll-behavior:contain}
+#view-media-first[data-stage=compose] .edit-track{height:clamp(48px,9dvh,80px)}
+#view-media-first .edit-audio-lane{height:22px;background:#24352f;border-radius:4px;overflow:hidden}
+#view-media-first .edit-audio-lane[hidden]{display:none!important}
+#view-media-first .edit-audio-lane svg{display:block;width:100%;height:100%;fill:#91b8a9}
+#view-media-first[data-stage=compose] .edit-trim-overlay{height:clamp(48px,9dvh,80px)}
+#view-media-first[data-stage=compose] .edit-toolbar{display:flex;flex-wrap:nowrap;gap:6px;padding-top:6px;min-width:0}
+#view-media-first .edit-instruments{display:flex;gap:2px;align-items:center;min-width:0;overflow-x:auto;scrollbar-width:thin}
+#view-media-first .edit-instruments button{display:grid;place-items:center;align-content:center;gap:2px;min-width:44px;width:44px;height:54px;padding:3px;border:0;background:transparent;color:var(--mf-accent)}
+#view-media-first .edit-instruments button span{font-size:9px;line-height:1.1;white-space:nowrap}
+#view-media-first .edit-instruments button[aria-pressed=true]{background:#30453b;border-radius:8px}
+#view-media-first .edit-instruments svg{width:21px;height:21px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+#view-media-first[data-stage=compose] .edit-save,
+#view-media-first[data-stage=compose] .edit-commit,
+#view-media-first[data-stage=compose] .edit-discard{flex:none;min-height:44px}
+#view-media-first[data-stage=compose] .edit-requirement,
+#view-media-first[data-stage=compose] .edit-status{margin:0;font-size:11px;line-height:1.3}
+#view-media-first[data-stage=compose] .edit-requirement:empty{display:none}
+.edit-playhead-grip{display:none}
+#view-media-first[data-stage=compose] .edit-playhead-grip{display:block;position:absolute;left:var(--cursor,0%);top:0;transform:translateX(-50%);width:44px;height:30px;z-index:10;border:0;background:transparent;padding:0;touch-action:none;cursor:ew-resize}
+#view-media-first .edit-playhead-grip::after{content:'';position:absolute;left:16px;top:15px;border:6px solid transparent;border-top:9px solid var(--mf-accent)}
+#view-media-first[data-stage=compose] :is(.edit-ruler,.edit-handle){touch-action:none}
+#view-media-first[data-stage=compose] .edit-clip{touch-action:pan-y;cursor:grab}
+#view-media-first[data-stage=compose] .mf-clip-inspector .mf-inspector-content{display:grid;gap:6px}
+#view-media-first[data-stage=compose] .mf-saved-delivery{position:absolute;z-index:20;bottom:58px;right:8px;background:#202824;border:1px solid var(--mf-line);border-radius:10px;padding:10px;max-width:calc(100% - 16px)}
+#view-media-first[data-stage=compose] .edit-handle{width:44px}
+#view-media-first[data-stage=compose] .edit-handle::after{left:19px;background:var(--mf-accent)}
+#view-media-first[data-stage=compose] .edit-trim-overlay .edit-in{left:0;transform:none}
+#view-media-first[data-stage=compose] .edit-trim-overlay .edit-out{left:auto;right:0;transform:none}
+#view-media-first[data-stage=compose] .edit-trim-overlay .edit-in::after{left:0}
+#view-media-first[data-stage=compose] .edit-trim-overlay .edit-out::after{left:auto;right:0}
+#view-media-first .edit-media-drawer{position:absolute;z-index:25;bottom:58px;left:0;right:0;max-height:min(55dvh,420px);overflow:auto;background:#202824;border:1px solid var(--mf-line);border-radius:12px;padding:12px;box-shadow:0 10px 40px #0009}
+#view-media-first .edit-media-drawer[hidden]{display:none!important}
+#view-media-first .edit-drawer-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#view-media-first .edit-drawer-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin:8px 0}
+#view-media-first .edit-drawer-grid button{display:grid;gap:4px;text-align:left;padding:5px;border:0;border-radius:8px;background:var(--mf-panel)}
+#view-media-first .edit-drawer-grid img{width:100%;aspect-ratio:16/9;object-fit:cover;border-radius:5px}
+@media(max-width:900px){
+ #view-media-first[data-stage=compose] .edit-workspace{grid-template-columns:minmax(0,1fr)!important;grid-template-rows:minmax(0,1fr)}
+ #view-media-first[data-stage=compose] .edit-context{display:none}
+ #view-media-first[data-stage=compose] [data-tool=trim] .edit-context:not([hidden]){display:grid;position:absolute;z-index:12;bottom:28px;left:8px;right:8px;background:#202824;border:1px solid var(--mf-line);border-radius:10px;padding:10px;gap:5px}
+ #view-media-first[data-stage=compose] .edit-toolbar{display:flex;flex-wrap:wrap;gap:3px}
+ #view-media-first .edit-instruments{flex:1 0 100%;justify-content:space-between}
+ #view-media-first[data-stage=compose] .edit-save{margin-left:auto}
+ #view-media-first[data-stage=compose] .edit-save{padding:6px 10px;font-size:12px;margin-left:0}
+}
 #view-media-first .mf-render .mf-receipt-actions>a{order:-1}
 #view-media-first .mf-render .mf-receipt-actions>a:first-of-type{background:var(--mf-accent);color:#17221d;border-color:transparent}
 #view-media-first .edit-toolbar .edit-save{background:var(--mf-accent);color:#17221d}
@@ -3156,7 +3220,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    '<div class="edit-workspace"><div class="edit-viewer"><div class="edit-surface"></div><div class="edit-viewer-bar"><span class="edit-time"></span><span class="edit-mode"></span></div></div></div>'+
    '<div class="edit-sequence"><div class="edit-sequence-head"><strong>Sequence</strong><div class="edit-zoom"><button type="button" aria-label="Zoom out">−</button><button type="button" aria-label="Zoom in">+</button></div></div>'+
    '<nav class="edit-pages" aria-label="Sequence pages"><button type="button" class="edit-prev">Previous</button><span class="edit-page-label" role="status"></span><button type="button" class="edit-next">Next</button></nav>'+
-   '<div class="edit-scroll"><div class="edit-track-inner"><div class="edit-ruler" tabindex="0" role="slider" aria-label="Composition playhead"></div><div class="edit-track"></div>'+
+   '<div class="edit-scroll"><div class="edit-track-inner"><div class="edit-ruler" tabindex="0" role="slider" aria-label="Composition playhead"></div><div class="edit-track"></div><div class="edit-audio-lane" hidden role="img" aria-label="Measured source audio envelope"></div>'+
    '<div class="edit-trim-overlay" hidden><button type="button" class="edit-handle edit-in" role="slider" aria-label="Source in"></button><button type="button" class="edit-handle edit-out" role="slider" aria-label="Source out"></button></div>'+
    '<div class="edit-cursor"></div><div class="edit-pan" aria-hidden="true"></div></div></div>'+
    '<div class="edit-context" hidden><div class="edit-pending" hidden><small>Preparing source</small><strong class="edit-name"></strong>'+
@@ -3172,11 +3236,13 @@ function openCompositionSource(asset,interval,poster=null,host=null){
   bin.setAttribute('aria-label','Sequence sources');inspector.setAttribute('aria-label','Selected clip');
   inspector.append(inspectorContent);
   workspace.prepend(bin);workspace.append(inspector);
+  const contextHome=document.createComment('Source context return');$e('.edit-context').before(contextHome);
   panel.placeSpatialContext=enabled=>{
    const context=$e('.edit-context');
    if(enabled&&context.parentElement!==inspector)inspector.append(context);
-   else if(!enabled&&context.parentElement===inspector)$e('.edit-viewer').after(context)
+   else if(!enabled&&context.parentElement!==workspace)workspace.append(context)
   };
+  panel.restoreSpatialContext=()=>contextHome.after($e('.edit-context'));
   function paintSpatial(){
    if(!panel.closest('#view-media-first'))return;
    bin.replaceChildren();inspectorContent.replaceChildren();
@@ -3190,14 +3256,62 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    const x=chosen(),title=el('strong','');title.textContent='Clip inspector';inspectorContent.append(title);
    if(!x){const empty=el('p','');empty.textContent='Select a clip on the timeline.';inspectorContent.append(empty);return}
    const name=el('span',''),range=el('small','');name.textContent=x.name;range.textContent=fmt(x.start)+' – '+fmt(x.end);inspectorContent.append(name,range);
-   for(const [text,selector] of [['Trim',' .edit-trim'],['Split','.edit-split'],['Remove','.edit-remove']]){
-    const b=el('button','mf-button');b.type='button';b.textContent=text;
-    const original=$e(selector.trim());b.dataset.editAction=selector.trim();b.disabled=!!original?.disabled;b.onclick=()=>original?.click();inspectorContent.append(b)
-   }
+   const hint=el('small','');hint.textContent='Drag clip edges to trim · drag a clip to reorder';inspectorContent.append(hint)
   }
   panel.refreshSpatial=paintSpatial;
-  let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,selectionPage=0;
+  let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,activeTrim=false,selectionPage=0;
   const pageSize=12;
+  const immersive=()=>!!panel.closest('#view-media-first');
+  const undoStack=[];
+  let audioTicket=0,audioVisible=false;
+  function clearAudioEvidence(){
+   audioTicket++;audioVisible=false;const lane=$e('.edit-audio-lane');lane.hidden=true;lane.replaceChildren();
+   panel.dispatchEvent(new Event('composition:audio'))
+  }
+  panel.clearAudioEvidence=clearAudioEvidence;
+  panel.toggleAudioEvidence=async()=>{
+   if(audioVisible){clearAudioEvidence();return}
+   const x=current;if(!x||pending||busy)return;
+   const ticket=++audioTicket,start=Math.round(x.start*1e6),end=Math.min(Math.round(x.end*1e6),start+30000000);
+   try{
+    const r=await requestBridge('/api/media/assets/'+encodeURIComponent(x.asset.asset_id)+'/audio-envelope?revision='+encodeURIComponent(x.asset.revision)+'&start_us='+start+'&end_us='+end);
+    if(ticket!==audioTicket||current!==x)return;
+    if(r.asset_id!==x.asset.asset_id||r.revision!==x.asset.revision||r.basis!=='measured_rms')throw Error('Current audio evidence unavailable');
+    const bins=(r.bins||[]).filter(b=>Number.isSafeInteger(b.start_us)&&Number.isSafeInteger(b.end_us)&&b.start_us>=start&&b.end_us<=end&&b.end_us>b.start_us&&Number.isFinite(b.rms)&&b.rms>=0&&b.rms<=1);
+    if(!bins.length){status('No measured audio evidence for this interval');return}
+    const range=pageRange(),total=range.span;if(!total)return;
+    const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg');
+    svg.setAttribute('viewBox','0 0 1000 22');svg.setAttribute('preserveAspectRatio','none');
+    for(const b of bins){
+     const rect=document.createElementNS(ns,'rect'),h=Math.max(1,20*b.rms);
+     rect.setAttribute('x',1000*(offset(x)+(b.start_us-start)/1e6-range.start)/total);
+     rect.setAttribute('width',1000*(b.end_us-b.start_us)/1e6/total);
+     rect.setAttribute('y',(22-h)/2);rect.setAttribute('height',h);rect.setAttribute('rx','1');svg.append(rect)
+    }
+    const lane=$e('.edit-audio-lane');lane.replaceChildren(svg);lane.hidden=false;audioVisible=true;
+    lane.setAttribute('aria-label','Measured audio for selected source, '+fmt(start/1e6)+' to '+fmt(end/1e6)+'; gaps have no evidence');
+    panel.dispatchEvent(new Event('composition:audio'));status('Measured audio evidence · '+fmt(start/1e6)+'–'+fmt(end/1e6))
+   }catch(e){if(ticket===audioTicket)status('Audio evidence unavailable: '+e.message)}
+  };
+  function remember(){
+   if(!immersive())return;
+   clearAudioEvidence();
+   undoStack.push({clips:compositionTray.map(x=>({...x})),pending:pending?{...pending}:null,
+    index:compositionTray.indexOf(current),position,selectionPage});
+   if(undoStack.length>50)undoStack.shift();
+   panel.dispatchEvent(new Event('composition:history'))
+  }
+  panel.undoEdit=()=>{
+   if(busy||!undoStack.length)return;
+   clearAudioEvidence();
+   const previous=undoStack.pop();compositionTray.splice(0,compositionTray.length,...previous.clips);
+   pending=null;current=null;selectionPage=previous.selectionPage;
+   const x=previous.pending||compositionTray[previous.index];
+   if(x){select(x,!!previous.pending);position=clamp(previous.position,bounds(x).start,bounds(x).end);showPosition()}
+   else{++epoch;viewer?.clearImmersive?.();viewer=null;surface.replaceChildren();frames=[];controls();paintTrack()}
+   panel.dispatchEvent(new Event('composition:history'));status('Edit undone')
+  };
+  panel.canUndo=()=>!busy&&undoStack.length>0;
   const frameCache=new Map();
   function cachedFrames(a){
    const key=a.asset_id+':'+a.revision;
@@ -3255,6 +3369,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    $e('.edit-precision').hidden=!x;paintSpatial();
    strip.hidden=!pending;
    positionTrimOverlay();
+   panel.dispatchEvent(new Event('composition:history'));
    if(!x)return;
    const b=bounds(x),span=b.end-b.start;
    if(pending){
@@ -3274,6 +3389,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    const x=chosen(),range=pageRange(),t=range.span,p=x&&!pending?clamp(offset(x)+clamp(position-x.start,0,x.end-x.start)-range.start,0,t):0;
    inner.style.setProperty('--cursor',t?100*p/t+'%':'0%');
    ruler.setAttribute('aria-valuemin','0');ruler.setAttribute('aria-valuemax',String(t));ruler.setAttribute('aria-valuenow',String(p));
+   grip.setAttribute('aria-valuemin','0');grip.setAttribute('aria-valuemax',String(t));grip.setAttribute('aria-valuenow',String(p));
    if(x&&pending){const b=bounds(x);strip.style.setProperty('--source-pos',100*clamp((position-b.start)/(b.end-b.start),0,1)+'%')}
    if($e('.edit-split'))$e('.edit-split').disabled=busy||!!pending||!current||position-current.start<.01||current.end-position<.01;
    inspector.querySelectorAll('[data-edit-action]').forEach(b=>{b.disabled=!!$e(b.dataset.editAction)?.disabled});
@@ -3349,6 +3465,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
   }
   function reorder(i,j){
    if(busy||i===j||i<0||j<0||i>=compositionTray.length||j>=compositionTray.length)return;
+   remember();
    const [x]=compositionTray.splice(i,1);compositionTray.splice(j,0,x);selectionPage=Math.floor(j/pageSize);paintTrack();status('Sequence reordered')
   }
   $e('.edit-prev').onclick=()=>{if(!busy&&selectionPage>0){selectionPage--;select(compositionTray[selectionPage*pageSize])}};
@@ -3384,14 +3501,18 @@ function openCompositionSource(asset,interval,poster=null,host=null){
   }
   function select(x,isNew=false){
    if(busy||!x)return;
+   clearAudioEvidence();
    if(isNew){pending=x;current=null}else{pending=null;current=x;selectionPage=Math.floor(compositionTray.indexOf(x)/pageSize)}
+   if(immersive())panel.dataset.tool=isNew?'trim':'';
    const ticket=++epoch;viewer?.clearImmersive?.();surface.replaceChildren();frames=[];
    const card=el('article','edit-viewer-card'),visual=el('div','media-visual'),img=el('img','edit-view-image');
    img.alt='Source preview of '+x.name;if(validPoster(x.poster))img.src=x.poster;else img.hidden=true;
    const empty=el('span','edit-view-empty');empty.textContent='Source image unavailable';empty.hidden=validPoster(x.poster);
    img.addEventListener('load',()=>empty.hidden=true);visual.append(empty,img);card.append(visual);surface.append(card);viewer=card;
    const a=x.asset,b=bounds(x);position=x.start;
-   attachImmersiveMedia(card,visual,img,{editorSurface:true,label:x.name,source:{asset_id:a.asset_id,revision:a.revision},bounds:b,
+   card.spatialPosition=()=>position;
+   attachImmersiveMedia(card,visual,img,{editorSurface:true,label:x.name,source:{asset_id:a.asset_id,revision:a.revision},
+    bounds:{get start(){return x.start},get end(){return x.end}},
     openStream:a.source==='apple_photos'?(ask,at)=>nativeBrowserPreview(a.asset_id,a.revision,at??x.start,Math.min(x.end,(at??x.start)+30),ask):null,
     resolveStream:a.source!=='apple_photos'&&a.media_type==='video'?async()=>{
      const id=String(a.asset_id),revision=String(a.revision),data=await requestBridge('/api/assets/'+encodeURIComponent(id)+'/playback');
@@ -3400,14 +3521,36 @@ function openCompositionSource(asset,interval,poster=null,host=null){
      return {url:expected,temporary:false,duration:a.duration}
     }:null
    });
+   if(!validPoster(x.poster))void photoPoster(a.asset_id,a.revision).then(p=>{
+    if(p.state!=='ready'||!p.jpeg)return;
+    x.poster='data:image/jpeg;base64,'+p.jpeg;
+    if(ticket!==epoch||viewer!==card||!card.isConnected)return;
+    img.src=x.poster;img.hidden=false;
+    if(!drag&&!activeTrim)paintTrack()
+   }).catch(()=>{});
    card.addEventListener('companion:playback',e=>{
     const d=e.detail;if(e.target!==card||viewer!==card||!d||d.schema_version!==1||d.asset_id!==a.asset_id||d.revision!==a.revision)return;
+    if(Number.isFinite(d.start_seconds))frameOffset=d.start_seconds;
     if(Number.isFinite(d.source_seconds)&&!['closed','error'].includes(d.state)){
      if(d.state==='ready'&&d.source_seconds<x.start)card.seekImmersive(x.start);
      if(d.state==='time'&&d.source_seconds>=x.end)card.pauseImmersive();
      position=clamp(d.source_seconds,x.start,x.end);$e('.edit-mode').textContent='Source playback · '+d.state;cursor()
     }
    });
+   let frameOffset=0,frameId=0,frameVideo=null;
+   card.addEventListener('play',e=>{
+    const video=e.target;if(!(video instanceof HTMLVideoElement)||!video.requestVideoFrameCallback)return;
+    frameVideo=video;
+    const tick=(_,metadata)=>{
+     if(viewer!==card||video.paused||!card.isConnected)return;
+     position=clamp(frameOffset+metadata.mediaTime,x.start,x.end);cursor();
+     frameId=video.requestVideoFrameCallback(tick)
+    };
+    frameId=video.requestVideoFrameCallback(tick)
+   },true);
+   for(const event of ['pause','ended','emptied'])card.addEventListener(event,()=>{
+    if(frameId)frameVideo?.cancelVideoFrameCallback?.(frameId);frameId=0;frameVideo=null
+   },true);
    drawSamples(x);controls();paintTrack();showPosition();
    void cachedFrames(a).then(items=>{
     // A shelf may have been selected before its poster loaded. Keep a cached
@@ -3419,7 +3562,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
     if(!visible&&ticket!==epoch)return;
     x.samples=cached.length<=6?cached:Array.from({length:6},(_,i)=>cached[Math.round(i*(cached.length-1)/5)]);
     if(!validPoster(x.poster)&&candidate)x.poster='data:image/jpeg;base64,'+candidate.jpeg;
-    if(compositionTray.includes(x)&&!drag)paintTrack();
+    if(compositionTray.includes(x)&&!drag&&!activeTrim)paintTrack();
     if(ticket!==epoch||!card.isConnected)return;
     frames=items.filter(f=>typeof f.jpeg==='string'&&f.jpeg.length&&Number.isFinite(f.seconds)&&f.seconds>=b.start&&f.seconds<=b.end).sort((u,v)=>u.seconds-v.seconds);
     if(frames.length>6){const all=frames;frames=Array.from({length:6},(_,i)=>all[Math.round(i*(all.length-1)/5)])}
@@ -3427,19 +3570,37 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    })
   }
   function seekSource(n){const x=chosen();if(!x)return;const b=bounds(x);position=clamp(n,b.start,b.end);showPosition()}
-  function seekTimeline(n){
+  function seekTimeline(n,snap=false){
    if(!compositionTray.length)return;
-   n=clamp(n,0,total());let x=compositionTray.find(v=>n<offset(v)+v.end-v.start)||compositionTray.at(-1);
+   n=clamp(n,0,total());
+   if(snap){
+    const tolerance=pageRange().span/Math.max(1,track.getBoundingClientRect().width)*6;
+    const edge=[0,...compositionTray.map(v=>offset(v)+v.end-v.start)].find(t=>Math.abs(n-t)<tolerance);
+    if(edge!==undefined)n=edge
+   }
+   let x=compositionTray.find(v=>n<offset(v)+v.end-v.start)||compositionTray.at(-1);
    if(x!==current||pending)select(x);
    position=clamp(x.start+n-offset(x),x.start,x.end);showPosition()
   }
   function point(el,e){const r=el.getBoundingClientRect();return clamp((e.clientX-r.left)/r.width,0,1)}
-  function scrubber(node,fn){
-   node.addEventListener('pointerdown',e=>{if(e.button!==0||busy)return;node.setPointerCapture(e.pointerId);fn(point(node,e))});
-   node.addEventListener('pointermove',e=>{if(node.hasPointerCapture(e.pointerId))fn(point(node,e))})
+  function scrubber(node,fn,reference=node){
+   let frame=0,last=null;
+   const flush=()=>{if(frame)cancelAnimationFrame(frame);frame=0;if(last!==null){const f=last;last=null;fn(f)}};
+   const queue=e=>{last=point(reference,e);if(!frame)frame=requestAnimationFrame(flush)};
+   node.addEventListener('pointerdown',e=>{if(e.button!==0||busy)return;e.preventDefault();node.setPointerCapture(e.pointerId);queue(e)});
+   node.addEventListener('pointermove',e=>{if(node.hasPointerCapture(e.pointerId))queue(e)});
+   node.addEventListener('pointerup',flush);
+   node.addEventListener('pointercancel',()=>{cancelAnimationFrame(frame);frame=0;last=null})
   }
-  scrubber(ruler,f=>{const r=pageRange();seekTimeline(r.start+f*r.span)});
-  ruler.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const x=chosen(),p=x&&!pending?offset(x)+position-x.start:0;seekTimeline(e.key==='Home'?0:e.key==='End'?total():p+(e.key==='ArrowLeft'?-.1:.1))});
+  scrubber(ruler,f=>{const r=pageRange();seekTimeline(r.start+f*r.span,true)});
+  const grip=el('button','edit-playhead-grip');grip.type='button';grip.setAttribute('role','slider');grip.setAttribute('aria-label','Drag composition playhead');inner.append(grip);
+  scrubber(grip,f=>{const r=pageRange();seekTimeline(r.start+f*r.span,true)},track);
+  const pan=$e('.edit-pan');let panDrag=null;
+  pan.addEventListener('pointerdown',e=>{if(e.button!==0)return;e.preventDefault();panDrag={id:e.pointerId,x:e.clientX,left:scroll.scrollLeft};pan.setPointerCapture(e.pointerId)});
+  pan.addEventListener('pointermove',e=>{if(panDrag?.id===e.pointerId)scroll.scrollLeft=panDrag.left+e.clientX-panDrag.x});
+  for(const type of ['pointerup','pointercancel','lostpointercapture'])pan.addEventListener(type,()=>{panDrag=null});
+  function keyScrub(e){if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const x=chosen(),p=x&&!pending?offset(x)+position-x.start:0;seekTimeline(e.key==='Home'?0:e.key==='End'?total():p+(e.key==='ArrowLeft'?-.1:.1))}
+  ruler.addEventListener('keydown',keyScrub);grip.addEventListener('keydown',keyScrub);
   strip.addEventListener('pointerdown',e=>{
    if(e.target.closest('button')||e.button!==0||busy)return;
    const x=chosen();if(!x)return;strip.setPointerCapture(e.pointerId);const b=bounds(x);seekSource(b.start+point(strip,e)*(b.end-b.start))
@@ -3449,36 +3610,65 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    const x=chosen();if(!x||busy)return false;
    const b=bounds(x);a=round(a);z=round(z);
    if(!Number.isFinite(a)||!Number.isFinite(z)||a<b.start||z>b.end||z-a<.009999){status('Choose a valid interval within the source selection');return false}
-   viewer?.stopImmersive?.();x.start=a;x.end=z;position=clamp(position,a,z);controls();showPosition();if(!deferPaint)paintTrack();status('Source interval updated');return true
+   if(a===x.start&&z===x.end)return false;
+   remember();if(!immersive())viewer?.stopImmersive?.();
+   x.start=a;x.end=z;position=clamp(position,a,z);controls();showPosition();if(!deferPaint)paintTrack();status('Source interval updated');return true
   }
   // A single interval model drives either pending-source preparation or the
   // committed clip's timeline-edge handles. Handles are siblings of clip buttons.
   for(const h of panel.querySelectorAll('.edit-handle')){
    const side=h.classList.contains('edit-in')?'in':'out',sourceHandle=!!h.closest('.edit-source-strip');
-   let gesture=null;
-   h.addEventListener('pointerdown',e=>{
+   let gesture=null,frame=0;
+   function preview(){
+    frame=0;if(!gesture?.range)return;
+    const x=gesture.clip,[a,z]=gesture.range;
+    $e('.edit-start').textContent=fmt(a)+' IN';$e('.edit-end').textContent=fmt(z)+' OUT';
+    position=side==='in'?a:z;
+    // Seek only an already authorized player, or display the nearest cached sample.
+    showPosition();
+    if(sourceHandle){
+     const b=bounds(x);strip.style.setProperty('--in',100*(a-b.start)/(b.end-b.start)+'%');
+     strip.style.setProperty('--out',100*(z-b.start)/(b.end-b.start)+'%')
+    }else{
+     const r=gesture.page,overlay=$e('.edit-trim-overlay');
+     const left=gesture.offset+a-gesture.start;
+     overlay.style.left=100*(left-r.start)/r.span+'%';overlay.style.width=100*(z-a)/r.span+'%';
+     inner.style.setProperty('--cursor',100*clamp((gesture.offset+position-gesture.start-r.start)/r.span,0,1)+'%');
+     const clip=track.querySelector('[data-index="'+gesture.index+'"]');
+     if(clip){clip.style.left=100*(left-r.start)/r.span+'%';clip.style.width=100*(z-a)/r.span+'%'}
+    }
+   }
+   function beginHandle(e){
     if(e.button!==0||busy||!chosen()||sourceHandle!==!!pending)return;
-    e.preventDefault();e.stopPropagation();
+    e.preventDefault();e.stopPropagation();activeTrim=true;viewer?.pauseImmersive?.();
     const x=chosen();gesture={id:e.pointerId,clientX:e.clientX,value:side==='in'?x.start:x.end,
-     pxPerSecond:Math.max(1,track.getBoundingClientRect().width)/Math.max(.01,pageRange().span),changed:false};
+     clip:x,start:x.start,end:x.end,position,index:compositionTray.indexOf(x),offset:offset(x),page:pageRange(),
+     pxPerSecond:Math.max(1,track.getBoundingClientRect().width)/Math.max(.01,pageRange().span),range:null};
     h.setPointerCapture(e.pointerId);
-   });
+   }
+   h.addEventListener('pointerdown',beginHandle);
    h.addEventListener('pointermove',e=>{
     if(!gesture||gesture.id!==e.pointerId||!h.hasPointerCapture(e.pointerId))return;
     const x=chosen();if(!x)return;
     const b=bounds(x);
-    const n=sourceHandle?b.start+point(strip,e)*(b.end-b.start):
+    let n=sourceHandle?b.start+point(strip,e)*(b.end-b.start):
      gesture.value+(e.clientX-gesture.clientX)/gesture.pxPerSecond;
-    const a=side==='in'?clamp(n,b.start,x.end-.01):x.start;
-    const z=side==='out'?clamp(n,x.start+.01,b.end):x.end;
-    gesture.changed=changeRange(a,z,true)||gesture.changed;
+    const tolerance=sourceHandle?(b.end-b.start)/Math.max(1,strip.clientWidth)*5:5/gesture.pxPerSecond;
+    if(Math.abs(n-b.start)<tolerance)n=b.start;if(Math.abs(n-b.end)<tolerance)n=b.end;
+    const a=side==='in'?clamp(n,b.start,gesture.end-.01):gesture.start;
+    const z=side==='out'?clamp(n,gesture.start+.01,b.end):gesture.end;
+    gesture.range=[round(a),round(z)];if(!frame)frame=requestAnimationFrame(preview);
    });
    const finish=e=>{
     if(!gesture||gesture.id!==e.pointerId)return;
-    const changed=gesture.changed;gesture=null;
-    if(changed){paintTrack();controls()}
+    const g=gesture;if(frame){cancelAnimationFrame(frame);frame=0;preview()}
+    gesture=null;activeTrim=false;
+    if(e.type==='pointerup'&&g.range){const finalPosition=position;position=g.position;
+     if(changeRange(...g.range,true))position=clamp(finalPosition,...g.range)}
+    else position=g.position;
+    controls();paintTrack();showPosition()
    };
-   h.addEventListener('pointerup',finish);h.addEventListener('pointercancel',finish);
+   h.addEventListener('pointerup',finish);h.addEventListener('pointercancel',finish);h.addEventListener('lostpointercapture',finish);
    h.addEventListener('keydown',e=>{
     if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();
     const x=chosen();if(!x||sourceHandle!==!!pending)return;
@@ -3488,19 +3678,23 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    });
   }
   $e('.edit-apply').onclick=()=>{const inputs=$e('.edit-precision').querySelectorAll('input');changeRange(Number(inputs[0].value),Number(inputs[1].value))};
-  $e('.edit-trim').onclick=()=>{const h=$e(pending?'.edit-source-strip .edit-in':'.edit-trim-overlay .edit-in');h?.focus();h?.scrollIntoView({block:'nearest'})};
+  $e('.edit-trim').onclick=()=>{
+   if(immersive()){panel.dataset.tool=panel.dataset.tool==='trim'?'':'trim';
+    $e('.edit-trim').setAttribute('aria-pressed',String(panel.dataset.tool==='trim'));return}
+   const h=$e(pending?'.edit-source-strip .edit-in':'.edit-trim-overlay .edit-in');h?.focus();h?.scrollIntoView({block:'nearest'})
+  };
   $e('.edit-split').onclick=()=>{
    const i=compositionTray.indexOf(current),cut=round(position);
    if(i<0||busy||cut-current.start<.01||current.end-cut<.01)return;
-   const next={...current,start:cut};current.end=cut;compositionTray.splice(i+1,0,next);select(next);status('Clip split at playhead')
+   remember();const next={...current,start:cut};current.end=cut;compositionTray.splice(i+1,0,next);select(next);status('Clip split at playhead')
   };
   $e('.edit-duplicate').onclick=()=>{
    const i=compositionTray.indexOf(current);if(i<0||busy)return;
-   const next={...current};compositionTray.splice(i+1,0,next);select(next);status('Clip duplicated')
+   remember();const next={...current};compositionTray.splice(i+1,0,next);select(next);status('Clip duplicated')
   };
   $e('.edit-remove').onclick=()=>{
    const i=compositionTray.indexOf(current);if(i<0||busy)return;
-   compositionTray.splice(i,1);const next=compositionTray[Math.min(i,compositionTray.length-1)];
+   remember();compositionTray.splice(i,1);const next=compositionTray[Math.min(i,compositionTray.length-1)];
    if(next)select(next);else{++epoch;viewer?.clearImmersive?.();viewer=null;current=null;surface.replaceChildren();const n=el('span','edit-view-empty');n.textContent='Add a source to begin';surface.append(n);frames=[];controls();paintTrack()}
    status('Clip removed')
   };
@@ -3513,7 +3707,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    try{
     const clip=await requestBridge('/api/media/clips',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:x.asset.asset_id,revision:x.asset.revision,start:x.start,end:x.end,name:x.name.slice(0,120)})});
     if(!clip.clip_id)throw Error('Selection identity unavailable');
-    x.id=clip.clip_id;x.baseStart=x.start;x.baseEnd=x.end;compositionTray.push(x);pending=null;current=x;selectionPage=Math.floor((compositionTray.length-1)/pageSize);drawSamples(x);status('Source added to sequence');paintTrack()
+    remember();x.id=clip.clip_id;x.baseStart=x.start;x.baseEnd=x.end;compositionTray.push(x);pending=null;current=x;panel.dataset.tool='';selectionPage=Math.floor((compositionTray.length-1)/pageSize);drawSamples(x);status('Source added to sequence');paintTrack()
    }catch(error){status('Source could not be added: '+error.message)}
    finally{busy=false;controls()}
   };
@@ -3524,7 +3718,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    try{
     const source_trims=compositionTray.map(x=>x.start===x.baseStart&&x.end===x.baseEnd?null:{start:Math.round(x.start*1e6),end:Math.round(x.end*1e6)});
     const saved=await requestBridge('/api/media/compositions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,selection_ids:compositionTray.map(x=>x.id),source_trims})});if(panel.closest('#view-media-first'))MediaFirst.saved(saved);
-    compositionTray.splice(0);pending=null;current=null;++epoch;viewer?.clearImmersive?.();viewer=null;surface.replaceChildren();frames=[];paintTrack();status('Draft saved');await loadCompositionDrafts()
+    undoStack.length=0;compositionTray.splice(0);pending=null;current=null;++epoch;viewer?.clearImmersive?.();viewer=null;surface.replaceChildren();frames=[];paintTrack();status('Draft saved');await loadCompositionDrafts()
    }catch(error){status('Draft could not be saved: '+error.message)}
    finally{busy=false;controls()}
   };
@@ -3538,7 +3732,7 @@ function openCompositionSource(asset,interval,poster=null,host=null){
    if(busy||pending||!clip?.clip_id||!clip.asset_id||!clip.revision||!(clip.end>clip.start)){if(pending)status('Add or discard the pending source first');return}
    const x={id:clip.clip_id,asset:{asset_id:clip.asset_id,revision:clip.revision,source:'apple_photos',media_type:'video',filename:clip.name},
     name:clip.name,start:clip.start,end:clip.end,baseStart:clip.start,baseEnd:clip.end,poster:null};
-   compositionTray.push(x);select(x);status('Kept interval added to sequence')
+   remember();compositionTray.push(x);select(x);status('Kept interval added to sequence')
   };
   panel.select=(a,range,p)=>{if(busy)return;if(pending){status('Add or discard the pending source first');return}const duration=Number(a.duration);if(!(duration>0))return;
    const start=clamp(Number(range?.start??0),0,duration),end=clamp(Number(range?.end??Math.min(duration,30)),start,duration);
@@ -4952,7 +5146,14 @@ const MediaFirst=(()=>{
   const paths={production:'M3 9h18v11H3z M3 9l16-5-1-3L2 6z M7 5l3 3 M13 3l3 3',
    stock:'M3 20h18 M5 16v-4 M10 16V9 M15 16v-5 M20 16V6 M4 9l6-4 5 3 6-6',
    library:'M3 4h4v16H3z M9 4h4v16H9z M15 5l4-1 4 15-4 1z',
-   search:'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z M15 15l5 5'};
+   search:'M10.5 17a6.5 6.5 0 1 0 0-13 6.5 6.5 0 0 0 0 13z M15 15l5 5',
+   trim:'M4 3v18 M20 3v18 M4 7h16 M4 17h16',
+   split:'M4 5l7 7-7 7 M20 5l-7 7 7 7 M12 3v4 M12 17v4',
+   remove:'M4 7h16 M9 7V4h6v3 M7 7l1 14h8l1-14 M10 10v8 M14 10v8',
+   duplicate:'M8 8h12v12H8z M4 16V4h12',
+   add:'M12 4v16 M4 12h16',undo:'M9 5l-5 5 5 5 M4 10h10a6 6 0 0 1 6 6',
+   audio:'M3 10v4 M7 6v12 M11 3v18 M15 8v8 M19 5v14 M23 10v4',
+   precision:'M4 7h16 M4 17h16 M8 4v6 M16 14v6'};
   const ns='http://www.w3.org/2000/svg',svg=document.createElementNS(ns,'svg'),path=document.createElementNS(ns,'path');
   svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');
   for(const [key,value] of Object.entries({d:paths[name],fill:'none',stroke:'currentColor','stroke-width':'1.7','stroke-linecap':'round','stroke-linejoin':'round'}))path.setAttribute(key,value);
@@ -4989,24 +5190,108 @@ const MediaFirst=(()=>{
  }
  function parkComposer(){
   if(composePanel&&$('asset-workbench')&&composePanel.parentElement!==$('asset-workbench')){
-   composePanel.disposeSpatialLayout?.();composePanel.mediaSurfaceObserver?.disconnect();composePanel.querySelector('.edit-viewer-card')?.companionTransport?.dispose();
+   composePanel.disposeInstruments?.();composePanel.disposeSpatialLayout?.();composePanel.mediaSurfaceObserver?.disconnect();composePanel.querySelector('.edit-viewer-card')?.companionTransport?.dispose();
    composePanel.querySelector('.edit-viewer-card')?.stopImmersive?.();$('asset-workbench').prepend(composePanel)
   }
  }
  function enhanceComposer(panel){
   if(!panel)return;
+  if(!panel.mfInstruments)installInstruments(panel);
   panel.disposeSpatialLayout?.();
   const desktop=matchMedia('(min-width: 901px)'),layout=()=>panel.placeSpatialContext?.(desktop.matches);
   desktop.addEventListener('change',layout);layout();
-  panel.disposeSpatialLayout=()=>{desktop.removeEventListener('change',layout);panel.placeSpatialContext?.(false)};
+  panel.disposeSpatialLayout=()=>{desktop.removeEventListener('change',layout);panel.restoreSpatialContext?.()};
   function attach(){
    const card=panel.querySelector('.edit-viewer-card');if(!card||card.companionTransport)return;
    companionMediaSurface(card,{always:true,bounds:()=>card.spatialBounds?.(),
-    start:()=>{const b=card.spatialBounds?.();if(b)card.playImmersiveAt?.(b.start,b.end)},
+    start:()=>{const b=card.spatialBounds?.(),p=card.spatialPosition?.();if(b)card.playImmersiveAt?.(p>=b.start&&p<b.end?p:b.start,b.end)},
     seek:t=>card.seekImmersive?.(t)});
   }
   panel.mediaSurfaceObserver?.disconnect();panel.mediaSurfaceObserver=new MutationObserver(attach);
   panel.mediaSurfaceObserver.observe(panel,{childList:true,subtree:true});attach()
+ }
+ function installInstruments(panel){
+  const toolbar=panel.querySelector('.edit-toolbar'),original=[...toolbar.children],group=el('div','edit-instruments');
+  group.setAttribute('aria-label','Timeline tools');toolbar.prepend(group);
+  const symbols={'.edit-trim':['Trim','trim'],'.edit-split':['Split','split'],
+   '.edit-duplicate':['Duplicate','duplicate'],'.edit-remove':['Remove','remove'],'.edit-add-source':['Add source','add']};
+  const restore=[];
+  function decorate(b,label,symbol){
+   const children=[...b.childNodes],aria=b.getAttribute('aria-label'),title=b.getAttribute('title');
+   b.replaceChildren(icon(symbol),el('span','',label==='Undo edit'?'Undo':label==='Add source'?'Media':label==='Precise times'?'Time':label==='Audio evidence'?'Audio':label));
+   b.setAttribute('aria-label',label);b.title=label;
+   restore.push(()=>{b.replaceChildren(...children);if(aria===null)b.removeAttribute('aria-label');else b.setAttribute('aria-label',aria);
+    if(title===null)b.removeAttribute('title');else b.title=title})
+  }
+  for(const [selector,[label,symbol]] of Object.entries(symbols)){
+   const b=panel.querySelector(selector);decorate(b,label,symbol);group.append(b)
+  }
+  const undo=button('',()=>panel.undoEdit?.(),'');decorate(undo,'Undo edit','undo');group.append(undo);
+  const audio=button('',()=>void panel.toggleAudioEvidence?.(),'');decorate(audio,'Audio evidence','audio');group.append(audio);
+  const precision=button('',()=>{
+   const detail=panel.querySelector('.edit-precision');
+   panel.dataset.tool='trim';detail.open=!detail.open;
+   if(detail.open)detail.querySelector('input')?.focus({preventScroll:true})
+  },'');decorate(precision,'Precise times','precision');group.append(precision);
+  const add=panel.querySelector('.edit-add-source'),oldAdd=add.onclick;
+  const drawer=el('section','edit-media-drawer');drawer.hidden=true;drawer.setAttribute('aria-label','Add media');
+  const head=el('div','edit-drawer-head');head.append(el('strong','','Add footage'));
+  let ticket=0,offset=0,query='';
+  const close=()=>{ticket++;drawer.hidden=true;add.setAttribute('aria-expanded','false');add.focus({preventScroll:true})};
+  head.append(button('Close',close,'mf-button'));
+  const form=el('form','mf-search'),input=el('input');input.type='search';input.placeholder='Search footage';input.setAttribute('aria-label','Search source drawer');
+  const submit=el('button','mf-button','Search');submit.type='submit';form.append(input,submit);
+  const grid=el('div','edit-drawer-grid'),message=el('p','mf-muted'),pages=el('div','mf-pager');
+  message.setAttribute('role','status');drawer.append(head,form,message,grid,pages);panel.append(drawer);
+  async function load(){
+   const g=++ticket;grid.replaceChildren();pages.replaceChildren();message.textContent='Loading footage…';
+   try{
+    const r=await requestBridge(query?'/api/media/search?media_type=video&query='+encodeURIComponent(query):
+     '/api/assets?media_type=video&query=&offset='+offset);
+    if(g!==ticket||drawer.hidden)return;
+    const rows=query?(r.matches||[]).map(m=>({...m,source:m.provider,media_type:'video'})):(r.assets||[]);
+    const visible=query?rows.slice(offset,offset+12):rows.slice(0,12);
+    message.textContent=visible.length?'Select a recording to prepare its interval.':'No matching footage.';
+    for(const a of visible){
+     if(!/^[a-f0-9]{64}$/.test(a.asset_id||'')||!a.revision||!(a.duration>0))continue;
+     const b=button('',()=>{
+      panel.select?.(a,{start:0,end:Math.min(30,a.duration)},image.hidden?null:image.src);close();
+     },'');const image=el('img');image.alt='';image.hidden=true;
+     b.append(image,el('span','',a.filename||'Recording'));grid.append(b);
+     void photoPoster(a.asset_id,a.revision).then(p=>{
+      if(g===ticket&&p.state==='ready'&&p.jpeg){image.src='data:image/jpeg;base64,'+p.jpeg;image.hidden=false}
+     }).catch(()=>{})
+    }
+    const prev=button('Previous',()=>{offset=Math.max(0,offset-12);void load()},'mf-button'),
+     next=button('Next',()=>{offset+=12;void load()},'mf-button');
+    prev.disabled=offset===0;next.disabled=rows.length<= (query?offset+12:12);pages.append(prev,next)
+   }catch(e){if(g===ticket)message.textContent='Footage unavailable · '+e.message}
+  }
+  form.onsubmit=e=>{e.preventDefault();query=input.value.trim();offset=0;void load()};
+  add.onclick=()=>{
+   if(!panel.querySelector('.edit-pending').hidden){panel.dataset.tool='trim';return}
+   if(!drawer.hidden){close();return}
+   drawer.hidden=false;add.setAttribute('aria-expanded','true');panel.dataset.tool='';
+   panel.closest('#mf-content')?.querySelector('.mf-saved-delivery')?.remove();
+   offset=0;query=input.value.trim();void load();input.focus({preventScroll:true})
+  };
+  add.setAttribute('aria-expanded','false');
+  const update=()=>{undo.disabled=!panel.canUndo?.();audio.disabled=!panel.querySelector('.edit-trim-overlay:not([hidden])');
+   audio.setAttribute('aria-pressed',String(!panel.querySelector('.edit-audio-lane').hidden));
+   panel.querySelector('.edit-trim')?.setAttribute('aria-pressed',String(panel.dataset.tool==='trim'))};
+  const keys=e=>{
+   if(e.key==='Escape'&&!drawer.hidden){e.preventDefault();close()}
+   else if(e.key==='Escape'&&panel.dataset.tool==='trim'){panel.dataset.tool='';update()}
+   else if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='z'&&!e.target.closest('input,textarea,[contenteditable]')){e.preventDefault();panel.undoEdit?.()}
+  };
+  panel.addEventListener('composition:history',update);panel.addEventListener('composition:audio',update);panel.addEventListener('keydown',keys);update();
+  panel.mfInstruments=true;
+  panel.disposeInstruments=()=>{
+   panel.clearAudioEvidence?.();
+   ticket++;panel.removeEventListener('composition:history',update);panel.removeEventListener('composition:audio',update);panel.removeEventListener('keydown',keys);
+   add.onclick=oldAdd;add.removeAttribute('aria-expanded');toolbar.replaceChildren(...original);
+   restore.forEach(fn=>fn());drawer.remove();delete panel.dataset.tool;delete panel.mfInstruments
+  }
  }
  function backToDiscovery(){
   if(stage!=='review')return go('discover');
@@ -5298,7 +5583,7 @@ const MediaFirst=(()=>{
   else if($('composition-builder')){composePanel=$('composition-builder');host.append(composePanel);composePanel.refreshSpatial?.()}
   else status(host,'Discover and review footage to add a source.');
   enhanceComposer(composePanel);
-  const controls=el('div','mf-pager');controls.append(button('Discover more footage',()=>go('discover')),button('Saved productions',()=>{savedRevision=null;go('deliver')}));content.append(controls)
+  if(!composePanel){const controls=el('div','mf-pager');controls.append(button('Discover more footage',()=>go('discover')),button('Saved productions',()=>{savedRevision=null;go('deliver')}));content.append(controls)}
  }
  async function deliver(){
   heading('Workspace / Delivery','Prepare delivery','Review a saved production and its destination before exporting.');
@@ -5427,7 +5712,7 @@ const MediaFirst=(()=>{
    const notice=el('div','mf-saved-delivery');
    notice.append(el('span','','Production saved'),
     button('Review saved sequence',()=>{openSequence=true;go('deliver')}),
-    button('Prepare delivery',()=>go('deliver'),'mf-button mf-primary'));content.append(notice)
+    button('Prepare delivery',()=>go('deliver'),'mf-button mf-primary'));(composePanel||content).append(notice)
   }
  },isActive:()=>active};
 })();

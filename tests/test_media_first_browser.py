@@ -220,11 +220,14 @@ def test_compose_two_sources_and_save_exact_revisions(surface):
     page.route('**/api/media/compositions', compositions)
     page.get_by_role('button', name='Create a production').click()
     for index, letter in enumerate(('a', 'c')):
-        page.get_by_role('button', name=f'Source {letter}', exact=True).click()
-        page.get_by_role('button', name='Add to project').click()
+        if index == 0:
+            page.get_by_role('button', name=f'Source {letter}', exact=True).click()
+            page.get_by_role('button', name='Add to project').click()
+        else:
+            page.locator('.edit-media-drawer').get_by_role('button', name=f'Source {letter}.mov').click()
         page.locator('#composition-builder .edit-commit').click()
         if index == 0:
-            page.get_by_role('button', name='Discover more footage').click()
+            page.get_by_role('button', name='Add source').click()
     page.get_by_role('textbox', name='Production name').fill('Workshop story')
     page.get_by_role('button', name='Save composition').click()
     expect(page.get_by_text('Draft saved')).to_be_visible()
@@ -378,4 +381,173 @@ def test_poster_selection_and_kept_category(surface):
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('0.5')
     expect(page.get_by_role('spinbutton', name='Out (seconds)')).to_have_value('2.5')
     assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not errors
+
+
+def build_editable_sequence(page):
+    assets = [dict(asset_id=c * 64, revision=REV, filename=f'{name}.mov',
+                   source='apple_photos', media_type='video', duration=4,
+                   context={'description': name})
+              for c, name in [('a', 'Forest'), ('c', 'Horizon')]]
+    page.route('**/api/assets?**', lambda r: r.fulfill(json={'assets': assets, 'sources': []}))
+    page.route('**/api/media/clips', lambda r: r.fulfill(json={
+        'clip_id': ('d' if r.request.post_data_json['asset_id'] == ASSET else 'e') * 64}))
+    page.get_by_role('button', name='Create a production').click()
+    page.get_by_role('button', name='Forest', exact=True).click()
+    page.get_by_role('button', name='Add to project').click()
+    page.get_by_role('button', name='Add to sequence').click()
+    page.get_by_role('button', name='Add source').click()
+    page.locator('.edit-media-drawer').get_by_role('button', name='Horizon.mov').click()
+    page.get_by_role('button', name='Add to sequence').click()
+    return page.locator('#composition-builder')
+
+
+def test_direct_timeline_gestures_and_undo(surface):
+    page, requests, errors = surface
+    page.set_viewport_size({'width': 1440, 'height': 900})
+    panel = build_editable_sequence(page)
+    page.wait_for_function("document.querySelector('#composition-builder .edit-viewer-card .media-visual').getBoundingClientRect().height >= 200")
+    viewer = panel.locator('.edit-viewer-card .media-visual').bounding_box()
+    assert viewer['height'] >= 200
+    expect(panel.locator('.edit-view-image')).to_have_js_property('complete', True)
+    clips = panel.locator('.edit-clip')
+    expect(clips).to_have_count(2)
+    clips.nth(0).click(position={'x': 80, 'y': 25})
+    page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+    handle = panel.locator('.edit-trim-overlay .edit-out')
+    before = float(handle.get_attribute('aria-valuenow'))
+    box = handle.bounding_box()
+    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.mouse.down()
+    page.mouse.move(box['x'] - 100, box['y'] + box['height'] / 2, steps=8)
+    # A cancelled gesture must leave the committed interval and undo history alone.
+    handle.dispatch_event('pointercancel', {'pointerId': 1})
+    page.mouse.up()
+    page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+    assert float(handle.get_attribute('aria-valuenow')) == before
+    box = handle.bounding_box()
+    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.mouse.down()
+    page.mouse.move(box['x'] - 100, box['y'] + box['height'] / 2, steps=8)
+    page.mouse.up()
+    assert float(handle.get_attribute('aria-valuenow')) < before
+    page.get_by_role('button', name='Undo edit').click()
+    assert float(handle.get_attribute('aria-valuenow')) == before
+    # Scrub by dragging the instrument, then split at the resulting playhead.
+    grip = panel.get_by_label('Drag composition playhead')
+    g = grip.bounding_box()
+    page.mouse.move(g['x'] + g['width'] / 2, g['y'] + 10)
+    page.mouse.down()
+    page.mouse.move(g['x'] + g['width'] / 2 - 80, g['y'] + 10, steps=6)
+    page.mouse.up()
+    page.get_by_role('button', name='Split', exact=True).click()
+    expect(clips).to_have_count(3)
+    page.get_by_role('button', name='Remove', exact=True).click()
+    expect(clips).to_have_count(2)
+    page.get_by_role('button', name='Undo edit').click()
+    expect(clips).to_have_count(3)
+    first, last = clips.nth(0).bounding_box(), clips.nth(2).bounding_box()
+    label = clips.nth(0).get_attribute('aria-label')
+    page.mouse.move(first['x'] + first['width'] / 2, first['y'] + 20)
+    page.mouse.down()
+    page.mouse.move(last['x'] + last['width'] * .8, last['y'] + 20, steps=10)
+    page.mouse.up()
+    assert clips.nth(2).get_attribute('aria-label') == label
+    page.get_by_role('button', name='Zoom in').click()
+    assert panel.locator('.edit-track-inner').get_attribute('data-zoomed') == 'true'
+    assert page.evaluate('document.documentElement.scrollHeight <= innerHeight + 1')
+    assert not any(method == 'POST' and '/compositions' in path for method, path in requests)
+    page.get_by_role('button', name='Zoom out').click()
+    clips.nth(0).click(position={'x': 60, 'y': 20})
+    page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+    handle = panel.locator('.edit-trim-overlay .edit-out')
+    box = handle.bounding_box()
+    page.mouse.move(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+    page.mouse.down()
+    page.mouse.move(box['x'] - 80, box['y'] + box['height'] / 2, steps=8)
+    page.mouse.up()
+    end = float(handle.get_attribute('aria-valuenow'))
+    assert end < 4
+    saved = []
+    def save(route):
+        if route.request.method == 'POST':
+            saved.append(route.request.post_data_json)
+            route.fulfill(json={'revision_id': 'f' * 64})
+        else:
+            route.fulfill(json={'compositions': []})
+    page.route('**/api/media/compositions', save)
+    page.get_by_role('textbox', name='Production name').fill('Gesture study')
+    page.get_by_role('button', name='Save composition').click()
+    expect(page.get_by_text('Draft saved')).to_be_visible()
+    assert len(saved) == 1
+    assert saved[0]['source_trims'][0]['end'] == round(end * 1e6)
+    assert not errors
+
+
+def test_touch_trim_and_keyboard_are_contained(surface):
+    page, _, errors = surface
+    panel = build_editable_sequence(page)
+    page.wait_for_function("document.querySelector('#composition-builder .edit-viewer-card .media-visual').getBoundingClientRect().height >= 120")
+    viewer = panel.locator('.edit-viewer-card .media-visual').bounding_box()
+    assert viewer['height'] >= 120
+    panel.locator('.edit-clip').nth(0).click()
+    page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+    handle = panel.locator('.edit-trim-overlay .edit-out')
+    before = float(handle.get_attribute('aria-valuenow'))
+    box = handle.bounding_box()
+    cdp = page.context.new_cdp_session(page)
+    x, y = box['x'] + box['width'] / 2, box['y'] + box['height'] / 2
+    cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart', 'touchPoints': [{'x': x, 'y': y}]})
+    for i in range(1, 6):
+        cdp.send('Input.dispatchTouchEvent', {'type': 'touchMove', 'touchPoints': [{'x': x - i * 8, 'y': y}]})
+    cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    assert float(handle.get_attribute('aria-valuenow')) < before
+    handle.focus()
+    handle.press('ArrowLeft')
+    page.get_by_role('button', name='Undo edit').click()
+    assert float(handle.get_attribute('aria-valuenow')) < before
+    assert page.evaluate('document.documentElement.scrollHeight <= innerHeight + 1')
+    save = panel.locator('.edit-save').bounding_box()
+    assert save['y'] + save['height'] <= 844
+    cdp.detach()
+    assert not errors
+
+
+def test_editor_playback_survives_scrubbing_without_new_acquisition(surface):
+    page, requests, errors = surface
+    panel = build_editable_sequence(page)
+    panel.locator('.edit-clip').nth(0).click(position={'x': 35, 'y': 20})
+    panel.get_by_role('button', name='Play video').click()
+    video = panel.locator('.edit-viewer-card video:not([hidden])')
+    expect(video).to_be_visible()
+    page.wait_for_function("document.querySelector('#composition-builder video:not([hidden])')?.readyState >= 2")
+    panel.get_by_role('button', name='Pause video').click()
+    video.evaluate('(v) => { window.editorVideo = v }')
+    count = sum(path == '/api/media/browser-previews' for _, path in requests)
+    ruler = panel.locator('.edit-ruler')
+    ruler.click(position={'x': ruler.bounding_box()['width'] * .3, 'y': 8})
+    assert video.evaluate('(v) => v === window.editorVideo')
+    assert sum(path == '/api/media/browser-previews' for _, path in requests) == count
+    assert page.evaluate("document.querySelectorAll('#composition-builder video:not([hidden])').length") == 1
+    assert not errors
+
+
+def test_audio_lane_uses_only_current_measured_evidence(surface):
+    page, _, errors = surface
+    panel = build_editable_sequence(page)
+    panel.locator('.edit-clip').nth(0).click(position={'x': 55, 'y': 20})
+    def audio(route):
+        route.fulfill(json={'asset_id': ASSET, 'revision': REV, 'basis': 'measured_rms',
+                            'bins': [{'start_us': 0, 'end_us': 500000, 'rms': .5},
+                                     {'start_us': 1000000, 'end_us': 1500000, 'rms': .2}]})
+    page.route('**/audio-envelope?*', audio)
+    panel.get_by_role('button', name='Audio evidence').click()
+    lane = panel.locator('.edit-audio-lane')
+    expect(lane).to_be_visible()
+    expect(lane.locator('rect')).to_have_count(2)
+    panel.locator('.edit-clip').nth(1).click(position={'x': 55, 'y': 20})
+    expect(lane).to_be_hidden()
+    panel.get_by_role('button', name='Audio evidence').click()
+    expect(page.get_by_text('Audio evidence unavailable:', exact=False)).to_be_visible()
+    expect(lane).to_be_hidden()
     assert not errors
