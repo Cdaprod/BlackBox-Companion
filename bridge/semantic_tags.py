@@ -36,10 +36,32 @@ class TagRequest(BaseModel):
     limit:int=Field(default=128,ge=1,le=128)
     persist:bool=False
 
+def evidence_interval(source, level):
+    """L0 may describe an entire asset; absence is not a zero length interval."""
+    if not isinstance(source,dict) or level not in ('L0','L1','L2','L3') or source.get('level',level)!=level:
+        raise ValueError('invalid_evidence_level')
+    start,end=source.get('start_seconds'),source.get('end_seconds')
+    if start is None and end is None and level=='L0':return {}
+    if (type(start) not in (int,float) or type(end) not in (int,float)
+            or not math.isfinite(start) or not math.isfinite(end) or start<0 or end<start):
+        raise ValueError('invalid_evidence_interval')
+    return {'start_seconds':start,'end_seconds':end}
+
 class SemanticTags:
     def __init__(self,native):
         self.n=native;self.r=native.r;self.lock=threading.Lock()
-        with self.r.db() as db:db.execute('CREATE TABLE IF NOT EXISTS vocabulary_embeddings(id TEXT PRIMARY KEY,space TEXT,payload TEXT)')
+        with self.r.db() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS vocabulary_embeddings(id TEXT PRIMARY KEY,space TEXT,payload TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS semantic_evidence_quarantine(id TEXT,revision TEXT,digest TEXT,reason TEXT,PRIMARY KEY(id,revision,digest))')
+            db.execute("""CREATE TRIGGER IF NOT EXISTS semantic_quarantine_refresh
+                AFTER UPDATE OF payload,vector,space,revision,level ON retrieval_records
+                BEGIN DELETE FROM semantic_evidence_quarantine WHERE id=OLD.id; END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS semantic_quarantine_insert
+                AFTER INSERT ON retrieval_records
+                BEGIN DELETE FROM semantic_evidence_quarantine WHERE id=NEW.id; END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS semantic_quarantine_delete
+                AFTER DELETE ON retrieval_records
+                BEGIN DELETE FROM semantic_evidence_quarantine WHERE id=OLD.id; END""")
     def vocabulary(self,space):
         encoded=json.dumps(space,sort_keys=True);key=hashlib.sha256((encoded+VOCABULARY_VERSION).encode()).hexdigest()
         with self.lock:
@@ -56,7 +78,7 @@ class SemanticTags:
             return vectors,False
     def backfill(self):
         with self.r.db() as db:
-            rows=db.execute("""SELECT r.id FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.vector IS NOT NULL AND CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual' AND NOT EXISTS(SELECT 1 FROM retrieval_records c WHERE c.id='concepts:'||r.id AND c.revision=r.revision AND json_extract(c.payload,'$.vocabulary_version')=?) ORDER BY r.rowid LIMIT 32""",(VERSION,)).fetchall()
+            rows=db.execute("""SELECT r.id FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.vector IS NOT NULL AND CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual' AND NOT EXISTS(SELECT 1 FROM semantic_evidence_quarantine q WHERE q.id=r.id AND q.revision=r.revision) AND NOT EXISTS(SELECT 1 FROM retrieval_records c WHERE c.id='concepts:'||r.id AND c.revision=r.revision AND CASE WHEN json_valid(c.payload) THEN json_extract(c.payload,'$.vocabulary_version') END=?) ORDER BY r.rowid LIMIT 32""",(VERSION,)).fetchall()
         if not rows:return False
         result=self.classify(len(rows),True,[row[0] for row in rows])
         return bool(result['vectors_scored'])
@@ -65,21 +87,31 @@ class SemanticTags:
         if space.get('modality')!='shared_text_visual':raise ValueError('Encoder is not a compatible multimodal space')
         vocabulary,hit=self.vocabulary(space);encoded_at=time.perf_counter()
         with self.r.db() as db:
-            sql="SELECT r.id,r.asset_id,r.revision,r.space,r.vector,r.payload,r.provider FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.vector IS NOT NULL AND CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual'"
+            sql="SELECT r.id,r.asset_id,r.revision,r.space,r.vector,r.payload,r.provider,r.level FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision WHERE r.vector IS NOT NULL AND CASE WHEN json_valid(r.space) THEN json_extract(r.space,'$.modality') END='shared_text_visual'"
             args=[]
             if node_ids is not None:
                 if not node_ids or len(node_ids)>128:raise ValueError('Invalid node batch')
                 sql+=' AND r.id IN ('+','.join('?' for _ in node_ids)+')';args.extend(node_ids)
             rows=db.execute(sql+' ORDER BY r.rowid LIMIT ?',[*args,limit]).fetchall()
         records=[];providers={}
-        for node,asset,revision,record_space,blob,payload,provider in rows:
-            if json.loads(record_space)!=space:continue
-            vector=array('f');vector.frombytes(blob)
-            if len(vector)!=space['dimensions'] or any(not math.isfinite(v) for v in vector):raise ValueError('Invalid indexed vector')
+        for node,asset,revision,record_space,blob,payload,provider,level in rows:
+            try:
+                if json.loads(record_space)!=space:continue
+                source=json.loads(payload)
+                interval=evidence_interval(source,level)
+                vector=array('f');vector.frombytes(blob)
+                if len(vector)!=space['dimensions'] or any(not math.isfinite(v) for v in vector):
+                    raise ValueError('invalid_indexed_vector')
+            except (ValueError,TypeError,OverflowError) as exc:
+                reason=str(exc) if str(exc) in ('invalid_evidence_level','invalid_evidence_interval','invalid_indexed_vector') else 'invalid_evidence_encoding'
+                raw=blob if isinstance(blob,bytes) else str(blob).encode()
+                fingerprint=hashlib.sha256((str(payload)+str(record_space)).encode()+raw).hexdigest()
+                with self.r.db() as db:
+                    db.execute('INSERT OR IGNORE INTO semantic_evidence_quarantine VALUES(?,?,?,?)',(node,revision,fingerprint,reason))
+                continue
             ranking=sorted(({'label':label,'cosine':sum(a*b for a,b in zip(vector,values))} for label,values in vocabulary.items()),key=lambda x:x['cosine'],reverse=True)
             candidates=select_candidates(ranking)
-            source=json.loads(payload)
-            record={'node_id':node,'asset_id':asset,'revision':revision,'level':source['level'],'start_seconds':source['start_seconds'],'end_seconds':source['end_seconds'],'candidates':candidates,'classification_state':'candidates_available' if candidates else 'abstained','filter_policy':POLICY,'vocabulary_digest':VOCABULARY_VERSION,'epistemic_state':'inferred','coverage':'visual_embedding_classification','vocabulary_version':VERSION,'space':space,'evidence_ids':[node],'value':('Candidate concepts: '+', '.join(p['label'] for p in candidates[:3])) if candidates else 'Visual evidence available; semantic concepts inconclusive','score_meaning':'uncalibrated cosine similarity, not confidence','review_required':True}
+            record={'node_id':node,'asset_id':asset,'revision':revision,'level':level,**interval,'candidates':candidates,'classification_state':'candidates_available' if candidates else 'abstained','filter_policy':POLICY,'vocabulary_digest':VOCABULARY_VERSION,'epistemic_state':'inferred','coverage':'visual_embedding_classification','vocabulary_version':VERSION,'space':space,'evidence_ids':[node],'value':('Candidate concepts: '+', '.join(p['label'] for p in candidates[:3])) if candidates else 'Visual evidence available; semantic concepts inconclusive','score_meaning':'uncalibrated cosine similarity, not confidence','review_required':True}
             records.append(record);providers[node]=provider
         for record in records:
             peers=[r for r in records if r['asset_id']==record['asset_id'] and r['revision']==record['revision'] and r['node_id'][:64]==record['node_id'][:64]]

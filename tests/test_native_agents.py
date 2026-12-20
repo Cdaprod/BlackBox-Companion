@@ -879,6 +879,36 @@ def test_concept_backfill_reuses_existing_vectors_and_finishes(native,monkeypatc
     assert '/images' not in calls and native.r.observations.list(asset)==[]
 
 
+def test_semantic_mixed_evidence_isolation_and_repair(native,monkeypatch):
+    agent=native.pair('Mac')['agent_id'];asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    space={'model':'visual','revision':'v1','runtime':'fixture','dimensions':2,'modality':'shared_text_visual'}
+    monkeypatch.setattr(native.perception,'call',lambda path,body=None:
+        space if path=='/space' else {'space':space,'vectors':[[1.,0.]]})
+    cases=[
+        ('legacy','L0',{'value':'Poster','coverage':'poster_only'}),
+        ('asset','L0',{'value':'Asset','level':'L0'}),
+        ('temporal','L3',{'value':'Frame','level':'L3','start_seconds':2,'end_seconds':2}),
+        ('partial','L2',{'value':'Broken','level':'L2','start_seconds':2}),
+        ('reversed','L1',{'value':'Broken','level':'L1','start_seconds':3,'end_seconds':1}),
+        ('missing','L3',{'value':'Broken','level':'L3'}),
+    ]
+    native.retrieval.upsert_many(json.dumps(space,sort_keys=True),[
+        dict(id=k,asset_id=asset,revision='r1',level=level,provider='apple_photos',
+             payload=payload,vector=[1.,0.]) for k,level,payload in cases])
+    assert native.tags.backfill()
+    with native.r.db() as db:
+        rows={key:json.loads(payload) for key,payload in db.execute(
+            "SELECT id,payload FROM retrieval_records WHERE id LIKE 'concepts:%'")}
+        assert 'start_seconds' not in rows['concepts:legacy']
+        assert 'end_seconds' not in rows['concepts:asset']
+        assert rows['concepts:temporal']['start_seconds']==2
+        assert {r[0] for r in db.execute('SELECT id FROM semantic_evidence_quarantine')}=={'partial','reversed','missing'}
+        db.execute("UPDATE retrieval_records SET payload=? WHERE id='partial'",
+                   (json.dumps({'value':'Repaired','level':'L2','start_seconds':1,'end_seconds':2}),))
+    assert native.tags.backfill()
+    assert not native.tags.backfill()
+
+
 def test_concept_filter_abstains_and_rejects_distant_runners_up():
     from bridge.semantic_tags import select_candidates
     assert select_candidates([{'label':'software','cosine':.5},{'label':'food','cosine':.49}])==[]
