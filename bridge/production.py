@@ -111,8 +111,8 @@ def caption_document(cues,format):
 class Composition(BaseModel):
     model_config=ConfigDict(extra='forbid')
     name:str=Field(min_length=1,max_length=100)
-    selection_ids:list[str]=Field(min_length=2,max_length=12)
-    source_trims:list[SourceTrim|None]|None=Field(default=None,min_length=2,max_length=12)
+    selection_ids:list[str]=Field(min_length=2)
+    source_trims:list[SourceTrim|None]|None=Field(default=None,min_length=2)
     captions:list[Caption]|None=Field(default=None,max_length=100)
     confirm_caption_timing:bool=False
     composition_id:str|None=None
@@ -133,7 +133,7 @@ class TrackDraft(BaseModel):
     profile:str|None=Field(default=None,max_length=80)
     confirmed:bool=Field(strict=True)
     expanded_broll:bool=Field(default=False,strict=True)
-    overlays:list[OverlayEdit]|None=Field(default=None,max_length=12)
+    overlays:list[OverlayEdit]|None=Field(default=None)
     draft_id:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
     expected_revision:str|None=Field(default=None,pattern='^[a-f0-9]{64}$')
 

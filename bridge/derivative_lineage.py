@@ -87,7 +87,7 @@ def prepare_draft(preflight, request, artifact, current_revisions):
              spec['duration_us'] == artifact['duration_us'], 'Artifact output mismatch')
     _require(type(current_revisions) is dict, 'Current revision snapshot required')
     segments = plan.get('segments')
-    _require(type(segments) is list and 2 <= len(segments) <= 12, 'Invalid source segments')
+    _require(type(segments) is list and len(segments) >= 2, 'Invalid source segments')
     provenance = []
     offset = 0
     for segment in segments:

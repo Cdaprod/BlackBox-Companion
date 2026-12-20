@@ -38,7 +38,7 @@ def build_render_plan(composition, recipes, selections, sources):
     require(content['destination'] == 'personal', 'Only personal composition plans are supported')
     require(content['audio'] in ('preserve', 'remove'), 'Unsupported audio policy')
     timeline = content['timeline']
-    require(2 <= len(timeline) <= 12, 'Invalid composition source count')
+    require(len(timeline) >= 2, 'Invalid composition source count')
     require(len({item['source']['asset_id'] for item in timeline}) >= 2, 'Composition requires distinct assets')
     output = content['output']
     operations = [{'operation': 'remove_audio'}] if content['audio'] == 'remove' else []

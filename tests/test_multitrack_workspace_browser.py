@@ -11,6 +11,48 @@ from playwright.sync_api import sync_playwright, expect
 ROOT=Path(__file__).resolve().parents[1]
 
 
+def test_large_track_candidate_pages_preserve_edits():
+    helper=(ROOT/'blackbox-portable-dashboard.html').read_text().split('function editorialTrackEditor(')[1].split('function initContextualDiscoveries(')[0]
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+        page=browser.new_page()
+        page.set_content('<main></main>')
+        page.add_script_tag(content="""let fixture,submitted;
+          async function requestBridge(path,opts={}){
+            if(path.endsWith('/track-drafts')){submitted=JSON.parse(opts.body);
+              return {revision_id:'a'.repeat(64),content:{tracks:{broll:[]}}}}
+            return fixture
+          }
+          function savedTrackReview(){return document.createElement('div')}
+          function openCutReview(){}
+          function editorialTrackEditor("""+helper)
+        for count in (8,16,32,64):
+            page.evaluate("""async count=>{
+              const dialogue=Array.from({length:count},(_,i)=>({evidence_id:'d'+i,
+                timeline_start_us:i*2000000,duration_us:2000000,start_us:0,end_us:2000000}));
+              const broll_candidates=dialogue.map((d,i)=>({evidence_id:'b'+i,supports_evidence_id:d.evidence_id,
+                timeline_start_us:d.timeline_start_us,duration_us:1000000,start_us:0,end_us:1000000}));
+              fixture={track_plan_id:'p',profile:'personal_story',tracks:{picture:dialogue,dialogue,broll_candidates}};
+              const main=document.querySelector('main');main.replaceChildren();
+              const panel=editorialTrackEditor({relationship_id:'test'},'personal_story');main.append(panel);await panel.load()
+            }""",count)
+            overlay=page.locator('.editorial-track-editor section').filter(has_text='B-roll — muted overlay candidates')
+            assert overlay.locator('input[type=checkbox]').count()==min(12,count)
+            overlay.get_by_label('Include B-roll b0').uncheck()
+            if count>12:
+                overlay.get_by_role('button',name='Next',exact=True).click()
+                overlay.get_by_label('B-roll start seconds b12').fill('24.5')
+                overlay.get_by_role('button',name='Previous',exact=True).click()
+                expect(overlay.get_by_label('Include B-roll b0')).not_to_be_checked()
+            page.get_by_label('I reviewed this multitrack edit').check()
+            page.get_by_role('button',name='Save multitrack revision').click()
+            body=page.evaluate('submitted')
+            assert len(body['overlays'])==count-1
+            assert all(x['evidence_id']!='b0' for x in body['overlays'])
+            if count>12:assert next(x for x in body['overlays'] if x['evidence_id']=='b12')['timeline_start_us']==24500000
+        browser.close()
+
+
 def test_splice_preview_save_grant_play_release(tmp_path):
     media=tmp_path/'track.mp4'
     subprocess.run(['ffmpeg','-v','error','-f','lavfi','-i','testsrc2=s=160x90:r=30:d=3',

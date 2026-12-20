@@ -767,3 +767,65 @@ source hash lineage checks. Its temporary output was released.
 The installed source at inspection was `ca8a319`; production acceptance
 requires a separately authorized bounded diagnostic on the commissioned
 candidate. No production acquisition or replacement was initiated here.
+### Composition cardinality and execution capacity
+
+The four-source EDIT-03 receipt verifies that specific deployed diagnostic and
+artifact. It does not define the editorial source count. Saved compositions and
+multitrack plans retain every ordered selection; the browser pages the selection
+and saved review controls in groups of 12.
+
+The bridge's sequential staging path admits one exact source revision at a
+time, releases its original after staging, and reads normalized intervals through
+FFmpeg concat inputs. Fidelity samples share the bounded private stage and are
+checked before use. Native encoding retains its own timeline limits; selecting
+that backend can reject a composition that the bridge can stage. Large flat
+compositions require explicit managed staging authorization. Aggregate bytes,
+per-source limits, rolling quotas, network policy, revocation and physical
+storage admission still apply. A composition can exceed a particular render's
+authorized resources and must then be reviewed or split.
+
+Scalability qualification is offline and does not change the EDIT-03 production
+acceptance receipt or authorize new acquisitions.
+
+### Managed staging and resumption
+
+The managed bridge path keeps the exact source revisions, completed intervals,
+source and staged hashes, fidelity samples, plan identity and cumulative charge
+in the existing render job database. A rolling hourly or daily quota can defer
+the job until its next available window. An exhausted grant instead requires a
+new explicit authorization. Shared concurrency or storage pressure also pauses
+the job until capacity is available. None of these states automatically resumes. The operator
+must authorize the exact plan again and confirm resume. The new ceiling includes
+all prior charges; failed or unfinished acquisitions retain their reservation.
+Confirmed acquired bytes and conservative charged bytes are recorded separately;
+the remaining authorization uses the latter. Pending native cleanup receipts
+must be reconciled before resumption.
+Policy epochs, revocation, network restrictions and current source identity are
+checked again. No expired grant is extended. Cancellation or checkpoint expiry
+removes the private stage and releases its storage reservation.
+If the execution grant expires mid-job, processing stops and only the last
+committed checkpoint is retained for a fresh authorization.
+
+Normalized intervals and fidelity data remain in the existing bounded private
+stage. Process restart can recover them when that storage survives; loss of the
+stage fails closed rather than reacquiring completed sources or resetting usage.
+An interrupted, uncommitted interval is discarded on resume. Checkpoint retention
+is bounded; rolling quota waits can retain a stage through the next window plus
+a bounded response period. The fixed 96 MiB stage ceiling remains independent of
+composition cardinality and authorization.
+
+Offline resource sample (generated 320×180 output, 100 ms sampling):
+
+| Sources | Peak stage bytes | Peak source bytes | Peak render-root bytes | Peak process-tree RSS bytes | Peak media processes / input contexts |
+|---:|---:|---:|---:|---:|---:|
+| 8 | 2,423,136 | 22,881 | 2,510,649 | 102,514,688 | 1 / 1 |
+| 16 | 4,846,240 | 22,881 | 5,019,042 | 102,400,000 | 1 / 2 |
+| 32 | 9,692,448 | 22,881 | 10,035,820 | 95,001,088 | 1 / 2 |
+| 64 | 19,384,892 | 22,881 | 20,069,434 | 158,892,032 | 1 / 2 |
+
+Sizes are sampled logical file bytes, not allocated disk blocks. RSS sums
+processes and can double count shared pages. Input contexts are a sampled proxy
+for decoder demand, not a measurement of internal codec allocations; short
+processes can be missed. The 64-source run used four local and 60 managed
+sources to respect the hourly policy. These measurements do not predict real
+media sizes or establish production acceptance.

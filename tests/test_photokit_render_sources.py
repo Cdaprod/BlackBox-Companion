@@ -115,6 +115,30 @@ def deliver(native,sources,owner,job,path):
     assert sources.complete(owner,key,receipt)['state']=='ready'
 
 
+def test_rolling_quota_retry_uses_ledger_windows(provider):
+    native,_,_,_,_,_,_=provider
+    policy=native.acquisition.status()
+    native.acquisition.configure(Update(**{**policy['policy'],'daily_source_bytes':256*1024**2},
+        expected_epoch=policy['epoch'],confirmed=True,provenance='fixture daily window'))
+    now=time.time();size=8*1024**2
+    with native.r.db() as db:
+        for i in range(32):
+            db.execute("""INSERT INTO acquisition_leases
+                (id,owner,asset,revision,purpose,epoch,state,reserved,actual,created,expires)
+                VALUES(?,?,?,?,'native_render',?,'completed',?,?,?,?)""",
+                ('fixture-'+str(i),'fixture','asset-'+str(i),'r1',2,size,size,now-100-i,now-90-i))
+        assert not native.acquisition.has_capacity(db,now,purpose='native_render',maximum_bytes=size)
+        assert native.acquisition.quota_retry_at(db,size,now)==pytest.approx(now-131+86400)
+        db.execute("DELETE FROM acquisition_leases WHERE owner='fixture' AND id!='fixture-0'")
+    policy=native.acquisition.status()
+    native.acquisition.configure(Update(**{**policy['policy'],'max_per_hour':1},
+        expected_epoch=policy['epoch'],confirmed=True,provenance='fixture hourly window'))
+    with native.r.db() as db:
+        assert not native.acquisition.has_capacity(db,now,purpose='native_render',maximum_bytes=size)
+        assert native.acquisition.quota_retry_at(db,size,now)==pytest.approx(now-100+3600)
+        assert native.acquisition.has_capacity(db,now+3601,purpose='native_render',maximum_bytes=size)
+
+
 def register_fixture_outcome(native,lease):
     """Synthetic leases bypass resolve(), so create its durable outcome too."""
     with native.r.db() as db:
@@ -925,7 +949,7 @@ def test_four_managed_sources_are_sequential_and_cumulatively_bounded(provider):
     data=dict(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',managed_sources=approved,
               managed_confirmed=True,managed_max_source_bytes=8*1024**2,managed_total_bytes=32*1024**2)
     sources.claim(owner,native_local=True,native_managed=True)
-    with pytest.raises(ValueError):sources.issue(plan,True,'native_managed',CompositionConfirm(**{**data,'managed_total_bytes':16*1024**2}))
+    with pytest.raises(ValueError):sources.issue(plan,True,'native_managed',CompositionConfirm(**{**data,'managed_total_bytes':1}))
     sources.issue(plan,True,'native_managed',CompositionConfirm(**data))
     job=service.submit(rev,plan['plan_id'],True,mode='native_managed')
     deadline=time.monotonic()+10
@@ -946,11 +970,108 @@ def test_four_managed_sources_are_sequential_and_cumulatively_bounded(provider):
         if i%2==0:
             native.acquisition.finish(owner,lease['id'],100,'completed')
         assert sources.authorize(plan['plan_id'],sources.grant['request_id'])
-    assert sources.grant['managed_reserved']==32*1024**2
+    # Completed copies charge actual bytes; retained copies keep their full
+    # reservation until cleanup is acknowledged.
+    assert sources.grant['managed_reserved']==16*1024**2+200
     with pytest.raises((PermissionError,ValueError)):
         sources.reserve_managed(owner,work['session_id'],approved[0])
     sources.fail(owner,work['session_id'],'unavailable')
     for key in leases:native.acquisition.finish(owner,key,100,'completed')
+
+
+def test_managed_aggregate_exhaustion_does_not_reserve_next_source(provider):
+    from bridge.photokit_render_sources import CompositionConfirm,ManagedSourceApproval
+    native,composition,service,app,paths,sources,owner=provider
+    plan=native.production.render_plan(composition['revision_id'])
+    approved=[ManagedSourceApproval(asset_id=a,revision='r1') for a in paths]
+    sources.claim(owner,native_local=True,native_managed=True)
+    approval=CompositionConfirm(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',
+        managed_confirmed=True,managed_sources=approved,managed_max_source_bytes=8*1024**2,
+        managed_total_bytes=8*1024**2+99)
+    sources.issue(plan,True,'native_managed',approval)
+    job=service.submit(composition['revision_id'],plan['plan_id'],True,mode='native_managed')
+    deadline=time.monotonic()+10;work=None
+    while not work and time.monotonic()<deadline:
+        work=sources.claim(owner,native_local=True,native_managed=True)['job']
+        if not work:time.sleep(.05)
+    assert work
+    first=sources.reserve_managed(owner,work['session_id'],approved[0])
+    native.acquisition.finish(owner,first['id'],100,'completed')
+    with pytest.raises(ValueError,match='total exceeded'):
+        sources.reserve_managed(owner,work['session_id'],approved[1])
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==1
+    sources.fail(owner,work['session_id'],'unavailable')
+
+
+def test_managed_next_reservation_is_limited_by_remaining_grant(provider):
+    from bridge.photokit_render_sources import CompositionConfirm,ManagedSourceApproval
+    native,composition,service,app,paths,sources,owner=provider
+    policy=native.acquisition.status()
+    native.acquisition.configure(Update(**{**policy['policy'],'max_source_bytes':16*1024**2},
+        expected_epoch=policy['epoch'],confirmed=True,provenance='fixture capacity'))
+    plan=native.production.render_plan(composition['revision_id'])
+    approved=[ManagedSourceApproval(asset_id=a,revision='r1') for a in paths]
+    sources.claim(owner,native_local=True,native_managed=True)
+    approval=CompositionConfirm(plan_id=plan['plan_id'],confirmed=True,mode='native_managed',
+        managed_confirmed=True,managed_sources=approved,managed_max_source_bytes=16*1024**2,
+        managed_total_bytes=24*1024**2)
+    sources.issue(plan,True,'native_managed',approval)
+    job=service.submit(composition['revision_id'],plan['plan_id'],True,mode='native_managed')
+    deadline=time.monotonic()+10;work=None
+    while not work and time.monotonic()<deadline:
+        work=sources.claim(owner,native_local=True,native_managed=True)['job']
+        if not work:time.sleep(.05)
+    assert work
+    first=sources.reserve_managed(owner,work['session_id'],approved[0])
+    native.acquisition.finish(owner,first['id'],10*1024**2,'completed')
+    second=sources.reserve_managed(owner,work['session_id'],approved[1])
+    assert second['max_source_bytes']==14*1024**2
+    sources.fail(owner,work['session_id'],'unavailable')
+    native.acquisition.finish(owner,second['id'],0,'cancelled')
+
+
+def test_large_flat_composition_routes_to_bridge_staging(provider):
+    import subprocess
+    from bridge.production import Composition
+    from bridge.photokit_render_sources import CompositionConfirm,ManagedSourceApproval
+    native,composition,service,app,paths,sources,owner=provider
+    selections=[s['selection_id'] for s in composition['content']['timeline']]
+    saved=native.production.compose(Composition(name='Long flat review',
+        selection_ids=selections*7,output=composition['content']['output']))
+    plan=native.production.render_plan(saved['revision_id'])
+    assert len(plan['plan']['segments'])==14
+    with native.r.db() as db:
+        with pytest.raises(ValueError,match='Native composition exceeds'):
+            sources._native_report(db,plan)
+    sources.claim(owner,jit_source_transfer=True)
+    approval=CompositionConfirm(plan_id=plan['plan_id'],confirmed=True,mode='source_transfer',
+        managed_confirmed=True,managed_sources=[ManagedSourceApproval(asset_id=a,revision='r1') for a in paths],
+        managed_max_source_bytes=8*1024**2,managed_total_bytes=16*1024**2)
+    sources.issue(plan,True,'source_transfer',approval)
+    job=service.submit(saved['revision_id'],plan['plan_id'],True)
+    seen=[]
+    for _ in paths:
+        deadline=time.monotonic()+30;work=None
+        while not work and time.monotonic()<deadline:
+            work=sources.claim(owner,jit_source_transfer=True)['job']
+            if not work:time.sleep(.05)
+        assert work
+        seen.append(work['asset_id'])
+        raw=paths[work['asset_id']].read_bytes()
+        sources.chunk(owner,work['session_id'],Chunk(offset=0,data=base64.b64encode(raw).decode()))
+        sources.complete(owner,work['session_id'],Complete(bytes=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))
+    assert set(seen)==set(paths)
+    deadline=time.monotonic()+120
+    while time.monotonic()<deadline:
+        result=service.status(job['job_id'])
+        if result['state'] in ('completed','failed','cancelled'):break
+        time.sleep(.1)
+    assert result['state']=='completed',result.get('error',result)
+    subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(service.output(job['job_id'],'video')),
+        '-f','null','-'],check=True,capture_output=True)
+    assert not sources.sessions and not list(sources.root.iterdir())
 
 
 def test_four_source_jit_http_render(provider,tmp_path,monkeypatch):
@@ -1048,6 +1169,440 @@ def test_four_source_jit_http_render(provider,tmp_path,monkeypatch):
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
         assert db.execute("SELECT count(*) FROM acquisition_leases WHERE state IN ('active','retained')").fetchone()[0]==0
+
+
+def scaled_track_scope(provider,monkeypatch,source_count,tmp_path):
+    import subprocess
+    from bridge.native_agents import Discovery
+    from bridge.multitrack_render import build_track_render_plan
+    from bridge.photokit_render_sources import TrackConfirm,ManagedSourceApproval
+    from test_multitrack_render import draft
+    native,_,service,app,paths,sources,owner=provider
+    d=draft(paths)
+    # Nonperiodic audio provides an unambiguous fidelity correlation peak.
+    original=tmp_path/'scale-source.mp4'
+    subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','color=c=red:s=320x180:r=30:d=2',
+        '-f','lavfi','-i','anoisesrc=color=pink:sample_rate=48000:duration=2:seed=42',
+        '-c:v','libx264','-threads','1','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(original)],check=True)
+    assets=[]
+    for i in range(source_count):
+        asset=native.discover(owner,Discovery(assets=[dict(local_identifier='scale'+str(i),
+            revision='r1',filename='scale'+str(i)+'.mp4',duration=2,width=320,height=180)]))['assets'][0]['asset_id']
+        paths[asset]=original
+        assets.append(asset)
+    rows=[dict(asset_id=asset,revision='r1',start_us=0,end_us=600000,
+        timeline_start_us=i*600000,duration_us=600000,evidence_id='scene'+str(i))
+        for i,asset in enumerate(assets)]
+    d.update(draft_id='d'*64,revision_id='e'*64)
+    d['content'].update(profile='personal_story',duration_us=len(rows)*600000,
+        tracks=dict(picture=rows,dialogue=[dict(r) for r in rows],broll=[]))
+    with native.r.db() as db:
+        db.execute('INSERT INTO editorial_track_drafts VALUES(?,?,?,?)',
+                   (d['draft_id'],'fixture',d['revision_id'],time.time()))
+    monkeypatch.setattr(native.production,'get_track_draft',lambda *args:d)
+    monkeypatch.setattr(native.production,'_read_track_revision',lambda *args:d)
+    monkeypatch.setattr(native,'authenticate',lambda req:owner if req.headers.get('x-test')=='agent'
+                        else (_ for _ in ()).throw(HTTPException(401)))
+    output=dict(container='mp4',width=320,height=180,fit='contain')
+    plan=build_track_render_plan(d,output)
+    raw=original.read_bytes()
+    # Only one full reservation plus the preceding actual bytes are authorized.
+    total=8*1024**2+(len(assets)-1)*len(raw)
+    approval=TrackConfirm(plan_id=plan['plan_id'],revision=d['revision_id'],confirmed=True,
+        mode='source_transfer',managed_confirmed=True,
+        managed_sources=[ManagedSourceApproval(asset_id=a,revision='r1') for a in assets],
+        managed_max_source_bytes=8*1024**2,managed_total_bytes=total)
+    return d,plan,approval,output,assets,original,raw
+
+
+@pytest.fixture
+def scale_resources(provider,request):
+    """Sample the actual process tree and private files, not estimated sizes."""
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import threading
+    native,_,service,_,_,sources,_=provider
+    stop=threading.Event()
+    peak=dict(stage_bytes=0,source_bytes=0,render_bytes=0,rss_bytes=0,media_processes=0,
+              decoder_input_contexts=0,samples=0)
+    def size(path):
+        total=0
+        for p in path.rglob('*'):
+            try:
+                if p.is_file() and not p.is_symlink():total+=p.stat().st_size
+            except FileNotFoundError:pass
+        return total
+    def sample():
+        while not stop.is_set():
+            try:
+                rows=subprocess.check_output(['ps','-axo','pid=,ppid=,rss=,comm='],text=True,timeout=3)
+                procs={}
+                for line in rows.splitlines():
+                    pid,ppid,rss,command=line.strip().split(None,3)
+                    procs[int(pid)]=(int(ppid),int(rss),Path(command).name)
+                children={os.getpid()}
+                while True:
+                    more={pid for pid,(parent,_,_) in procs.items() if parent in children}
+                    if more<=children:break
+                    children.update(more)
+                rss=sum(procs[p][1]*1024 for p in children if p in procs)
+                media=sum(procs[p][2] in ('ffmpeg','ffprobe') for p in children if p in procs)
+                # Observe active FFmpeg input contexts as a conservative decoder
+                # proxy; ffprobe contributes one even for metadata-only probes.
+                contexts=0
+                if media:
+                    commands=subprocess.check_output(['ps','-axo','pid=,args='],text=True,timeout=3)
+                    for line in commands.splitlines():
+                        pid,command=line.strip().split(None,1);pid=int(pid)
+                        if pid not in children or pid not in procs:continue
+                        executable=procs[pid][2]
+                        if executable=='ffmpeg':contexts+=max(1,command.count(' -i '))
+                        elif executable=='ffprobe':contexts+=1
+                stage=sum(size(p) for p in service.root.glob('.stage-*') if p.is_dir())
+                source=size(sources.root);render=size(service.root)
+                for k,v in [('stage_bytes',stage),('source_bytes',source),('render_bytes',render),
+                            ('rss_bytes',rss),('media_processes',media),
+                            ('decoder_input_contexts',contexts)]:peak[k]=max(peak[k],v)
+                peak['samples']+=1
+            except (OSError,ValueError,subprocess.SubprocessError):pass
+            stop.wait(.1)
+    thread=threading.Thread(target=sample,daemon=True);thread.start()
+    yield peak
+    stop.set();thread.join(timeout=5)
+    print('SCALE_RESOURCE_PEAK '+json.dumps(dict(source_count=request.node.callspec.params['source_count'],**peak)))
+    assert peak['samples'] and peak['stage_bytes']>0 and peak['stage_bytes']<=96*1024**2
+    assert peak['media_processes']<=2
+    assert 0<peak['decoder_input_contexts']<=2
+
+
+@pytest.mark.parametrize('source_count',[8,16,32,64])
+def test_large_jit_render_sequential_http_and_cumulative_budget(provider,monkeypatch,source_count,tmp_path,scale_resources):
+    """A diagnostic's four sources do not bound a saved editorial timeline."""
+    import json
+    import subprocess
+    native,_,service,app,paths,sources,owner=provider
+    d,plan,approval,output,assets,original,raw=scaled_track_scope(provider,monkeypatch,source_count,tmp_path)
+    before=file_digest(original)
+    sources.claim(owner,jit_source_transfer=True)
+    if source_count>12:
+        with pytest.raises(ValueError,match='sequential staging authorization'):
+            sources.issue(plan,True,'source_transfer')
+        with native.r.db() as db:
+            with pytest.raises(ValueError,match='Native track render exceeds'):
+                sources._native_report(db,plan)
+    sources.issue(plan,True,'source_transfer',approval)
+    job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+    seen=[]
+    with TestClient(app) as client:
+        headers={'x-test':'agent'}
+        for index,_ in enumerate(assets):
+            deadline=time.monotonic()+30;work=None
+            while not work and time.monotonic()<deadline:
+                work=sources.claim(owner,jit_source_transfer=True)['job']
+                if not work:time.sleep(.05)
+            assert work
+            seen.append(work['asset_id'])
+            route='/api/media/agent/render-sources/'+work['session_id']
+            # The 64-source case uses four local originals; the remaining
+            # acquisitions stay within the persistent 60/hour policy.
+            if source_count!=64 or index>=4:
+                managed=client.post(route+'/managed',headers=headers,
+                    json=dict(asset_id=work['asset_id'],revision=work['revision']))
+                assert managed.status_code==200,managed.text
+                reservation=managed.json()
+                with native.r.db() as db:
+                    assert db.execute("SELECT count(*) FROM acquisition_leases WHERE state='active'").fetchone()[0]==1
+                receipt='/api/media/agent/acquisition/'+reservation['id']+'/receipt'
+                assert client.post(receipt,headers=headers,json=dict(actual_bytes=len(raw),state='active')).status_code==200
+            response=client.patch(route+'/chunk',headers={**headers,'Upload-Offset':'0',
+                'Content-Type':'application/octet-stream'},content=raw)
+            assert response.status_code==200,response.text
+            response=client.post(route+'/complete',headers=headers,json=dict(bytes=len(raw),
+                sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))
+            assert response.status_code==200,response.text
+    deadline=time.monotonic()+240
+    while time.monotonic()<deadline:
+        result=service.status(job['job_id'])
+        if result['state'] in ('completed','failed','cancelled'):break
+        time.sleep(.1)
+    assert result['state']=='completed',result
+    assert seen==assets
+    video=service.output(job['job_id'],'video')
+    subprocess.run(['ffmpeg','-v','error','-xerror','-i',str(video),'-f','null','-'],
+                   check=True,capture_output=True)
+    manifest=json.loads(service.output(job['job_id'],'metadata').read_text())
+    assert set(manifest['lineage']['source_content_sha256'])==set(assets)
+    assert result['multitrack_fidelity']['status']=='sampled_match'
+    assert len(result['multitrack_fidelity']['segments'])==2*source_count
+    assert file_digest(original)==before
+    assert not sources.sessions and not list(sources.root.iterdir())
+    service.release_temporary(job['job_id'])
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        assert db.execute("SELECT count(*) FROM acquisition_leases WHERE state IN ('active','retained')").fetchone()[0]==0
+
+
+@pytest.mark.parametrize('source_count',[8,16,32,64])
+@pytest.mark.parametrize('failure',['cancel','revoke','policy'])
+def test_scaled_jit_interrupt_releases_staged_sources(provider,monkeypatch,source_count,failure,tmp_path):
+    from bridge.photokit_render_sources import ManagedSourceApproval
+    native,_,service,app,paths,sources,owner=provider
+    d,plan,approval,output,assets,original,raw=scaled_track_scope(provider,monkeypatch,source_count,tmp_path)
+    sources.claim(owner,jit_source_transfer=True)
+    grant=sources.issue(plan,True,'source_transfer',approval)
+    job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+    def next_work():
+        deadline=time.monotonic()+30
+        while time.monotonic()<deadline:
+            work=sources.claim(owner,jit_source_transfer=True)['job']
+            if work:return work
+            time.sleep(.05)
+        pytest.fail('Render source not claimed')
+    first=next_work()
+    lease=sources.reserve_managed(owner,first['session_id'],ManagedSourceApproval(
+        asset_id=first['asset_id'],revision=first['revision']))
+    deliver(native,sources,owner,{**first,'acquisition':lease},original)
+    second=next_work()
+    lease=sources.reserve_managed(owner,second['session_id'],ManagedSourceApproval(
+        asset_id=second['asset_id'],revision=second['revision']))
+    native.acquisition.finish(owner,lease['id'],len(raw)//2,'active')
+    part=raw[:len(raw)//2]
+    sources.chunk(owner,second['session_id'],Chunk(offset=0,data=base64.b64encode(part).decode()))
+    if failure=='cancel':service.cancel(job['job_id'])
+    elif failure=='revoke':sources.revoke(grant['grant_id'])
+    else:
+        policy=native.acquisition.status()
+        native.acquisition.configure(Update(**{**policy['policy'],'paused':True},
+            expected_epoch=policy['epoch'],confirmed=True,provenance='fixture pause'))
+    with pytest.raises(HTTPException):sources.active(owner,second['session_id'])
+    native.acquisition.finish(owner,lease['id'],len(part),'cancelled')
+    result=wait(service,job['job_id'])
+    assert result['state'] in ('failed','cancelled'),result
+    assert not sources.sessions and not list(sources.root.iterdir())
+    assert not list(service.root.glob('.work-*'))
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        assert db.execute("SELECT count(*) FROM acquisition_leases WHERE state IN ('active','retained')").fetchone()[0]==0
+    assert sources.claim(owner,jit_source_transfer=True)['job'] is None
+
+
+@pytest.mark.parametrize('reason',['rolling_acquisition_quota','authorization_exhausted','grant_expired','acquisition_capacity'])
+@pytest.mark.parametrize('outcome',['resume','cancel','tamper','interrupted'])
+def test_checkpoint_restart_requires_fresh_grant_and_preserves_charges(provider,monkeypatch,tmp_path,reason,outcome):
+    from bridge.photokit_render_sources import PhotoKitRenderSources,PhotoKitRenderExecutor,TrackConfirm
+    native,_,service,app,paths,sources,owner=provider
+    d,plan,approval,output,assets,original,raw=scaled_track_scope(provider,monkeypatch,3,tmp_path)
+    if reason=='rolling_acquisition_quota':
+        policy=native.acquisition.status()
+        native.acquisition.configure(Update(**{**policy['policy'],'max_per_hour':1},
+            expected_epoch=policy['epoch'],confirmed=True,provenance='fixture rate'))
+    elif reason=='authorization_exhausted':approval=approval.model_copy(update={'managed_total_bytes':8*1024**2})
+    sources.claim(owner,jit_source_transfer=True)
+    grant=sources.issue(plan,True,'source_transfer',approval)
+    job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+    def claim(broker):
+        deadline=time.monotonic()+20
+        while time.monotonic()<deadline:
+            work=broker.claim(owner,jit_source_transfer=True)['job']
+            if work:return work
+            time.sleep(.05)
+        pytest.fail('Source not claimed')
+    def transfer(broker,work):
+        from bridge.photokit_render_sources import ManagedSourceApproval
+        lease=broker.reserve_managed(owner,work['session_id'],ManagedSourceApproval(
+            asset_id=work['asset_id'],revision=work['revision']))
+        native.acquisition.finish(owner,lease['id'],len(raw),'active')
+        broker.chunk(owner,work['session_id'],Chunk(offset=0,data=base64.b64encode(raw).decode()))
+        broker.complete(owner,work['session_id'],Complete(bytes=len(raw),
+            sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))
+    first=claim(sources);assert first['asset_id']==assets[0]
+    transfer(sources,first)
+    second=claim(sources);assert second['asset_id']==assets[1]
+    from bridge.photokit_render_sources import ManagedSourceApproval
+    interrupted_lease=None
+    if reason=='grant_expired':
+        interrupted_lease=sources.reserve_managed(owner,second['session_id'],
+            ManagedSourceApproval(asset_id=assets[1],revision='r1'))
+        part=raw[:128]
+        native.acquisition.finish(owner,interrupted_lease['id'],len(part),'active')
+        sources.chunk(owner,second['session_id'],Chunk(offset=0,data=base64.b64encode(part).decode()))
+        with sources.lock:sources.grant['expires']=time.monotonic()-1
+    else:
+        if reason=='acquisition_capacity':
+            with native.r.db() as db:
+                now=time.time()
+                db.execute("""INSERT INTO acquisition_leases
+                    (id,owner,asset,revision,purpose,epoch,state,reserved,created,expires)
+                    VALUES('fixture-busy','fixture','other','r1','native_render',1,'active',?,?,?)""",
+                    (8*1024**2,now,now+180))
+        with pytest.raises(HTTPException) as denied:
+            sources.reserve_managed(owner,second['session_id'],ManagedSourceApproval(asset_id=assets[1],revision='r1'))
+        assert denied.value.status_code=={'rolling_acquisition_quota':429,'authorization_exhausted':403,'acquisition_capacity':409}[reason]
+    deadline=time.monotonic()+15
+    while time.monotonic()<deadline:
+        state=service.status(job['job_id'])
+        if state['state']=='waiting' and job['job_id'] not in service.cancellations:break
+        if state['state'] in ('failed','cancelled'):break
+        time.sleep(.05)
+    assert state['state']=='waiting' and state['wait_reason']==reason,state.get('error',state)
+    if reason=='acquisition_capacity':
+        with native.r.db() as db:db.execute("DELETE FROM acquisition_leases WHERE id='fixture-busy'")
+    expected_charge=len(raw)+(8*1024**2 if interrupted_lease else 0)
+    checkpoint=service.checkpoint(job['job_id'])
+    assert checkpoint['completed']==[[assets[0],'r1']]
+    assert checkpoint['acquired_bytes']==len(raw)+(len(part) if interrupted_lease else 0)
+    assert checkpoint['charged_bytes']==expected_charge
+    assert checkpoint['remaining_authorized_bytes']==checkpoint['authorized_total_bytes']-expected_charge
+    with native.r.db() as db:
+        assert native.acquisition.render_charged(db,job['job_id'])==expected_charge
+    service.shutdown()
+    if outcome=='interrupted':
+        # Model a process loss after writing the next interval but before its
+        # checkpoint transaction. Recovery must retain only committed work.
+        stage=service.root/('.stage-'+job['job_id'])
+        (stage/'1.mkv').write_bytes(b'uncommitted interval')
+        with (stage/'fidelity.bin').open('ab') as spool:spool.write(b'uncommitted samples')
+        service._save(state,state='rendering')
+    # Reconstruct the existing services against the same database and stage.
+    recovered=PhotoKitRenderSources(native,sources.root,service.root)
+    restarted=PhotoKitRenderExecutor(native,service.root,recovered)
+    native.production.rendering=restarted
+    assert restarted.status(job['job_id'])['state']=='waiting'
+    assert recovered.grant is None
+    if outcome=='cancel':
+        assert restarted.cancel(job['job_id'])['state']=='cancelled'
+        if interrupted_lease:native.acquisition.finish(owner,interrupted_lease['id'],len(part),'cancelled')
+        assert restarted.checkpoint(job['job_id']) is None
+        assert not list(service.root.glob('.stage-*'))
+        with native.r.db() as db:
+            assert native.acquisition.render_charged(db,job['job_id'])==expected_charge
+            assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        restarted.shutdown()
+        return
+    recovered.claim(owner,jit_source_transfer=True)
+    fresh=approval.model_copy(update={'managed_total_bytes':expected_charge+8*1024**2+2*len(raw)})
+    if interrupted_lease:
+        pending=recovered.issue(plan,True,'source_transfer',fresh)
+        with pytest.raises(ValueError,match='cleanup receipt'):
+            restarted.resume(job['job_id'],plan['plan_id'],pending['grant_id'],True)
+        recovered.revoke(pending['grant_id'])
+        # Terminal reporting releases residency without removing the charge.
+        native.acquisition.finish(owner,interrupted_lease['id'],len(part),'cancelled')
+    revoked=recovered.issue(plan,True,'source_transfer',fresh)
+    recovered.revoke(revoked['grant_id'])
+    with pytest.raises(PermissionError):
+        restarted.resume(job['job_id'],plan['plan_id'],revoked['grant_id'],True)
+    expired=recovered.issue(plan,True,'source_transfer',fresh)
+    recovered.grant['expires']=time.monotonic()-1
+    with pytest.raises(PermissionError):
+        restarted.resume(job['job_id'],plan['plan_id'],expired['grant_id'],True)
+    new_grant=recovered.issue(plan,True,'source_transfer',fresh)
+    with pytest.raises(PermissionError):
+        restarted.resume(job['job_id'],plan['plan_id'],grant['grant_id'],True)
+    if reason=='rolling_acquisition_quota':
+        with pytest.raises(ValueError,match='retry time'):
+            restarted.resume(job['job_id'],plan['plan_id'],new_grant['grant_id'],True)
+        # Simulate the rolling window passing without deleting charge evidence.
+        with native.r.db() as db:
+            db.execute("UPDATE acquisition_leases SET created=? WHERE id IN (SELECT acquisition FROM render_managed_charges WHERE job=?)",
+                       (time.time()-3601,job['job_id']))
+        current=restarted.status(job['job_id']);restarted._save(current,retry_at=time.time()-1)
+    # begin() consumes the grant on a rejected resume, so issue another.
+    if recovered.grant is None:new_grant=recovered.issue(plan,True,'source_transfer',fresh)
+    if outcome=='tamper':
+        stage=service.root/('.stage-'+job['job_id'])
+        (stage/'0.mkv').write_bytes(b'changed fixture')
+    with TestClient(app) as client:
+        body=dict(plan_id=plan['plan_id'],grant_id=new_grant['grant_id'],confirmed=True)
+        assert client.post('/api/media/renders/'+job['job_id']+'/resume',json=body).status_code==401
+        response=client.post('/api/media/renders/'+job['job_id']+'/resume',headers={'x-test':'owner'},json=body)
+        assert response.status_code==200,response.text
+        resumed=response.json()
+    assert resumed['job_id']==job['job_id']
+    if outcome=='tamper':
+        deadline=time.monotonic()+20
+        while time.monotonic()<deadline:
+            state=restarted.status(job['job_id'])
+            if state['state'] in ('failed','cancelled','completed'):break
+            time.sleep(.05)
+        assert state['state']=='failed' and 'Checkpoint stage content changed' in state['error']
+        assert not recovered.sessions and not list(service.root.glob('.stage-*'))
+        with native.r.db() as db:
+            assert native.acquisition.render_charged(db,job['job_id'])==expected_charge
+            assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+        restarted.shutdown()
+        return
+    for asset in assets[1:]:
+        work=claim(recovered);assert work['asset_id']==asset
+        if reason=='rolling_acquisition_quota':
+            with native.r.db() as db:
+                db.execute("UPDATE acquisition_leases SET created=? WHERE id IN (SELECT acquisition FROM render_managed_charges WHERE job=?)",
+                           (time.time()-3601,job['job_id']))
+        transfer(recovered,work)
+    deadline=time.monotonic()+120
+    while time.monotonic()<deadline:
+        state=restarted.status(job['job_id'])
+        if state['state'] in ('completed','failed','cancelled','waiting'):break
+        time.sleep(.1)
+    assert state['state']=='completed',state.get('error',state)
+    assert state['multitrack_fidelity']['status']=='sampled_match'
+    restarted.release_temporary(job['job_id'])
+    with native.r.db() as db:
+        assert native.acquisition.render_charged(db,job['job_id'])==expected_charge+2*len(raw)
+        assert db.execute('SELECT count(*) FROM render_checkpoints').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
+    assert not list(service.root.glob('.stage-*'))
+    restarted.shutdown()
+
+
+def test_grant_expiry_during_output_validation_keeps_stage(provider,monkeypatch,tmp_path):
+    import bridge.render_executor as module
+    from bridge.photokit_render_sources import ManagedSourceApproval
+    native,_,service,_,_,sources,owner=provider
+    d,plan,approval,output,assets,_,raw=scaled_track_scope(provider,monkeypatch,2,tmp_path)
+    sources.claim(owner,jit_source_transfer=True)
+    sources.issue(plan,True,'source_transfer',approval)
+    original=module.validate_decode
+    injected=[]
+    def expire_at_validation(path,check):
+        if not injected:
+            injected.append(True)
+            with sources.lock:sources.grant['expires']=time.monotonic()-1
+        return original(path,check)
+    monkeypatch.setattr(module,'validate_decode',expire_at_validation)
+    job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
+    for asset in assets:
+        deadline=time.monotonic()+20
+        while time.monotonic()<deadline:
+            work=sources.claim(owner,jit_source_transfer=True)['job']
+            if work:break
+            time.sleep(.05)
+        else:pytest.fail('Source not claimed')
+        assert work['asset_id']==asset
+        lease=sources.reserve_managed(owner,work['session_id'],ManagedSourceApproval(asset_id=asset,revision='r1'))
+        native.acquisition.finish(owner,lease['id'],len(raw),'active')
+        sources.chunk(owner,work['session_id'],Chunk(offset=0,data=base64.b64encode(raw).decode()))
+        sources.complete(owner,work['session_id'],Complete(bytes=len(raw),sha256=hashlib.sha256(raw).hexdigest(),native_copy_removed=True))
+    deadline=time.monotonic()+120
+    while time.monotonic()<deadline:
+        state=service.status(job['job_id'])
+        if state['state']=='waiting' and job['job_id'] not in service.cancellations:break
+        if state['state'] in ('failed','cancelled','completed'):break
+        time.sleep(.1)
+    assert state['state']=='waiting' and state['wait_reason']=='grant_expired',state
+    assert len(service.checkpoint(job['job_id'])['completed'])==2
+    assert list(service.root.glob('.stage-*'))
+    fresh=approval.model_copy(update={'managed_total_bytes':8*1024**2+2*len(raw)})
+    grant=sources.issue(plan,True,'source_transfer',fresh)
+    service.resume(job['job_id'],plan['plan_id'],grant['grant_id'],True)
+    result=wait(service,job['job_id'])
+    assert result['state']=='completed',result.get('error',result)
+    service.release_temporary(job['job_id'])
+    with native.r.db() as db:
+        assert native.acquisition.render_charged(db,job['job_id'])==2*len(raw)
+        assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
 
 
 def test_managed_native_two_sequential_leases_and_output(provider,tmp_path):

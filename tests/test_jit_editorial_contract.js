@@ -10,7 +10,13 @@ const envelope={request_id:id('f'),plan:{kind:'editorial_multitrack_render',segm
 const approved=scope(envelope);
 assert.equal(approved.mode,'source_transfer');assert.equal(approved.managed_confirmed,true);
 assert.equal(approved.managed_sources.length,4);assert.equal(approved.managed_max_source_bytes,256*1024**2);assert.equal(approved.managed_total_bytes,1024**3);
-assert.equal(scope({...envelope,plan:{...envelope.plan,segments:[...envelope.plan.segments,segment('e')]}}),null);
+const larger={...envelope,plan:{...envelope.plan,segments:[...envelope.plan.segments,...['e','f','0','1','2','3','4','5','6'].map(c=>segment(c))]}};
+assert.equal(scope(larger).managed_sources.length,13);
+assert.equal(scope(larger).managed_total_bytes,1024**3);
+assert.equal(scope(larger,13*256*1024**2).managed_total_bytes,13*256*1024**2);
+assert.equal(scope(larger,14*256*1024**2).managed_total_bytes,14*256*1024**2);
+assert.equal(scope(larger,2**53),null);
+assert.equal(scope(larger,-1),null);
 assert.equal(scope({...envelope,plan:{...envelope.plan,dialogue_segments:[segment('a','changed')]}}),null);
 assert.equal(scope({...envelope,plan:{...envelope.plan,splice_review:{}}}),null);
 assert.equal(scope({...envelope,request_id:'bad'}),null);

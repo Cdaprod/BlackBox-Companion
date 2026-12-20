@@ -20,8 +20,10 @@ def build_track_render_plan(draft,output=None):
         raise ValueError('Invalid output geometry')
     if min(output['width'],output['height'])>1080:raise ValueError('Initial profile supports at most 1920 by 1080')
     content=draft['content'];tracks=content['tracks'];duration=content['duration_us']
-    if content.get('kind')!='editorial_multitrack_draft' or content.get('rate')!=1000000 or type(duration) is not int or not 0<duration<=600000000:
-        raise ValueError('Bounded validated multitrack draft required')
+    # Timeline identity crosses the browser boundary as a JSON integer. Resource
+    # limits belong to the selected executor and acquisition grant.
+    if content.get('kind')!='editorial_multitrack_draft' or content.get('rate')!=1000000 or type(duration) is not int or not 0<duration<=2**53-1:
+        raise ValueError('Valid multitrack draft and timeline duration required')
     if any(type(draft.get(k)) is not str or not draft[k] for k in ('draft_id','revision_id')):raise ValueError('Missing draft identity')
     def checked(items,contiguous=False):
         cursor=0
@@ -35,22 +37,30 @@ def build_track_render_plan(draft,output=None):
         if contiguous and cursor!=duration:raise ValueError('Incomplete track coverage')
     checked(tracks['picture'],True);checked(tracks['dialogue'],bool(tracks['dialogue']));checked(tracks['broll'])
     if tracks['broll'] and not tracks['dialogue']:raise ValueError('B-roll requires dialogue support')
+    parents={}
+    for s in tracks['dialogue']:parents.setdefault(s['evidence_id'],s)
     for overlay in tracks['broll']:
-        parent=next((s for s in tracks['dialogue'] if s['evidence_id']==overlay.get('supports_evidence_id')),None)
+        parent=parents.get(overlay.get('supports_evidence_id'))
         if not parent or not parent['timeline_start_us']<=overlay['timeline_start_us']<overlay['timeline_start_us']+overlay['duration_us']<=parent['timeline_start_us']+parent['duration_us']:
             raise ValueError('B-roll outside its supported dialogue passage')
     def segment(source,left,right):
         start=source['start_us']+left-source['timeline_start_us']
         return {'source':{k:source[k] for k in ('asset_id','revision')},'source_interval':{'start':start,'end':start+right-left},'timeline_start':left,'duration':right-left,'evidence_id':source['evidence_id'],**({'expected_source_sha256':source['expected_source_sha256']} if 'expected_source_sha256' in source else {})}
-    picture=[]
+    picture=[];overlays=tracks['broll'];j=0
     for base in tracks['picture']:
         left=base['timeline_start_us'];right=left+base['duration_us']
-        cuts=sorted({left,right}|{max(left,min(right,x)) for o in tracks['broll'] for x in (o['timeline_start_us'],o['timeline_start_us']+o['duration_us'])})
-        for a,b in zip(cuts,cuts[1:]):
-            selected=next((o for o in tracks['broll'] if o['timeline_start_us']<=a and b<=o['timeline_start_us']+o['duration_us']),base)
-            picture.append(segment(selected,a,b))
+        cursor=left
+        while j<len(overlays) and overlays[j]['timeline_start_us']+overlays[j]['duration_us']<=left:j+=1
+        while j<len(overlays) and overlays[j]['timeline_start_us']<right:
+            overlay=overlays[j];a=max(left,overlay['timeline_start_us'])
+            end=overlay['timeline_start_us']+overlay['duration_us'];b=min(right,end)
+            if cursor<a:picture.append(segment(base,cursor,a))
+            if a<b:picture.append(segment(overlay,a,b))
+            cursor=b
+            if end>right:break
+            j+=1
+        if cursor<right:picture.append(segment(base,cursor,right))
     dialogue=[segment(s,s['timeline_start_us'],s['timeline_start_us']+s['duration_us']) for s in tracks['dialogue']]
-    if len(picture)+len(dialogue)>64:raise ValueError('Render exceeds 64 bounded source intervals; split into chapters')
     captions=[{'start_us':s['timeline_start_us'],'end_us':s['timeline_start_us']+s['duration_us'],'text':s.get('receipt_text',''),'provenance':'machine_transcript'} for s in tracks['dialogue'] if s.get('receipt_text')]
     plan={'schema_version':1,'kind':'editorial_multitrack_render','composition_revision':draft['revision_id'],'draft_id':draft['draft_id'],'duration':duration,'rate':1000000,'output':dict(output),'audio':'preserve' if dialogue else 'remove','captions':captions,'segments':picture,'dialogue_segments':dialogue,'tracks':tracks,'audio_policy':content['audio_policy'] if content.get('splice_review') else ('independent_dialogue_only' if dialogue else 'silent_visual_review'),**({'splice_review':content['splice_review']} if content.get('splice_review') else {})}
     plan_id=digest(plan)

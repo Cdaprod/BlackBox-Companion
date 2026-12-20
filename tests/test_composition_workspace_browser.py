@@ -12,6 +12,51 @@ from playwright.sync_api import sync_playwright, expect
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_large_saved_source_selection_is_paged_without_media_preload():
+    with sync_playwright() as p:
+        browser=p.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'),headless=True)
+        page=browser.new_page()
+        composition={}
+        defaults={
+            '/auth/operator/check':{},'/auth/status':{'state':'disconnected','enabled':False,'message':'Fixture'},
+            '/api/media/interval-suggestions':{'suggestions':[]},'/api/media/relationships':{'relationships':[]},
+            '/api/media/narratives':{'narratives':[]},'/api/media/production-opportunities':{'opportunities':[]},
+            '/api/media/discoveries':{'discoveries':[]},
+            '/api/media/index/status':{'analyzed_assets':3,'discovered_assets':3,'progressive':{'policy':{'enabled':True}}},
+            '/api/media/rendering':{'executor_available':False}}
+        def route(r):
+            path=urlsplit(r.request.url).path
+            if path=='/':return r.fulfill(body=(ROOT/'blackbox-portable-dashboard.html').read_text(),content_type='text/html')
+            if path.endswith('.js'):return r.fulfill(body='',content_type='application/javascript')
+            if path=='/api/media/compositions':return r.fulfill(json={'compositions':[composition]})
+            if path.endswith('/renders'):return r.fulfill(json={'revision':composition['revision_id'],'jobs':[],'executor_available':False})
+            return r.fulfill(json=defaults.get(path,{}))
+        page.route('**/*',route)
+        for count in (8,16,32,64):
+            timeline=[dict(selection_id=str(i),source=dict(asset_id='asset'+str(i),revision='r1'),
+                source_interval=dict(start=0,end=1000000,rate=1000000),
+                timeline_start=i*1000000,duration=1000000) for i in range(count)]
+            composition.update(name='Scale review',composition_id='b'*64,revision_id='a'*64,
+                source_stale=False,source_names={s['source']['asset_id']:'Source '+str(i) for i,s in enumerate(timeline)},
+                content=dict(timeline=timeline,duration=count*1000000,captions=[],audio='preserve',
+                    output=dict(container='mp4',width=1920,height=1080,fit='contain',crop_confirmed=False)))
+            page.goto('https://companion.test/')
+            page.locator('#open-media-library').click()
+            page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
+            panel=page.locator('#assets-compositions > details').filter(has_text='Scale review')
+            panel.locator('summary').first.click()
+            review=panel.locator('.composition-review')
+            review.locator('summary').first.click()
+            expect(review.locator('.composition-track button')).to_have_count(min(12,count))
+            if count>12:
+                while review.get_by_role('button',name='Next',exact=True).is_enabled():
+                    review.get_by_role('button',name='Next',exact=True).click()
+                expect(review.locator('.composition-track button').last).to_have_text(str(count))
+                review.get_by_role('button',name='Previous',exact=True).click()
+            assert review.locator('img[src],video[src]').count()==0
+        browser.close()
+
+
 def test_multiclip_edit_order_trim_and_unavailable_render():
     assets = [c * 64 for c in 'abc']
     selections = [c * 64 for c in 'def']

@@ -21,12 +21,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal, Any
 
 try:
-    from .render_executor import RenderExecutor, probe, file_digest
+    from .render_executor import RenderExecutor, RenderDeferred, probe, file_digest
     from .render_request import build_render_request, PROFILE
     from .render_plan import digest
     from .multitrack_render import build_track_render_plan
 except ImportError:
-    from render_executor import RenderExecutor, probe, file_digest
+    from render_executor import RenderExecutor, RenderDeferred, probe, file_digest
     from render_request import build_render_request, PROFILE
     from render_plan import digest
     from multitrack_render import build_track_render_plan
@@ -57,14 +57,23 @@ class ManagedSourceApproval(BaseModel):
 
 class CompositionConfirm(Confirm):
     mode: Literal['source_transfer','native_local','native_managed'] = 'source_transfer'
-    managed_sources: list[ManagedSourceApproval] = Field(default_factory=list,max_length=4)
+    managed_sources: list[ManagedSourceApproval] = Field(default_factory=list)
     managed_confirmed: bool = False
     managed_max_source_bytes: int = Field(default=0,ge=0,le=256*1024**2)
-    managed_total_bytes: int = Field(default=0,ge=0,le=1024*1024**2)
+    # The operator supplies a cumulative ceiling; the live policy imposes the
+    # tighter rolling budget. The default grants no bytes.
+    managed_total_bytes: int = Field(default=0,ge=0,le=2**53-1)
 
 
 class TrackConfirm(CompositionConfirm):
     revision: str = Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class ResumeConfirm(BaseModel):
+    model_config=ConfigDict(extra='forbid',strict=True)
+    plan_id:str=Field(pattern=r'^[a-f0-9]{64}$')
+    grant_id:str=Field(pattern=r'^[a-f0-9]{48}$')
+    confirmed:bool
 
 
 class NativeClaim(BaseModel):
@@ -291,6 +300,8 @@ class Lease:
     failure_reason: str = 'unavailable'
     fidelity: dict|None=None
     jit: bool=False
+    deferred_until: float|None=None
+    deferred_reason: str='rolling_acquisition_quota'
     io_lock: object = field(
         default_factory=threading.RLock,
         repr=False,
@@ -426,21 +437,40 @@ class PhotoKitRenderSources:
             args.append(time.time()-120)
         return db.execute(sql+' ORDER BY g.last_seen DESC', args).fetchall()
 
-    def _native_report(self,db,plan):
+    def _current_track_report(self,db,plan):
         p=plan['plan'];revision=p['composition_revision']
         if p.get('kind')!='editorial_multitrack_render':
-            report,_=self.native.production._playback_snapshot(db,revision,time.time())
-            if report['manifest']['plan_id']!=plan['plan_id']:
-                raise ValueError('Current composition manifest changed')
-            return report
+            raise ValueError('Current multitrack draft required')
         current=db.execute('SELECT current_revision FROM editorial_track_drafts WHERE id=?',(p['draft_id'],)).fetchone()
         if not current or current[0]!=revision:
             raise ValueError('Current track draft revision changed')
         draft=self.native.production._read_track_revision(db,p['draft_id'],revision)
         if draft['content'].get('profile')!='personal_story' or p.get('splice_review'):
-            raise ValueError('Native multitrack requires current personal non-splice draft')
+            raise ValueError('Current personal non-splice draft required')
         if build_track_render_plan(draft,p['output'])['plan_id']!=plan['plan_id']:
             raise ValueError('Current track render plan changed')
+        return p
+
+    def _current_staging_report(self,db,plan):
+        if plan['plan'].get('kind')=='editorial_multitrack_render':
+            return self._current_track_report(db,plan)
+        p=plan['plan']
+        current=db.execute('SELECT current_revision FROM compositions WHERE id=?',(p['composition_id'],)).fetchone()
+        if p.get('destination')!='personal' or not current or current[0]!=p['composition_revision']:
+            raise ValueError('Current personal composition required')
+        if self.native.production._render_plan(db,p['composition_revision'])['plan_id']!=plan['plan_id']:
+            raise ValueError('Current composition render plan changed')
+        return p
+
+    def _native_report(self,db,plan):
+        p=plan['plan'];revision=p['composition_revision']
+        if p.get('kind')!='editorial_multitrack_render':
+            if len(p['segments'])>12:raise ValueError('Native composition exceeds bounded timeline')
+            report,_=self.native.production._playback_snapshot(db,revision,time.time())
+            if report['manifest']['plan_id']!=plan['plan_id']:
+                raise ValueError('Current composition manifest changed')
+            return report
+        p=self._current_track_report(db,plan)
         segments=p['segments'];dialogue=p['dialogue_segments']
         if not 0<p['duration']<=120000000 or len(segments)+len(dialogue)>32 or len(intervals_for(plan))>12:
             raise ValueError('Native track render exceeds bounded timeline')
@@ -479,9 +509,14 @@ class PhotoKitRenderSources:
             # opts into the existing bounded interval-staging executor.
             jit=bool(mode=='source_transfer' and approval and approval.managed_confirmed)
             if jit:
-                if not multitrack or plan['plan'].get('splice_review'):
-                    raise ValueError('JIT transfer requires a non-splice multitrack plan')
-                self._native_report(db,plan) # current personal draft + bounded timeline
+                if plan['plan'].get('splice_review'):
+                    raise ValueError('JIT transfer requires a non-splice plan')
+                # The bridge stages one exact source at a time. Native encoder
+                # timeline limits do not apply to this different execution path.
+                self._current_staging_report(db,plan)
+            if (mode=='source_transfer' and not jit
+                    and (len(intervals)>12 or not multitrack and len(plan['plan']['segments'])>12)):
+                raise ValueError('Large compositions require sequential staging authorization')
             if mode=='native_managed' or jit:
                 if not approval or not approval.managed_confirmed:
                     raise PermissionError('Separate exact managed acquisition confirmation required')
@@ -491,9 +526,9 @@ class PhotoKitRenderSources:
                 maximum=approval.managed_max_source_bytes
                 total=approval.managed_total_bytes
                 if (not approved or len(approved)!=len(approval.managed_sources)
-                        or not approved.issubset(intervals) or maximum<cap['policy']['max_source_bytes']
-                        or total<cap['policy']['max_source_bytes']*len(approved)
-                        or total>maximum*len(approved)):
+                        or not approved.issubset(intervals)
+                        or not 8*1024**2<=maximum<=cap['policy']['max_source_bytes']
+                        or not maximum<=total<=2**53-1):
                     raise ValueError('Managed source scope or budget is invalid')
             elif approval and (approval.managed_sources or approval.managed_confirmed):
                 raise ValueError('Managed acquisition requires its own execution mode')
@@ -525,6 +560,7 @@ class PhotoKitRenderSources:
                      'mode':mode, 'jit':jit,'native_owner':owner,'native_plan':plan if native_mode or jit else None,
                      'managed_approved':approved,'managed_attempts':{},
                      'managed_total':approval.managed_total_bytes if mode=='native_managed' or jit else 0,
+                     'managed_maximum':approval.managed_max_source_bytes if mode=='native_managed' or jit else 0,
                      'managed_reserved':0,
                      'expires': time.monotonic()+GRANT_SECONDS, 'state': 'issued', 'job_id': None}
             self.grant = grant
@@ -572,7 +608,8 @@ class PhotoKitRenderSources:
 
             if g['mode'] in ('native_local','native_managed') or g.get('jit'):
                 try:
-                    self._native_report(db,g['native_plan'])
+                    if g.get('jit'):self._current_staging_report(db,g['native_plan'])
+                    else:self._native_report(db,g['native_plan'])
                 except ValueError:
                     return reject('native_plan_changed')
 
@@ -631,17 +668,39 @@ class PhotoKitRenderSources:
                         raise ValueError('Managed source revision changed')
                     # Native originals are acquired sequentially. Retained copies remain
                     # on the shared storage ledger until their cleanup is acknowledged.
+                    charged=0
                     for previous_pair,previous in g['managed_attempts'].items():
-                        row=db.execute('SELECT state FROM acquisition_leases WHERE id=?',(previous,)).fetchone()
+                        row=db.execute('SELECT state,reserved,actual FROM acquisition_leases WHERE id=?',(previous,)).fetchone()
                         retained=bool(row and row[0]=='retained' and self.acquisition.active_in(db,owner,previous))
                         if not retained and not self._managed_released(db,g,previous_pair,previous):
                             raise ValueError('Previous managed acquisition has not completed')
-                    maximum=self.acquisition.read(db)['policy']['max_source_bytes']
-                    if g['managed_reserved']+maximum>g['managed_total']:
-                        raise ValueError('Managed acquisition total exceeded')
-                    reservation=self.acquisition.reserve(db,owner,*pair,'native_render')
-                    if not reservation:raise ValueError('Shared acquisition admission unavailable')
+                        # Retained copies still occupy their full reservation.
+                        # A completed receipt may release the unused portion;
+                        # its actual bytes remain charged to this grant.
+                        charged+=row[1] if retained else row[2]
                     if jit:
+                        charged=self.acquisition.render_charged(db,g['job_id'])
+                    maximum=min(g['managed_maximum'],g['managed_total']-charged)
+                    if maximum<8*1024**2:
+                        if jit:
+                            lease.deferred_until=0
+                            lease.deferred_reason='authorization_exhausted'
+                            raise HTTPException(403,{'reason':'authorization_exhausted'})
+                        raise ValueError('Managed acquisition total exceeded')
+                    reservation=self.acquisition.reserve(db,owner,*pair,'native_render',maximum_bytes=maximum)
+                    if not reservation:
+                        retry=self.acquisition.quota_retry_at(db,maximum)
+                        if jit and retry is not None:
+                            lease.deferred_until=retry
+                            raise HTTPException(429,{'reason':'rolling_acquisition_quota','retry_at':retry})
+                        if jit and self.acquisition.capacity_busy(db,maximum):
+                            lease.deferred_until=0
+                            lease.deferred_reason='acquisition_capacity'
+                            raise HTTPException(409,{'reason':'acquisition_capacity'})
+                        raise ValueError('Shared acquisition admission unavailable')
+                    if jit:
+                        db.execute('INSERT INTO render_managed_charges VALUES(?,?,?,?)',
+                                   (g['job_id'],reservation['id'],*pair))
                         updated=db.execute('UPDATE render_source_buffers SET acquisition=? WHERE id=? AND owner=? AND acquisition IS NULL',
                                            (reservation['id'],key,owner))
                         if updated.rowcount!=1:raise ValueError('Missing JIT transfer buffer reservation')
@@ -651,7 +710,7 @@ class PhotoKitRenderSources:
                         if updated.rowcount!=1:raise ValueError('Missing source outcome')
                 if jit:lease.acquisition=reservation
                 g['managed_attempts'][pair]=reservation['id']
-                g['managed_reserved']+=reservation['max_source_bytes']
+                g['managed_reserved']=charged+reservation['max_source_bytes']
                 return reservation
 
     def authorize(self, plan_id, request_id):
@@ -797,6 +856,8 @@ class PhotoKitRenderSources:
                 with lease.io_lock, self.lock:
                     # Preserve terminal evidence before checking
                     # authority for further execution.
+                    if lease.deferred_until is not None:
+                        raise RenderDeferred(lease.deferred_until,lease.deferred_reason)
                     if lease.state=='failed':
                         raise ValueError('Native render source failed: '+lease.failure_reason)
                     check()
@@ -1285,6 +1346,47 @@ class PhotoKitRenderExecutor(RenderExecutor):
     def list_jobs(self, revision, limit=20, offset=0):
         return {**super().list_jobs(revision,limit,offset),'source_transfer_grant_required':True}
 
+    def checkpoint_budget(self,key):
+        with self.sources.lock:
+            grant=self.sources.grant
+            if not grant or not grant.get('jit') or grant['job_id']!=key:return {}
+            with self.r.db() as db:
+                spent=self.sources.acquisition.render_charged(db,key)
+                acquired=self.sources.acquisition.render_acquired(db,key)
+            total=grant['managed_total']
+            return {'acquired_bytes':acquired,'charged_bytes':spent,'authorized_total_bytes':total,
+                    'remaining_authorized_bytes':max(0,total-spent)}
+
+    def _check(self,plan,request,cancelled):
+        try:
+            return super()._check(plan,request,cancelled)
+        except PermissionError:
+            # An expired grant cannot authorize more work. Retain only the
+            # already committed checkpoint for a separately authorized resume.
+            with self.sources.lock:
+                g=self.sources.grant
+                if (g and g.get('jit') and g['state']=='executing' and g['expires']<=time.monotonic()
+                        and (g['plan_id'],g['request_id'])==(plan['plan_id'],request['request_id'])
+                        and g.get('job_id') and self.checkpoint(g['job_id'])):
+                    with self.r.db() as db:
+                        cap=self.sources.acquisition.read(db)
+                        if cap['epoch']==g['epoch'] and self.sources.acquisition.enabled(db) and not self.sources.native.maintenance:
+                            raise RenderDeferred(None,'grant_expired') from None
+            raise
+
+    def status(self,key):
+        job=super().status(key)
+        if job['state']=='waiting':
+            saved=self.checkpoint(key)
+            if saved:
+                with self.r.db() as db:
+                    spent=self.sources.acquisition.render_charged(db,key)
+                    acquired=self.sources.acquisition.render_acquired(db,key)
+                total=saved.get('authorized_total_bytes',0)
+                job.update(acquired_bytes=acquired,charged_bytes=spent,authorized_total_bytes=total,
+                           remaining_authorized_bytes=max(0,total-spent))
+        return job
+
     def submit(self, revision, plan_id, confirmed, mode='source_transfer'):
         plan = self.production.render_plan(revision)
         if plan['plan_id']!=plan_id:
@@ -1296,6 +1398,32 @@ class PhotoKitRenderExecutor(RenderExecutor):
         if plan['plan_id']!=plan_id:
             raise ValueError('Saved track render plan changed')
         return self.sources.begin(plan,confirmed,lambda:super(PhotoKitRenderExecutor,self).submit_tracks(draft_id,revision,plan_id,confirmed,output,mode=mode),mode=mode)
+
+    def resume(self,key,plan_id,grant_id,confirmed):
+        if confirmed is not True:raise ValueError('Explicit resume confirmation required')
+        job=self.status(key);saved=self.checkpoint(key)
+        if not saved or job['state']!='waiting' or saved['plan_id']!=plan_id:
+            raise ValueError('Current retained checkpoint required')
+        if saved.get('draft_id'):
+            draft=self.production.get_track_draft(saved['draft_id'],job['revision'])
+            plan=build_track_render_plan(draft,saved['output'])
+        else:plan=self.production.render_plan(job['revision'])
+        if plan['plan_id']!=plan_id:raise ValueError('Checkpoint plan changed')
+        with self.sources.lock:
+            g=self.sources.grant
+            if not g or g['id']!=grant_id or not g.get('jit') or g['mode']!='source_transfer':
+                raise PermissionError('Fresh exact managed staging grant required')
+            with self.r.db() as db:
+                spent=self.sources.acquisition.render_charged(db,key)
+                pending=db.execute("""SELECT 1 FROM render_managed_charges c
+                    JOIN acquisition_leases l ON l.id=c.acquisition
+                    WHERE c.job=? AND l.state IN ('active','retained') LIMIT 1""",(key,)).fetchone()
+            if pending:
+                raise ValueError('Previous native acquisition cleanup receipt required before resume')
+            if spent>g['managed_total']:
+                raise ValueError('New authorization is below cumulative acquisition charges')
+            return self.sources.begin(plan,True,
+                lambda:super(PhotoKitRenderExecutor,self).resume(key,plan_id,True),mode='source_transfer')
 
     def stream_saved(self, revision, plan_id, confirmed, sink, *, maximum_bytes=268435456, cancel_event=None, alignment_review=False):
         """No source may stream without the owner-issued exact PhotoKit grant."""
@@ -1315,6 +1443,8 @@ class PhotoKitRenderExecutor(RenderExecutor):
             if not self.sources._valid(plan_id,request_for(plan),'issued') or self.sources.grant['mode']!='source_transfer':
                 raise PermissionError('Separate exact render execution grant required')
             grant=self.sources.grant
+            if grant.get('jit'):
+                raise ValueError('Sequential staging requires a render job')
             grant['state']='executing'
             job_id=secrets.token_hex(16)
             grant['job_id']=job_id
@@ -1345,6 +1475,12 @@ def install(app, native, require_auth, output, root):
             raise HTTPException(403,str(error)) from None
         except ValueError as error:
             raise HTTPException(409,str(error)) from None
+
+    @app.post('/api/media/renders/{key}/resume')
+    def resume(req:Request,key:str,body:ResumeConfirm):
+        require_auth(req)
+        return guarded(lambda:native.production.rendering.resume(
+            key,body.plan_id,body.grant_id,body.confirmed))
 
     @app.post('/api/media/compositions/{revision}/render-grant')
     def grant(req:Request,revision:str,body:CompositionConfirm):

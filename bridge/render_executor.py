@@ -36,6 +36,13 @@ class RenderCancelled(Exception):
     pass
 
 
+class RenderDeferred(Exception):
+    def __init__(self,retry_at,reason='rolling_acquisition_quota'):
+        super().__init__(reason)
+        self.retry_at=retry_at
+        self.reason=reason
+
+
 class ReleaseBusy(ValueError):
     """Retryable receipt contention, not a successful release."""
     pass
@@ -219,14 +226,40 @@ def _pcm_fidelity(a,b,check):
 
 
 class ScopedTrackFidelity:
-    """Bounded volatile original samples; only numeric evidence survives."""
-    def __init__(self,plan):
+    """Bounded private stage samples; only numeric evidence survives cleanup."""
+    def __init__(self,plan,*,spool=None,stage=None,budget=None):
         w,h=plan['output']['width'],plan['output']['height']
         scale=96/max(w,h)
         self.width=max(2,round(w*scale/2)*2);self.height=max(2,round(h*scale/2)*2)
         self.expected=len(plan['segments'])+len(plan['dialogue_segments'])
-        if self.expected>64:raise ValueError('Fidelity interval budget exceeded')
         self.samples={}
+        self.spool=spool;self.stage=stage;self.budget=budget
+
+    def _stash(self,sample,role):
+        if sample is None or self.spool is None:return sample
+        import struct
+        if role=='picture':
+            raw,pts=sample
+        else:
+            raw=struct.pack('<'+str(len(sample))+'f',*sample);pts=None
+        self.spool.flush()
+        occupied=sum(p.stat().st_size for p in self.stage.iterdir() if p.name!='fidelity.bin')
+        if occupied+self.spool.tell()+len(raw)>self.budget:
+            raise ValueError('Bounded fidelity staging capacity exceeded')
+        offset=self.spool.tell()
+        self.spool.write(raw)
+        return (offset,len(raw),pts,hashlib.sha256(raw).digest())
+
+    def _restore(self,sample,role):
+        if sample is None or self.spool is None:return sample
+        import struct
+        offset,size,pts,expected=sample
+        self.spool.seek(offset);raw=self.spool.read(size)
+        if len(raw)!=size or hashlib.sha256(raw).digest()!=expected:
+            raise ValueError('Fidelity staging changed')
+        if role=='picture':return raw,pts
+        if size%4:raise ValueError('Invalid fidelity staging')
+        return struct.unpack('<'+str(size//4)+'f',raw)
 
     def collect(self,index,segment,role,path,sha,check):
         check()
@@ -243,6 +276,9 @@ class ScopedTrackFidelity:
                 length=min(400000,d-40000)
             offset=(d-length)//2
             samples=[(offset,length,_fidelity_pcm(path,start+offset,length,check))] if length>=240000 else []
+        if self.spool is not None:
+            samples=[(s[0],self._stash(s[1],role)) if role=='picture'
+                     else (s[0],s[1],self._stash(s[2],role)) for s in samples]
         self.samples[index]=(row,samples)
 
     def finish(self,path,artifact,check):
@@ -255,7 +291,7 @@ class ScopedTrackFidelity:
                     frames=[]
                     for offset,original in samples:
                         actual=_fidelity_picture(path,row['timeline_start_us']+offset,self.width,self.height,check)
-                        frame=_picture_fidelity(original,actual,row,offset)
+                        frame=_picture_fidelity(self._restore(original,'picture'),actual,row,offset)
                         frames.append(frame);states.append(frame['state'])
                     if not frames:states.append('insufficient')
                     row['frames']=frames
@@ -264,7 +300,7 @@ class ScopedTrackFidelity:
                     if samples:
                         offset,length,original=samples[0]
                         actual=_fidelity_pcm(path,row['timeline_start_us']+offset,length,check)
-                        audio={**_pcm_fidelity(original,actual,check),'offset_us':offset,'duration_us':length}
+                        audio={**_pcm_fidelity(self._restore(original,'dialogue'),actual,check),'offset_us':offset,'duration_us':length}
                     row['audio']=audio;states.append(audio['state'])
                 rows.append(row)
             check()
@@ -384,6 +420,7 @@ class RenderExecutor:
         self.retention_seconds = retention_seconds
         self._retention_lock = threading.RLock()
         self._retention_timers = {}
+        self._checkpoint_timers = {}
         self._artifact_leases = {}
         if self.ephemeral and (type(retention_seconds) is not int or not 60 <= retention_seconds <= 3600):
             raise ValueError('Bounded temporary render retention required')
@@ -393,27 +430,88 @@ class RenderExecutor:
         self._lifecycle=threading.RLock()
         self._closing=False
         self._workers={}
+        with self.r.db() as db:
+            db.execute('CREATE TABLE IF NOT EXISTS render_jobs(id TEXT PRIMARY KEY, revision TEXT, state TEXT, payload TEXT)')
+            db.execute('CREATE TABLE IF NOT EXISTS render_checkpoints(job TEXT PRIMARY KEY, expires REAL NOT NULL, payload TEXT NOT NULL)')
+            checkpoints={key:expires for key,expires in db.execute('SELECT job,expires FROM render_checkpoints')}
         if self.ephemeral:
             # A bridge process can restart without replacing its tmpfs mount.
             # Drop only our exact previous render directories, never sources
             # or arbitrary files. The saved composition/metadata live in SQLite.
             for prior in self.root.iterdir():
+                if re.fullmatch(r'\.stage-[a-f0-9]{32}',prior.name) and not prior.is_symlink() and prior.is_dir():
+                    key=prior.name[7:]
+                    if key in checkpoints and checkpoints[key]>time.time():continue
+                    shutil.rmtree(prior)
+                    continue
                 if (not re.fullmatch(r'(?:[.]work-)?[a-f0-9]{32}',prior.name)
                         or prior.is_symlink() or not prior.is_dir()):
                     raise ValueError('Unexpected entry in private ephemeral render root')
                 shutil.rmtree(prior)
             if self._output_accounting():
                 with self.r.db() as db:
-                    db.execute('DELETE FROM render_source_buffers WHERE root=?',(str(self.root),))
+                    keep=[self._stage_id(k) for k,e in checkpoints.items()
+                          if e>time.time() and (self.root/('.stage-'+k)).is_dir()]
+                    for (key,) in db.execute('SELECT id FROM render_source_buffers WHERE root=?',(str(self.root),)).fetchall():
+                        if key not in keep:db.execute('DELETE FROM render_source_buffers WHERE id=?',(key,))
         self.r.production_output_root = str(self.root)
         with self.r.db() as db:
-            db.execute('CREATE TABLE IF NOT EXISTS render_jobs(id TEXT PRIMARY KEY, revision TEXT, state TEXT, payload TEXT)')
-            rows = db.execute("SELECT id,payload FROM render_jobs WHERE state IN ('queued','rendering','validating')").fetchall()
+            rows = db.execute("SELECT id,payload FROM render_jobs WHERE state IN ('queued','rendering','validating','waiting')").fetchall()
             for key, raw in rows:
                 payload = json.loads(raw)
-                payload.update(state='failed', error='Process interrupted; approve a retry of the saved revision')
-                db.execute('UPDATE render_jobs SET state=?,payload=? WHERE id=?', ('failed', json.dumps(payload), key))
+                if self.ephemeral and checkpoints.get(key,0)>time.time() and (self.root/('.stage-'+key)).is_dir():
+                    payload.update(state='waiting',error='Checkpoint retained; fresh execution authorization required')
+                else:
+                    payload.update(state='failed',error='Process interrupted; approve a retry of the saved revision')
+                    db.execute('DELETE FROM render_checkpoints WHERE job=?',(key,))
+                db.execute('UPDATE render_jobs SET state=?,payload=? WHERE id=?', (payload['state'],json.dumps(payload),key))
                 shutil.rmtree(self.root/('.work-'+key), ignore_errors=True)
+        for key,expires in checkpoints.items():
+            if expires>time.time() and (self.root/('.stage-'+key)).is_dir():
+                self._schedule_checkpoint_expiry(key,expires)
+            else:self._discard_checkpoint(key)
+
+    @staticmethod
+    def _stage_id(key):
+        return hashlib.sha256(('render-stage:'+key).encode()).hexdigest()[:32]
+
+    def checkpoint(self,key):
+        if not re.fullmatch(r'[a-f0-9]{32}',key):raise ValueError('Invalid render identity')
+        with self.r.db() as db:
+            row=db.execute('SELECT expires,payload FROM render_checkpoints WHERE job=?',(key,)).fetchone()
+        if not row:return None
+        def decode(value):
+            if set(value)=={'__sample_digest__'}:return bytes.fromhex(value['__sample_digest__'])
+            return value
+        return {**json.loads(row[1],object_hook=decode),'expires':row[0]}
+
+    def checkpoint_budget(self,key):
+        return {}
+
+    def _discard_checkpoint(self,key):
+        if not re.fullmatch(r'[a-f0-9]{32}',key):raise ValueError('Invalid render identity')
+        stage=self.root/('.stage-'+key)
+        if stage.is_symlink():raise ValueError('Unexpected checkpoint link')
+        if stage.exists():shutil.rmtree(stage)
+        with self.r.db() as db:db.execute('DELETE FROM render_checkpoints WHERE job=?',(key,))
+        self._release_output_reservation(self._stage_id(key))
+        timer=self._checkpoint_timers.pop(key,None)
+        if timer:timer.cancel()
+
+    def _schedule_checkpoint_expiry(self,key,expires):
+        old=self._checkpoint_timers.pop(key,None)
+        if old:old.cancel()
+        def expire():
+            with self._lifecycle:
+                if key in self.cancellations:return
+                try:
+                    job=self.status(key)
+                    if job['state']=='waiting':
+                        self._discard_checkpoint(key)
+                        self._save(job,state='failed',error='Checkpoint retention expired')
+                except ValueError:pass
+        timer=threading.Timer(max(0,expires-time.time()),expire)
+        timer.daemon=True;self._checkpoint_timers[key]=timer;timer.start()
 
     def _output_accounting(self):
         return getattr(getattr(self.r,'native',None),'acquisition',None) if self.ephemeral else None
@@ -686,6 +784,7 @@ class RenderExecutor:
             workers=list(self._workers.values())
         with self._retention_lock:
             for timer in self._retention_timers.values():timer.cancel()
+            for timer in self._checkpoint_timers.values():timer.cancel()
         deadline=time.monotonic()+timeout
         for worker in workers:
             if worker is not threading.current_thread():
@@ -758,10 +857,40 @@ class RenderExecutor:
 
     def cancel(self, key):
         job = self.status(key)
+        if job['state']=='waiting':
+            with self._lifecycle:
+                if key in self.cancellations:raise ValueError('Render is resuming')
+                self._discard_checkpoint(key)
+                self._save(job,state='cancelled',error='Render cancelled')
+            return self.status(key)
         if job['state'] in ('queued','rendering','validating'):
             event = self.cancellations.get(key)
             if event:
                 event.set()
+        return self.status(key)
+
+    def resume(self,key,plan_id,confirmed):
+        if confirmed is not True:raise ValueError('Explicit resume confirmation required')
+        job=self.status(key);saved=self.checkpoint(key)
+        if (job['state']!='waiting' or not saved or saved['expires']<=time.time()
+                or job['plan_id']!=plan_id or saved['plan_id']!=plan_id):
+            raise ValueError('Current retained checkpoint required')
+        if (job.get('retry_at') or 0)>time.time():raise ValueError('Rolling quota retry time has not arrived')
+        if saved.get('draft_id'):
+            draft=self.production.get_track_draft(saved['draft_id'],job['revision'])
+            plan=build_track_render_plan(draft,saved['output'])
+            request={'request_id':digest({'kind':'multitrack_render_request','plan_id':plan_id})}
+        else:
+            plan=self.production.render_plan(job['revision'])
+            request=build_render_request(plan,plan_id,PROFILE,'sidecar_vtt' if plan['plan']['captions'] else 'none',True)
+        if plan['plan_id']!=plan_id:raise ValueError('Checkpoint plan changed')
+        event=threading.Event();self._check(plan,request,event)
+        with self._lifecycle:
+            self._admit()
+            timer=self._checkpoint_timers.pop(key,None)
+            if timer:timer.cancel()
+            job.update(state='queued',error=None,retry_at=None)
+            self._queue_admitted(job,plan,request,event)
         return self.status(key)
 
     def output(self, key, role):
@@ -989,11 +1118,22 @@ class RenderExecutor:
         The stage is private and accounted in the existing buffer ledger. Keep
         original content hashes in lineage; staged bytes are never source receipts.
         """
-        plan=preflight['plan'];picture=plan['segments'];dialogue=plan['dialogue_segments']
+        plan=preflight['plan']
+        flat=plan.get('kind')!='editorial_multitrack_render'
+        picture=plan['segments']
+        # Flat compositions preserve each source's audio, including silence
+        # where that source has no audio stream.
+        dialogue=picture if flat and plan['audio']=='preserve' else plan.get('dialogue_segments',[])
         segments=picture+dialogue;width=plan['output']['width'];height=plan['output']['height']
-        stage_id=uuid.uuid4().hex;stage=self.root/('.work-'+stage_id)
+        key=job['job_id']
+        # Only managed jobs have a durable cumulative authorization ledger
+        # and an explicit resume contract. Other renders keep transient stages.
+        durable=bool(re.fullmatch(r'[a-f0-9]{32}',key) and self.checkpoint_budget(key))
+        stage_id=self._stage_id(key) if durable else uuid.uuid4().hex
+        stage=self.root/(('.stage-'+key) if durable else ('.work-'+stage_id))
         budget=96*1024**2;accounting=self._output_accounting()
-        paths={};hashes={};staged_hashes={};fidelity=ScopedTrackFidelity(plan)
+        paths={};hashes={};staged_hashes={};fidelity=None;sample_spool=None
+        preserve=False;completed=set()
         identities={}
         for index,segment in enumerate(segments):
             source=segment['source'];identity=(source['asset_id'],source['revision'])
@@ -1003,16 +1143,77 @@ class RenderExecutor:
         # safety ceiling until measured interval working sets justify a change.
         reserved=False;created=False
         try:
-            if stage.exists() or stage.is_symlink():
+            saved=self.checkpoint(key) if durable else None
+            if stage.is_symlink() or stage.exists() and not saved:
                 raise ValueError('Scoped staging workspace already exists')
-            if accounting:
+            if saved and stage.is_dir():
+                created=True;reserved=True
+            if saved and (saved['expires']<=time.time() or saved['plan_id']!=preflight['plan_id']
+                          or saved['request_id']!=request['request_id'] or saved['revision']!=job['revision']):
+                raise ValueError('Render checkpoint expired or changed')
+            if accounting and not saved:
                 with self.r.db() as db:
                     db.execute('BEGIN IMMEDIATE')
                     accounting.reserve_buffer(db,stage_id,self.root,budget,'render-stage')
                 reserved=True
-            stage.mkdir(mode=0o700)
+            if saved:
+                if not stage.is_dir():raise ValueError('Render checkpoint storage unavailable')
+                if accounting:
+                    with self.r.db() as db:
+                        row=db.execute('SELECT reserved,root FROM render_source_buffers WHERE id=?',(stage_id,)).fetchone()
+                    if not row or tuple(row)!=(budget,str(self.root)):
+                        raise ValueError('Render checkpoint reservation unavailable')
+                reserved=True
+            else:stage.mkdir(mode=0o700)
             created=True
+            # Keep source samples on the same bounded, accounted stage instead
+            # of retaining one decoded frame set per interval in memory.
+            spool_path=stage/'fidelity.bin'
+            if spool_path.is_symlink():raise ValueError('Unexpected fidelity stage link')
+            sample_spool=spool_path.open('r+b' if saved else 'w+b')
+            if not flat:
+                fidelity=ScopedTrackFidelity(plan,spool=sample_spool,stage=stage,budget=budget)
+            if saved:
+                if sample_spool.seek(0,2)<saved['spool_size']:raise ValueError('Fidelity checkpoint truncated')
+                sample_spool.truncate(saved['spool_size']);sample_spool.seek(saved['spool_size'])
+                allowed={'fidelity.bin'}
+                for index,name,sha in saved['files']:
+                    if not re.fullmatch(r'[0-9]+[.](mkv|wav)',name):raise ValueError('Invalid checkpoint file')
+                    path=stage/name
+                    if path.is_symlink() or not path.is_file() or file_digest(path,check)!=sha:
+                        raise ValueError('Checkpoint stage content changed')
+                    paths[index]=path;staged_hashes[path]=sha;allowed.add(name)
+                for entry in stage.iterdir():
+                    if entry.name not in allowed:
+                        if entry.is_symlink() or not entry.is_file() or not re.fullmatch(r'(?:[0-9]+[.](?:mkv|wav)|(?:picture|dialogue)[.]ffconcat)',entry.name):
+                            raise ValueError('Unexpected checkpoint artifact')
+                        entry.unlink()
+                if sum(p.stat().st_size for p in stage.iterdir())>budget:raise ValueError('Checkpoint exceeds stage budget')
+                completed={tuple(x) for x in saved['completed']}
+                hashes={(a,r):(None,h) for a,r,h in saved['sources']}
+                if not completed.issubset(identities):raise ValueError('Checkpoint source identity changed')
+                if fidelity:fidelity.samples={int(i):v for i,v in saved['samples'].items()}
+            expires=saved['expires'] if saved else time.time()+3600
+            def save_checkpoint():
+                if not durable:return
+                sample_spool.flush();os.fsync(sample_spool.fileno())
+                for path in staged_hashes:
+                    with path.open('rb') as f:os.fsync(f.fileno())
+                payload={'plan_id':preflight['plan_id'],'request_id':request['request_id'],
+                    'revision':job['revision'],'draft_id':plan.get('draft_id'),'output':plan['output'],
+                    'completed':list(completed),'sources':[(a,r,h) for (a,r),(_,h) in hashes.items()],
+                    'files':[(i,p.name,staged_hashes[p]) for i,p in paths.items()],
+                    'spool_size':sample_spool.tell(),'samples':fidelity.samples if fidelity else {},
+                    **self.checkpoint_budget(key)}
+                def encode(value):
+                    if isinstance(value,bytes):return {'__sample_digest__':value.hex()}
+                    raise TypeError('Invalid checkpoint value')
+                raw=json.dumps(payload,default=encode,separators=(',',':'))
+                with self.r.db() as db:
+                    db.execute('INSERT OR REPLACE INTO render_checkpoints VALUES(?,?,?)',(key,expires,raw))
+            save_checkpoint()
             for identity,items in identities.items():
+                if identity in completed:continue
                 check()
                 intervals=tuple(sorted({(s['source_interval']['start'],s['source_interval']['end']) for _,s in items}))
                 scope=MappingProxyType({'job_id':job['job_id'],'composition_revision':job['revision'],
@@ -1032,7 +1233,8 @@ class RenderExecutor:
                             raise ValueError('Source content differs from verified alignment receipt')
                         if duration*1000000+1<segment['source_interval']['end']:
                             raise ValueError('Source interval exceeds measured duration')
-                        fidelity.collect(index,segment,'picture' if index<len(picture) else 'dialogue',original,sha,check)
+                        if fidelity:
+                            fidelity.collect(index,segment,'picture' if index<len(picture) else 'dialogue',original,sha,check)
                         # Count only regular staged artifacts; reject directory or
                         # symlink substitution before sizing the remaining budget.
                         staged_bytes=0
@@ -1050,10 +1252,14 @@ class RenderExecutor:
                             command+=['-filter_complex_threads','1','-filter_complex',graph,'-map','[v0]','-an',
                                 '-c:v','libx264','-preset','ultrafast','-crf','0','-threads','2','-pix_fmt','yuv420p']
                         else:
-                            if len([x for x in info['streams'] if x['codec_type']=='audio'])!=1:
+                            audio_count=len([x for x in info['streams'] if x['codec_type']=='audio'])
+                            if (not flat and audio_count!=1) or (flat and audio_count>1):
                                 raise ValueError('Dialogue requires exactly one measured audio stream')
                             target=stage/(str(index)+'.wav')
                             start=segment['source_interval']['start']/1000000;length=segment['duration']/1000000
+                            if flat and not audio_count:
+                                command=['ffmpeg','-v','error','-xerror','-nostdin','-f','lavfi','-i','anullsrc=r=48000:cl=stereo']
+                                start=0
                             command+=['-vn','-map','0:a:0','-af',
                                 f'atrim=start={start:.6f}:duration={length:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={length:.6f}',
                                 '-c:a','pcm_f32le']
@@ -1079,24 +1285,43 @@ class RenderExecutor:
                     if file_digest(original,check)!=sha:raise ValueError('Source content changed during staging')
                     hashes[identity]=(None,sha)
                 check()
+                completed.add(identity);save_checkpoint()
+            # The concat demuxer opens staged files in sequence. Passing every
+            # interval as an input opens all of them at once, even though the
+            # original acquisitions are sequential.
+            sample_spool.flush()
             command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-threads','2']
-            for index in range(len(segments)):command+=['-i',str(paths[index])]
-            filters=[f'[{i}:v:0]setpts=N/(30*TB)[v{i}]' for i in range(len(picture))]
-            filters.append(''.join(f'[v{i}]' for i in range(len(picture)))+f'concat=n={len(picture)}:v=1:a=0,setpts=N/(30*TB)[v]')
-            if dialogue:
-                filters.extend(f'[{len(picture)+j}:a:0]asetpts=N/SR/TB[d{j}]' for j in range(len(dialogue)))
-                filters.append(''.join(f'[d{j}]' for j in range(len(dialogue)))+f'concat=n={len(dialogue)}:v=0:a=1[a]')
+            for name,indices in (('picture',range(len(picture))),
+                                 ('dialogue',range(len(picture),len(segments)))):
+                if not indices:continue
+                data=('ffconcat version 1.0\n'+''.join(f"file '{paths[i].name}'\n" for i in indices)).encode()
+                occupied=sum(p.stat().st_size for p in stage.iterdir())
+                if occupied+len(data)>budget:raise ValueError('Bounded interval staging capacity exceeded')
+                listing=stage/(name+'.ffconcat')
+                listing.write_bytes(data);staged_hashes[listing]=hashlib.sha256(data).hexdigest()
+                command+=['-f','concat','-safe','1','-i',str(listing)]
+            filters=['[0:v:0]setpts=N/(30*TB)[v]']
+            if dialogue:filters.append('[1:a:0]asetpts=N/SR/TB[a]')
             command+=['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
             command+=['-map','[a]','-c:a','aac','-ar','48000'] if dialogue else ['-an']
             command+=['-c:v','libx264','-preset','veryfast','-threads','2','-pix_fmt','yuv420p','-g','60','-keyint_min','60','-sc_threshold','0']
             yield command,hashes,staged_hashes,fidelity
+        except RenderDeferred as deferred:
+            # Expiry itself makes check() fail. No further processing is
+            # permitted; only the last committed checkpoint is retained.
+            if deferred.reason!='grant_expired':check()
+            preserve=durable and created
+            raise
         finally:
             try:
-                if created and (stage.exists() or stage.is_symlink()):shutil.rmtree(stage)
+                if sample_spool is not None:sample_spool.close()
+                if created and not preserve and (stage.exists() or stage.is_symlink()):shutil.rmtree(stage)
             finally:
                 # Never remove another workspace or release a reservation that
                 # this execution did not acquire. Keep accounting on cleanup failure.
-                if reserved and not stage.exists() and not stage.is_symlink():
+                if durable and not preserve:
+                    with self.r.db() as db:db.execute('DELETE FROM render_checkpoints WHERE job=?',(key,))
+                if reserved and not preserve and not stage.exists() and not stage.is_symlink():
                     self._release_output_reservation(stage_id)
 
 
@@ -1111,7 +1336,7 @@ class RenderExecutor:
             work.mkdir(mode=0o700)
             self._check(preflight, request, cancelled)
             plan = preflight['plan'];segments = plan['segments'];multitrack=plan.get('kind')=='editorial_multitrack_render';all_segments=segments+plan.get('dialogue_segments',[]);inputs=[];hashes={};infos=[];resolved={}
-            staged = multitrack and self.ephemeral and self.resolve_scoped is not None and not plan.get('splice_review')
+            staged = self.ephemeral and self.resolve_scoped is not None and not plan.get('splice_review')
             staged_hashes={};track_fidelity=None
             native_local=job.get('mode') in ('native_local','native_managed')
             native_access='native_managed_original' if job.get('mode')=='native_managed' else 'native_local_original'
@@ -1182,8 +1407,7 @@ class RenderExecutor:
                             if sum(p.stat().st_size for p in work.iterdir())>maximum_output+4*1024**2:
                                 raise ValueError('Staged output exceeded admitted capacity; use bounded streaming')
                             if now>=next_authority_check:
-                                if self.authorize(preflight['plan_id'],request['request_id']) is not True:
-                                    raise PermissionError('Separate render execution authorization required')
+                                self._check(preflight,request,cancelled)
                                 next_authority_check=now+1
                             for selected,_ in selector.select(.1):
                                 block=os.read(selected.fd,8192)
@@ -1274,6 +1498,33 @@ class RenderExecutor:
             except BaseException:
                 # A valid file with incomplete registration is retained for diagnostics/retry.
                 raise
+        except RenderDeferred as deferred:
+            # Pass the exception to any stage context that already yielded to
+            # the encoder. ExitStack.close() alone would discard the checkpoint.
+            sources.__exit__(type(deferred),deferred,deferred.__traceback__)
+            saved=self.checkpoint(key)
+            budget=self.checkpoint_budget(key)
+            if saved and budget:
+                with self.r.db() as db:
+                    db.execute("""UPDATE render_checkpoints SET payload=json_set(payload,
+                        '$.acquired_bytes',?,'$.charged_bytes',?,'$.authorized_total_bytes',?,
+                        '$.remaining_authorized_bytes',?) WHERE job=?""",
+                        (budget['acquired_bytes'],budget['charged_bytes'],budget['authorized_total_bytes'],
+                         budget['remaining_authorized_bytes'],key))
+            if saved and deferred.retry_at:
+                # Retain the accounted normalized stage through the rolling
+                # window and a bounded owner response interval.
+                expiry=min(max(saved['expires'],deferred.retry_at+1800),time.time()+86400+1800)
+                with self.r.db() as db:
+                    db.execute('UPDATE render_checkpoints SET expires=? WHERE job=?',(expiry,key))
+                saved['expires']=expiry
+            reason={'authorization_exhausted':'Managed authorization exhausted',
+                    'grant_expired':'Execution grant expired',
+                    'acquisition_capacity':'Shared acquisition capacity busy'}.get(deferred.reason,'Rolling acquisition quota exhausted')
+            self._save(job,state='waiting' if saved else 'failed',error=reason,wait_reason=deferred.reason,
+                       retry_at=deferred.retry_at,checkpoint_expires=saved['expires'] if saved else None,
+                       **budget)
+            if saved:self._schedule_checkpoint_expiry(key,saved['expires'])
         except RenderCancelled:
             self._save(job,state='cancelled',error='Render cancelled')
         except Exception as error:

@@ -72,7 +72,7 @@ class RenderRequestTests(unittest.TestCase):
             ({'width': 1081}, 6_000_000),
             ({'container': 'mov'}, 6_000_000),
             ({'fit': 'crop'}, 6_000_000),
-            ({}, 120_000_001),
+            ({}, 2**53),
         ):
             with self.subTest(output=output, duration=duration):
                 plan = copy.deepcopy(baseline)

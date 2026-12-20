@@ -1570,7 +1570,7 @@ initCutChannel();
 // Typed cross-date groups reuse the current retrieval evidence and relationship ledger.
 let refreshContextualDiscoveries=async()=>{};
 // BEGIN saved multitrack playback
-function trackJITScope(envelope){
+function trackJITScope(envelope,totalBytes){
  const p=envelope?.plan,hex64=s=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
  if(p?.kind!=='editorial_multitrack_render'||p.splice_review||!hex64(envelope.request_id)||!Array.isArray(p.segments)||!Array.isArray(p.dialogue_segments))return null;
  const refs=new Map();
@@ -1579,8 +1579,11 @@ function trackJITScope(envelope){
   if(refs.has(s.asset_id)&&refs.get(s.asset_id)!==s.revision)return null;
   refs.set(s.asset_id,s.revision);
  }
- if(!refs.size||refs.size>4)return null;
- return {mode:'source_transfer',managed_confirmed:true,managed_sources:[...refs].map(([asset_id,revision])=>({asset_id,revision})),managed_max_source_bytes:256*1024**2,managed_total_bytes:refs.size*256*1024**2};
+ if(!refs.size)return null;
+ const perSource=256*1024**2,ceiling=Number.MAX_SAFE_INTEGER;
+ const total=totalBytes??Math.min(refs.size*perSource,1024**3);
+ if(!Number.isSafeInteger(total)||total<perSource||total>ceiling)return null;
+ return {mode:'source_transfer',managed_confirmed:true,managed_sources:[...refs].map(([asset_id,revision])=>({asset_id,revision})),managed_max_source_bytes:perSource,managed_total_bytes:total};
 }
 function trackFidelitySummary(job){
  const f=job.multitrack_fidelity,hash=job.artifact?.sha256;
@@ -1652,6 +1655,8 @@ function savedTrackReview(draft){
  const consent=name=>{const label=document.createElement('label'),input=document.createElement('input');input.type='checkbox';label.append(input,document.createTextNode(' '+name));return [label,input]};
  const [transferLabel,transfer]=consent('Permit temporary transfer of exact current Photos sources');
  const [jitLabel,jit]=consent('Use just-in-time interval staging for exact sources');
+ const budgetLabel=document.createElement('label'),budget=document.createElement('input');
+ budget.type='number';budget.min='256';budget.step='1';budgetLabel.append(document.createTextNode('Aggregate managed acquisition limit (MiB) '),budget);
  const scopeNote=document.createElement('p');scopeNote.className='small-text';
  const deliverables=document.createElement('div');deliverables.className='small-text';
  const [renderLabel,confirm]=consent('Confirm rendering this saved track revision');
@@ -1661,7 +1666,14 @@ function savedTrackReview(draft){
  let generation=0,timer=null,expiryTimer=null,plan=null,grant=null,job=null,busy=false,required=true,jitScope=null;
  const live=g=>panel.isConnected&&panel.open&&g===generation;
  const clearMedia=()=>{video.pause();video.removeAttribute('src');video.load();video.hidden=true;deliverables.replaceChildren()};
- const sync=()=>{jitLabel.hidden=!required||!jitScope;jit.disabled=busy||!!grant||!jitScope;scopeNote.hidden=!jit.checked||!jitScope;scopeNote.textContent=jitScope?jitScope.managed_sources.length+' exact source revisions · up to 256 MiB each · '+(jitScope.managed_total_bytes/1024**2)+' MiB cumulative · temporary, no publication':'';authorize.disabled=busy||!plan||!required||!transfer.checked||!!grant;start.disabled=busy||!plan||!confirm.checked||(required&&(!grant||Date.now()>=grant.expires));cancel.disabled=!job||!['queued','rendering','validating'].includes(job.state);release.disabled=busy||!job||job.state!=='completed'||!job.temporary||!job.artifact_present;revoke.disabled=!grant||busy};
+ const sync=()=>{const waiting=job?.state==='waiting',fresh=!!grant&&Date.now()<grant.expires;
+  jitLabel.hidden=!required||!plan||!trackJITScope(plan);jit.disabled=busy||!!grant||!plan||!trackJITScope(plan);budgetLabel.hidden=!jit.checked||!required;budget.disabled=busy||!!grant;
+  scopeNote.hidden=!jit.checked||!jitScope;scopeNote.textContent=jitScope?jitScope.managed_sources.length+' exact source revisions · up to 256 MiB each · '+(jitScope.managed_total_bytes/1024**2)+' MiB cumulative · temporary, no publication':'';
+  authorize.disabled=busy||!plan||!required||!transfer.checked||!!grant||(jit.checked&&!jitScope)||(!jit.checked&&(waiting||jitScope?.managed_sources.length>12));
+  start.disabled=busy||waiting||!plan||!confirm.checked||(required&&!fresh);
+  resume.hidden=!waiting;resume.disabled=busy||!waiting||!fresh||!jit.checked||!confirm.checked||Date.now()<(job?.retry_at||0)*1000;
+  cancel.disabled=!job||!['queued','rendering','validating','waiting'].includes(job.state);
+  release.disabled=busy||!job||job.state!=='completed'||!job.temporary||!job.artifact_present;revoke.disabled=!grant||busy};
  const revokeId=id=>requestBridge('/api/media/render-grants/'+id,{method:'DELETE'});
  const stop=()=>{generation++;clearTimeout(timer);clearTimeout(expiryTimer);clearMedia();const old=grant;plan=null;grant=null;job=null;busy=false;transfer.checked=false;confirm.checked=false;jit.checked=false;jitScope=null;sync();if(old)void revokeId(old.id).catch(()=>{})};
  panel.dispose=()=>{stop();playbackPanelCleanups.delete(stop)};
@@ -1670,9 +1682,16 @@ function savedTrackReview(draft){
   try{
    const current=await requestBridge('/api/media/renders/'+id);if(!live(g))return;
    if(current.job_id!==id||current.revision!==revision||current.plan_id!==plan.plan_id)throw Error('Render receipt identity changed');
-   job=current;status.textContent=current.state+(current.error?' · '+current.error:'');
+   const wasWaiting=job?.state==='waiting';job=current;status.textContent=current.state+(current.error?' · '+current.error:'');
    busy=['queued','rendering','validating'].includes(current.state);
    if(busy){timer=setTimeout(()=>refresh(g,id),1000)}
+   else if(current.state==='waiting'){
+    status.textContent=(current.wait_reason==='authorization_exhausted'?'Acquisition authorization exhausted':current.wait_reason==='grant_expired'?'Execution grant expired':current.wait_reason==='acquisition_capacity'?'Waiting for shared acquisition capacity':'Waiting for rolling quota')+
+     (current.retry_at?' · retry after '+new Date(current.retry_at*1000).toLocaleString():'')+
+     ' · '+(current.charged_bytes||0).toLocaleString()+' bytes charged · fresh grant required';
+    if(!wasWaiting){jit.checked=true;transfer.checked=false;confirm.checked=false}
+    if(current.retry_at*1000>Date.now())timer=setTimeout(()=>refresh(g,id),Math.min(60000,current.retry_at*1000-Date.now()+1000))
+   }
    else if(current.state==='completed'&&current.artifact_present===true){
     const path='/api/media/renders/'+id+'/files/video';
     if(current.playback_url!==path)throw Error('Unverified playback path');
@@ -1693,7 +1712,7 @@ function savedTrackReview(draft){
  const authorize=make('Authorize track source transfer',async()=>{
   const g=generation;if(authorize.disabled)return;busy=true;sync();
   try{const p=await validatePlan();if(!live(g)||p.plan_id!==plan.plan_id)throw Error('Track plan changed');
-   const scope=jit.checked?trackJITScope(p):null;if(jit.checked&&!scope)throw Error('Exact JIT source scope changed');
+   const scope=jit.checked?trackJITScope(p,Number(budget.value)*1024**2):null;if(jit.checked&&!scope)throw Error('Exact JIT source scope or budget changed');
    const result=await post(base+'/render-grant',{revision,plan_id:p.plan_id,confirmed:true,...(scope||{})});
    if(scope&&(result.mode!=='source_transfer'||result.jit_source_transfer!==true||result.request_id!==p.request_id||result.source_count!==scope.managed_sources.length)){
     if(hex(result.grant_id,48))await revokeId(result.grant_id);throw Error('JIT grant identity or source scope changed')
@@ -1714,18 +1733,28 @@ function savedTrackReview(draft){
    await refresh(g,result.job_id);
   }catch(e){if(live(g)){busy=false;status.textContent=e.message;sync()}}
  });
+ const resume=make('Resume checkpointed render',async()=>{
+  const g=generation,id=job?.job_id;if(resume.disabled||!id)return;busy=true;sync();
+  try{const result=await post('/api/media/renders/'+id+'/resume',{plan_id:plan.plan_id,grant_id:grant.id,confirmed:true});
+   if(!live(g))return;if(result.job_id!==id||result.plan_id!==plan.plan_id)throw Error('Resume identity changed');
+   clearTimeout(expiryTimer);grant=null;confirm.checked=false;await refresh(g,id);
+  }catch(e){if(live(g)){busy=false;status.textContent=e.message;sync()}}
+ });
  const cancel=make('Cancel track render',async()=>{const g=generation,id=job?.job_id;if(!id)return;try{await requestBridge('/api/media/renders/'+id,{method:'DELETE'});if(live(g)){clearTimeout(timer);await refresh(g,id)}}catch(e){if(live(g))status.textContent=e.message}});
  const release=make('Discard temporary track video',async()=>{const g=generation,id=job?.job_id;if(!id)return;clearMedia();busy=true;sync();try{const receipt=await post('/api/media/renders/'+id+'/release',{});if(receipt.job_id!==id||receipt.recipe_retained!==true)throw Error('Release receipt unavailable');if(live(g))await refresh(g,id)}catch(e){if(live(g)){busy=false;status.textContent='Release not confirmed · '+e.message;sync()}}});
  transfer.onchange=confirm.onchange=sync;jit.onchange=()=>{transfer.checked=false;confirm.checked=false;sync()};
+ budget.oninput=()=>{transfer.checked=false;confirm.checked=false;jitScope=plan?trackJITScope(plan,Number(budget.value)*1024**2):null;sync()};
  panel.addEventListener('toggle',async()=>{stop();playbackPanelCleanups.delete(stop);if(!panel.open)return;playbackPanelCleanups.add(stop);const g=generation;busy=true;sync();
   try{const p=await validatePlan();const result=await requestBridge('/api/media/compositions/'+revision+'/renders?limit=50');if(!live(g))return;
    if(result.revision!==revision||!result.executor_available)throw Error('Track executor unavailable');
-   plan=p;required=result.source_transfer_grant_required===true;jitScope=trackJITScope(p);transferLabel.hidden=authorize.hidden=revoke.hidden=!required;
+   plan=p;required=result.source_transfer_grant_required===true;jitScope=trackJITScope(p);
+   if(jitScope){budget.max=String(Math.floor(Number.MAX_SAFE_INTEGER/1024**2));budget.value=String(jitScope.managed_total_bytes/1024**2)}
+   transferLabel.hidden=authorize.hidden=revoke.hidden=!required;
    const prior=(result.jobs||[]).find(x=>hex(x.job_id,32)&&x.revision===revision&&x.plan_id===p.plan_id);
    busy=false;status.textContent='Saved tracks ready · no execution authorized';sync();if(prior)await refresh(g,prior.job_id);
   }catch(e){if(live(g)){busy=false;status.textContent=e.message;sync()}}
  });
- panel.append(title,status,jitLabel,scopeNote,transferLabel,authorize,revoke,renderLabel,start,cancel,release,video,deliverables);sync();return panel
+ panel.append(title,status,jitLabel,budgetLabel,scopeNote,transferLabel,authorize,revoke,renderLabel,start,resume,cancel,release,video,deliverables);sync();return panel
 }
 function waveformSpliceEditor(receipt){
  const panel=document.createElement('section'),status=document.createElement('p'),cut=document.createElement('input'),consent=document.createElement('input'),label=document.createElement('label'),preview=document.createElement('button'),save=document.createElement('button'),details=document.createElement('p'),output=document.createElement('div');
@@ -1770,8 +1799,8 @@ function editorialTrackEditor(group,profile,chapterId=null){
   const intervals=[];
   for(const row of edits){if(!row.selected)continue;
    const parent=plan.tracks.dialogue.find(x=>x.evidence_id===row.item.supports_evidence_id);
-   const start=Math.round(Number(row.input.value)*1000000);
-   if(row.input.value===''||!row.input.validity.valid||!Number.isSafeInteger(start)||!parent||start<parent.timeline_start_us||start+row.item.duration_us>parent.timeline_start_us+parent.duration_us)return false;
+   const start=Math.round(Number(row.seconds)*1000000);
+   if(!row.valid||row.seconds===''||!Number.isSafeInteger(start)||!parent||start<parent.timeline_start_us||start+row.item.duration_us>parent.timeline_start_us+parent.duration_us)return false;
    intervals.push([start,start+row.item.duration_us]);
   }
   intervals.sort((a,b)=>a[0]-b[0]);return !intervals.some((x,i)=>i&&intervals[i-1][1]>x[0]);
@@ -1792,22 +1821,34 @@ function editorialTrackEditor(group,profile,chapterId=null){
  function paint(saved=null){
   consent.disabled=false;
   draft=saved;tracks.replaceChildren();edits=[];changed();
+  const paged=(host,items,draw)=>{
+   const body=document.createElement('div'),nav=document.createElement('nav'),prev=document.createElement('button'),next=document.createElement('button'),label=document.createElement('span');
+   let page=0;const size=12;prev.type=next.type='button';prev.textContent='Previous';next.textContent='Next';
+   const show=()=>{body.replaceChildren();items.slice(page*size,(page+1)*size).forEach((item,i)=>draw(body,item,page*size+i));
+    nav.hidden=items.length<=size;prev.disabled=page===0;next.disabled=(page+1)*size>=items.length;
+    label.textContent=(page+1)+' / '+Math.max(1,Math.ceil(items.length/size))};
+   prev.onclick=()=>{if(page>0){page--;show()}};next.onclick=()=>{if((page+1)*size<items.length){page++;show()}};
+   nav.append(prev,label,next);host.append(nav,body);show()
+  };
   for(const [key,title]of [['picture','Base picture'],['dialogue','Dialogue — original recorded passages']]){
    const section=document.createElement('section'),h=document.createElement('h4');h.textContent=title;section.append(h);
-   for(const clip of plan.tracks[key]){const text=document.createElement('p');text.textContent='Timeline '+seconds(clip.timeline_start_us)+'s · source '+seconds(clip.start_us)+'–'+seconds(clip.end_us)+'s'+(key==='dialogue'&&clip.receipt_text?' · '+clip.receipt_text:'');section.append(text,review(clip,key==='dialogue'?'dialogue source':'picture source'))}
+   paged(section,plan.tracks[key],(body,clip)=>{const text=document.createElement('p');text.textContent='Timeline '+seconds(clip.timeline_start_us)+'s · source '+seconds(clip.start_us)+'–'+seconds(clip.end_us)+'s'+(key==='dialogue'&&clip.receipt_text?' · '+clip.receipt_text:'');body.append(text,review(clip,key==='dialogue'?'dialogue source':'picture source'))});
    if(!plan.tracks[key].length)section.append(document.createTextNode('No current supported passages.'));tracks.append(section)
   }
   const overlay=document.createElement('section'),h=document.createElement('h4');h.textContent='B-roll — muted overlay candidates';overlay.append(h);
   for(const item of plan.tracks.broll_candidates){
    const selected=saved?saved.content.tracks.broll.find(x=>x.evidence_id===item.evidence_id):item;
-   const row=document.createElement('label');row.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0';
-   const check=document.createElement('input');check.type='checkbox';check.checked=!!selected;check.setAttribute('aria-label','Include B-roll '+item.evidence_id);
-   const parent=plan.tracks.dialogue.find(x=>x.evidence_id===item.supports_evidence_id);
-   const input=document.createElement('input');input.className='input';input.type='number';input.step='0.000001';input.min=String(parent.timeline_start_us/1000000);input.max=String((parent.timeline_start_us+parent.duration_us-item.duration_us)/1000000);input.value=String((selected||item).timeline_start_us/1000000);input.setAttribute('aria-label','B-roll start seconds '+item.evidence_id);input.style.maxWidth='150px';
-   const edit={item,input,selected:!!selected};edits.push(edit);
-   check.onchange=()=>{edit.selected=check.checked;changed();sync()};input.oninput=()=>{changed();sync()};
-   row.append(check,document.createTextNode('Source '+seconds(item.start_us)+'–'+seconds(item.end_us)+'s · starts at timeline'),input,document.createTextNode('s · supports dialogue '+(plan.tracks.dialogue.indexOf(parent)+1)),review(item,'B-roll source'));overlay.append(row)
+   edits.push({item,selected:!!selected,valid:true,seconds:String((selected||item).timeline_start_us/1000000)})
   }
+  paged(overlay,edits,(body,edit)=>{
+   const item=edit.item;
+   const row=document.createElement('label');row.style.cssText='display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0';
+   const check=document.createElement('input');check.type='checkbox';check.checked=edit.selected;check.setAttribute('aria-label','Include B-roll '+item.evidence_id);
+   const parent=plan.tracks.dialogue.find(x=>x.evidence_id===item.supports_evidence_id);
+   const input=document.createElement('input');input.className='input';input.type='number';input.step='0.000001';input.min=String(parent.timeline_start_us/1000000);input.max=String((parent.timeline_start_us+parent.duration_us-item.duration_us)/1000000);input.value=edit.seconds;input.setAttribute('aria-label','B-roll start seconds '+item.evidence_id);input.style.maxWidth='150px';
+   check.onchange=()=>{edit.selected=check.checked;changed();sync()};input.oninput=()=>{edit.seconds=input.value;edit.valid=input.validity.valid;changed();sync()};
+   row.append(check,document.createTextNode('Source '+seconds(item.start_us)+'–'+seconds(item.end_us)+'s · starts at timeline'),input,document.createTextNode('s · supports dialogue '+(plan.tracks.dialogue.indexOf(parent)+1)),review(item,'B-roll source'));body.append(row)
+  });
   if(!edits.length)overlay.append(document.createTextNode('No supported independent B-roll candidates.'));tracks.append(overlay);
   const warning=document.createElement('p');warning.textContent='Passages and source trims stay unchanged. Reposition or remove overlays within their supported dialogue passage. Timing and narrative alignment require review. This is an edit plan; synchronized rendering is not asserted.';tracks.append(warning);
   if(saved){trackReview=savedTrackReview(saved);rendered.replaceChildren(trackReview)}
@@ -1818,7 +1859,7 @@ function editorialTrackEditor(group,profile,chapterId=null){
  }catch(e){if(live()){plan=null;tracks.replaceChildren();notice.textContent='Track evidence unavailable: '+e.message}}finally{loading=false;if(live())sync()}}
  consent.onchange=sync;
  save.onclick=async()=>{if(save.disabled)return;loading=true;sync();try{
-  const body={track_plan_id:plan.track_plan_id,profile:plan.profile,...(plan.chapter_id?{chapter_id:plan.chapter_id}:{}),confirmed:true,overlays:edits.filter(x=>x.selected).map(x=>({evidence_id:x.item.evidence_id,timeline_start_us:Math.round(Number(x.input.value)*1000000)})),...(draft?{draft_id:draft.draft_id,expected_revision:draft.revision_id}:{})};
+  const body={track_plan_id:plan.track_plan_id,profile:plan.profile,...(plan.chapter_id?{chapter_id:plan.chapter_id}:{}),confirmed:true,overlays:edits.filter(x=>x.selected).map(x=>({evidence_id:x.item.evidence_id,timeline_start_us:Math.round(Number(x.seconds)*1000000)})),...(draft?{draft_id:draft.draft_id,expected_revision:draft.revision_id}:{})};
   const result=await requestBridge(base+'/track-drafts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!live())return;paint(result);notice.textContent='Saved immutable multitrack revision '+result.revision_id.slice(0,12)+'. No media acquired or published.';
  }catch(e){if(live()){changed();notice.textContent='Save rejected: '+e.message+' Reload current tracks before retrying.'}}finally{loading=false;if(live())sync()}};
  recall.onclick=async()=>{recall.disabled=true;try{const result=await requestBridge(base+'/track-drafts');if(!live())return;revisions.replaceChildren();
@@ -2725,6 +2766,7 @@ function openCompositionSource(asset,interval,poster=null){
   panel.innerHTML='<header class="edit-heading"><div><small>EDITORIAL WORKSPACE</small><h3>Composition</h3></div><span class="edit-total"></span></header>'+
    '<div class="edit-workspace"><div class="edit-viewer"><div class="edit-surface"></div><div class="edit-viewer-bar"><span class="edit-time"></span><span class="edit-mode"></span></div></div></div>'+
    '<div class="edit-sequence"><div class="edit-sequence-head"><strong>Sequence</strong><div class="edit-zoom"><button type="button" aria-label="Zoom out">−</button><button type="button" aria-label="Zoom in">+</button></div></div>'+
+   '<nav class="edit-pages" aria-label="Sequence pages"><button type="button" class="edit-prev">Previous</button><span class="edit-page-label" role="status"></span><button type="button" class="edit-next">Next</button></nav>'+
    '<div class="edit-scroll"><div class="edit-track-inner"><div class="edit-ruler" tabindex="0" role="slider" aria-label="Composition playhead"></div><div class="edit-track"></div>'+
    '<div class="edit-trim-overlay" hidden><button type="button" class="edit-handle edit-in" role="slider" aria-label="Source in"></button><button type="button" class="edit-handle edit-out" role="slider" aria-label="Source out"></button></div>'+
    '<div class="edit-cursor"></div><div class="edit-pan" aria-hidden="true"></div></div></div>'+
@@ -2737,7 +2779,8 @@ function openCompositionSource(asset,interval,poster=null){
   workbench.prepend(panel);
   const $e=s=>panel.querySelector(s), el=(tag,cls)=>{const n=document.createElement(tag);n.className=cls;return n};
   const surface=$e('.edit-surface'),strip=$e('.edit-source-strip'),samples=$e('.edit-samples'),track=$e('.edit-track'),ruler=$e('.edit-ruler'),inner=$e('.edit-track-inner'),scroll=$e('.edit-scroll');
-  let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null;
+  let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,selectionPage=0;
+  const pageSize=12;
   const frameCache=new Map();
   function cachedFrames(a){
    const key=a.asset_id+':'+a.revision;
@@ -2762,11 +2805,18 @@ function openCompositionSource(asset,interval,poster=null){
   const total=()=>compositionTray.reduce((n,x)=>n+x.end-x.start,0);
   const bounds=x=>pending===x?{start:0,end:Number(x.asset.duration)}:{start:x.baseStart,end:x.baseEnd};
   const offset=x=>{let n=0;for(const item of compositionTray){if(item===x)return n;n+=item.end-item.start}return n};
+  function pageRange(){
+   const first=selectionPage*pageSize,last=Math.min(first+pageSize,compositionTray.length);
+   const start=first<compositionTray.length?offset(compositionTray[first]):0;
+   const end=last<compositionTray.length?offset(compositionTray[last]):total();
+   return {first,last,start,span:Math.max(0,end-start)}
+  }
   function positionTrimOverlay(){
-   const overlay=$e('.edit-trim-overlay'),t=total(),x=current&&!pending?current:null;
-   overlay.hidden=!x||!compositionTray.includes(x)||!(t>0);
+   const overlay=$e('.edit-trim-overlay'),range=pageRange(),t=range.span,x=current&&!pending?current:null;
+   const i=compositionTray.indexOf(x);
+   overlay.hidden=!x||i<range.first||i>=range.last||!(t>0);
    if(overlay.hidden)return;
-   overlay.style.left=100*offset(x)/t+'%';
+   overlay.style.left=100*(offset(x)-range.start)/t+'%';
    overlay.style.width=100*(x.end-x.start)/t+'%';
   }
   function controls(){
@@ -2777,11 +2827,11 @@ function openCompositionSource(asset,interval,poster=null){
    $e('.edit-name').textContent=pending?x?.name||'':'';
    $e('.edit-start').textContent=x?fmt(x.start)+' IN':'';
    $e('.edit-end').textContent=x?fmt(x.end)+' OUT':'';
-   $e('.edit-commit').hidden=!pending;$e('.edit-commit').disabled=busy||compositionTray.length>=12;
+   $e('.edit-commit').hidden=!pending;$e('.edit-commit').disabled=busy;
    $e('.edit-remove').disabled=busy||!current||!!pending;
    $e('.edit-trim').disabled=busy||!x;
-   $e('.edit-split').disabled=busy||!!pending||!current||compositionTray.length>=12||position-current.start<.01||current.end-position<.01;
-   $e('.edit-duplicate').disabled=busy||!!pending||!current||compositionTray.length>=12;
+   $e('.edit-split').disabled=busy||!!pending||!current||position-current.start<.01||current.end-position<.01;
+   $e('.edit-duplicate').disabled=busy||!!pending||!current;
    $e('.edit-save').disabled=busy||!!pending||compositionTray.length<2||new Set(compositionTray.map(i=>i.asset.asset_id)).size<2;
    $e('.edit-precision').hidden=!x;
    strip.hidden=!pending;
@@ -2802,24 +2852,34 @@ function openCompositionSource(asset,interval,poster=null){
    const inputs=$e('.edit-precision').querySelectorAll('input');inputs[0].value=x.start;inputs[1].value=x.end;
   }
   function cursor(){
-   const x=chosen(),t=total(),p=x&&!pending?offset(x)+clamp(position-x.start,0,x.end-x.start):0;
+   const x=chosen(),range=pageRange(),t=range.span,p=x&&!pending?clamp(offset(x)+clamp(position-x.start,0,x.end-x.start)-range.start,0,t):0;
    inner.style.setProperty('--cursor',t?100*p/t+'%':'0%');
    ruler.setAttribute('aria-valuemin','0');ruler.setAttribute('aria-valuemax',String(t));ruler.setAttribute('aria-valuenow',String(p));
    if(x&&pending){const b=bounds(x);strip.style.setProperty('--source-pos',100*clamp((position-b.start)/(b.end-b.start),0,1)+'%')}
-   if($e('.edit-split'))$e('.edit-split').disabled=busy||!!pending||!current||compositionTray.length>=12||position-current.start<.01||current.end-position<.01;
-   $e('.edit-time').textContent=pending?'Source '+fmt(position):fmt(p)+' / '+fmt(t);
+   if($e('.edit-split'))$e('.edit-split').disabled=busy||!!pending||!current||position-current.start<.01||current.end-position<.01;
+   $e('.edit-time').textContent=pending?'Source '+fmt(position):fmt(range.start+p)+' / '+fmt(total());
   }
   function paintTrack(){
    track.replaceChildren();ruler.replaceChildren();
-   const t=total();inner.style.setProperty('--zoom',String(zoom));inner.dataset.zoomed=String(zoom>1);
+   selectionPage=clamp(selectionPage,0,Math.max(0,Math.ceil(compositionTray.length/pageSize)-1));
+   const range=pageRange(),t=range.span;
+   $e('.edit-pages').hidden=compositionTray.length<=pageSize;
+   $e('.edit-page-label').textContent=(selectionPage+1)+' / '+Math.max(1,Math.ceil(compositionTray.length/pageSize));
+   $e('.edit-prev').disabled=busy||selectionPage===0;
+   $e('.edit-next').disabled=busy||range.last>=compositionTray.length;
+   for(let i=0;i<compositionTray.length;i++)if(i<range.first||i>=range.last){
+    delete compositionTray[i].samples;delete compositionTray[i].poster
+   }
+   inner.style.setProperty('--zoom',String(zoom));inner.dataset.zoomed=String(zoom>1);
    if(t>0){
     const raw=t/(Math.max(4,Math.floor(scroll.clientWidth*zoom/85))),pow=10**Math.floor(Math.log10(raw));
     const step=[1,2,5,10].map(n=>n*pow).find(n=>n>=raw)||pow*10;
-    for(let n=0;n<=t+1e-8;n+=step){const tick=el('span','edit-tick');tick.style.left=100*n/t+'%';tick.textContent=Number(n.toFixed(2))+'s';ruler.append(tick)}
+    for(let n=0;n<=t+1e-8;n+=step){const tick=el('span','edit-tick');tick.style.left=100*n/t+'%';tick.textContent=Number((range.start+n).toFixed(2))+'s';ruler.append(tick)}
    }
    for(const [i,x] of compositionTray.entries()){
+    if(i<range.first||i>=range.last)continue;
     const button=el('button','edit-clip');button.type='button';button.dataset.index=i;button.addEventListener('dragstart',e=>e.preventDefault());
-    button.style.left=100*offset(x)/t+'%';button.style.width=100*(x.end-x.start)/t+'%';
+    button.style.left=100*(offset(x)-range.start)/t+'%';button.style.width=100*(x.end-x.start)/t+'%';
     button.setAttribute('aria-label',x.name+' · '+fmt(x.end-x.start));button.setAttribute('aria-pressed',String(x===current&&!pending));
     const allShots=(x.samples||[]).filter(f=>f.seconds>=x.start&&f.seconds<x.end);
     const shots=allShots.filter((f,j)=>j===0||f.jpeg!==allShots[j-1].jpeg);
@@ -2839,7 +2899,9 @@ function openCompositionSource(asset,interval,poster=null){
     button.addEventListener('keydown',e=>{
      if(!['ArrowLeft','ArrowRight'].includes(e.key))return;
      e.preventDefault();const j=clamp(i+(e.key==='ArrowLeft'?-1:1),0,compositionTray.length-1);
-     if(e.altKey){reorder(i,j);track.children[j]?.focus()}else{select(compositionTray[j]);track.children[j]?.focus()}
+     if(e.altKey)reorder(i,j);
+     else select(compositionTray[j]);
+     track.querySelector('[data-index="'+j+'"]')?.focus()
     });
     button.addEventListener('pointerdown',e=>{
      if(e.button!==0||busy)return;
@@ -2853,7 +2915,7 @@ function openCompositionSource(asset,interval,poster=null){
      if(zoom>1){if(e.clientX<edge.left+24)scroll.scrollLeft-=16;else if(e.clientX>edge.right-24)scroll.scrollLeft+=16}
      dx+=scroll.scrollLeft-drag.scrollLeft;
      button.classList.add('is-dragging');button.style.transform='translateX('+dx+'px)';
-     const rect=track.getBoundingClientRect(),time=clamp((e.clientX-rect.left)/rect.width,0,1)*total();
+     const rect=track.getBoundingClientRect(),time=range.start+clamp((e.clientX-rect.left)/rect.width,0,1)*range.span;
      let j=compositionTray.findIndex(v=>time<offset(v)+v.end-v.start);drag.to=j<0?compositionTray.length-1:j;
     });
     const finish=e=>{
@@ -2867,8 +2929,10 @@ function openCompositionSource(asset,interval,poster=null){
   }
   function reorder(i,j){
    if(busy||i===j||i<0||j<0||i>=compositionTray.length||j>=compositionTray.length)return;
-   const [x]=compositionTray.splice(i,1);compositionTray.splice(j,0,x);paintTrack();status('Sequence reordered')
+   const [x]=compositionTray.splice(i,1);compositionTray.splice(j,0,x);selectionPage=Math.floor(j/pageSize);paintTrack();status('Sequence reordered')
   }
+  $e('.edit-prev').onclick=()=>{if(!busy&&selectionPage>0){selectionPage--;select(compositionTray[selectionPage*pageSize])}};
+  $e('.edit-next').onclick=()=>{if(!busy&&(selectionPage+1)*pageSize<compositionTray.length){selectionPage++;select(compositionTray[selectionPage*pageSize])}};
   function drawSamples(x){
    samples.replaceChildren();
    if(!pending)return;
@@ -2900,7 +2964,7 @@ function openCompositionSource(asset,interval,poster=null){
   }
   function select(x,isNew=false){
    if(busy||!x)return;
-   if(isNew){pending=x;current=null}else{pending=null;current=x}
+   if(isNew){pending=x;current=null}else{pending=null;current=x;selectionPage=Math.floor(compositionTray.indexOf(x)/pageSize)}
    const ticket=++epoch;viewer?.clearImmersive?.();surface.replaceChildren();frames=[];
    const card=el('article','edit-viewer-card'),visual=el('div','media-visual'),img=el('img','edit-view-image');
    img.alt='Source preview of '+x.name;if(validPoster(x.poster))img.src=x.poster;else img.hidden=true;
@@ -2931,6 +2995,8 @@ function openCompositionSource(asset,interval,poster=null){
     const candidate=items.filter(f=>typeof f.jpeg==='string'&&f.jpeg.length&&Number.isFinite(f.seconds)&&f.seconds>=b.start&&f.seconds<b.end)
      .sort((u,v)=>Math.abs(u.seconds-x.start)-Math.abs(v.seconds-x.start))[0];
     const cached=items.filter(f=>typeof f.jpeg==='string'&&f.jpeg.length&&Number.isFinite(f.seconds)&&f.seconds>=b.start&&f.seconds<b.end).sort((u,v)=>u.seconds-v.seconds);
+    const index=compositionTray.indexOf(x),visible=index<0||Math.floor(index/pageSize)===selectionPage;
+    if(!visible&&ticket!==epoch)return;
     x.samples=cached.length<=6?cached:Array.from({length:6},(_,i)=>cached[Math.round(i*(cached.length-1)/5)]);
     if(!validPoster(x.poster)&&candidate)x.poster='data:image/jpeg;base64,'+candidate.jpeg;
     if(compositionTray.includes(x)&&!drag)paintTrack();
@@ -2952,7 +3018,7 @@ function openCompositionSource(asset,interval,poster=null){
    node.addEventListener('pointerdown',e=>{if(e.button!==0||busy)return;node.setPointerCapture(e.pointerId);fn(point(node,e))});
    node.addEventListener('pointermove',e=>{if(node.hasPointerCapture(e.pointerId))fn(point(node,e))})
   }
-  scrubber(ruler,f=>seekTimeline(f*total()));
+  scrubber(ruler,f=>{const r=pageRange();seekTimeline(r.start+f*r.span)});
   ruler.addEventListener('keydown',e=>{if(!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();const x=chosen(),p=x&&!pending?offset(x)+position-x.start:0;seekTimeline(e.key==='Home'?0:e.key==='End'?total():p+(e.key==='ArrowLeft'?-.1:.1))});
   strip.addEventListener('pointerdown',e=>{
    if(e.target.closest('button')||e.button!==0||busy)return;
@@ -2974,7 +3040,7 @@ function openCompositionSource(asset,interval,poster=null){
     if(e.button!==0||busy||!chosen()||sourceHandle!==!!pending)return;
     e.preventDefault();e.stopPropagation();
     const x=chosen();gesture={id:e.pointerId,clientX:e.clientX,value:side==='in'?x.start:x.end,
-     pxPerSecond:Math.max(1,track.getBoundingClientRect().width)/Math.max(.01,total()),changed:false};
+     pxPerSecond:Math.max(1,track.getBoundingClientRect().width)/Math.max(.01,pageRange().span),changed:false};
     h.setPointerCapture(e.pointerId);
    });
    h.addEventListener('pointermove',e=>{
@@ -3005,11 +3071,11 @@ function openCompositionSource(asset,interval,poster=null){
   $e('.edit-trim').onclick=()=>{const h=$e(pending?'.edit-source-strip .edit-in':'.edit-trim-overlay .edit-in');h?.focus();h?.scrollIntoView({block:'nearest'})};
   $e('.edit-split').onclick=()=>{
    const i=compositionTray.indexOf(current),cut=round(position);
-   if(i<0||busy||compositionTray.length>=12||cut-current.start<.01||current.end-cut<.01)return;
+   if(i<0||busy||cut-current.start<.01||current.end-cut<.01)return;
    const next={...current,start:cut};current.end=cut;compositionTray.splice(i+1,0,next);select(next);status('Clip split at playhead')
   };
   $e('.edit-duplicate').onclick=()=>{
-   const i=compositionTray.indexOf(current);if(i<0||busy||compositionTray.length>=12)return;
+   const i=compositionTray.indexOf(current);if(i<0||busy)return;
    const next={...current};compositionTray.splice(i+1,0,next);select(next);status('Clip duplicated')
   };
   $e('.edit-remove').onclick=()=>{
@@ -3020,12 +3086,12 @@ function openCompositionSource(asset,interval,poster=null){
   };
   $e('.edit-add-source').onclick=()=>{selectAssetSection('asset-library');$('asset-library').scrollIntoView({block:'start'})};
   $e('.edit-commit').onclick=async()=>{
-   const x=pending;if(!x||busy||compositionTray.length>=12)return;
+   const x=pending;if(!x||busy)return;
    busy=true;controls();
    try{
     const clip=await requestBridge('/api/media/clips',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:x.asset.asset_id,revision:x.asset.revision,start:x.start,end:x.end,name:x.name.slice(0,120)})});
     if(!clip.clip_id)throw Error('Selection identity unavailable');
-    x.id=clip.clip_id;x.baseStart=x.start;x.baseEnd=x.end;compositionTray.push(x);pending=null;current=x;drawSamples(x);status('Source added to sequence');paintTrack()
+    x.id=clip.clip_id;x.baseStart=x.start;x.baseEnd=x.end;compositionTray.push(x);pending=null;current=x;selectionPage=Math.floor((compositionTray.length-1)/pageSize);drawSamples(x);status('Source added to sequence');paintTrack()
    }catch(error){status('Source could not be added: '+error.message)}
    finally{busy=false;controls()}
   };
@@ -3040,8 +3106,8 @@ function openCompositionSource(asset,interval,poster=null){
    finally{busy=false;controls()}
   };
   for(const [button,change] of [[ $e('[aria-label="Zoom out"]'),-.5],[$e('[aria-label="Zoom in"]'),.5]]){
-   button.onclick=()=>{const x=chosen(),t=total();
-    const center=x&&!pending&&t?(offset(x)+clamp(position-x.start,0,x.end-x.start))/t:(scroll.scrollLeft+scroll.clientWidth/2)/Math.max(1,inner.clientWidth);
+   button.onclick=()=>{const x=chosen(),r=pageRange(),t=r.span;
+    const center=x&&!pending&&t?(offset(x)+clamp(position-x.start,0,x.end-x.start)-r.start)/t:(scroll.scrollLeft+scroll.clientWidth/2)/Math.max(1,inner.clientWidth);
     zoom=clamp(zoom+change,1,8);paintTrack();scroll.scrollLeft=center*inner.clientWidth-scroll.clientWidth/2}
   }
   document.addEventListener('visibilitychange',()=>{if(document.hidden)viewer?.stopImmersive?.()});
@@ -3539,6 +3605,9 @@ function savedCompositionReview(composition,owner){
  const summary=document.createElement('summary');summary.textContent='Review saved sequence · sampled frames';
  const note=document.createElement('p');note.className='small-text';note.textContent='Saved revision '+composition.revision_id.slice(0,10)+' · select a source, then inspect actual sampled frames. Not continuous playback; framing, audio and caption rendering are not verified.';
  const track=document.createElement('div');track.className='composition-track';track.setAttribute('aria-label','Saved source timeline');
+ const pages=document.createElement('nav');pages.setAttribute('aria-label','Saved source pages');
+ const prev=document.createElement('button'),next=document.createElement('button'),pageLabel=document.createElement('span');
+ prev.type=next.type='button';prev.textContent='Previous';next.textContent='Next';pages.append(prev,pageLabel,next);
  const cueTrack=document.createElement('div');cueTrack.className='composition-caption-track';cueTrack.setAttribute('aria-label','Saved timed caption intervals');
  const chooser=document.createElement('select');chooser.className='input';chooser.setAttribute('aria-label','Review saved source interval');
  const action=document.createElement('button');action.type='button';action.className='btn primary';action.textContent='Load source samples';action.disabled=composition.source_stale;
@@ -3555,21 +3624,34 @@ function savedCompositionReview(composition,owner){
   action.disabled=composition.source_stale;
   if(activeCompositionReview===reset)activeCompositionReview=null
  }
+ let page=0;const pageSize=12;
  function select(index){
   reset();chooser.value=String(index);
-  [...track.children].forEach((b,i)=>b.setAttribute('aria-pressed',String(i===index)));
+  [...track.children].forEach(b=>b.setAttribute('aria-pressed',String(Number(b.dataset.index)===index)));
   const segment=timeline[index];message.textContent='Saved source '+(index+1)+' · composition '+seconds(segment.timeline_start)+'–'+seconds(segment.timeline_start+segment.duration)+'s. Load samples to inspect.'
  }
- timeline.forEach((segment,i)=>{
+ function renderPage(){
+  const first=page*pageSize,last=Math.min(first+pageSize,timeline.length);
+  const start=timeline[first].timeline_start,end=timeline[last-1].timeline_start+timeline[last-1].duration;
+  track.replaceChildren();chooser.replaceChildren();cueTrack.replaceChildren();
+  pages.hidden=timeline.length<=pageSize;prev.disabled=page===0;next.disabled=last===timeline.length;
+  pageLabel.textContent=(page+1)+' / '+Math.ceil(timeline.length/pageSize);
+  timeline.slice(first,last).forEach((segment,j)=>{
+  const i=first+j;
   const name=(composition.source_names[segment.source.asset_id]||'Source').split(' · ').at(-1);
   const option=document.createElement('option');option.value=String(i);option.textContent=(i+1)+'. '+name+' · '+seconds(segment.duration)+'s';chooser.append(option);
-  const button=document.createElement('button');button.type='button';button.textContent=String(i+1);button.style.flex='0 0 '+(100*segment.duration/content.duration)+'%';button.setAttribute('aria-label','Source '+(i+1)+': '+name);button.title=name;button.onclick=()=>select(i);track.append(button)
+  const button=document.createElement('button');button.type='button';button.dataset.index=String(i);button.textContent=String(i+1);button.style.flex='0 0 '+(100*segment.duration/(end-start))+'%';button.setAttribute('aria-label','Source '+(i+1)+': '+name);button.title=name;button.onclick=()=>select(i);track.append(button)
  });
  for(const caption of content.captions||[]){
-  const marker=document.createElement('span');marker.style.left=(100*caption.start_us/content.duration)+'%';marker.style.width=(100*(caption.end_us-caption.start_us)/content.duration)+'%';marker.title=caption.text;cueTrack.append(marker)
+  if(caption.end_us<=start||caption.start_us>=end)continue;
+  const marker=document.createElement('span');marker.style.left=(100*(Math.max(start,caption.start_us)-start)/(end-start))+'%';marker.style.width=(100*(Math.min(end,caption.end_us)-Math.max(start,caption.start_us))/(end-start))+'%';marker.title=caption.text;cueTrack.append(marker)
  }
  cueTrack.hidden=!(content.captions||[]).length;
- chooser.onchange=()=>select(Number(chooser.value));select(0);
+  select(first)
+ }
+ prev.onclick=()=>{if(page>0){page--;renderPage()}};
+ next.onclick=()=>{if((page+1)*pageSize<timeline.length){page++;renderPage()}};
+ chooser.onchange=()=>select(Number(chooser.value));renderPage();
  const visible=()=>wrapper.isConnected&&wrapper.open&&owner.open&&!document.hidden&&!$('view-assets').classList.contains('hidden');
  wrapper.addEventListener('toggle',()=>{if(!wrapper.open)reset()});owner.addEventListener('toggle',()=>{if(!owner.open)reset()});
  action.onclick=async()=>{
@@ -3613,7 +3695,7 @@ function savedCompositionReview(composition,owner){
  if(composition.source_stale)message.textContent='Source changed; saved sequence review unavailable until rebased.';
  const playback=nativePlaybackControls(composition,visible);
  wrapper.addEventListener('toggle',()=>{if(!wrapper.open)playback.clear()});owner.addEventListener('toggle',()=>{if(!owner.open)playback.clear()});
- wrapper.append(summary,note,track,cueTrack,chooser,action,message,visual,cue,strip,playback.block);return wrapper
+ wrapper.append(summary,note,pages,track,cueTrack,chooser,action,message,visual,cue,strip,playback.block);return wrapper
 }
 // BEGIN capability status polling
 function capabilityPending(state){return state==='queued'||state==='claimed'}
@@ -3666,17 +3748,25 @@ async function loadCompositionDrafts(){
    input.oninput=()=>{const n=input.valueAsNumber;onChange(input.validity.valid&&Number.isFinite(n)?Math.round(n*1000000):NaN)};
    wrap.append(document.createTextNode(label),input);return wrap;
   };
+  const editPages=document.createElement('nav'),editPrev=button('Previous sources',()=>{editorPage--;paint()}),editNext=button('Next sources',()=>{editorPage++;paint()}),editPageLabel=document.createElement('span');
+  editPages.setAttribute('aria-label','Edit source pages');editPages.append(editPrev,editPageLabel,editNext);
+  let editorPage=0;const editorPageSize=12;
   const paint=()=>{
    list.replaceChildren();
+   editorPage=Math.max(0,Math.min(editorPage,Math.ceil(order.length/editorPageSize)-1));
+   editPages.hidden=order.length<=editorPageSize;editPrev.disabled=editorPage===0;
+   editNext.disabled=(editorPage+1)*editorPageSize>=order.length;
+   editPageLabel.textContent=(editorPage+1)+' / '+Math.ceil(order.length/editorPageSize);
    for(const [i,clip] of order.entries()){
+    if(i<editorPage*editorPageSize||i>=(editorPage+1)*editorPageSize)continue;
     const row=document.createElement('div');row.className='media-body';
     const title=document.createElement('strong');title.textContent=(i+1)+'. '+(composition.source_names[clip.source.asset_id]||'Source').split(' · ').at(-1);
     const note=document.createElement('p');note.className='muted';note.textContent='Saved source bounds: '+seconds(clip.bounds.start)+'–'+seconds(clip.bounds.end)+'s. Preview reviews the saved revision; save trims before reviewing.';
     const fields=document.createElement('div');fields.className='row';fields.style.flexWrap='wrap';
     fields.append(timeInput('Source in (s)',clip.start,.000001,clip.bounds.start,clip.bounds.end,v=>{clip.start=v;changed()}),timeInput('Source out (s)',clip.end,.000001,clip.bounds.start,clip.bounds.end,v=>{clip.end=v;changed()}));
     const controls=document.createElement('div');controls.className='row';controls.style.flexWrap='wrap';
-    const up=button('Move earlier',()=>{[order[i-1],order[i]]=[order[i],order[i-1]];changed();paint()});up.disabled=i===0;
-    const down=button('Move later',()=>{[order[i+1],order[i]]=[order[i],order[i+1]];changed();paint()});down.disabled=i===order.length-1;
+    const up=button('Move earlier',()=>{[order[i-1],order[i]]=[order[i],order[i-1]];editorPage=Math.floor((i-1)/editorPageSize);changed();paint()});up.disabled=i===0;
+    const down=button('Move later',()=>{[order[i+1],order[i]]=[order[i],order[i+1]];editorPage=Math.floor((i+1)/editorPageSize);changed();paint()});down.disabled=i===order.length-1;
     const preview=button('Review saved interval on Mac',async()=>{try{await requestBridge('/api/media/clips/'+clip.selection_id+'/preview',{method:'POST'});status.textContent='Saved native source interval requested; not composition playback.'}catch(e){status.textContent=e.message}});preview.disabled=composition.source_stale;
     const remove=button('Remove source',()=>{order.splice(i,1);changed();paint()});remove.disabled=order.length<=2;remove.setAttribute('aria-label','Remove source '+(i+1));
     controls.append(up,down,remove,preview);row.append(title,note,fields,controls);list.append(row)
@@ -3726,7 +3816,7 @@ async function loadCompositionDrafts(){
   const requestStatus=document.createElement('p');requestStatus.setAttribute('role','status');
   const confirmation=document.createElement('input');confirmation.type='checkbox';confirmation.disabled=true;
   const confirmationLabel=document.createElement('label');confirmationLabel.append(confirmation,document.createTextNode(' I reviewed this saved plan and want to prepare a personal output (not authorize execution).'));
-  const profileNote=document.createElement('p');profileNote.className='small-text';profileNote.textContent='Initial profile: H.264 MP4, 30 fps, contained framing, up to 1920 × 1080 in either orientation and 120 seconds. Preserve audio as AAC or remove it according to the saved plan. Captions remain a separate WebVTT file.';
+  const profileNote=document.createElement('p');profileNote.className='small-text';profileNote.textContent='H.264 MP4, 30 fps, contained framing, up to 1920 × 1080 in either orientation. Native encoding has separate timeline limits. Preserve audio as AAC or remove it according to the saved plan. Captions remain a separate WebVTT file.';
   const prepareRequest=button('Record preparation request',async()=>{
    if(!checkedPlan||!confirmation.checked)return;
    prepareRequest.disabled=true;confirmation.disabled=true;cancelRequest.disabled=true;preflight.disabled=true;preflightGeneration++;mediaCheck.disabled=true;resetCapabilityRows();mediaReport.replaceChildren();
@@ -3885,8 +3975,19 @@ async function loadCompositionDrafts(){
   let grantRequired=false,grantId=null,grantPlan=null,grantExpiry=0,renderBusy=false;
   const grantPanel=document.createElement('div');grantPanel.hidden=true;
   const grantConsent=document.createElement('input');grantConsent.type='checkbox';const grantLabel=document.createElement('label');grantLabel.append(grantConsent,document.createTextNode(' Permit temporary transfer of the full current Photos sources for this saved render, within the existing acquisition policy. No publication or original modification.'));
+  let sequential=composition.content.timeline.length>12,waitingCheckpoint=null;
+  const managedConsent=document.createElement('input');managedConsent.type='checkbox';
+  const managedLabel=document.createElement('label');managedLabel.hidden=!sequential;
+  managedLabel.append(managedConsent,document.createTextNode(' Permit sequential managed acquisition of the exact saved source revisions.'));
+  const managedBudget=document.createElement('input');managedBudget.type='number';managedBudget.min='256';managedBudget.step='1';
+  const budgetLabel=document.createElement('label');budgetLabel.hidden=!sequential;
+  const sourceCount=new Set(composition.content.timeline.map(s=>s.source.asset_id+':'+s.source.revision)).size;
+  managedBudget.max=String(Math.floor(Number.MAX_SAFE_INTEGER/1024**2));managedBudget.value=String(Math.min(sourceCount*256,1024));
+  budgetLabel.append(document.createTextNode('Aggregate limit (MiB) · '+sourceCount+' exact revisions '),managedBudget);
   const grantAvailable=()=>!grantRequired||!!grantPlan&&Date.now()<grantExpiry;
-  const syncRenderControls=()=>{streamStart.disabled=composition.source_stale||renderBusy||streamBusy||!grantAvailable();startOutput.disabled=composition.source_stale||renderBusy||streamBusy||!grantAvailable();authorizeOutput.disabled=composition.source_stale||renderBusy;revokeOutput.disabled=!grantId};
+  const syncRenderControls=()=>{streamStart.disabled=sequential||composition.source_stale||renderBusy||streamBusy||!grantAvailable();startOutput.disabled=!!waitingCheckpoint||composition.source_stale||renderBusy||streamBusy||!grantAvailable();authorizeOutput.disabled=composition.source_stale||renderBusy||(sequential&&!managedConsent.checked);revokeOutput.disabled=!grantId;
+   resumeOutput.hidden=!waitingCheckpoint;resumeOutput.disabled=!waitingCheckpoint||!consent.checked||!grantAvailable()||!grantId||renderBusy||Date.now()<(waitingCheckpoint.retry_at||0)*1000};
+  managedConsent.onchange=syncRenderControls;
   let streamBusy=false;
   const streamBlock=document.createElement('section'),streamHeading=document.createElement('strong'),streamStatus=document.createElement('p'),streamVideo=document.createElement('video');
   streamBlock.className='media-body';streamBlock.style.minWidth='0';streamBlock.setAttribute('aria-label','Saved revision streaming review');streamHeading.style.display='block';streamHeading.textContent='Stream this saved revision';streamStatus.setAttribute('role','status');streamStatus.textContent='Bounded live review · no permanent video copy. Seeking is limited to buffered footage.';
@@ -3922,9 +4023,15 @@ async function loadCompositionDrafts(){
    if(!renderJob||!panel.isConnected)return;
    const generation=renderGeneration;
    try{if(!validRenderId(renderJob))throw Error('Render job identity unavailable');const expectedJob=renderJob;const job=await requestBridge('/api/media/renders/'+renderJob);if(!panel.isConnected||!renderPanel.open||renderJob!==expectedJob||generation!==renderGeneration)return;if(job.job_id!==expectedJob||job.revision!==composition.revision_id)throw Error('Render job identity changed');renderState.textContent=job.state+' · '+Math.round(job.progress*100)+'%'+(job.error?' · '+job.error:'');
+    waitingCheckpoint=job.state==='waiting'?job:null;
+    if(waitingCheckpoint){
+     sequential=true;managedLabel.hidden=budgetLabel.hidden=false;cancelOutput.disabled=false;
+     renderState.textContent=(job.error||'Checkpoint retained')+' · '+(job.charged_bytes||0).toLocaleString()+' bytes charged · fresh grant required'+(job.retry_at?' · retry after '+new Date(job.retry_at*1000).toLocaleString():'');
+     if(job.retry_at*1000>Date.now())renderTimer=setTimeout(showOutput,Math.min(60000,job.retry_at*1000-Date.now()+1000));
+    }
     releaseOutput.disabled=true;
     if(['queued','rendering','validating'].includes(job.state)){renderBusy=true;cancelOutput.disabled=false;syncRenderControls();renderTimer=setTimeout(showOutput,1000);return}
-    renderBusy=false;cancelOutput.disabled=true;syncRenderControls();clearRenderFiles();
+    renderBusy=false;cancelOutput.disabled=!waitingCheckpoint;syncRenderControls();clearRenderFiles();
     if(job.state==='completed'){
      if(job.kind==='fragmented_stream'){resetRenderMedia();if(job.audio_alignment?.waveform_correspondence_verified===true)files.append(waveformSpliceEditor(job));renderState.textContent=(job.transport_state==='sent'?'Review encoding finished · stream sent':'Review encoding finished · delivery interrupted or unverified')+' · browser receipt and remote delivery are not verified. Use Stream saved revision to regenerate this exact edit.';return}
      if(job.temporary===true&&job.artifact_present===false){resetRenderMedia();renderState.textContent='Temporary copy released · Saved composition can be rendered again';return}
@@ -3953,14 +4060,22 @@ async function loadCompositionDrafts(){
    authorizeOutput.disabled=true;
    try{
     const plan=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-plan');
-    const grant=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-grant',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:plan.plan_id,confirmed:true})});
+    let managed={};
+    if(sequential){
+     const refs=new Map();
+     for(const s of plan.plan.segments){const a=s.source;if(refs.has(a.asset_id)&&refs.get(a.asset_id)!==a.revision)throw Error('Conflicting source revisions');refs.set(a.asset_id,a.revision)}
+     const total=Number(managedBudget.value)*1024**2;
+     if(!managedConsent.checked||refs.size!==sourceCount||!Number.isSafeInteger(total)||total<256*1024**2)throw Error('Invalid managed acquisition scope or budget');
+     managed={mode:'source_transfer',managed_confirmed:true,managed_sources:[...refs].map(([asset_id,revision])=>({asset_id,revision})),managed_max_source_bytes:256*1024**2,managed_total_bytes:total};
+    }
+    const grant=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-grant',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:plan.plan_id,confirmed:true,...managed})});
     if(grant.revision!==composition.revision_id||grant.plan_id!==plan.plan_id||!/^[a-f0-9]{48}$/.test(grant.grant_id)||!/^[a-f0-9]{64}$/.test(grant.request_id)||!Number.isFinite(grant.expires_in)||grant.expires_in<=0)throw Error('Render grant identity unavailable');
     grantId=grant.grant_id;grantPlan=grant.plan_id;grantExpiry=Date.now()+grant.expires_in*1000;grantConsent.checked=false;
     renderState.textContent='Source transfer authorized for this exact saved plan. Confirm render separately.';
    }catch(e){renderState.textContent=e.message}finally{syncRenderControls()}
   });
   const revokeOutput=button('Revoke source-transfer grant',async()=>{if(!grantId)return;const selected=grantId;try{await requestBridge('/api/media/render-grants/'+selected,{method:'DELETE'});if(grantId===selected){grantId=null;grantPlan=null;grantExpiry=0;stream.stop('Source transfer revoked · authorize again before regenerating.');renderState.textContent='Render source grant revoked';syncRenderControls()}}catch(e){renderState.textContent='Revocation status unknown: '+e.message}});revokeOutput.disabled=true;
-  grantPanel.append(grantLabel,authorizeOutput,revokeOutput);
+  grantPanel.append(grantLabel,managedLabel,budgetLabel,authorizeOutput,revokeOutput);
   const startOutput=button('Render saved composition',async()=>{
    if(!consent.checked){renderState.textContent='Confirm this saved revision first.';return}
    if(!grantAvailable()){renderState.textContent='Authorize this exact Photos source transfer first.';return}
@@ -3968,9 +4083,19 @@ async function loadCompositionDrafts(){
    try{const plan=await requestBridge('/api/media/compositions/'+composition.revision_id+'/render-plan');if(grantRequired&&plan.plan_id!==grantPlan)throw Error('Saved plan changed; authorize source transfer again');const job=await requestBridge('/api/media/compositions/'+composition.revision_id+'/renders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:plan.plan_id,confirmed:true})});grantPlan=null;grantExpiry=0;consent.checked=false;if(!validRenderId(job.job_id)||job.revision!==composition.revision_id)throw Error('Render job identity unavailable');if(!renderPanel.open||!panel.isConnected)return;renderGeneration++;resetRenderMedia();renderJob=job.job_id;if(!historyStates.has(renderJob)){historyStates.set(renderJob,job.state);const option=document.createElement('option');option.value=renderJob;option.textContent=job.state+' · '+renderJob.slice(0,8);history.prepend(option)}history.hidden=false;history.value=renderJob;cancelOutput.disabled=false;await showOutput()}
    catch(e){renderState.textContent=e.message;renderBusy=false;syncRenderControls()}
   });startOutput.disabled=composition.source_stale;
+  const resumeOutput=button('Resume checkpointed render',async()=>{
+   if(!waitingCheckpoint||!grantId||!grantAvailable()||!consent.checked)return;
+   const id=waitingCheckpoint.job_id;
+   try{const result=await requestBridge('/api/media/renders/'+id+'/resume',{method:'POST',
+    headers:{'Content-Type':'application/json'},body:JSON.stringify({plan_id:waitingCheckpoint.plan_id,grant_id:grantId,confirmed:true})});
+    if(result.job_id!==id)throw Error('Checkpoint identity changed');
+    grantId=null;grantPlan=null;grantExpiry=0;consent.checked=false;waitingCheckpoint=null;await showOutput()
+   }catch(e){renderState.textContent=e.message;syncRenderControls()}
+  });
+  managedConsent.onchange=consent.onchange=syncRenderControls;
   renderPanel.addEventListener('toggle',async()=>{
    releaseOutput.disabled=true;
-   const generation=++renderGeneration;resetRenderMedia();renderJob=null;historyStates.clear();missingArtifacts.clear();history.replaceChildren();history.hidden=true;grantPanel.hidden=true;cancelOutput.disabled=true;startOutput.disabled=true;streamStart.disabled=true;renderBusy=false;
+   const generation=++renderGeneration;resetRenderMedia();renderJob=null;waitingCheckpoint=null;historyStates.clear();missingArtifacts.clear();history.replaceChildren();history.hidden=true;grantPanel.hidden=true;cancelOutput.disabled=true;startOutput.disabled=true;streamStart.disabled=true;renderBusy=false;
    if(!renderPanel.open)return;
    try{
     const result=await requestBridge('/api/media/compositions/'+composition.revision_id+'/renders?limit=50');
@@ -3987,9 +4112,9 @@ async function loadCompositionDrafts(){
     if(renderJob){history.value=renderJob;await showOutput()}else renderState.textContent='No saved render jobs for this revision.';
    }catch(e){if(generation===renderGeneration&&renderPanel.open)renderState.textContent='Render history unavailable: '+e.message}
   });
-  renderPanel.append(renderTitle,history,grantPanel,consentLabel,streamBlock,startOutput,cancelOutput,renderState,renderVideo,files);
+  renderPanel.append(renderTitle,history,grantPanel,consentLabel,streamBlock,startOutput,resumeOutput,cancelOutput,renderState,renderVideo,files);
   renderPanel.insertBefore(releaseOutput,renderState);
-  panel.append(summary,savedCompositionReview(composition,panel),list,total,framing,audioLabel,captionPanel,save,renderPanel,planPanel,limits,status);target.append(panel)
+  panel.append(summary,savedCompositionReview(composition,panel),editPages,list,total,framing,audioLabel,captionPanel,save,renderPanel,planPanel,limits,status);target.append(panel)
  }
 }
 let intervalGeneration=0,intervalRenderedSignature='';

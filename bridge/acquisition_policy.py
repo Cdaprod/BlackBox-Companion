@@ -37,6 +37,8 @@ CREATE TABLE IF NOT EXISTS native_acquisition_outcomes(
  acquisition TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL,
  actual INTEGER NOT NULL, received REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS acquisition_lease_window ON acquisition_leases(created,state);
+CREATE TABLE IF NOT EXISTS render_managed_charges(
+ job TEXT NOT NULL, acquisition TEXT PRIMARY KEY, asset TEXT NOT NULL, revision TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS acquisition_source_active ON acquisition_leases(owner,asset,revision) WHERE state='active';'''
 
 class AcquisitionPolicy:
@@ -75,10 +77,13 @@ class AcquisitionPolicy:
                 for key,session in list(previews.sessions.items()):
                     if session.acquisition:previews.remove(key)
         return self.status()
-    def has_capacity(self,db,now=None,*,purpose=None):
+    def has_capacity(self,db,now=None,*,purpose=None,maximum_bytes=None):
         """Read-only shared admission check; reserve repeats it in the writer transaction."""
         now=time.time() if now is None else now
         p=self.read(db)['policy']
+        maximum=p['max_source_bytes'] if maximum_bytes is None else maximum_bytes
+        if type(maximum) is not int or not 8*1024**2<=maximum<=p['max_source_bytes']:
+            return False
         if not p['enabled'] or p['paused'] or self.n.maintenance:return False
         active=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(now,)).fetchone()
         # Native staging and the bridge transfer buffer coexist until native
@@ -86,7 +91,7 @@ class AcquisitionPolicy:
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
-        if active[0]>=p['max_concurrent'] or active[1]+retained+p['max_source_bytes']>p['temporary_budget_bytes']:return False
+        if active[0]>=p['max_concurrent'] or active[1]+retained+maximum>p['temporary_budget_bytes']:return False
         # Failed or expired transfers may have consumed bytes; never treat them as free.
         used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
         hourly=db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]
@@ -95,7 +100,52 @@ class AcquisitionPolicy:
         # this headroom; existing leases and all historical charges still count.
         # Storage and concurrency remain independent hard constraints.
         protected=min(p['daily_source_bytes']//10, max(0,p['daily_source_bytes']-p['max_source_bytes'])) if purpose!='native_render' else 0
-        return used+p['max_source_bytes']<=p['daily_source_bytes']-protected and hourly<p['max_per_hour']
+        return used+maximum<=p['daily_source_bytes']-protected and hourly<p['max_per_hour']
+
+    def quota_retry_at(self,db,maximum,now=None):
+        """Earliest rolling quota release, or None for a non quota rejection."""
+        now=time.time() if now is None else now
+        p=self.read(db)['policy']
+        if not p['enabled'] or p['paused'] or self.n.maintenance:return None
+        rows=db.execute("""SELECT created,state,reserved,actual FROM acquisition_leases
+            WHERE created>? AND state!='unused' ORDER BY created""",(now-86400,)).fetchall()
+        used=sum(r[3] if r[3]>0 else r[2] for r in rows)
+        hourly=[r for r in rows if r[0]>now-3600]
+        daily_at=now
+        if used+maximum>p['daily_source_bytes']:
+            for created,state,reserved,actual in rows:
+                used-=actual if actual>0 else reserved
+                daily_at=created+86400
+                if used+maximum<=p['daily_source_bytes']:break
+            else:return None
+        hourly_at=now
+        if len(hourly)>=p['max_per_hour']:
+            hourly_at=hourly[len(hourly)-p['max_per_hour']][0]+3600
+        retry=max(daily_at,hourly_at)
+        return retry if retry>now else None
+
+    def capacity_busy(self,db,maximum,now=None):
+        """Identify transient shared concurrency or storage reservation pressure."""
+        now=time.time() if now is None else now
+        p=self.read(db)['policy']
+        if not p['enabled'] or p['paused'] or self.n.maintenance:return False
+        count,active=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(now,)).fetchone()
+        retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE purpose='native_render' AND (state='retained' OR (state='active' AND expires<=?))",(now,)).fetchone()[0]
+        return count>=p['max_concurrent'] or active+retained+maximum>p['temporary_budget_bytes']
+
+    @staticmethod
+    def render_charged(db,job):
+        # Unfinished or failed transfers retain their full reservation.
+        return db.execute("""SELECT coalesce(sum(CASE WHEN l.state='completed' AND l.actual>0
+            THEN l.actual ELSE l.reserved END),0) FROM render_managed_charges c
+            JOIN acquisition_leases l ON l.id=c.acquisition WHERE c.job=?""",(job,)).fetchone()[0]
+
+    @staticmethod
+    def render_acquired(db,job):
+        # Confirmed bytes are distinct from conservative reservation charges.
+        return db.execute("""SELECT coalesce(sum(l.actual),0) FROM render_managed_charges c
+            JOIN acquisition_leases l ON l.id=c.acquisition WHERE c.job=?""",(job,)).fetchone()[0]
 
     def reserve_buffer(self,db,key,root,maximum_bytes,owner,acquisition=None,*,headroom_bytes=64*1024**2):
         """Reserve unwritten bytes on the existing processing-buffer ledger.
@@ -142,18 +192,23 @@ class AcquisitionPolicy:
             raise ValueError('Shared processing budget exhausted')
         db.execute('INSERT INTO render_source_buffers VALUES(?,?,?,?,?)',
                    (key,str(root),maximum_bytes,owner,acquisition))
-    def reserve(self,db,owner,asset,revision,purpose):
+    def reserve(self,db,owner,asset,revision,purpose,*,maximum_bytes=None):
         row=self.read(db);p=row['policy'];now=time.time()
+        maximum=p['max_source_bytes'] if maximum_bytes is None else maximum_bytes
+        # Only exact managed render grants may request a smaller reservation.
+        if (type(maximum) is not int or not 8*1024**2<=maximum<=p['max_source_bytes']
+                or (maximum_bytes is not None and purpose!='native_render')):
+            return None
         db.execute("UPDATE acquisition_leases SET state='retained' WHERE state='active' AND purpose='native_render' AND expires<=?",(now,))
         db.execute("UPDATE acquisition_leases SET state='expired' WHERE state='active' AND expires<=?",(now,))
         if not p['enabled'] or p['paused'] or self.n.maintenance:return None
         source=db.execute("""SELECT json_extract(n.payload,'$.duration') FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision AND json_extract(n.payload,'$.media_type')='video'""",(revision,owner,asset)).fetchone()
         if not source or not 0<source[0]<=p['max_source_seconds']:return None
         if db.execute("SELECT 1 FROM acquisition_leases WHERE owner=? AND asset=? AND revision=? AND (state='active' OR (state='retained' AND purpose='native_render'))",(owner,asset,revision)).fetchone():return None
-        if not self.has_capacity(db,now,purpose=purpose):return None
+        if not self.has_capacity(db,now,purpose=purpose,maximum_bytes=maximum):return None
         key=secrets.token_hex(24)
-        db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,created,expires) VALUES(?,?,?,?,?,?,'active',?,?,?)",(key,owner,asset,revision,purpose,row['epoch'],p['max_source_bytes'],now,now+180))
-        return {'id':key,'epoch':row['epoch'],'max_source_bytes':p['max_source_bytes'],'unmetered_only':p['unmetered_only'],'expires_in':180,'network_allowed':True}
+        db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,created,expires) VALUES(?,?,?,?,?,?,'active',?,?,?)",(key,owner,asset,revision,purpose,row['epoch'],maximum,now,now+180))
+        return {'id':key,'epoch':row['epoch'],'max_source_bytes':maximum,'unmetered_only':p['unmetered_only'],'expires_in':180,'network_allowed':True}
     def active_in(self,db,owner,key):
         p=self.read(db)
         row=db.execute("SELECT asset,revision FROM acquisition_leases WHERE id=? AND owner=? AND epoch=? AND (state='active' OR (state='retained' AND purpose='native_render')) AND expires>?",(key,owner,p['epoch'],time.time())).fetchone()

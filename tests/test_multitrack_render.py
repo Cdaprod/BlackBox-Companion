@@ -80,6 +80,49 @@ def test_track_lowering_fails_closed_on_gaps_bounds_and_unsupported_overlay():
     with pytest.raises(ValueError):build_track_render_plan(d,dict(container='mp4',width=321,height=180,fit='contain'))
 
 
+def test_multitrack_plan_keeps_long_timeline_and_all_intervals():
+    d=draft({'red':None,'blue':None})
+    rows=[dict(asset_id='asset'+str(i),revision='r1',start_us=0,end_us=10000000,
+        timeline_start_us=i*10000000,duration_us=10000000,evidence_id='scene'+str(i))
+        for i in range(65)]
+    d['content'].update(duration_us=650000000,tracks=dict(picture=rows,dialogue=[],broll=[]))
+    plan=build_track_render_plan(d)['plan']
+    assert plan['duration']==650000000
+    assert [s['source']['asset_id'] for s in plan['segments']]==[r['asset_id'] for r in rows]
+    assert plan['audio']=='remove'
+    d['content']['tracks']['picture'][1]['timeline_start_us']+=1
+    with pytest.raises(ValueError,match='timing'):build_track_render_plan(d)
+
+
+def test_overlay_crossing_picture_cut_preserves_source_offsets():
+    d=draft({'red':None,'blue':None})
+    picture=d['content']['tracks']['picture'][0]
+    d['content']['tracks']['picture']=[dict(picture,end_us=1000000,duration_us=1000000),
+        dict(picture,asset_id='green',start_us=500000,end_us=1500000,
+             timeline_start_us=1000000,duration_us=1000000)]
+    plan=build_track_render_plan(d)['plan']['segments']
+    assert [(s['source']['asset_id'],s['timeline_start'],s['duration']) for s in plan]==[
+        ('red',0,500000),('blue',500000,500000),('blue',1000000,500000),('green',1500000,500000)]
+    assert plan[2]['source_interval']==dict(start=500000,end=1000000)
+    assert plan[3]['source_interval']==dict(start=1000000,end=1500000)
+
+
+def test_fidelity_samples_use_bounded_verified_stage(tmp_path):
+    from bridge.render_executor import ScopedTrackFidelity
+    plan={'output':{'width':320,'height':180},'segments':[],'dialogue_segments':[]}
+    (tmp_path/'0.mkv').write_bytes(b'x'*10)
+    with (tmp_path/'fidelity.bin').open('w+b') as spool:
+        fidelity=ScopedTrackFidelity(plan,spool=spool,stage=tmp_path,budget=32)
+        picture=fidelity._stash((b'picture',123),'picture')
+        audio=fidelity._stash([.25,.5],'dialogue')
+        assert fidelity._restore(picture,'picture')==(b'picture',123)
+        assert fidelity._restore(audio,'dialogue')==(.25,.5)
+        spool.seek(0,2)
+        with pytest.raises(ValueError,match='capacity'):fidelity._stash((b'x'*8,0),'picture')
+        spool.seek(0);spool.write(b'!')
+        with pytest.raises(ValueError,match='changed'):fidelity._restore(picture,'picture')
+
+
 def test_multitrack_cancellation_and_missing_dialogue_audio_fail_closed(studio,monkeypatch):
     native,_,executor,_,allowed,paths=studio
     d=draft(paths);monkeypatch.setattr(native.production,'get_track_draft',lambda *args:d)
