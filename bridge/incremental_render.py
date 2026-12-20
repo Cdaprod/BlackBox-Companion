@@ -111,9 +111,10 @@ def video_pipe(path, index, order, check):
     stop=threading.Event(); errors=[]
     def run():
         try:
-            with open(path,'rb') as src:
-                for i in order:
-                    offset,length=index[str(i)];src.seek(offset)
+            for i in order:
+                offset,length=index[str(i)]
+                with open(path[i] if isinstance(path,dict) else path,'rb') as src:
+                    src.seek(offset)
                     while length and not stop.is_set():
                         check();block=src.read(min(length,65536))
                         if not block:raise ValueError('Encoded picture checkpoint truncated')

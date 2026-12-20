@@ -834,11 +834,29 @@ existing temporary artifact policy. Scratch includes PCM carry slots and
 per interval files. Source copies and process memory are separate resources.
 Checkpoint metadata and the saved editorial plan grow with the number of cuts.
 
-When dialogue revisits a source after another source, the existing managed
-grant permits only one acquisition of that exact revision. This case retains
-the previous bounded staging implementation, which can exhaust its 96 MiB
-stage capacity. The bridge does not silently acquire the same source twice or
-expand its grant. Older retained checkpoints also use their original path.
+When dialogue revisits a source after another source, the managed grant
+permits only one acquisition of that exact revision. The existing scoped
+stage extracts all required intervals during that acquisition. It now retains
+final H.264 picture essence and lossless float WavPack dialogue, verifies
+each dialogue round trip against the source, and copies picture into the
+final mux while encoding dialogue continuously in timeline order. Audio
+sample counts use absolute timeline boundaries. Decoded picture hashes are
+checked against each staged interval. Staged files remain until final
+validation so an interrupted mux can resume without reacquiring sources;
+cleanup removes them after validation or cancellation.
+
+This reordered path still retains encoded intervals until mux completion.
+Its working storage grows with the required intervals and can exhaust the
+unchanged 96 MiB stage reservation, including fidelity samples. It does not
+provide the near constant scratch bound of ordered incremental assembly.
+Older retained checkpoints continue with their original format.
+
+The offline reordered fixture used changing 320×180 pictures and nonperiodic
+audio. Its first picture interval occupied 20,729 bytes as final H.264 versus
+181,620 bytes in the previous lossless picture format. One staged dialogue
+interval occupied 120,635 bytes as lossless WavPack. The test checks repeated
+source intervals, audio at cut boundaries, decoded picture hashes, unchanged
+source bytes, and restart without reacquisition. These sizes depend on content.
 
 Variable interval offline qualification used three generated video/audio
 fixtures with different dimensions and durations, assigned to distinct source

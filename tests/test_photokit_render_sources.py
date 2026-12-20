@@ -1395,6 +1395,13 @@ def test_checkpoint_restart_requires_fresh_grant_and_preserves_charges(provider,
     from bridge.photokit_render_sources import PhotoKitRenderSources,PhotoKitRenderExecutor,TrackConfirm
     native,_,service,app,paths,sources,owner=provider
     d,plan,approval,output,assets,original,raw=scaled_track_scope(provider,monkeypatch,3,tmp_path)
+    reordered=reason=='grant_expired' and outcome=='interrupted'
+    if reordered:
+        from bridge.multitrack_render import build_track_render_plan
+        for row,asset in zip(d['content']['tracks']['dialogue'],[assets[1],assets[0],assets[1]]):
+            row['asset_id']=asset
+        plan=build_track_render_plan(d,output)
+        approval=approval.model_copy(update={'plan_id':plan['plan_id']})
     if reason=='rolling_acquisition_quota':
         policy=native.acquisition.status()
         native.acquisition.configure(Update(**{**policy['policy'],'max_per_hour':1},
@@ -1463,9 +1470,13 @@ def test_checkpoint_restart_requires_fresh_grant_and_preserves_charges(provider,
         # Model a process loss after writing the next interval but before its
         # checkpoint transaction. Recovery must retain only committed work.
         stage=service.root/('.stage-'+job['job_id'])
-        (stage/'part.mp4').write_bytes(b'uncommitted interval')
-        for name in ('video.h264','audio.aac'):
-            with (stage/name).open('ab') as spool:spool.write(b'uncommitted output')
+        if reordered:
+            assert checkpoint['packed']
+            (stage/'999.h264').write_bytes(b'uncommitted interval')
+        else:
+            (stage/'part.mp4').write_bytes(b'uncommitted interval')
+            for name in ('video.h264','audio.aac'):
+                with (stage/name).open('ab') as spool:spool.write(b'uncommitted output')
         service._save(state,state='rendering')
     # Reconstruct the existing services against the same database and stage.
     recovered=PhotoKitRenderSources(native,sources.root,service.root)
@@ -1608,15 +1619,32 @@ def test_grant_expiry_during_output_validation_keeps_stage(provider,monkeypatch,
         assert db.execute('SELECT count(*) FROM render_source_buffers').fetchone()[0]==0
 
 
-def test_incremental_reordered_repeated_dialogue(provider,monkeypatch,tmp_path):
+def test_reordered_repeated_dialogue_packed(provider,monkeypatch,tmp_path):
+    import subprocess
     from bridge.multitrack_render import build_track_render_plan
     from bridge.photokit_render_sources import ManagedSourceApproval
     native,_,service,_,_,sources,owner=provider
-    d,_,approval,output,assets,_,raw=scaled_track_scope(provider,monkeypatch,3,tmp_path)
+    d,_,approval,output,assets,original,_=scaled_track_scope(provider,monkeypatch,3,tmp_path)
+    # Exercise changing pictures and nonperiodic dialogue rather than a
+    # constant-color source. All media here is generated locally.
+    subprocess.run(['ffmpeg','-v','error','-y','-f','lavfi','-i','testsrc2=s=320x180:r=30:d=2',
+        '-f','lavfi','-i','anoisesrc=color=pink:r=48000:d=2:seed=42',
+        '-c:v','libx264','-threads','1','-pix_fmt','yuv420p','-c:a','aac','-shortest',str(original)],check=True)
+    raw=original.read_bytes();original_sha=hashlib.sha256(raw).hexdigest()
+    legacy=tmp_path/'legacy-picture.mkv'
+    subprocess.run(['ffmpeg','-v','error','-y','-i',str(original),'-t','0.6','-an',
+        '-c:v','libx264','-preset','ultrafast','-crf','0','-threads','2','-pix_fmt','yuv420p',str(legacy)],check=True)
     dialogue=d['content']['tracks']['dialogue']
     for row,asset in zip(dialogue,[assets[1],assets[0],assets[1]]):row['asset_id']=asset
+    cursor=0
+    for row,length in zip(dialogue,(533337,666661,600002)):
+        row.update(timeline_start_us=cursor,duration_us=length,end_us=row['start_us']+length)
+        cursor+=length
+    for row,start in ((dialogue[0],200000),(dialogue[2],900000)):
+        row.update(start_us=start,end_us=start+row['duration_us'])
     plan=build_track_render_plan(d,output)
-    approval=approval.model_copy(update={'plan_id':plan['plan_id']})
+    approval=approval.model_copy(update={'plan_id':plan['plan_id'],
+        'managed_total_bytes':8*1024**2+(len(assets)-1)*len(raw)})
     sources.claim(owner,jit_source_transfer=True);sources.issue(plan,True,'source_transfer',approval)
     job=service.submit_tracks(d['draft_id'],d['revision_id'],plan['plan_id'],True,output)
     seen=[]
@@ -1626,6 +1654,16 @@ def test_incremental_reordered_repeated_dialogue(provider,monkeypatch,tmp_path):
             work=sources.claim(owner,jit_source_transfer=True)['job']
             if not work:time.sleep(.05)
         assert work and work['asset_id']==asset
+        if seen:
+            stage=service.root/('.stage-'+job['job_id'])
+            assert list(stage.glob('*.h264')) and list(stage.glob('*.wv'))
+            assert not list(stage.glob('*.mkv')) and not list(stage.glob('*.wav'))
+            assert service.checkpoint(job['job_id'])['packed']
+            assert (stage/'0.h264').stat().st_size<legacy.stat().st_size
+            if len(seen)==1:
+                print('REORDERED_STAGE_SAMPLE',dict(encoded_picture_bytes=(stage/'0.h264').stat().st_size,
+                    lossless_picture_bytes=legacy.stat().st_size,
+                    lossless_audio_bytes=next(stage.glob('*.wv')).stat().st_size))
         seen.append(asset)
         lease=sources.reserve_managed(owner,work['session_id'],ManagedSourceApproval(asset_id=asset,revision='r1'))
         native.acquisition.finish(owner,lease['id'],len(raw),'active')
@@ -1634,6 +1672,22 @@ def test_incremental_reordered_repeated_dialogue(provider,monkeypatch,tmp_path):
     result=wait(service,job['job_id'])
     assert result['state']=='completed',result.get('error',result)
     assert result['multitrack_fidelity']['status']=='sampled_match'
+    from array import array
+    import math
+    def samples(path):
+        data=subprocess.check_output(['ffmpeg','-v','error','-i',str(path),'-map','0:a:0',
+            '-ac','2','-ar','48000','-f','f32le','pipe:1'])
+        out=array('f');out.frombytes(data);return out
+    reference=samples(original);rendered=samples(service.output(job['job_id'],'video'))
+    for row in dialogue:
+        start=round(row['start_us']*48000/1000000)
+        at=round(row['timeline_start_us']*48000/1000000)
+        def correlation(lag):
+            a=[reference[2*(start+k)] for k in range(64,576)]
+            b=[rendered[2*(at+k+lag)] for k in range(64,576)]
+            return sum(x*y for x,y in zip(a,b))/math.sqrt(sum(x*x for x in a)*sum(y*y for y in b))
+        assert max(correlation(lag) for lag in range(-4,5))>.70
+    assert hashlib.sha256(original.read_bytes()).hexdigest()==original_sha
     service.release_temporary(job['job_id'])
     with native.r.db() as db:
         assert native.acquisition.render_charged(db,job['job_id'])==len(seen)*len(raw)

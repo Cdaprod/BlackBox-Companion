@@ -313,26 +313,27 @@ class ScopedTrackFidelity:
         finally:self.samples.clear()
 
 
+def verify_picture_frames(path, picture_checks, check):
+    frames=sum(n for n,_ in picture_checks.values())
+    decoded=iter(frame_hashes(path,check,max(120,frames/3)))
+    try:
+        for i in range(len(picture_checks)):
+            count,expected=picture_checks[str(i)];h=hashlib.sha256()
+            for _ in range(count):
+                value=next(decoded,None)
+                if value is None:raise ValueError('Decoded picture truncated')
+                h.update(value)
+            if h.hexdigest()!=expected:raise ValueError('Muxed picture differs from encoded interval')
+        if next(decoded,None) is not None:raise ValueError('Unexpected decoded picture frames')
+    finally:decoded.close()
+
+
 class IncrementalFidelity:
     """Keep measured evidence, not source samples, after each encoded interval."""
     def __init__(self,plan,rows=None,picture_checks=None):
         self.collector=ScopedTrackFidelity(plan) if plan.get('kind')=='editorial_multitrack_render' else None
         self.rows=rows or {}
         self.picture_checks=picture_checks if picture_checks is not None else {}
-
-    def verify_video(self,path,check):
-        frames=sum(n for n,_ in self.picture_checks.values())
-        decoded=iter(frame_hashes(path,check,max(120,frames/3)))
-        try:
-            for i in range(len(self.picture_checks)):
-                count,expected=self.picture_checks[str(i)];h=hashlib.sha256()
-                for _ in range(count):
-                    value=next(decoded,None)
-                    if value is None:raise ValueError('Decoded picture truncated')
-                    h.update(value)
-                if h.hexdigest()!=expected:raise ValueError('Muxed picture differs from encoded interval')
-            if next(decoded,None) is not None:raise ValueError('Unexpected decoded picture frames')
-        finally:decoded.close()
 
     def part(self,index,segment,role,source,sha,encoded,check,audio_offset=0):
         c=self.collector
@@ -1446,8 +1447,8 @@ class RenderExecutor:
         stage_id=self._stage_id(key) if durable else uuid.uuid4().hex
         stage=self.root/(('.stage-'+key) if durable else ('.work-'+stage_id))
         budget=96*1024**2;accounting=self._output_accounting()
-        paths={};hashes={};staged_hashes={};fidelity=None;sample_spool=None
-        preserve=False;completed=set()
+        paths={};hashes={};staged_hashes={};fidelity=None;sample_spool=None;picture_checks={}
+        preserve=False;completed=set();close_pipe=None
         identities={}
         for index,segment in enumerate(segments):
             source=segment['source'];identity=(source['asset_id'],source['revision'])
@@ -1458,6 +1459,10 @@ class RenderExecutor:
         reserved=False;created=False
         try:
             saved=self.checkpoint(key) if durable else None
+            # Existing checkpoints retain their original lossless format.
+            # New reordered tracks retain final picture essence and lossless
+            # floating point dialogue, all within the same stage reservation.
+            packed=not saved or saved.get('packed',False)
             if stage.is_symlink() or stage.exists() and not saved:
                 raise ValueError('Scoped staging workspace already exists')
             if saved and stage.is_dir():
@@ -1492,32 +1497,36 @@ class RenderExecutor:
                 sample_spool.truncate(saved['spool_size']);sample_spool.seek(saved['spool_size'])
                 allowed={'fidelity.bin'}
                 for index,name,sha in saved['files']:
-                    if not re.fullmatch(r'[0-9]+[.](mkv|wav)',name):raise ValueError('Invalid checkpoint file')
+                    if not re.fullmatch(r'[0-9]+[.](mkv|wav|h264|wv)',name):raise ValueError('Invalid checkpoint file')
                     path=stage/name
                     if path.is_symlink() or not path.is_file() or file_digest(path,check)!=sha:
                         raise ValueError('Checkpoint stage content changed')
                     paths[index]=path;staged_hashes[path]=sha;allowed.add(name)
                 for entry in stage.iterdir():
                     if entry.name not in allowed:
-                        if entry.is_symlink() or not entry.is_file() or not re.fullmatch(r'(?:[0-9]+[.](?:mkv|wav)|(?:picture|dialogue)[.]ffconcat)',entry.name):
+                        if entry.is_symlink() or not entry.is_file() or not re.fullmatch(r'(?:[0-9]+[.](?:mkv|wav|h264|wv)|(?:picture|dialogue)[.]ffconcat)',entry.name):
                             raise ValueError('Unexpected checkpoint artifact')
                         entry.unlink()
                 if sum(p.stat().st_size for p in stage.iterdir())>budget:raise ValueError('Checkpoint exceeds stage budget')
                 completed={tuple(x) for x in saved['completed']}
                 hashes={(a,r):(None,h) for a,r,h in saved['sources']}
+                picture_checks.update(saved.get('picture_checks',{}))
                 if not completed.issubset(identities):raise ValueError('Checkpoint source identity changed')
                 if fidelity:fidelity.samples={int(i):v for i,v in saved['samples'].items()}
+            if packed:
+                if flat:fidelity=IncrementalFidelity(plan,picture_checks=picture_checks)
+                else:fidelity.picture_checks=picture_checks
             expires=saved['expires'] if saved else time.time()+3600
             def save_checkpoint():
                 if not durable:return
                 sample_spool.flush();os.fsync(sample_spool.fileno())
                 for path in staged_hashes:
                     with path.open('rb') as f:os.fsync(f.fileno())
-                payload={'plan_id':preflight['plan_id'],'request_id':request['request_id'],
+                payload={'packed':packed,'picture_checks':picture_checks,'plan_id':preflight['plan_id'],'request_id':request['request_id'],
                     'revision':job['revision'],'draft_id':plan.get('draft_id'),'output':plan['output'],
                     'completed':list(completed),'sources':[(a,r,h) for (a,r),(_,h) in hashes.items()],
                     'files':[(i,p.name,staged_hashes[p]) for i,p in paths.items()],
-                    'spool_size':sample_spool.tell(),'samples':fidelity.samples if fidelity else {},
+                    'spool_size':sample_spool.tell(),'samples':fidelity.samples if fidelity and not flat else {},
                     **self.checkpoint_budget(key)}
                 def encode(value):
                     if isinstance(value,bytes):return {'__sample_digest__':value.hex()}
@@ -1547,7 +1556,7 @@ class RenderExecutor:
                             raise ValueError('Source content differs from verified alignment receipt')
                         if duration*1000000+1<segment['source_interval']['end']:
                             raise ValueError('Source interval exceeds measured duration')
-                        if fidelity:
+                        if fidelity and not flat:
                             fidelity.collect(index,segment,'picture' if index<len(picture) else 'dialogue',original,sha,check)
                         # Count only regular staged artifacts; reject directory or
                         # symlink substitution before sizing the remaining budget.
@@ -1562,21 +1571,37 @@ class RenderExecutor:
                         if index<len(picture):
                             previous=(segment['timeline_start']*30+500000)//1000000
                             graph,boundary=picture_filter(0,segment,width,height,previous)
-                            target=stage/(str(index)+'.mkv')
-                            command+=['-filter_complex_threads','1','-filter_complex',graph,'-map','[v0]','-an',
-                                '-c:v','libx264','-preset','ultrafast','-crf','0','-threads','2','-pix_fmt','yuv420p']
+                            target=stage/(str(index)+('.h264' if packed else '.mkv'))
+                            command+=['-filter_complex_threads','1','-filter_complex',graph,'-map','[v0]','-an']
+                            command+=( ['-c:v','libx264','-preset','veryfast','-threads','2','-bf','0',
+                                        '-g','60','-keyint_min','60','-sc_threshold','0','-pix_fmt','yuv420p',
+                                        '-r','30','-f','h264'] if packed else
+                                       ['-c:v','libx264','-preset','ultrafast','-crf','0','-threads','2','-pix_fmt','yuv420p'])
                         else:
                             audio_count=len([x for x in info['streams'] if x['codec_type']=='audio'])
                             if (not flat and audio_count!=1) or (flat and audio_count>1):
                                 raise ValueError('Dialogue requires exactly one measured audio stream')
-                            target=stage/(str(index)+'.wav')
+                            target=stage/(str(index)+('.wv' if packed else '.wav'))
                             start=segment['source_interval']['start']/1000000;length=segment['duration']/1000000
                             if flat and not audio_count:
                                 command=['ffmpeg','-v','error','-xerror','-nostdin','-f','lavfi','-i','anullsrc=r=48000:cl=stereo']
                                 start=0
+                            if packed:
+                                n=((segment['timeline_start']+segment['duration'])*48000+500000)//1000000-(segment['timeline_start']*48000+500000)//1000000
+                                audio_filter=(f'atrim=start={start:.6f},asetpts=PTS-STARTPTS,aresample=48000,'
+                                              f'aformat=channel_layouts=stereo,apad,atrim=end_sample={n}')
+                            else:
+                                audio_filter=(f'atrim=start={start:.6f}:duration={length:.6f},asetpts=PTS-STARTPTS,'
+                                              f'aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={length:.6f}')
                             command+=['-vn','-map','0:a:0','-af',
-                                f'atrim=start={start:.6f}:duration={length:.6f},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,apad,atrim=duration={length:.6f}',
-                                '-c:a','pcm_f32le']
+                                audio_filter]
+                            if packed:
+                                # Verify the float stream before releasing the
+                                # source; WavPack must round-trip every sample.
+                                reference=checked_process(command+['-c:a','pcm_f32le','-f','hash','-hash','sha256','pipe:1'],
+                                                        check,timeout=120,maximum_output=256)
+                                command+=['-c:a','wavpack','-sample_fmt','fltp','-f','wv']
+                            else:command+=['-c:a','pcm_f32le']
                         checked_process(command+['-fs',str(remaining),'-y',str(target)],check,timeout=120)
                         # Reconcile the actual output with the outstanding stage
                         # reservation. A breached ceiling must fail before any
@@ -1591,9 +1616,23 @@ class RenderExecutor:
                                 check,timeout=30,maximum_output=65536))['streams']
                             if len(measured)!=1 or int(measured[0].get('nb_read_frames',0))!=boundary-previous or (measured[0]['width'],measured[0]['height'])!=(width,height):
                                 raise ValueError('Staged picture interval incomplete')
+                            if packed:
+                                h=hashlib.sha256();count=0
+                                for frame in frame_hashes(target,check):h.update(frame);count+=1
+                                if count!=boundary-previous:raise ValueError('Staged picture frame count changed')
+                                picture_checks[str(index)]=[count,h.hexdigest()]
                         else:
                             measured=probe(target,check)['streams']
-                            if len(measured)!=1 or int(measured[0]['sample_rate'])!=48000 or abs(int(measured[0].get('duration_ts',0))-round(segment['duration']*48000/1000000))>1:
+                            if len(measured)!=1 or int(measured[0]['sample_rate'])!=48000:
+                                raise ValueError('Staged dialogue interval incomplete')
+                            if packed:
+                                if int(measured[0].get('duration_ts',0))!=n:
+                                    raise ValueError('Staged dialogue sample count changed')
+                                actual=checked_process(['ffmpeg','-v','error','-xerror','-nostdin','-i',str(target),
+                                    '-map','0:a:0','-c:a','pcm_f32le','-f','hash','-hash','sha256','pipe:1'],
+                                    check,timeout=120,maximum_output=256)
+                                if actual!=reference:raise ValueError('Lossless dialogue round trip failed')
+                            elif abs(int(measured[0].get('duration_ts',0))-round(segment['duration']*48000/1000000))>1:
                                 raise ValueError('Staged dialogue interval incomplete')
                         paths[index]=target;staged_hashes[target]=file_digest(target,check)
                     if file_digest(original,check)!=sha:raise ValueError('Source content changed during staging')
@@ -1605,7 +1644,11 @@ class RenderExecutor:
             # original acquisitions are sequential.
             sample_spool.flush()
             command=['ffmpeg','-hide_banner','-nostdin','-loglevel','error','-threads','2']
-            for name,indices in (('picture',range(len(picture))),
+            if packed:
+                index={str(i):[0,paths[i].stat().st_size] for i in range(len(picture))}
+                fd,close_pipe=video_pipe(paths,index,range(len(picture)),check)
+                command+=['-fflags','+genpts','-r','30','-f','h264','-i','pipe:'+str(fd)]
+            for name,indices in (('picture',range(0) if packed else range(len(picture))),
                                  ('dialogue',range(len(picture),len(segments)))):
                 if not indices:continue
                 data=('ffconcat version 1.0\n'+''.join(f"file '{paths[i].name}'\n" for i in indices)).encode()
@@ -1614,6 +1657,11 @@ class RenderExecutor:
                 listing=stage/(name+'.ffconcat')
                 listing.write_bytes(data);staged_hashes[listing]=hashlib.sha256(data).hexdigest()
                 command+=['-f','concat','-safe','1','-i',str(listing)]
+            if packed:
+                command+=['-map','0:v:0','-c:v','copy']
+                command+=['-map','1:a:0','-af','asetpts=N/SR/TB','-c:a','aac','-ar','48000'] if dialogue else ['-an']
+                yield command,hashes,staged_hashes,fidelity
+                return
             filters=['[0:v:0]setpts=N/(30*TB)[v]']
             if dialogue:filters.append('[1:a:0]asetpts=N/SR/TB[a]')
             command+=['-filter_complex_threads','1','-filter_complex',';'.join(filters),'-map','[v]']
@@ -1627,9 +1675,13 @@ class RenderExecutor:
             preserve=durable and created
             raise
         finally:
+            import sys
             try:
-                if sample_spool is not None:sample_spool.close()
-                if created and not preserve and (stage.exists() or stage.is_symlink()):shutil.rmtree(stage)
+                try:
+                    if close_pipe:close_pipe(strict=sys.exc_info()[0] is None)
+                finally:
+                    if sample_spool is not None:sample_spool.close()
+                    if created and not preserve and (stage.exists() or stage.is_symlink()):shutil.rmtree(stage)
             finally:
                 # Never remove another workspace or release a reservation that
                 # this execution did not acquire. Keep accounting on cleanup failure.
@@ -1754,7 +1806,8 @@ class RenderExecutor:
             measured_duration=round(float(measured['format']['duration'])*1000000)
             if len(video)!=1 or video[0]['codec_name']!='h264' or (video[0]['width'],video[0]['height'])!=(width,height) or abs(measured_duration-plan['duration'])>34000:
                 raise ValueError('Encoded output failed geometry, codec or duration validation')
-            if isinstance(track_fidelity,IncrementalFidelity):
+            packed_picture=getattr(track_fidelity,'picture_checks',None)
+            if packed_picture is not None:
                 counted=json.loads(checked_process(['ffprobe','-v','error','-count_frames','-select_streams','v:0',
                     '-show_entries','stream=nb_read_frames,start_time','-of','json',str(output)],
                     check,timeout=max(120,plan['duration']/1000000*10),maximum_output=65536))['streams']
@@ -1769,9 +1822,9 @@ class RenderExecutor:
             elif streams:raise ValueError('Encoded output unexpectedly contains audio')
             # Fully decode the output; a readable container alone is insufficient.
             validate_decode(output,check,timeout=max(120,plan['duration']/1000000*10)
-                            if isinstance(track_fidelity,IncrementalFidelity) else 120)
-            if isinstance(track_fidelity,IncrementalFidelity):
-                track_fidelity.verify_video(output,check)
+                            if packed_picture is not None else 120)
+            if packed_picture is not None:
+                verify_picture_frames(output,packed_picture,check)
             artifact={'sha256':file_digest(output,check),'bytes':output.stat().st_size,'container':'mp4','width':width,'height':height,'duration_us':measured_duration}
             if track_fidelity is not None:
                 measured_fidelity=track_fidelity.finish(output,artifact,check)
