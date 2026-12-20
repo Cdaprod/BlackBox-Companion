@@ -483,6 +483,117 @@ final class CompositionEncodingTests: XCTestCase {
 
 #if os(macOS)
 final class SourceChunkRecoveryTests: XCTestCase {
+    @MainActor func testTerminalReceiptsOverHTTP() async throws {
+        // Real URLSession transport; the server injects faults at named checkpoints.
+        let server = Process(), output = Pipe()
+        server.executableURL=URL(fileURLWithPath:"/usr/bin/python3")
+        server.arguments=["-u","-c","""
+        import http.server,json,socket,time
+        attempts={}
+        applied={}
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get('Content-Length','0')))
+                key=self.path
+                attempts[key]=attempts.get(key,0)+1
+                n=attempts[key]
+                if key=='/lost' and n==1:
+                    applied[key]=1
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.connection.close()
+                    return
+                if key=='/not_received' and n==1:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    self.connection.close()
+                    return
+                if key=='/failure_report' and n==1:
+                    time.sleep(.4)
+                    return
+                if key=='/denied':
+                    self.send_error(410)
+                    return
+                if key=='/counts':
+                    body=json.dumps({'attempts':attempts,'applied':applied}).encode()
+                else:
+                    applied[key]=1
+                    body=b'{"state":"ready"}'
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server=http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        print(server.server_port,flush=True)
+        server.serve_forever()
+        """]
+        server.standardOutput=output
+        try server.run()
+        defer {server.terminate()}
+        let portData=output.fileHandleForReading.availableData
+        let port=try XCTUnwrap(String(data:portData,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines))
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let config=dir.appendingPathComponent("client.json")
+        try JSONSerialization.data(withJSONObject:["url":"http://127.0.0.1:"+port,
+            "token":String(repeating:"a",count:32)]).write(to:config)
+        let client=try CompanionClient(configuration:config)
+        for path in ["lost","not_received","failure_report"] {
+            let reply=try await TerminalReceiptRecovery.send(operation:{
+                try await client.post(path,["receipt":"same"],timeout:0.1)
+            },delay:{_ in})
+            XCTAssertEqual(reply["state"] as? String,"ready")
+        }
+        do {
+            _=try await TerminalReceiptRecovery.send(operation:{
+                try await client.post("denied",timeout:1)
+            },delay:{_ in})
+            XCTFail("Expected denial")
+        } catch {}
+        let counts=try await client.post("counts",timeout:1)
+        let attempts=try XCTUnwrap(counts["attempts"] as? [String:Int])
+        XCTAssertEqual(attempts["/lost"],2)
+        XCTAssertEqual(attempts["/not_received"],2)
+        XCTAssertEqual(attempts["/failure_report"],2)
+        XCTAssertEqual(attempts["/denied"],1)
+    }
+
+    func testTerminalReceiptRetriesOnlyAmbiguousResponses() async throws {
+        for committed in [true,false] {
+            var calls=0,applications=0
+            var applied=false
+            let reply=try await TerminalReceiptRecovery.send(operation:{
+                calls+=1
+                if calls==1 {
+                    if committed {applied=true;applications+=1}
+                    throw URLError(.networkConnectionLost)
+                }
+                if !applied {applied=true;applications+=1}
+                return ["state":"ready"]
+            },delay:{_ in})
+            XCTAssertEqual(reply["state"] as? String,"ready")
+            XCTAssertEqual(calls,2);XCTAssertEqual(applications,1)
+        }
+        var denied=0
+        do {
+            _=try await TerminalReceiptRecovery.send(operation:{
+                denied+=1;throw CompanionClient.ClientError.response(410)
+            },delay:{_ in})
+            XCTFail("Denial must not retry")
+        } catch {}
+        XCTAssertEqual(denied,1)
+    }
+
+    func testTerminalReceiptTimeoutIsBounded() async {
+        var calls=0
+        do {
+            _=try await TerminalReceiptRecovery.send(operation:{
+                calls+=1;throw URLError(.timedOut)
+            },delay:{_ in})
+            XCTFail("Expected timeout")
+        } catch {}
+        XCTAssertEqual(calls,3)
+    }
     @MainActor func testLostAcknowledgementDoesNotReplay() async throws {
         var sends=0,queries=0
         let bytes=Data([1,2,3])

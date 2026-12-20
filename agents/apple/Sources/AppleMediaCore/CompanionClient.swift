@@ -118,3 +118,34 @@ public enum SourceChunkRecovery {
         throw Failure.unexpectedOffset
     }
 }
+
+/// Replaying the identical terminal receipt cannot authorize a media operation.
+public enum TerminalReceiptRecovery {
+    public static func ambiguous(_ error:Error) -> Bool {
+        if let e=error as? URLError {
+            return [.timedOut,.networkConnectionLost,.cannotConnectToHost,.notConnectedToInternet].contains(e.code)
+        }
+        if let e=error as? CompanionClient.ClientError {
+            if case .response(let status)=e {return [502,503,504].contains(status)}
+            return false
+        }
+        // A response that cannot be decoded may still have committed.
+        return error is DecodingError || (error as NSError).domain==NSCocoaErrorDomain
+    }
+    public static func send(
+        operation:() async throws -> [String:Any],
+        delay:(UInt64) async throws -> Void = {try await Task.sleep(nanoseconds:$0)},
+        retry:() -> Void = {}
+    ) async throws -> [String:Any] {
+        for attempt in 0..<3 {
+            try Task.checkCancellation()
+            do {return try await operation()}
+            catch {
+                guard attempt<2,ambiguous(error) else {throw error}
+                retry()
+                try await delay(UInt64(attempt+1)*200_000_000)
+            }
+        }
+        throw CompanionClient.ClientError.configuration
+    }
+}

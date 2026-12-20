@@ -84,6 +84,13 @@ class Chunk(BaseModel):
 class FailureReceipt(BaseModel):
     model_config = ConfigDict(extra='forbid',strict=True)
     reason: str = Field(default='unavailable',max_length=100,pattern=r'^[a-z0-9_:-]+$')
+    phase: str|None = Field(default=None,max_length=40,pattern=r'^[a-z0-9_]+$')
+    acquisition_id: str|None = Field(default=None,pattern=r'^[a-f0-9]{48}$')
+    operation: str|None = Field(default=None,max_length=40,pattern=r'^[a-z0-9_]+$')
+    status: int|None = Field(default=None,ge=0,le=599)
+    elapsed_ms: int|None = Field(default=None,ge=0,le=3600000)
+    confirmed_bytes: int|None = Field(default=None,ge=0,le=1073741824)
+    reconciliation: str|None = Field(default=None,max_length=40,pattern=r'^[a-z0-9_]+$')
 
 
 class FidelityFrame(BaseModel):
@@ -342,6 +349,13 @@ class PhotoKitRenderSources:
                 raise ValueError('Render source spool must be outside served storage')
         with self.r.db() as db:
             db.execute(BUFFER_TABLE)
+            db.execute("""CREATE TABLE IF NOT EXISTS render_source_outcomes(
+                id TEXT PRIMARY KEY, owner TEXT NOT NULL, asset TEXT NOT NULL,
+                revision TEXT NOT NULL, acquisition TEXT, state TEXT NOT NULL,
+                receipt TEXT, failure TEXT, updated REAL NOT NULL)""")
+            # Execution authority never survives a process restart.
+            db.execute("UPDATE render_source_outcomes SET state='interrupted',updated=? WHERE state='pending'",(time.time(),))
+            self._prune_outcomes(db)
             old = db.execute('SELECT id,owner,acquisition FROM render_source_buffers WHERE root=?',
                              (str(self.root),)).fetchall()
         for key, owner, acquisition in old:
@@ -352,6 +366,29 @@ class PhotoKitRenderSources:
             if not re.fullmatch(TOKEN, entry.name) or entry.is_symlink() or not entry.is_dir():
                 raise ValueError('Unexpected private source spool entry')
             self._remove_source_directory(entry)
+
+    @staticmethod
+    def _prune_outcomes(db):
+        # Keep bounded terminal evidence; never evict an active session.
+        db.execute("DELETE FROM render_source_outcomes WHERE state!='pending' AND updated<?",(time.time()-86400,))
+        db.execute("""DELETE FROM render_source_outcomes WHERE id IN
+            (SELECT id FROM render_source_outcomes WHERE state!='pending'
+             ORDER BY updated DESC LIMIT -1 OFFSET 4096)""")
+
+    def _outcome(self, owner, key):
+        with self.r.db() as db:
+            return db.execute("""SELECT acquisition,state,receipt,failure FROM render_source_outcomes
+                WHERE id=? AND owner=?""",(key,owner)).fetchone()
+
+    @staticmethod
+    def _receipt_identity(body):
+        return hashlib.sha256(body.model_dump_json().encode()).hexdigest()
+
+    def _record_ready(self, db, lease, body):
+        changed=db.execute("""UPDATE render_source_outcomes SET state='ready',receipt=?,updated=?
+            WHERE id=? AND owner=? AND state='pending'""",
+            (self._receipt_identity(body),time.time(),lease.key,lease.owner))
+        if changed.rowcount!=1:raise ValueError('Source outcome is not pending')
 
     def _remove_source_directory(self, directory):
         if directory.is_symlink() or not directory.is_dir():
@@ -608,6 +645,10 @@ class PhotoKitRenderSources:
                         updated=db.execute('UPDATE render_source_buffers SET acquisition=? WHERE id=? AND owner=? AND acquisition IS NULL',
                                            (reservation['id'],key,owner))
                         if updated.rowcount!=1:raise ValueError('Missing JIT transfer buffer reservation')
+                        updated=db.execute("""UPDATE render_source_outcomes SET acquisition=?,updated=?
+                            WHERE id=? AND owner=? AND state='pending' AND acquisition IS NULL""",
+                            (reservation['id'],time.time(),key,owner))
+                        if updated.rowcount!=1:raise ValueError('Missing source outcome')
                 if jit:lease.acquisition=reservation
                 g['managed_attempts'][pair]=reservation['id']
                 g['managed_reserved']+=reservation['max_source_bytes']
@@ -733,6 +774,12 @@ class PhotoKitRenderSources:
                         path = directory/SOURCE_PARTIAL
                         fd = os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
                         os.close(fd)
+                        with self.r.db() as db:
+                            self._prune_outcomes(db)
+                            db.execute("""INSERT INTO render_source_outcomes
+                                (id,owner,asset,revision,acquisition,state,updated)
+                                VALUES(?,?,?,?,?,'pending',?)""",
+                                (key,owner,*identity,acquisition.get('id'),time.time()))
                         lease = Lease(key,dict(scope),owner,local,acquisition,path,check,
                                       time.monotonic()+min(LEASE_SECONDS,acquisition.get('expires_in',LEASE_SECONDS)),duration,
                                       maximum=maximum,jit=jit,
@@ -779,11 +826,16 @@ class PhotoKitRenderSources:
                 if self.sessions.get(lease.key) is not lease:
                     return
 
+                with self.r.db() as db:
+                    db.execute("""UPDATE render_source_outcomes SET state='interrupted',updated=?
+                        WHERE id=? AND owner=? AND state='pending'""",
+                        (time.time(),lease.key,lease.owner))
+
                 # Retain ownership and accounting until physical
                 # cleanup succeeds.
                 self._release(
                     lease.key,lease.owner,
-                    lease.acquisition.get('id'),0,
+                    lease.acquisition.get('id'),lease.received if lease.state=='ready' else 0,
                     'completed' if lease.state=='ready' else 'failed')
                 self.sessions.pop(lease.key,None)
 
@@ -959,6 +1011,8 @@ class PhotoKitRenderSources:
                 raise HTTPException(410,lease.failure_reason)
             try:
                 lease.check()
+                if lease.state!='claimed':
+                    raise ValueError('Source transfer no longer claimed')
                 if not lease.native_output and lease.acquisition and not self.acquisition.active(lease.owner,lease.acquisition['id']):
                     raise ValueError('Acquisition lease inactive')
             except Exception:
@@ -1054,6 +1108,21 @@ class PhotoKitRenderSources:
         return partial, verified
 
     def complete(self, owner, key, body):
+        outcome=self._outcome(owner,key)
+        if outcome and outcome[1]=='ready':
+            if outcome[2]!=self._receipt_identity(body):
+                raise HTTPException(409,'Conflicting source completion')
+            return {'state':'ready','bytes':body.bytes}
+        try:
+            return self._complete_live(owner,key,body)
+        except HTTPException as exc:
+            # Cleanup can race a retry after the first response was lost.
+            outcome=self._outcome(owner,key)
+            if exc.status_code==404 and outcome and outcome[1]=='ready' and outcome[2]==self._receipt_identity(body):
+                return {'state':'ready','bytes':body.bytes}
+            raise
+
+    def _complete_live(self, owner, key, body):
         with self._locked_lease(owner, key):
             with self.lock:
                 lease = self._active(owner,key)
@@ -1131,6 +1200,7 @@ class PhotoKitRenderSources:
                                 raise ValueError('Missing retained source reservation')
                             db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=? AND owner=?",
                                        (lease.acquisition['id'],owner))
+                        self._record_ready(db,lease,body)
                         # Revalidate cancellation, maintenance and
                         # committed execution authority immediately
                         # before filesystem promotion.
@@ -1159,16 +1229,32 @@ class PhotoKitRenderSources:
         # Terminal reporting is not execution authorization.
         # Ownership remains mandatory, but revoked or expired
         # execution authority must not suppress failure evidence.
-        with self._locked_lease(owner, key) as lease:
-            with self.lock:
-                if lease.state == 'failed':
-                    return {'state':'failed'}
-                if lease.state != 'claimed':
-                    raise HTTPException(
-                        409, 'Render source cannot report failure')
-                lease.failure_reason = reason
-                lease.state = 'failed'
-                return {'state':'failed'}
+        body=reason if isinstance(reason,FailureReceipt) else FailureReceipt(reason=reason)
+        with self.lock:
+            with self.r.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                row=db.execute("""SELECT acquisition,state FROM render_source_outcomes
+                    WHERE id=? AND owner=?""",(key,owner)).fetchone()
+                if not row:
+                    # Native output sessions do not own a source buffer.
+                    lease=self.sessions.get(key)
+                    if lease and lease.owner==owner and lease.state not in ('claimed','failed'):
+                        raise HTTPException(409,'Render source cannot report failure')
+                    if not lease or lease.owner!=owner or not lease.native_output:
+                        raise HTTPException(404,'Render source lease unavailable')
+                else:
+                    if body.acquisition_id is not None and body.acquisition_id!=row[0]:
+                        raise HTTPException(409,'Source acquisition identity changed')
+                    if row[1]=='ready':return {'state':'ready'}
+                    db.execute("""UPDATE render_source_outcomes SET state='failed',
+                        failure=coalesce(failure,?),updated=? WHERE id=? AND owner=?""",
+                        (body.model_dump_json(exclude_none=True),time.time(),key,owner))
+            lease=self.sessions.get(key)
+            if lease and lease.owner==owner:
+                if lease.state=='ready':return {'state':'ready'}
+                if lease.state!='failed':lease.failure_reason=body.reason
+                lease.state='failed'
+            return {'state':'failed'}
 
 
 class PhotoKitRenderExecutor(RenderExecutor):
@@ -1311,5 +1397,5 @@ def install(app, native, require_auth, output, root):
 
     @app.post('/api/media/agent/render-sources/{key}/fail')
     def fail(req:Request,key:str,body:FailureReceipt|None=None):
-        return sources.fail(native.authenticate(req),key,body.reason if body else 'unavailable')
+        return sources.fail(native.authenticate(req),key,body or FailureReceipt())
     return sources

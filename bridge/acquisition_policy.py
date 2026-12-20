@@ -33,6 +33,9 @@ CREATE TABLE IF NOT EXISTS acquisition_leases(id TEXT PRIMARY KEY,owner TEXT NOT
 CREATE TABLE IF NOT EXISTS audio_acquisitions(audio_lease TEXT PRIMARY KEY,acquisition TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS acquisition_event_origin(acquisition TEXT PRIMARY KEY,event_id TEXT NOT NULL,requested REAL NOT NULL,expires REAL NOT NULL,priority_turn INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS render_source_buffers(id TEXT PRIMARY KEY,root TEXT NOT NULL,reserved INTEGER NOT NULL,owner TEXT NOT NULL,acquisition TEXT);
+CREATE TABLE IF NOT EXISTS native_acquisition_outcomes(
+ acquisition TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL,
+ actual INTEGER NOT NULL, received REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS acquisition_lease_window ON acquisition_leases(created,state);
 CREATE UNIQUE INDEX IF NOT EXISTS acquisition_source_active ON acquisition_leases(owner,asset,revision) WHERE state='active';'''
 
@@ -172,6 +175,19 @@ class AcquisitionPolicy:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT reserved,state,actual,purpose FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
             if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
+            if row[3]=='native_render' and state in ('completed','failed','cancelled','unused'):
+                # Reporting survives revocation and expiry; it never restores
+                # active authority or changes an earlier terminal receipt.
+                db.execute("DELETE FROM native_acquisition_outcomes WHERE received<?",(time.time()-86400,))
+                db.execute("""DELETE FROM native_acquisition_outcomes WHERE acquisition IN
+                    (SELECT acquisition FROM native_acquisition_outcomes ORDER BY received DESC
+                     LIMIT -1 OFFSET 8192)""")
+                db.execute("""INSERT OR IGNORE INTO native_acquisition_outcomes
+                    VALUES(?,?,?,?,?)""",(key,owner,state,actual,time.time()))
+                recorded=db.execute('SELECT state,actual FROM native_acquisition_outcomes WHERE acquisition=? AND owner=?',
+                                    (key,owner)).fetchone()
+                if tuple(recorded)!=(state,actual):
+                    return {'recorded':False,'state':recorded[0]}
             if state=='retained' and (row[3]!='native_render' or not self.active_in(db,owner,key)):
                 raise ValueError('Active native render acquisition required')
             if row[1]=='active' and state=='retained':

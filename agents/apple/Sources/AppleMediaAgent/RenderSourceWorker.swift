@@ -8,8 +8,73 @@ import AppleMediaCore
 /// Bounded current-quality processing copy under an exact render lease.
 /// Never transcodes a preview or mutates the Photos library.
 @MainActor enum RenderSourceWorker {
+    private struct Outcome:Codable {
+        let session:String
+        let acquisition:String?
+        let reason:String
+        let phase:String
+        let operation:String
+        let status:Int?
+        let elapsed_ms:Int
+        let confirmed_bytes:Int
+        let reconciliation:String
+        let size:Int
+    }
+    private static var outcomeDirectory:URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/BlackBoxCompanion/RenderOutcomes",isDirectory:true)
+    }
+    private static func save(_ outcome:Outcome) throws {
+        let fm=FileManager.default
+        try fm.createDirectory(at:outcomeDirectory,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let files=try fm.contentsOfDirectory(at:outcomeDirectory,includingPropertiesForKeys:nil)
+        guard files.count<64 || fm.fileExists(atPath:outcomeDirectory.appendingPathComponent(outcome.session).path)
+        else {throw Failure.cleanup}
+        let path=outcomeDirectory.appendingPathComponent(outcome.session)
+        try JSONEncoder().encode(outcome).write(to:path,options:.atomic)
+        try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:path.path)
+    }
+    // Reporting is independent of cancelled execution tasks. No media is read.
+    private static func report(_ outcome:Outcome, client:CompanionClient) async -> Bool {
+        do {
+            var body:[String:Any]=["reason":outcome.reason,"phase":outcome.phase,
+                "operation":outcome.operation,"elapsed_ms":outcome.elapsed_ms,
+                "confirmed_bytes":outcome.confirmed_bytes,"reconciliation":outcome.reconciliation]
+            if let id=outcome.acquisition {body["acquisition_id"]=id}
+            if let status=outcome.status {body["status"]=status}
+            let reply=try await TerminalReceiptRecovery.send(operation:{
+                try await client.post("api/media/agent/render-sources/"+outcome.session+"/fail",body,timeout:5)
+            })
+            if reply["state"] as? String == "ready" {return true}
+            guard reply["state"] as? String == "failed" else {return false}
+            if let id=outcome.acquisition {
+                guard ManagedAcquisition.removeRenderCopy(id) else {return false}
+                let receipt=try await TerminalReceiptRecovery.send(operation:{
+                    try await client.post("api/media/agent/acquisition/"+id+"/receipt",
+                        ["actual_bytes":outcome.size,"state":"failed"],timeout:5)
+                })
+                guard receipt["recorded"] as? Bool == true else {return false}
+            }
+            return true
+        } catch {
+            fputs("render terminal report pending: "+failureCode(error).lowercased()+"\n",stderr)
+            return false
+        }
+    }
+    private static func drainOutcomes(_ client:CompanionClient) async {
+        let fm=FileManager.default
+        let files=(try? fm.contentsOfDirectory(at:outcomeDirectory,includingPropertiesForKeys:nil)) ?? []
+        for path in files.prefix(4) {
+            let key=path.lastPathComponent
+            guard key.count==48,key.allSatisfy({"0123456789abcdef".contains($0)}),
+                  let data=try? Data(contentsOf:path),let outcome=try? JSONDecoder().decode(Outcome.self,from:data),
+                  outcome.session==key else {continue}
+            if await report(outcome,client:client) {try? fm.removeItem(at:path)}
+        }
+    }
     private static var nextRecovery=ContinuousClock.now
     static func recoverManagedCopies(_ client:CompanionClient) async {
+        await drainOutcomes(client)
         guard ContinuousClock.now>=nextRecovery else {return}
         nextRecovery=ContinuousClock.now.advanced(by:.seconds(3600))
         guard let reply=try? await client.post("api/media/agent/acquisition/abandoned-native",timeout:5),
@@ -21,7 +86,8 @@ import AppleMediaCore
     }
     enum Failure: Error { case invalid, inactive, unavailable, cleanup }
     static func failureCode(_ error:Error)->String {
-        if let own=error as? Failure{return "worker_"+String(describing:own)}
+        if let own=error as? Failure{return "worker_"+String(describing:own).lowercased()}
+        if let network=error as? URLError {return "transport_"+String(abs(network.code.rawValue))}
         if let client=error as? CompanionClient.ClientError {
             switch client {
             case .response(let status):return "http_"+String(status)
@@ -29,7 +95,7 @@ import AppleMediaCore
             case .oversized:return "client_oversized"
             }
         }
-        return CompositionEncoding.failureCode(error)
+        return CompositionEncoding.failureCode(error).lowercased()
     }
     static func process(_ job: [String:Any], client: CompanionClient,
                         permitted: @escaping @MainActor () -> Bool) async throws {
@@ -118,6 +184,8 @@ import AppleMediaCore
         var managed:ManagedAcquisition.Source?
         var acquisitionID:String?
         var size=0
+        let began=ContinuousClock.now
+        var phase="acquisition",operation="active",confirmed=0,reconciliation="not_started"
         do {
             if sourceURL==nil {
                 guard let grant,let id=grant["id"] as? String,hex(id,48),
@@ -137,6 +205,7 @@ import AppleMediaCore
                 defer {watchdog.cancel()}
                 let source=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
                 managed=source;sourceURL=source.url;size=source.bytes
+                phase="acquisition_receipt";operation="receipt"
                 try await active()
                 _=try await client.post("api/media/agent/acquisition/"+id+"/receipt",
                     ["actual_bytes":size,"state":"active"],timeout:5)
@@ -144,6 +213,7 @@ import AppleMediaCore
             guard let url=sourceURL else {throw Failure.unavailable}
             if managed==nil {size=try url.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0}
             guard size>0,size<=maximum else {throw Failure.invalid}
+            phase="transfer";operation="chunk"
             let file=try FileHandle(forReadingFrom:url)
             defer {try? file.close()}
             var digest=SHA256(),offset=0
@@ -169,11 +239,14 @@ import AppleMediaCore
                 }
                 digest.update(data:bytes)
                 offset=expected
+                confirmed=offset
             }
+            phase="final_validation";operation="active"
             guard (try file.read(upToCount:1) ?? Data()).isEmpty else {throw Failure.invalid}
             try file.close()
             try await active()
             if let source=managed {
+                phase="native_cleanup";operation="remove_copy"
                 if jit,let id=acquisitionID {
                     guard ManagedAcquisition.removeRenderCopy(id) else {throw Failure.cleanup}
                 } else {
@@ -182,25 +255,35 @@ import AppleMediaCore
                     else {throw Failure.cleanup}
                 }
             }
+            phase="completion";operation="active"
             try await active()
             let hash=digest.finalize().map {String(format:"%02x",$0)}.joined()
-            let result=try await client.post(route+"/complete",
-                ["bytes":offset,"sha256":hash,"native_copy_removed":true],timeout:10)
+            operation="complete";reconciliation="attempted"
+            let result=try await TerminalReceiptRecovery.send(operation:{
+                try await client.post(route+"/complete",
+                    ["bytes":offset,"sha256":hash,"native_copy_removed":true],timeout:10)
+            },retry:{reconciliation="retrying"})
             guard result["state"] as? String == "ready",result["bytes"] as? Int == offset
             else {throw Failure.inactive}
+            reconciliation="confirmed"
         } catch {
             if jit {
-                // Preserve the initiating failure before a terminal
-                // acquisition receipt invalidates execution authority.
-                _=try? await client.post(
-                    route+"/fail",
-                    ["reason":failureCode(error)],timeout:5)
-            }
-            if jit,let id=acquisitionID {
-                if ManagedAcquisition.removeRenderCopy(id) {
-                    _=try? await client.post("api/media/agent/acquisition/"+id+"/receipt",
-                        ["actual_bytes":size,"state":"failed"],timeout:5)
+                let elapsed=began.duration(to:.now).components
+                let status:Int?
+                if let e=error as? CompanionClient.ClientError,case .response(let code)=e {status=code}
+                else {status=nil}
+                let outcome=Outcome(session:key,acquisition:acquisitionID,reason:failureCode(error),
+                    phase:phase,operation:operation,status:status,
+                    elapsed_ms:min(3600000,max(0,Int(elapsed.seconds)*1000+Int(elapsed.attoseconds/1_000_000_000_000_000))),
+                    confirmed_bytes:confirmed,reconciliation:reconciliation,size:size)
+                do {try save(outcome)} catch {
+                    fputs("render outcome persistence failed\n",stderr)
                 }
+                if let id=acquisitionID {_ = ManagedAcquisition.removeRenderCopy(id)}
+                // An unstructured task can report after execution cancellation.
+                let sent=await Task {await report(outcome,client:client)}.value
+                if sent {try? FileManager.default.removeItem(at:outcomeDirectory.appendingPathComponent(key))}
+                else {fputs("render outcome pending reconciliation\n",stderr)}
             } else {managed?.cleanup()}
             throw error
         }
