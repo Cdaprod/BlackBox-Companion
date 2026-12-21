@@ -12,7 +12,7 @@ import subprocess
 import sys
 
 from PIL import Image, ImageDraw, ImageFont
-from package_visual_review import ROOT, git, digest
+from package_visual_review import ROOT, git, digest, REVIEW_FPS, REVIEW_SECONDS, review_source_time
 
 SCENES = {
     'home': ['home-overview', 'creative-intent', 'library-entry', 'resume-project'],
@@ -93,13 +93,13 @@ def package(out, head, capture_root=None):
             # Give each review loop time to be inspected in a mobile GitHub view.
             # Map the recorded shared clock into 4.5 seconds of motion, with
             # a lead-in and final hold. Shorter scenes hold their final frame.
-            fps = 20
+            fps = REVIEW_FPS
             duration = max(r[4] for r in recordings)
-            ticks = 6 * fps
+            ticks = REVIEW_SECONDS * fps
             palette = sheet(finals).resize((240, max(120, 120*rows))).quantize(colors=256)
             cache, frames = {}, []
             for tick in range(ticks):
-                source_time = min(1, max(0, (tick/fps - .5)/4.5)) * duration
+                source_time = review_source_time(tick/fps, duration)
                 images = []
                 for scene, folder, samples, times, _ in recordings:
                     idx = max(0, bisect.bisect_right(times, source_time)-1)
@@ -112,7 +112,7 @@ def package(out, head, capture_root=None):
             frames[0].save(animated, save_all=True, append_images=frames[1:], duration=50,
                            loop=0, optimize=True, disposal=1)
             manifest['tabs'][tab][device] = dict(viewport=list(size), fps=fps,
-                animation_seconds=6, animation_timing='0.5s lead, 4.5s recorded motion, 1s hold',
+                animation_seconds=REVIEW_SECONDS, animation_timing='0.5s lead, 4.5s recorded motion, 1s hold',
                 scenes=[dict(name=n, duration_seconds=d, captured_frames=len(s),
                              screenshot=f'{tab}/{device}-{n}.png') for n, _, s, _, d in recordings],
                 static=str(static.relative_to(out)), animated=str(animated.relative_to(out)))

@@ -9,6 +9,16 @@ from test_visual_contracts import photo_surface
 from test_media_first_browser import surface, media, navigate, REV
 
 
+def test_review_animation_clock():
+    from package_visual_review import REVIEW_FPS, REVIEW_SECONDS, review_source_time
+    assert REVIEW_SECONDS == 6 and REVIEW_FPS == 20
+    assert review_source_time(0, 1.2) == 0
+    assert review_source_time(.5, 1.2) == 0
+    assert review_source_time(2.75, 1.2) == pytest.approx(.6)
+    assert review_source_time(5, 1.2) == pytest.approx(1.2)
+    assert review_source_time(6, 1.2) == pytest.approx(1.2)
+
+
 def project_fixture(page):
     names = ('Coffee study', 'Chelsea study', 'Astronaut study', 'Rocket study', 'Camera study')
     assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'{name}.mov',

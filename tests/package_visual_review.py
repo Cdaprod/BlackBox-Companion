@@ -37,6 +37,15 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+REVIEW_FPS = 20
+REVIEW_SECONDS = 6
+
+
+def review_source_time(seconds, recorded_duration):
+    """Slow the shared recording clock for review, with lead and final holds."""
+    return min(1, max(0, (seconds - .5) / 4.5)) * recorded_duration
+
+
 def package_demos(frames, out, head):
     """Package compositor recordings on one clock, retaining native evidence."""
     labels = {
@@ -49,7 +58,7 @@ def package_demos(frames, out, head):
     entries = []
     font = ImageFont.load_default(size=16)
     small_font = ImageFont.load_default(size=13)
-    fps = 20
+    fps = REVIEW_FPS
     for device in ('mobile', 'desktop'):
         recordings = {}
         for name, label in labels.items():
@@ -71,8 +80,8 @@ def package_demos(frames, out, head):
             def frame_at(t):
                 index = max(0, bisect.bisect_right(times, t) - 1)
                 return Image.open(folder / samples[index]['file']).convert('RGB')
-            count = max(2, int(float(timing['duration']) * fps) + 1)
-            small = [frame_at(i / fps).resize((width, height), Image.Resampling.LANCZOS)
+            count = REVIEW_SECONDS * fps
+            small = [frame_at(review_source_time(i / fps, float(timing['duration']))).resize((width, height), Image.Resampling.LANCZOS)
                      .quantize(colors=128) for i in range(count)]
             small[0].save(dest / (name + '.gif'), save_all=True, append_images=small[1:],
                           duration=round(1000 / fps), loop=0, optimize=False, disposal=2)
@@ -89,7 +98,7 @@ def package_demos(frames, out, head):
                 storyboard=str((dest / (name+'.png')).relative_to(out)),
                 native_frames=str((frames / device / name).relative_to(out)),
                 route=timing['route'], label=label, captured_frames=len(samples),
-                duration_seconds=timing['duration'],
+                duration_seconds=timing['duration'], animation_seconds=REVIEW_SECONDS,
                 fixture='locally generated photographic video; mocked authorized previews'))
         # Every cell starts at t=0. Shorter recordings hold their last frame.
         cell_w = 300 if device == 'mobile' else 480
@@ -97,7 +106,7 @@ def package_demos(frames, out, head):
         cell_h = round(cell_w * native[1] / native[0])
         label_h, header, gap = 48, 60, 8
         duration = max(r[3] for r in recordings.values())
-        clock = max(2, int(duration * fps) + 1)
+        clock = REVIEW_SECONDS * fps
         # One palette lets GIF encoders store only changed regions between frames.
         rows = (len(recordings) + 2) // 3
         swatches = Image.new('RGB', (160 * 3, 120 * rows * 2))
@@ -118,7 +127,8 @@ def package_demos(frames, out, head):
                       font=small_font, fill='#c9d6d0')
             for i, (name, label) in enumerate(labels.items()):
                 folder, samples, times, _, route, _ = recordings[name]
-                index = max(0, bisect.bisect_right(times, tick / fps) - 1)
+                source_time = review_source_time(tick / fps, duration)
+                index = max(0, bisect.bisect_right(times, source_time) - 1)
                 if name not in cache or cache[name][0] != index:
                     im = Image.open(folder / samples[index]['file']).convert('RGB')
                     cache[name] = (index, im.resize((cell_w, cell_h), Image.Resampling.LANCZOS))
