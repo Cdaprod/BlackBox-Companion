@@ -245,6 +245,48 @@ def test_assets_search_and_project_context_use_existing_contracts(surface):
     assert not errors
 
 
+def test_saved_project_explicit_timeline_handoff(surface):
+    page, _, errors = surface
+    revision, comp = 'f'*64, 'e'*64
+    assets = [dict(asset_id=a*64, revision=REV, filename=a+'.mov',
+                   source='apple_photos', media_type='video', duration=4) for a in 'ac']
+    clips = [dict(clip_id=k*64, asset_id=a['asset_id'], revision=REV,
+                  name=a['filename'], start=0, end=4) for k, a in zip('de', assets)]
+    timeline = [dict(selection_id=c['clip_id'], source=dict(asset_id=a['asset_id'], revision=REV),
+                     source_interval=dict(start=500000, end=1500000, rate=1000000),
+                     timeline_start=i*1000000, duration=1000000)
+                for i, (a, c) in enumerate(zip(assets, clips))]
+    project = dict(name='Saved edit', composition_id=comp, revision_id=revision, source_stale=False,
+                   source_names={a['asset_id']: a['filename'] for a in assets},
+                   content=dict(timeline=timeline, duration=2000000, audio='preserve', captions=[],
+                                output=dict(width=1920, height=1080, container='mp4', fit='contain',
+                                            crop_confirmed=False)))
+    writes = []
+    def compositions(route):
+        if route.request.method == 'POST':
+            writes.append(route.request.post_data_json)
+            route.fulfill(json=project)
+        else:
+            route.fulfill(json={'compositions': [project]})
+    page.route('**/api/media/compositions', compositions)
+    page.route('**/api/media/compositions/'+revision, lambda r: r.fulfill(json=project))
+    page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
+    navigate(page, 'Home')
+    page.locator('.mf-rail-scroll .mf-production-card .media-visual').first.click()
+    page.get_by_role('button', name='Edit in timeline').click()
+    expect(page.locator('#composition-builder .edit-track .edit-clip')).to_have_count(2)
+    assert not writes
+    page.locator('#composition-builder .edit-save').click()
+    page.wait_for_function('true')
+    assert len(writes) == 1
+    assert writes[0]['expected_revision'] == revision
+    assert writes[0]['composition_id'] == comp
+    assert writes[0]['selection_ids'] == [c['clip_id'] for c in clips]
+    assert writes[0]['source_trims'] == [dict(start=500000, end=1500000)] * 2
+    assert not errors
+
+
 def test_library_curated_references_recall_without_writes(surface):
     page, requests, errors = surface
     page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': [

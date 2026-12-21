@@ -3481,7 +3481,18 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
    const hint=el('small','');hint.textContent='Drag clip edges to trim · drag a clip to reorder';inspectorContent.append(hint)
   }
   panel.refreshSpatial=paintSpatial;
-  let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,activeTrim=false,selectionPage=0;
+  let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,activeTrim=false,selectionPage=0,loadedRevision=null;
+  const captionReview=el('label','edit-caption-review');captionReview.hidden=true;
+  const captionConfirm=document.createElement('input');captionConfirm.type='checkbox';
+  captionReview.append(captionConfirm,document.createTextNode(' I reviewed caption timing for this revision'));
+  const closeRevision=document.createElement('button');closeRevision.type='button';closeRevision.textContent='Close revision';closeRevision.hidden=true;
+  $e('.edit-toolbar').before(captionReview,closeRevision);
+  closeRevision.onclick=()=>{
+   if(busy||!loadedRevision||!confirm('Close this timeline and discard its unsaved changes?'))return;
+   loadedRevision=null;captionReview.hidden=true;closeRevision.hidden=true;captionConfirm.checked=false;
+   compositionTray.splice(0);undoStack.length=0;pending=null;current=null;++epoch;
+   viewer?.clearImmersive?.();viewer=null;surface.replaceChildren();frames=[];controls();paintTrack();status('Revision closed')
+  };
   const pageSize=12;
   const immersive=()=>!!panel.closest('#view-media-first');
   const undoStack=[];
@@ -3942,11 +3953,16 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
   };
   $e('.edit-save').onclick=async()=>{
    if(busy||pending||compositionTray.length<2)return;
+   if(loadedRevision?.content?.captions?.length&&!captionConfirm.checked){status('Review and confirm caption timing before saving');captionConfirm.focus();return}
    const name=$e('.edit-project-name').value.trim();if(!name){status('Enter a production name before saving');return}
    busy=true;controls();
    try{
     const source_trims=compositionTray.map(x=>x.start===x.baseStart&&x.end===x.baseEnd?null:{start:Math.round(x.start*1e6),end:Math.round(x.end*1e6)});
-    const saved=await requestBridge('/api/media/compositions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,selection_ids:compositionTray.map(x=>x.id),source_trims})});if(panel.closest('#view-media-first'))MediaFirst.saved(saved);
+    const settings=loadedRevision?{composition_id:loadedRevision.composition_id,expected_revision:loadedRevision.revision_id,
+     output:loadedRevision.content.output,remove_audio:loadedRevision.content.audio==='remove',
+     ...(loadedRevision.content.captions?.length?{captions:loadedRevision.content.captions,confirm_caption_timing:captionConfirm.checked}:{})}:{};
+    const saved=await requestBridge('/api/media/compositions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,selection_ids:compositionTray.map(x=>x.id),source_trims,...settings})});if(panel.closest('#view-media-first'))MediaFirst.saved(saved);
+    loadedRevision=null;captionReview.hidden=true;closeRevision.hidden=true;captionConfirm.checked=false;
     undoStack.length=0;compositionTray.splice(0);pending=null;current=null;++epoch;viewer?.clearImmersive?.();viewer=null;surface.replaceChildren();frames=[];paintTrack();status('Draft saved');await loadCompositionDrafts()
    }catch(error){status('Draft could not be saved: '+error.message)}
    finally{busy=false;controls()}
@@ -3962,6 +3978,27 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
    const x={id:clip.clip_id,asset:{asset_id:clip.asset_id,revision:clip.revision,source:'apple_photos',media_type:'video',filename:clip.name},
     name:clip.name,start:clip.start,end:clip.end,baseStart:clip.start,baseEnd:clip.end,poster:null};
    remember();compositionTray.push(x);select(x);status('Kept interval added to sequence')
+  };
+  panel.canLoadRevision=()=>!busy&&!pending&&!compositionTray.length&&!loadedRevision;
+  panel.loadRevision=(revision,clips,assets)=>{
+   if(!panel.canLoadRevision())throw Error('Finish or clear the active timeline before opening another revision');
+   const c=revision?.content;
+   if(!revision?.composition_id||!revision?.revision_id||revision.source_stale||!Array.isArray(c?.timeline)||!c.timeline.length)
+    throw Error('Current saved revision unavailable');
+   const clipMap=new Map(clips.map(x=>[x.clip_id,x])),assetMap=new Map(assets.map(x=>[x.asset_id+':'+x.revision,x]));
+   const restored=c.timeline.map(s=>{
+    const id=s.trim_origin_selection_id||s.selection_id,clip=clipMap.get(id);
+    const a=assetMap.get(s.source?.asset_id+':'+s.source?.revision);
+    const start=s.source_interval?.start/1e6,end=s.source_interval?.end/1e6;
+    if(!clip||!a||clip.asset_id!==a.asset_id||clip.revision!==a.revision||
+     !Number.isFinite(start)||!Number.isFinite(end)||start<clip.start||end>clip.end||end<=start)
+     throw Error('A saved source interval is unavailable or stale');
+    return {id,asset:a,name:clip.name||a.filename,start,end,baseStart:clip.start,baseEnd:clip.end,poster:null}
+   });
+   loadedRevision=revision;compositionTray.push(...restored);
+   $e('.edit-project-name').value=revision.name;
+   captionReview.hidden=!c.captions?.length;closeRevision.hidden=false;captionConfirm.checked=false;
+   select(restored[0]);paintTrack();status('Saved revision opened · changes remain local until saved')
   };
   panel.select=(a,range,p,existing=null)=>{if(busy)return;if(pending){status('Add or discard the pending source first');return}const duration=Number(a.duration);if(!(duration>0))return;
    const start=clamp(Number(range?.start??0),0,duration),end=clamp(Number(range?.end??Math.min(duration,30)),start,duration);
@@ -5513,7 +5550,7 @@ const MediaFirst=(()=>{
  const root=$('view-media-first'),content=$('mf-content'),nav=$('mf-nav');
  const picks=new Map(),reviewRanges=new Map();let reviewQueue=[],queueIndex=0,cardSlots=new Map(),relatedRows=null,pendingReview=false,category='all';
  let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
-     origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
+     origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,pendingRevision=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
  let handoffCard=null;
  let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null,librarySession=null;
  const assetPositions=new Map(),assetAnchors=new Map(),railWindows=new Map(),assetCache=new Map();
@@ -6382,7 +6419,7 @@ const MediaFirst=(()=>{
   const open=()=>{if(onOpen)onOpen(a);else if(onSelect)onSelect(a);else grow()};
   const toggle=()=>{const key=assetKey(a);if(picks.has(key))picks.delete(key);else picks.set(key,a);paintPicks()};
   const grow=()=>growAsset(card,a,visual,production?
-   [['Open production',()=>{savedRevision=a.revision_id;openSequence=true;go('deliver')}],
+   [['Open production',()=>openProject(a.revision_id)],
     [picks.has(assetKey(a))?'Deselect for composition':'Select for composition',toggle]]:
    a.kind==='photo'?[[picks.has(assetKey(a))?'Deselect for composition':'Select for composition',toggle]]:
    [['Review interval',()=>openReview(a,card,host)],['Add to project',()=>openReview(a,card,host)],
@@ -6764,7 +6801,7 @@ const MediaFirst=(()=>{
   if(!alive())return;
   const bar=el('div','mf-pager mf-pick-bar');bar.hidden=!picks.size;
   const review=button('Review selected footage',()=>{reviewQueue=[...picks.values()].filter(a=>a.asset_id&&a.media_type!=='image');if(reviewQueue.length)openQueue(0)},'mf-button mf-primary');
-  const open=button('Open selected production',()=>{const a=[...picks.values()].find(a=>a.revision_id);if(a){savedRevision=a.revision_id;openSequence=true;go('deliver')}});
+  const open=button('Open selected production',()=>{const a=[...picks.values()].find(a=>a.revision_id);if(a)openProject(a.revision_id)});
   const sync=()=>{bar.hidden=!picks.size;bar.querySelector('strong').textContent=picks.size+' selected';
    review.hidden=![...picks.values()].some(a=>a.asset_id&&a.media_type!=='image');open.hidden=![...picks.values()].some(a=>a.revision_id)};
   bar.append(el('strong'),button('Clear selection',()=>{picks.clear();paintPicks();sync()}),review,open);
@@ -6800,6 +6837,26 @@ const MediaFirst=(()=>{
  function project(){
   const host=el('section','mf-project-detail');content.append(host);
   void openDraft(savedRevision,epoch,host)
+ }
+ async function editProject(revision,message){
+  const g=epoch;message.textContent='Checking saved source references…';
+  try{
+   if($('composition-builder')?.canLoadRevision&&!$('composition-builder').canLoadRevision())
+    throw Error('An active timeline already exists. Finish or clear it first.');
+   const [c,clips]=await Promise.all([
+    requestBridge('/api/media/compositions/'+revision),requestBridge('/api/media/clips')]);
+   if(c.revision_id!==revision||c.source_stale||!Array.isArray(c.content?.timeline))
+    throw Error('Saved revision is stale or unavailable');
+   const ids=[...new Set(c.content.timeline.map(s=>s.source?.asset_id))];
+   if(!ids.every(assetId))throw Error('Invalid source reference');
+   const assets=[];
+   for(let i=0;i<ids.length;i+=16){
+    const r=await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.slice(i,i+16).join(',')));
+    assets.push(...(r.assets||[]))
+   }
+   if(g!==epoch)return;
+   pendingRevision={c,clips:clips.clips||[],assets};go('compose')
+  }catch(e){if(g===epoch)message.textContent=e.message}
  }
  async function keeps(){
   heading('Workspace / Home','Kept intervals','Saved source selections remain linked to their exact revisions.');
@@ -6920,7 +6977,11 @@ const MediaFirst=(()=>{
  function compose(){
   heading('Workspace / Compose','Production workspace','Arrange the selected source intervals in the existing sequence editor.');
   const host=el('div','mf-composer');content.append(host);
-  if(pendingSaved){
+  if(pendingRevision){
+   const {c,clips,assets}=pendingRevision;pendingRevision=null;
+   openCompositionSource(null,null,null,host);composePanel=$('composition-builder');
+   try{composePanel.loadRevision(c,clips,assets)}catch(e){status(host,e.message)}
+  }else if(pendingSaved){
    const clip=pendingSaved;pendingSaved=null;openCompositionSource(null,null,null,host);composePanel=$('composition-builder');composePanel.addSaved(clip)
   }else if(pendingAdd&&selected&&selection){
    pendingAdd=false;const transfer=handoffCard;handoffCard=null;
@@ -6998,7 +7059,9 @@ const MediaFirst=(()=>{
     const render=[...panel.querySelectorAll(':scope > details')].find(d=>d.firstElementChild?.textContent==='Render & deliver');
     if(render)render.hidden=true;
     const next=button('Prepare delivery',()=>{savedRevision=revision;go('deliver')},'mf-button mf-primary');
-    box.append(next);draftRestore=()=>{if(render)render.hidden=false};
+    const message=status(box,'');
+    const edit=button('Edit in timeline',()=>void editProject(revision,message),'mf-button');
+    box.append(edit,next);draftRestore=()=>{if(render)render.hidden=false};
     return
    }
    panel.classList.add('mf-production-panel');

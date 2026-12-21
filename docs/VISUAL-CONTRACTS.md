@@ -193,3 +193,13 @@ are excluded. The chosen view and search survive primary navigation.
 Review remains the explicit place to keep a new interval. Native albums,
 durable bookmarks and membership editing remain dependent on #50; kept
 intervals are not represented as favorites or native albums.
+
+## Issue #56: Saved project timeline handoff
+
+Open production recalls the exact saved revision. Edit in timeline explicitly
+resolves its current source selections and loads their ordered intervals into
+the existing editor. It refuses stale references or an occupied timeline.
+Navigation performs no save. An explicit save uses the composition ID and
+expected revision, retaining output and audio settings; authored captions
+require timing confirmation. Close revision discards local edits only after
+confirmation. Delivery remains a separate action.
