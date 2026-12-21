@@ -7,6 +7,7 @@ No network or Photos access is used; output is for local review.
 import argparse
 import base64
 import hashlib
+import html
 import json
 import subprocess
 import tempfile
@@ -202,6 +203,38 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
         sourceSha256=hashlib.sha256((ROOT / 'blackbox-portable-dashboard.html').read_bytes()).hexdigest(),
         browser=page.context.browser.version, environment='local fixtures and simulated API',
         samples=samples), indent=2))
+
+
+def write_offline_assets_preview(output):
+    """Write a portable preview with no server, credentials or external requests."""
+    sections = []
+    for device in ('mobile', 'desktop'):
+        recording = output / 'recordings' / f'{device}-assets.webm'
+        with tempfile.TemporaryDirectory() as tmp:
+            mp4 = Path(tmp) / 'recording.mp4'
+            subprocess.run(['ffmpeg', '-v', 'error', '-i', str(recording), '-an',
+                            '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-crf', '23',
+                            '-movflags', '+faststart', str(mp4)], check=True)
+            video = base64.b64encode(mp4.read_bytes()).decode('ascii')
+        folder = output / device / 'assets'
+        images = ''.join(
+            f'<figure><figcaption>{name.title()}</figcaption><img alt="{name.title()}" '
+            f'src="data:image/png;base64,{base64.b64encode((folder / (name + ".png")).read_bytes()).decode("ascii")}"></figure>'
+            for name in ('spatial', 'expanded', 'compilation', 'grid'))
+        measurements = html.escape((folder / 'measurements.json').read_text())
+        sections.append(f'<section><h2>{device.title()} Assets</h2>'
+                        f'<video controls playsinline preload="metadata" aria-label="{device.title()} interaction recording">'
+                        f'<source src="data:video/mp4;base64,{video}" type="video/mp4"></video>'
+                        f'<details><summary>Measurements</summary><pre>{measurements}</pre></details>{images}</section>')
+    (output / 'index.html').write_text(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; img-src data:; media-src data:; style-src \'unsafe-inline\'">'
+        '<title>Assets visual review</title><style>body{background:#151918;color:#eee;font:16px system-ui;margin:24px}'
+        'section{border-top:1px solid #48534d;padding:16px 0}img,video{display:block;max-width:100%;max-height:75vh;margin:12px 0}'
+        'figure{margin:20px 0}pre{overflow:auto}summary{cursor:pointer}</style></head>'
+        '<body><h1>Assets visual review</h1><p>Offline fixture recordings. No sign in required.</p>'
+        + ''.join(sections) + '</body></html>', encoding='utf-8')
 
 
 def main():
@@ -443,6 +476,9 @@ def main():
             if video:
                 Path(video.path()).rename(args.output / 'recordings' / f'{device}-interactions.webm')
         browser.close()
+    if args.assets_only:
+        write_offline_assets_preview(args.output)
+        return
     sections = []
     if args.assets_only:
         for device in ('mobile', 'desktop'):
