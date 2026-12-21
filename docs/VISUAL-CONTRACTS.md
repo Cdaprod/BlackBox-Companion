@@ -62,3 +62,44 @@ VIS_RECORD_DIR=/path/to/recordings python -m pytest tests/test_visual_contracts.
 Playwright writes recordings when each browser context closes. Review them at
 the corresponding viewport sizes. Physical touch, hardware decoder memory and
 real media continuity still require device and authorized runtime qualification.
+
+## VIS refinement: protected surfaces and artwork
+
+The populated before-change captures in `tests/visual-baselines/vis-03/`
+record the presentation at `21850d9` using the fixture harness committed in
+`8331de8`. They cover Home, Assets, Library, Projects, Portfolio, Discovery,
+Review, Composition and Delivery at 390×844 and 1440×900. The Portfolio
+inventory capture also exercises its populated state. The unchanged surfaces
+continue to compare to these images. The authorized Assets delta compares to
+`vis-04/{mobile,desktop}/assets.png` (synthetic playback fixture) and
+`assets-photo.png` (photographic fixture). Earlier baselines remain intact.
+
+The owner contact sheet attached to PR comment 7919998305 matches the
+SHA-256 of `docs/ux/media-first-mobile-review.png`:
+`a311c484ec58832fece557500ddbad931e3924b3771634821449f18b7a86a775`.
+That file originated in `8310057` and shows an early workflow navigation
+scheme. It is historical evidence, not the current navigation contract.
+Home, Assets, Library, Projects and Portfolio are the primary destinations;
+Discovery, Review, Composition and Delivery are contextual. Portfolio currently
+opens the existing legacy presentation, which still has a distinct visual
+theme and navigation. Its captured appearance is a regression baseline, not
+evidence of visual parity or owner acceptance.
+
+Assets alone use title, duration and a compact type/count glyph over artwork.
+Retrieval and source evidence are available from the active player's Media
+actions → Inspect source evidence. Expanded playback uses the existing top
+layer and backdrop; docking caps width at 192px on mobile and 224px on desktop,
+positioned above fixed navigation and safe areas. Presentation changes retain
+the active media element and do not change catalog slots.
+
+Photographic fixtures in `tests/fixtures/vis-photography/` are cropped to
+640×360 JPEGs from the locally installed scikit-image sample data: coffee
+(Rachel Michetti, CC0), Chelsea (Stefan van der Walt, CC0), camera (Lav
+Varshney, CC0), astronaut (NASA, public domain), rocket (SpaceX, public
+domain). These are test posters only. The fixture video is locally generated;
+neither the images nor mocked responses establish production media access.
+
+Run `python -m pytest tests/test_visual_contracts.py tests/test_media_first_browser.py`
+to compare protected surfaces and exercise playback. `VIS_CAPTURE_OUTPUT` also
+exports populated captures; `VIS_RECORD_DIR` records spatial interactions as
+described above. Captures do not grant physical device or owner acceptance.

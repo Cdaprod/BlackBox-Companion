@@ -84,7 +84,7 @@ def photo_snapshot(page, device, name):
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
     base = PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04'
-    path = base / device / (name + '.png')
+    path = base / device / (('assets-photo' if name == 'assets' and base.name == 'vis-04' else name) + '.png')
     if PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -150,7 +150,7 @@ def test_populated_surfaces(photo_surface):
 
 
 def snapshot(page, device, name):
-    path = (BASE.parent / 'vis-02' if name == 'assets' else BASE) / device / (name + '.png')
+    path = (BASE.parent / 'vis-04' if name == 'assets' else BASE) / device / (name + '.png')
     page.evaluate('document.fonts.ready')
     page.evaluate("""async () => {
       for (const v of document.querySelectorAll('video')) {
@@ -258,6 +258,12 @@ def test_spatial_player_geometry_and_ownership(surface, size):
     review_pause()
     page.get_by_role('button', name='Minimize player').click()
     expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
+    page.locator('.mf-spatial-player.mf-docked').evaluate('(n) => Promise.all(n.getAnimations().map(a => a.finished.catch(() => {})))')
+    dock = page.locator('.mf-spatial-player.mf-docked').bounding_box()
+    assert dock['width'] <= 224
+    nav = page.locator('.mf-app-nav')
+    if nav.evaluate("(n) => getComputedStyle(n).position === 'fixed'"):
+        assert dock['y'] + dock['height'] <= nav.bounding_box()['y']
     assert geometry() == original
     assert page.locator('.mf-spatial-player video').evaluate('(v) => v === window.visVideo && v.paused')
     review_pause()
@@ -273,4 +279,30 @@ def test_spatial_player_geometry_and_ownership(surface, size):
     assert tile.locator('video').evaluate('(v) => v === window.visVideo && !v.paused')
     page.get_by_role('button', name='Close preview').click()
     assert geometry() == original
+    assert not errors
+
+
+def test_spatial_dock_orientation(surface):
+    page, _, errors = surface
+    navigate(page, 'Assets')
+    tile = page.locator('[data-rail="rail:workshop"] .mf-tile').first
+    tile.get_by_role('button', name='Open Workshop footage').click()
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    tile.locator('video').evaluate('(v) => {window.visVideo=v;v.pause()}')
+    page.get_by_role('button', name='Expand video').click()
+    page.get_by_role('button', name='Minimize player').click()
+    for width, height in [(844, 390), (390, 844)]:
+        page.set_viewport_size({'width': width, 'height': height})
+        player = page.locator('.mf-spatial-player.mf-docked')
+        player.evaluate('(n) => Promise.all(n.getAnimations().map(a => a.finished.catch(() => {})))')
+        bounds = player.bounding_box()
+        assert 0 <= bounds['x'] and bounds['x'] + bounds['width'] <= width
+        assert 0 <= bounds['y'] and bounds['y'] + bounds['height'] <= height
+        assert player.locator('video').evaluate('(v) => v === window.visVideo && v.paused')
+        nav = page.locator('.mf-app-nav')
+        if nav.evaluate("(n) => getComputedStyle(n).position === 'fixed'"):
+            assert bounds['y'] + bounds['height'] <= nav.bounding_box()['y']
+    page.get_by_role('button', name='Restore player').click()
+    assert page.locator('.mf-spatial-player video').evaluate('(v) => v === window.visVideo')
+    page.get_by_role('button', name='Close preview').click()
     assert not errors
