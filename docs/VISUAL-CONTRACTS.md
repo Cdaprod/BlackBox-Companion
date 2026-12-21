@@ -228,3 +228,33 @@ Assets demonstration. Do not rewrite protected baselines to pass a check.
 Browser emulation and local photographic fixtures do not establish physical
 Mac/iPhone acceptance or production media availability. Keep the draft open
 until the owner completes those checks.
+## Per-workspace review and independent editing sessions
+
+Home resumes work and starts creative workflows. Assets is the reference for
+spatial discovery and media playback. Library organizes and inspects curated
+references. Projects manages productions and is the home of the direct
+manipulation editor. Portfolio presents inventory, submissions and delivery
+handoff. Shared artwork and transport do not imply identical layouts.
+
+Projects retains each open editor in the current browser session when navigating
+away. Resume restores the same timeline, selection, playhead, zoom and local
+undo state. Opening another production creates an independent workspace using
+the existing source and revision references. Navigation does not save or
+select material. Explicit saves use the existing composition contract and
+optimistic revision check. Unsaved sessions are not durable across page reloads;
+save explicitly to recover a revision later. A different open revision must be
+resolved in Projects before opening another revision of the same production.
+
+### Individual issue review packages
+
+From a clean committed checkout run:
+
+    python tests/package_workspace_reviews.py --output /absolute/empty/review
+
+The package captures populated offline photographic fixtures in Chromium at
+390×844 and 1440×900. Each tab receives separate static and animated sheets,
+native viewport PNGs, and a manifest with the source commit and file hashes.
+Animations use actual compositor frames on a shared 20 Hz clock and hold the
+last frame. The capture directory retains the original recordings. These are
+browser-emulated reviews, not physical-device or production acceptance.
+Embed review images at about 300px or 48% width, linking to the full file.

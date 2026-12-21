@@ -1,0 +1,121 @@
+"""Build issue-specific, revision-bound browser review sheets from real interactions.
+
+Run from a clean commit: python tests/package_workspace_reviews.py --output /absolute/path
+Native screenshots and screencasts stay in the output capture directory.
+"""
+import argparse
+import bisect
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from PIL import Image, ImageDraw, ImageFont
+from package_visual_review import ROOT, git, digest
+
+SCENES = {
+    'home': ['creative-intent', 'library-entry', 'resume-project'],
+    'assets': ['spatial-browse', 'rail-navigation', 'preview-and-dock', 'restore'],
+    'library': ['curated-references', 'return-to-media', 'return-to-timeline'],
+    'projects': ['open-revision', 'split-reorder-zoom', 'trim-and-insert',
+                 'switch-and-restore', 'prepare-delivery'],
+    'portfolio': ['inventory-search', 'local-lifecycle', 'delivery-handoff'],
+}
+SIZES = {'mobile': (390, 844), 'desktop': (1440, 900)}
+
+
+def package(out, head):
+    font = ImageFont.load_default(size=16)
+    small = ImageFont.load_default(size=13)
+    manifest = dict(commit=head, fixture='offline photographic fixtures; mocked authorized APIs',
+                    capture='Chromium CDP interaction frames; native viewport screenshots',
+                    qualification='Browser emulation, not physical-device acceptance', tabs={})
+    for tab, scenes in SCENES.items():
+        tab_dir = out / tab
+        tab_dir.mkdir()
+        manifest['tabs'][tab] = {}
+        for device, size in SIZES.items():
+            recordings = []
+            for scene in scenes:
+                folder = out / 'capture' / device / tab / scene
+                timing = json.loads((folder / 'frames.json').read_text())
+                samples = timing['frames']
+                times = [float(s['time']) for s in samples]
+                if not samples or times != sorted(times):
+                    raise ValueError(f'Invalid recording {folder}')
+                native = Image.open(folder / samples[-1]['file']).size
+                if native != size:
+                    raise ValueError(f'{folder}: {native} != {size}')
+                final = tab_dir / f'{device}-{scene}.png'
+                Image.open(folder / samples[-1]['file']).convert('RGB').save(final)
+                recordings.append((scene, folder, samples, times, timing['duration']))
+            width = 300 if device == 'mobile' else 480
+            height = round(width * size[1] / size[0])
+            cols = 3 if device == 'mobile' else 2
+            rows = (len(scenes) + cols - 1) // cols
+            gap, header, label = 8, 56, 27
+            dimensions = (cols*(width+gap)+gap, header+rows*(height+label+gap)+gap)
+
+            def sheet(images, tick=None):
+                canvas = Image.new('RGB', dimensions, '#202624')
+                draw = ImageDraw.Draw(canvas)
+                draw.text((gap, 3), f'{tab.title()} | {device} {size[0]}x{size[1]}', font=font, fill='white')
+                draw.text((gap, 24), f'{head}'+(f' | {tick:.2f}s' if tick is not None else ' | final states'),
+                          font=small, fill='#c9d6d0')
+                for i, (scene, im) in enumerate(zip(scenes, images)):
+                    x = gap+(i % cols)*(width+gap)
+                    y = header+(i // cols)*(height+label+gap)
+                    draw.text((x+3, y+2), scene, font=small, fill='white')
+                    canvas.paste(im.resize((width, height), Image.Resampling.LANCZOS), (x, y+label))
+                return canvas
+
+            finals = [Image.open(f / s[-1]['file']).convert('RGB') for _, f, s, _, _ in recordings]
+            static = tab_dir / f'{device}-static.png'
+            sheet(finals).save(static)
+            # Shared 20 Hz clock; unchanged and completed recordings hold their last frame.
+            fps = 20
+            ticks = max(2, int(max(r[4] for r in recordings)*fps)+1)
+            palette = sheet(finals).resize((240, max(120, 120*rows))).quantize(colors=256)
+            cache, frames = {}, []
+            for tick in range(ticks):
+                images = []
+                for scene, folder, samples, times, _ in recordings:
+                    idx = max(0, bisect.bisect_right(times, tick/fps)-1)
+                    if scene not in cache or cache[scene][0] != idx:
+                        im = Image.open(folder / samples[idx]['file']).convert('RGB')
+                        cache[scene] = (idx, im.resize((width, height), Image.Resampling.LANCZOS))
+                    images.append(cache[scene][1])
+                frames.append(sheet(images, tick/fps).quantize(palette=palette, dither=Image.Dither.NONE))
+            animated = tab_dir / f'{device}-animated.gif'
+            frames[0].save(animated, save_all=True, append_images=frames[1:], duration=50,
+                           loop=0, optimize=True, disposal=1)
+            manifest['tabs'][tab][device] = dict(viewport=list(size), fps=fps,
+                scenes=[dict(name=n, duration_seconds=d, captured_frames=len(s),
+                             screenshot=f'{tab}/{device}-{n}.png') for n, _, s, _, d in recordings],
+                static=str(static.relative_to(out)), animated=str(animated.relative_to(out)))
+    manifest['files'] = {str(p.relative_to(out)): digest(p)
+                         for tab in SCENES for p in sorted((out/tab).iterdir()) if p.is_file()}
+    (out/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output', required=True, type=Path)
+    args = parser.parse_args()
+    if git('status', '--porcelain'):
+        raise SystemExit('Capture requires a clean committed checkout')
+    out = args.output.resolve()
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit('Use an empty output directory')
+    out.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ, WORKSPACE_REVIEW_FRAMES=str(out/'capture'))
+    subprocess.run([sys.executable, '-m', 'pytest', '-q',
+                    'tests/test_workspace_reviews.py::test_workspace_review_capture'],
+                   cwd=ROOT, env=env, check=True)
+    package(out, git('rev-parse', 'HEAD'))
+
+
+if __name__ == '__main__':
+    main()

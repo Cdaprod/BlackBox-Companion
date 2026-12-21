@@ -1,0 +1,228 @@
+"""Purpose-specific workspace review and independent timeline restoration."""
+import os
+from pathlib import Path
+
+import pytest
+from playwright.sync_api import expect
+from test_vis09 import photo_playback, photographic_video, multidirectional_fixture
+from test_visual_contracts import photo_surface
+from test_media_first_browser import surface, media, navigate, REV
+
+
+def project_fixture(page):
+    names = ('Coffee study', 'Chelsea study', 'Astronaut study', 'Rocket study', 'Camera study')
+    assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'{name}.mov',
+                   source='apple_photos', media_type='video', duration=4,
+                   context={'description': name}) for i, name in enumerate(names, 1)]
+    clips = [dict(clip_id=f'{i+20:064x}', asset_id=a['asset_id'], revision=REV,
+                  name=a['filename'], start=0, end=4) for i, a in enumerate(assets)]
+    projects = []
+    for i, name in enumerate(('Workshop cut', 'Landscape cut')):
+        indexes = (0, 1, 2) if i == 0 else (2, 3, 4)
+        timeline = [dict(selection_id=clips[j]['clip_id'],
+                         source=dict(asset_id=assets[j]['asset_id'], revision=REV),
+                         source_interval=dict(start=0, end=3000000, rate=1000000),
+                         timeline_start=k*3000000, duration=3000000)
+                    for k, j in enumerate(indexes)]
+        projects.append(dict(name=name, composition_id=f'{i+100:064x}',
+                             revision_id=f'{i+200:064x}', source_stale=False,
+                             source_names={a['asset_id']: a['filename'] for a in assets},
+                             content=dict(timeline=timeline, duration=9000000, captions=[], audio='preserve',
+                                          output=dict(width=1920, height=1080, container='mp4', fit='contain'))))
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': projects}))
+    by_revision = {c['revision_id']: c for c in projects}
+    page.route('**/api/media/compositions/*', lambda r: r.fulfill(json=by_revision[r.request.url.rsplit('/', 1)[-1]]))
+    page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}) if r.request.method=='GET'
+               else r.fulfill(json={'clip_id': f'{99:064x}'}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
+    return projects
+
+
+def primary(page, name):
+    nav = page.locator('.mf-app-nav')
+    if not nav.is_visible():
+        page.get_by_label('Open workspace menu').click()
+        page.locator('#mf-nav').get_by_role('button', name='Home' if name == 'Portfolio' else name, exact=True).click()
+        if name != 'Portfolio':
+            return
+    nav.locator(f'[data-primary="{name.lower()}"]').click()
+
+
+def open_timeline(page, name):
+    page.get_by_role('button', name='Open '+name, exact=True).first.click()
+    if not page.get_by_role('button', name='Edit in timeline').is_visible():
+        page.get_by_role('button', name='Media actions').click()
+        page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production').click()
+    page.get_by_role('button', name='Edit in timeline').click()
+    expect(page.locator('#composition-builder')).to_be_visible()
+
+
+def test_independent_project_timeline_restoration(photo_playback):
+    page, errors = photo_playback
+    project_fixture(page)
+    writes = []
+    page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' and
+            ('/api/media/compositions' in r.url or '/api/media/clips' in r.url) else None)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Projects')
+    open_timeline(page, 'Workshop cut')
+    panel = page.locator('#composition-builder')
+    expect(panel.locator('.edit-clip')).to_have_count(3)
+    panel.locator('.edit-clip').first.click(position={'x': 60, 'y': 25})
+    page.get_by_role('button', name='Split', exact=True).click()
+    expect(panel.locator('.edit-clip')).to_have_count(4)
+    panel.locator('.edit-clip').first.press('Alt+ArrowRight')
+    before = panel.locator('.edit-time').inner_text()
+    labels = panel.locator('.edit-clip').evaluate_all('(ns) => ns.map(n => n.getAttribute("aria-label"))')
+    selection = panel.locator('.edit-clip[aria-pressed=true]').get_attribute('aria-label')
+    for tab in ('Assets', 'Library', 'Projects'):
+        primary(page, tab)
+    page.get_by_role('button', name='Resume timeline · Workshop cut').click()
+    expect(panel.locator('.edit-clip')).to_have_count(4)
+    assert panel.locator('.edit-time').inner_text() == before
+    assert panel.locator('.edit-clip').evaluate_all('(ns) => ns.map(n => n.getAttribute("aria-label"))') == labels
+    assert panel.locator('.edit-clip[aria-pressed=true]').get_attribute('aria-label') == selection
+    primary(page, 'Projects')
+    open_timeline(page, 'Landscape cut')
+    expect(panel.locator('.edit-clip')).to_have_count(3)
+    page.get_by_role('button', name='Zoom in').click()
+    primary(page, 'Projects')
+    page.get_by_role('button', name='Resume timeline · Workshop cut').click()
+    expect(panel.locator('.edit-clip')).to_have_count(4)
+    page.get_by_role('button', name='Undo edit').click()
+    assert not writes
+    assert not errors
+
+
+@pytest.mark.parametrize('device,size', [('mobile', (390, 844)), ('desktop', (1440, 900))])
+def test_workspace_review_capture(photo_playback, device, size):
+    """Record real browser interactions for each workspace, using offline fixtures."""
+    if not (output := os.getenv('WORKSPACE_REVIEW_FRAMES')):
+        pytest.skip('Set WORKSPACE_REVIEW_FRAMES to capture review evidence')
+    import base64
+    import json
+    import time
+
+    page, errors = photo_playback
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.emulate_media(reduced_motion='no-preference')
+    project_fixture(page)
+    # Account totals are synthetic, explicitly scoped to this offline review.
+    page.route('**/auth/status', lambda r: r.fulfill(json={
+        'state': 'authenticated', 'enabled': True, 'last_success': '2026-12-01T12:00:00Z',
+        'message': 'Offline review fixture'}))
+    page.route('**/api/earnings', lambda r: r.fulfill(json={
+        'available': True, 'values': {'lifetime_usd': '125.00'}}))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+
+    def record(tab, scene, action):
+        folder = Path(output) / device / tab / scene
+        folder.mkdir(parents=True, exist_ok=True)
+        frames = []
+        def save(data, suffix, stamp):
+            file = f'{len(frames):05d}.{suffix}'
+            (folder / file).write_bytes(data)
+            frames.append(dict(file=file, time=max(0, stamp, frames[-1]['time'] if frames else 0)))
+        save(page.screenshot(animations='allow', caret='hide'), 'png', 0)
+        start, epoch = time.monotonic(), time.time()
+        cdp = page.context.new_cdp_session(page)
+        def frame(e):
+            save(base64.b64decode(e['data']), 'jpg', e.get('metadata', {}).get('timestamp', time.time())-epoch)
+            cdp.send('Page.screencastFrameAck', {'sessionId': e['sessionId']})
+        cdp.on('Page.screencastFrame', frame)
+        cdp.send('Page.startScreencast', dict(format='jpeg', quality=90, maxWidth=size[0], maxHeight=size[1], everyNthFrame=1))
+        action()
+        page.wait_for_timeout(500)
+        cdp.send('Page.stopScreencast')
+        cdp.detach()
+        save(page.screenshot(animations='allow', caret='hide'), 'png', time.monotonic()-start)
+        (folder / 'frames.json').write_text(json.dumps(dict(duration=time.monotonic()-start, frames=frames)))
+
+    expect(page.get_by_role('button', name='Open Workshop cut').first).to_be_visible()
+    record('home', 'creative-intent', lambda: page.get_by_role('button', name='Create a production').click())
+    record('home', 'library-entry', lambda: (primary(page, 'Home'), page.get_by_role('button', name='Explore library').click()))
+    record('home', 'resume-project', lambda: (primary(page, 'Home'),
+           page.get_by_role('button', name='Open Workshop cut').first.click(),
+           page.get_by_role('button', name='Edit in timeline').click()))
+    multidirectional_fixture(page)
+    def browse_assets():
+        primary(page, 'Assets')
+        page.locator('[data-rail="rail:workshop"] .mf-tile').first.wait_for()
+        page.locator('[data-rail="rail:nature"] .mf-tile').first.wait_for()
+    record('assets', 'spatial-browse', browse_assets)
+    def move_rails():
+        rail = page.locator('[data-rail="rail:workshop"]')
+        rail.evaluate("(el) => el.scrollTo({left:el.scrollWidth,behavior:'smooth'})")
+        page.wait_for_timeout(350)
+        page.locator('[data-rail="rail:nature"]').scroll_into_view_if_needed()
+    record('assets', 'rail-navigation', move_rails)
+    # Use a playable source from the photographic fixture for the transport demo.
+    project_fixture(page)
+    page.locator('[data-rail="rail:workshop"]').evaluate("(el) => el.scrollTo({left:0,behavior:'instant'})")
+    page.locator('[data-rail="rail:workshop"]').scroll_into_view_if_needed()
+    record('assets', 'preview-and-dock', lambda: (
+        page.locator('.mf-catalog-artwork .media-visual[role=button]').first.click(),
+        page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState>=2"),
+        page.get_by_role('button', name='Expand video').click(),
+        page.wait_for_timeout(320), page.get_by_role('button', name='Minimize player').click()))
+    record('assets', 'restore', lambda: (page.get_by_role('button', name='Restore player').click(),
+        page.wait_for_timeout(320), page.get_by_role('button', name='Close preview').click()))
+    def library_views():
+        primary(page, 'Library')
+        page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
+        page.get_by_role('button', name='Organize library').click()
+    record('library', 'curated-references', library_views)
+    record('library', 'return-to-media', lambda: page.keyboard.press('Escape'))
+    record('library', 'return-to-timeline', lambda: (primary(page, 'Projects'),
+        page.get_by_role('button', name='Resume timeline · My composition').count() and
+        page.get_by_role('button', name='Resume timeline · My composition').click()
+        if page.get_by_role('button', name='Resume timeline · My composition').count() else
+        page.locator('.mf-project-workspaces button').filter(has_text='Resume timeline').first.click()))
+    primary(page, 'Projects')
+    record('projects', 'open-revision', lambda: open_timeline(page, 'Workshop cut'))
+    def edit():
+        panel = page.locator('#composition-builder')
+        panel.locator('.edit-clip').first.click(position={'x': 60, 'y': 25})
+        page.get_by_role('button', name='Split', exact=True).click()
+        panel.locator('.edit-clip').first.press('Alt+ArrowRight')
+        page.get_by_role('button', name='Zoom in').click()
+    record('projects', 'split-reorder-zoom', edit)
+    def trim():
+        page.get_by_role('button', name='Trim', exact=True).click()
+        handle = page.locator('#composition-builder .edit-trim-overlay .edit-out')
+        box = handle.bounding_box()
+        assert box
+        x, y = box['x']+box['width']/2, box['y']+box['height']/2
+        page.mouse.move(x, y); page.mouse.down()
+        page.mouse.move(x-12, y, steps=8); page.mouse.up()
+        page.get_by_role('button', name='Add source').click()
+        page.locator('.edit-media-drawer .media-visual[role=button]').first.click()
+        page.locator('#composition-builder .edit-commit').click()
+    record('projects', 'trim-and-insert', trim)
+    record('projects', 'switch-and-restore', lambda: (primary(page, 'Projects'),
+        open_timeline(page, 'Landscape cut'), primary(page, 'Projects'),
+        page.get_by_role('button', name='Resume timeline · Workshop cut').click()))
+    record('projects', 'prepare-delivery', lambda: (primary(page, 'Projects'),
+        page.get_by_role('button', name='Resume timeline · Workshop cut').wait_for(),
+        open_project_delivery(page, 'Workshop cut')))
+    def portfolio():
+        primary(page, 'Portfolio')
+        page.locator('#inventory-collection').select_option('workspace')
+        page.locator('#inventory-query').fill('coffee')
+        page.locator('#inventory-search').click()
+    record('portfolio', 'inventory-search', portfolio)
+    record('portfolio', 'local-lifecycle', lambda: page.get_by_text('Local productions and receipts').click())
+    record('portfolio', 'delivery-handoff', lambda: page.get_by_role('button', name='Prepare delivery').first.click())
+    assert not errors
+
+
+def open_project_delivery(page, name):
+    page.get_by_role('button', name='Open '+name, exact=True).first.click()
+    if not page.get_by_role('button', name='Prepare delivery').is_visible():
+        page.get_by_role('button', name='Media actions').click()
+        page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production').click()
+    page.get_by_role('button', name='Prepare delivery').click()
