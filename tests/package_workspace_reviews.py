@@ -5,7 +5,6 @@ Native screenshots and screencasts stay in the output capture directory.
 """
 import argparse
 import bisect
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -39,7 +38,8 @@ def package(out, head, capture_root=None):
     capture_root = capture_root or out / 'capture'
     font = ImageFont.load_default(size=16)
     small = ImageFont.load_default(size=13)
-    manifest = dict(commit=head, fixture='offline photographic fixtures; mocked authorized APIs',
+    manifest = dict(commit=head, packager_commit=git('rev-parse', 'HEAD'),
+                    fixture='offline photographic fixtures; mocked authorized APIs',
                     capture='Chromium CDP interaction frames; native viewport screenshots',
                     qualification='Browser emulation, not physical-device acceptance', tabs={})
     for tab, scenes in SCENES.items():
@@ -63,7 +63,7 @@ def package(out, head, capture_root=None):
                 recordings.append((scene, folder, samples, times, timing['duration']))
             width = 300 if device == 'mobile' else 480
             height = round(width * size[1] / size[0])
-            cols = 3 if device == 'mobile' else 2
+            cols = 3 if device == 'mobile' and len(scenes) % 3 == 0 else 2
             rows = (len(scenes) + cols - 1) // cols
             gap, header, label = 8, 56, 27
             dimensions = (cols*(width+gap)+gap, header+rows*(height+label+gap)+gap)
