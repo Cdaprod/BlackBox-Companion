@@ -5515,7 +5515,7 @@ const MediaFirst=(()=>{
  let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
  let handoffCard=null;
- let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null;
+ let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null,librarySession=null;
  const assetPositions=new Map(),assetAnchors=new Map(),railWindows=new Map(),assetCache=new Map();
  let railComposition=null,relatedAssetSeed=null;
  // History is observed playback in this page session, never inferred views.
@@ -6501,7 +6501,9 @@ const MediaFirst=(()=>{
   while(assetPositions.size>32){const oldest=assetPositions.keys().next().value;assetPositions.delete(oldest);assetAnchors.delete(oldest)}
   content.querySelectorAll('.mf-rail-scroll').forEach(n=>railWindows.set(n.dataset.rail,{...railWindows.get(n.dataset.rail),left:n.scrollLeft}))
  }
- function changeAssets(fn){rememberAssetBrowse();closeAssetOverlay();fn();go('discover')}
+ function changeAssets(fn){rememberAssetBrowse();closeAssetOverlay();fn();
+  if(assetSurface==='library')librarySession={kind:assetKind,query,page};
+  go('discover')}
  function launchAssets(){
   if(assetsActive&&assetSurface==='assets'&&stage==='discover')return;
   const state=assetSession||{mode:'spatial',kind:'all',query:'',search:'hybrid',page:0};
@@ -6518,7 +6520,8 @@ const MediaFirst=(()=>{
   if(assetsActive&&assetSurface==='assets'&&stage==='discover'){
    rememberAssetBrowse();assetSession={mode:assetMode,kind:assetKind,query,search:assetSearch,page}
   }
-  assetsActive=true;assetSurface='library';assetMode='grid';assetKind='library';query='';page=0;relatedRows=null;assetCache.clear();go('discover')
+  const state=librarySession||{kind:'library',query:'',page:0};
+  assetsActive=true;assetSurface='library';assetMode='grid';assetKind=state.kind;query=state.query;page=state.page;relatedRows=null;assetCache.clear();go('discover')
  }
  async function renderAssets(){
   const contextual=assetSurface==='discovery';
@@ -6533,14 +6536,25 @@ const MediaFirst=(()=>{
    b.setAttribute('aria-label',label);b.setAttribute('aria-pressed',String(mode===assetMode));modes.append(b)
   }
   if(assetSurface==='assets')form.append(modes);
-  form.onsubmit=e=>{e.preventDefault();changeAssets(()=>{query=input.value.trim();relatedRows=null;assetMode=assetSurface!=='assets'||query?'grid':'spatial';assetKind=contextual?category:assetSurface==='projects'?'compilations':assetSurface==='library'?'library':'all';page=0})};
+  form.onsubmit=e=>{e.preventDefault();changeAssets(()=>{query=input.value.trim();relatedRows=null;assetMode=assetSurface!=='assets'||query?'grid':'spatial';assetKind=contextual?category:assetSurface==='projects'?'compilations':assetSurface==='library'?assetKind:'all';page=0})};
   const filters=el('nav','mf-categories');filters.setAttribute('aria-label','Asset categories');
   for(const [kind,label] of contextual?[['all','All footage'],['moments','Indexed moments'],['kept','Kept intervals']]:[['all','All assets'],['recordings','Recordings'],['compilations','Compilations'],['rendered','Rendered'],['moments','Moments'],['kept','Kept']]){
    const b=button(label,()=>changeAssets(()=>{assetKind=kind;if(contextual){category=kind;relatedRows=null}assetMode='grid';page=0}),'');
    b.setAttribute('aria-pressed',String(kind===assetKind));filters.append(b)
   }
   if(assetSurface==='assets'||contextual)browser.append(filters);
-  if(assetSurface==='library')browser.append(button('Organize library',()=>switchView('library'),'mf-link'));
+  if(assetSurface==='library'){
+   const menu=el('div','mf-evidence-inspector');menu.setAttribute('popover','auto');
+   menu.setAttribute('role','dialog');menu.setAttribute('aria-label','Library views');
+   const view=button('Organize library',()=>{if(menu.matches(':popover-open'))menu.hidePopover();else menu.showPopover()},'mf-link');
+   const scope=kind=>{menu.hidePopover();changeAssets(()=>{assetKind=kind;query='';page=0})};
+   menu.append(el('strong','','Library views'),
+    button('Kept intervals',()=>scope('kept'),'mf-button'),
+    button('All media',()=>scope('library'),'mf-button'),
+    button('Open inventory manager',()=>{menu.hidePopover();switchView('library')},'mf-button'));
+   browser.append(view,menu);
+   if(assetKind==='kept')browser.append(button('All media',()=>scope('library'),'mf-link'))
+  }
   if(contextual){
    const filter=el('details','mf-search-filter'),toggle=el('summary','','☷'),label=el('label','','Search orientation'),select=el('select');
    toggle.setAttribute('aria-label','Search filters');select.setAttribute('aria-label','Search orientation');

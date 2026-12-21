@@ -183,3 +183,13 @@ offset as well as its independently bounded horizontal window. On return, the
 target rail is loaded before restoring its position; if unavailable, the
 workspace falls back to the saved document offset. This does not change catalog
 geometry, retrieval eligibility or playback ownership.
+
+## Issue #55: Library reference views
+
+Library's existing inventory grid remains available. Organize library opens
+Kept intervals, All media and the existing inventory manager. Kept intervals
+resolve saved source revisions through the shared asset grid; stale references
+are excluded. The chosen view and search survive primary navigation.
+Review remains the explicit place to keep a new interval. Native albums,
+durable bookmarks and membership editing remain dependent on #50; kept
+intervals are not represented as favorites or native albums.

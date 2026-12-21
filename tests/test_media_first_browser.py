@@ -245,6 +245,28 @@ def test_assets_search_and_project_context_use_existing_contracts(surface):
     assert not errors
 
 
+def test_library_curated_references_recall_without_writes(surface):
+    page, requests, errors = surface
+    page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': [
+        dict(clip_id='e'*64, asset_id=ASSET, revision=REV, name='Kept detail', start=1, end=3),
+        dict(clip_id='f'*64, asset_id=ASSET, revision='d'*64, name='Stale detail', start=1, end=2)]}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': [
+        dict(asset_id=ASSET, revision=REV, filename='Workshop.mov', media_type='video', duration=4)]}))
+    navigate(page, 'Library')
+    page.get_by_role('button', name='Organize library').click()
+    page.get_by_role('dialog', name='Library views').get_by_role('button', name='Kept intervals').click()
+    expect(page.locator('.mf-tile')).to_have_count(1)
+    expect(page.get_by_text('Stale detail')).to_have_count(0)
+    navigate(page, 'Home')
+    navigate(page, 'Library')
+    expect(page.locator('.mf-tile')).to_have_count(1)
+    expect(page.get_by_role('button', name='All media', exact=True)).to_be_visible()
+    page.get_by_role('button', name='All media', exact=True).click()
+    expect(page.get_by_role('button', name='Organize library')).to_be_visible()
+    assert not any(method != 'GET' for method, _ in requests)
+    assert not errors
+
+
 def test_library_and_validated_compilation_share_asset_surfaces(surface, media):
     import hashlib
     page, requests, errors = surface
