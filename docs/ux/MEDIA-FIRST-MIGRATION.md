@@ -238,37 +238,38 @@ by exact source revision and interval. Legacy routes remain available.
 
 Search uses the existing text/semantic and visual endpoints separately. Timed
 speech and sampled evidence are distinguished from untimed metadata. A saved
-production uses source artwork and can play an independently verified existing
-render; browsing never submits a render or authorizes source acquisition.
-Reference-only compositions without a validated browser output still require
-the existing preparation/native review workflow. No poster sequence is presented
+production uses constituent artwork and can play an independently verified
+existing render. A valid saved timeline also plays its exact source intervals
+sequentially through the shared video surface, without rendering the composition.
+Browsing never submits a render or authorizes source acquisition. Stale or
+unavailable sources stop playback explicitly. No poster sequence is presented
 as continuous video.
 
 The available catalog contracts bound saved compositions to 50, kept
 intervals to 200 and search results to 50; the UI cannot enumerate beyond
 those server responses. Search pages window the returned results locally.
-Related discovery is contextual. Continue-watching history, automatic thematic
-rails, album membership presentation and continuous browser playback of
-unrendered compositions are not yet qualified. Existing organization and
-native review routes remain available.
+Related discovery is contextual. Recent playback is session-local; thematic rails
+derive from kept review topics and saved contextual evidence groups. These groups
+are not Photos albums: album membership is not exposed by the existing catalog
+contract. Existing organization and native review routes remain available.
 
 Local interaction evidence can be regenerated with
 `tests/capture_media_first_visuals.py --assets-only --fixtures DIR --output DIR
 --chromium PATH`. The fixture directory must contain four matching JPEG/MP4
-pairs. The script records mobile emulation and desktop interactions, uses a
-locally concatenated two-source video with a simulated validation receipt, and
-reports mounted tiles, video elements, requests and JavaScript heap. These
-measurements do not measure hardware decoder allocation or establish production
-or physical device acceptance. Keep private media and generated recordings out
-of Git.
+pairs. The script records mobile emulation and desktop interactions. It tests
+unrendered playback using local source videos and simulated API responses.
+The self-contained HTML gallery embeds H.264 recordings and needs no sign-in or
+network access. Keep private media and generated recordings out of Git.
 
-Revision evidence: dashboard SHA-256
-`400725e3cbf1a645577b659e9dcc2af758c1ca99cb8ee151d8bdb0db83f98117`.
-Local Chrome 159 fixture gallery: `.runtime/media-assets-visuals-final-revision/index.html`.
-At simulated catalog sizes 50, 500 and 5,000, both desktop and mobile
-mounted 11 tiles and zero videos before playback; one video was mounted
-during expanded playback. Desktop spatial JS heap samples were 6.1–7.1 MB;
-mobile samples were 5.3–6.2 MB. Request totals are cumulative across navigation,
-not per-query measurements. The gallery includes desktop wheel and emulated
-mobile touch recordings, screenshots, and per-step measurements. No hardware
-decoder count was measured.
+Dashboard SHA-256: `8079609a42019a6947e7f87c9a487f724f52831e21152761d6b41ced850b9116`.
+Local Chrome 159 gallery: `.runtime/media-assets-spatial-qualified/index.html`.
+At simulated catalog sizes 50, 500 and 5,000, desktop and mobile mounted 11
+tiles and zero videos before playback; expanded playback used one video.
+Chrome reported VideoToolbox platform decoding during playback. This does not
+measure concurrent hardware decoder allocation. Mounted poster RGBA estimates
+were 7.4–14.7 MB during sampled browsing and playback; these estimates exclude
+browser caches and actual GPU allocation. Spatial JS heap samples were
+5.3–7.1 MB. Request totals are cumulative across navigation. The gallery includes
+wheel and emulated touch recordings, screenshots and per-step measurements.
+The file preview was checked with zero external requests. Physical device,
+real catalog performance and production playback fidelity remain unverified.

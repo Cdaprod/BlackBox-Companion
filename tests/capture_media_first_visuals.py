@@ -112,6 +112,13 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     page.screenshot(path=str(folder / 'spatial.png'))
     cdp = page.context.new_cdp_session(page)
     cdp.send('Performance.enable')
+    decoders = {}
+    def media_properties(event):
+        for prop in event.get('properties', []):
+            if prop.get('name') in ('kVideoDecoderName', 'kIsPlatformVideoDecoder'):
+                decoders.setdefault(event['playerId'], {})[prop['name']] = prop.get('value')
+    cdp.on('Media.playerPropertiesChanged', media_properties)
+    cdp.send('Media.enable')
     samples = []
 
     def measure(label):
@@ -119,11 +126,17 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
           tiles: document.querySelectorAll('#mf-content .mf-tile').length,
           videos: document.querySelectorAll('#view-media-first video').length,
           images: document.querySelectorAll('#mf-content img:not([hidden])').length,
-          scrollY, rail: document.querySelector('[data-rail=recordings]')?.scrollLeft ?? null
+          scrollY, rail: document.querySelector('[data-rail=recordings]')?.scrollLeft ?? null,
+          posterDecodedBytesEstimate: [...new Map([...document.querySelectorAll('#view-media-first img')]
+            .filter(i=>i.complete&&i.naturalWidth).map(i=>[i.currentSrc,i.naturalWidth*i.naturalHeight*4])).values()].reduce((a,b)=>a+b,0),
+          videoQuality: [...document.querySelectorAll('#view-media-first video')].map(v=>{
+            const q=v.getVideoPlaybackQuality?.();return q?{decodedFrames:q.totalVideoFrames,droppedFrames:q.droppedVideoFrames}:null
+          })
         })""")
         metrics = {m['name']: m['value'] for m in cdp.send('Performance.getMetrics')['metrics']}
         samples.append(dict(label=label, catalogSize=catalog_size[0], requests=len(requests),
-                            **values, jsHeapBytes=metrics.get('JSHeapUsedSize')))
+                            **values, jsHeapBytes=metrics.get('JSHeapUsedSize'),
+                            observedDecoders=list(decoders.values())))
 
     measure('spatial')
     for size in (500, 5000):
@@ -174,13 +187,20 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     assert rail.locator('video').evaluate('(v) => v === window.fixtureAssetVideo')
     measure('restored playback')
     page.locator('[data-rail=compilations]').get_by_role('button', name='Expand Landscape study').click()
-    page.get_by_role('button', name='Check playback for Landscape study').click()
+    page.get_by_role('button', name='Play composition Landscape study').click()
     page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
     page.locator('[role=dialog] video').evaluate('(v) => {window.fixtureSequenceVideo = v}')
+    page.get_by_role('button', name='Pause video').click()
+    page.get_by_role('button', name='Seek to clip 2').click()
+    page.wait_for_function("document.querySelector('[role=dialog] [aria-label=\"Seek to clip 2\"]')?.getAttribute('aria-current') === 'true'")
+    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
+    assert page.locator('[role=dialog] video').evaluate('(v) => v === window.fixtureSequenceVideo')
+    page.get_by_role('button', name='Play video').click()
+    page.wait_for_function("document.querySelector('[role=dialog] video')?.currentTime > 0.2")
     page.screenshot(path=str(folder / 'compilation.png'))
     page.get_by_role('button', name='‹ Back to browsing').click()
     assert page.locator('[data-rail=compilations] video').evaluate('(v) => v === window.fixtureSequenceVideo')
-    measure('validated compilation')
+    measure('unrendered compilation seek')
     page.get_by_role('button', name='Grid browsing').click()
     page.locator('.mf-grid .mf-tile').first.wait_for()
     page.screenshot(path=str(folder / 'grid.png'))

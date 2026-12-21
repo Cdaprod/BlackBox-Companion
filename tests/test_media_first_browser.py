@@ -229,6 +229,100 @@ def test_library_and_validated_compilation_share_asset_surfaces(surface, media):
     assert not errors
 
 
+def test_unrendered_compilation_uses_one_video_and_composition_time(surface, media):
+    page, requests, errors = surface
+    video, _ = media
+    ids = [c * 64 for c in 'ad']
+    sources = [dict(asset_id=i, revision=REV, filename='Clip '+str(n)+'.mov',
+                    source='local', media_type='video', duration=4) for n, i in enumerate(ids)]
+    timeline = [dict(source=dict(asset_id=i, revision=REV),
+                     source_interval=dict(start=500000, end=1700000),
+                     timeline_start=n*1200000, duration=1200000) for n, i in enumerate(ids)]
+    composition = dict(name='Two clips', revision_id='f'*64,
+                       content=dict(timeline=timeline, duration=2400000, audio='preserve'))
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [composition]}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': sources}))
+    for i in ids:
+        response = dict(asset_id=i, revision=REV, url='/api/assets/'+i+'/stream?revision='+REV,
+                        capabilities=['read', 'seek', 'stream'], requires_operator_session=True)
+        page.route('**/api/assets/'+i+'/playback', (lambda data: lambda r: r.fulfill(json=data))(response))
+        page.route('**/api/assets/'+i+'/stream?*', lambda r: r.fulfill(body=video, content_type='video/mp4'))
+    navigate(page, 'Projects')
+    page.get_by_role('button', name='Expand Two clips').click()
+    dialog = page.get_by_role('dialog')
+    expect(dialog.locator('video')).to_have_count(0)
+    dialog.get_by_role('button', name='Play composition Two clips').click()
+    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
+    dialog.locator('video').evaluate('(v) => {window.sequenceElement=v}')
+    dialog.get_by_role('button', name='Pause video').click()
+    dialog.get_by_role('button', name='Seek to clip 2').click()
+    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2 && document.querySelector('[role=dialog] [aria-label=\"Seek to clip 2\"]')?.getAttribute('aria-current') === 'true'")
+    assert dialog.locator('video').evaluate('(v) => v === window.sequenceElement')
+    dialog.get_by_label('Playback position').fill('0.8')
+    page.wait_for_function("document.querySelector('[role=dialog] [aria-label=\"Seek to clip 1\"]')?.getAttribute('aria-current') === 'true'")
+    dialog.get_by_role('button', name='Play video').click()
+    page.wait_for_function("document.querySelector('[role=dialog] [aria-label=\"Seek to clip 2\"]')?.getAttribute('aria-current') === 'true'", timeout=8000)
+    assert dialog.locator('video').evaluate('(v) => v === window.sequenceElement')
+    page.get_by_role('button', name='‹ Back to browsing').click()
+    assert page.locator('#mf-content video').evaluate('(v) => v === window.sequenceElement')
+    assert not any(method == 'POST' and ('render' in path or 'browser-previews' in path)
+                   for method, path in requests)
+    assert not errors
+
+
+def test_compilation_does_not_approve_cloud_retrieval(surface):
+    page, requests, errors = surface
+    source = dict(asset_id=ASSET, revision=REV, filename='Cloud.mov', source='apple_photos',
+                  media_type='video', duration=4)
+    timeline = [dict(source=dict(asset_id=ASSET, revision=REV),
+                     source_interval=dict(start=0, end=1000000), timeline_start=n*1000000,
+                     duration=1000000) for n in range(2)]
+    composition = dict(name='Cloud cut', revision_id='f'*64,
+                       content=dict(timeline=timeline, duration=2000000, audio='preserve'))
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [composition]}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': [source]}))
+    def cloud(r):
+        body = r.request.post_data_json
+        r.fulfill(json=dict(**body, session_id=SESSION, state='network_required',
+                            network_allowed=False, original_export=False, policy_managed=True))
+    page.route('**/api/media/browser-previews', cloud)
+    navigate(page, 'Projects')
+    page.get_by_role('button', name='Expand Cloud cut').click()
+    page.get_by_role('button', name='Play composition Cloud cut').click()
+    expect(page.get_by_text('Clip 1 unavailable · iCloud retrieval not approved')).to_be_visible()
+    assert not any('/allow-network' in path or '/renders' in path for _, path in requests)
+    assert not errors
+
+
+def test_assets_evidence_rails_and_observed_session_history(surface):
+    page, _, errors = surface
+    second = 'd' * 64
+    sources = [dict(asset_id=i, revision=REV, filename=name, source='apple_photos',
+                    media_type='video', duration=4, context={'description': name})
+               for i, name in [(ASSET, 'Workshop.mov'), (second, 'Carving.mov')]]
+    clips = [dict(clip_id=str(n), asset_id=a['asset_id'], revision=REV, name=a['filename'],
+                  start=.5, end=2, stale=False, review_topic='Woodwork')
+             for n, a in enumerate(sources)]
+    group = dict(relationship_id='e' * 64, title='Workshop evidence', sources=[
+        dict(asset_id=a['asset_id'], revision=REV) for a in sources])
+    page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}))
+    page.route('**/api/media/relationships/collections?*',
+               lambda r: r.fulfill(json={'relationships': [group]}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': sources}))
+    navigate(page, 'Assets')
+    expect(page.locator('[data-kind="topic:woodwork"] .mf-tile')).to_have_count(2)
+    expect(page.locator('[data-kind="collection:' + 'e' * 64 + '"] .mf-tile')).to_have_count(2)
+    expect(page.locator('[data-rail=recent]')).to_have_count(0)
+    page.locator('[data-rail=recordings]').get_by_role('button', name='Expand Workshop footage').click()
+    page.get_by_role('button', name='Play video').click()
+    page.wait_for_function("document.querySelector('[role=dialog] video')?.currentTime > 0")
+    page.get_by_role('button', name='‹ Back to browsing').click()
+    navigate(page, 'Home')
+    navigate(page, 'Assets')
+    expect(page.locator('[data-rail=recent] .mf-tile')).to_have_count(1)
+    assert not errors
+
+
 def test_inline_play_review_keep_and_compose(surface):
     page, requests, errors = surface
     page.get_by_role('button', name='Create a production').click()
