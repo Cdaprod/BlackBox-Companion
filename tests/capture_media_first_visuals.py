@@ -106,22 +106,22 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     folder.mkdir(parents=True, exist_ok=True)
     page.get_by_label('Open workspace menu').click()
     page.locator('#mf-nav').get_by_role('button', name='Assets', exact=True).click()
-    rail = page.locator('[data-rail=recordings]')
+    rail = page.locator('[data-rail="rail:workshop"]')
     rail.locator('.mf-tile').first.wait_for()
     page.locator('.mf-rail-scroll img:not([hidden])').first.wait_for()
     page.screenshot(path=str(folder / 'spatial.png'))
-    mixed = page.locator('[data-rail="topic:landscape"]')
+    mixed = page.locator('[data-rail="suggested:landscape"]')
     mixed.evaluate('(n) => {n.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});n.scrollLeft=0}')
     mixed.evaluate('(n) => {n.scrollTo({left:0,behavior:"instant"});n.parentElement.scrollIntoView({block:"start",behavior:"instant"})}')
-    page.wait_for_function("[...document.querySelectorAll('[data-rail=\"topic:landscape\"] img:not([hidden])')].some(i=>i.naturalWidth>0)")
+    page.wait_for_function("[...document.querySelectorAll('[data-rail=\"suggested:landscape\"] img:not([hidden])')].some(i=>i.naturalWidth>0)")
     page.wait_for_timeout(300)
     page.screenshot(path=str(folder / 'mixed-artwork.png'))
-    target = page.locator('[data-rail=compilations]').get_by_role('button', name='Open Landscape study')
+    target = page.locator('[data-rail="suggested:landscape"]').get_by_role('button', name='Open Landscape study')
     target.scroll_into_view_if_needed()
     def catalog_geometry():
         return page.evaluate("""() => {
           const rect=n=>{const b=n.getBoundingClientRect();return [b.x,b.y,b.width,b.height]};
-          const rail=document.querySelector('[data-rail=compilations]');
+          const rail=document.querySelector('[data-rail=\"suggested:landscape\"]');
           return {tiles:[...rail.querySelectorAll('.mf-tile')].map(rect),rail:rect(rail),
             next:rect(rail.closest('.mf-asset-rail').nextElementSibling),scroll:[scrollX,scrollY,rail.scrollLeft]};
         }""")
@@ -129,7 +129,7 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     target.click()
     active = page.locator('.mf-tile[data-preview=true]')
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.currentTime > 0.2")
-    assert catalog_geometry() == before
+    assert catalog_geometry() == before, (before, catalog_geometry())
     page.screenshot(path=str(folder / 'inline-controls.png'))
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true]')?.dataset.controls === 'false'")
     page.screenshot(path=str(folder / 'inline-playback.png'))
@@ -137,7 +137,7 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     page.mouse.move(bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2)
     active.get_by_role('button', name='Expand video').click()
     page.wait_for_function('!!document.fullscreenElement')
-    assert catalog_geometry() == before
+    assert catalog_geometry() == before, (before, catalog_geometry())
     active.get_by_role('button', name='Pause video').click()
     active.get_by_role('button', name='Seek to clip 2').click()
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
@@ -166,7 +166,7 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
           tiles: document.querySelectorAll('#mf-content .mf-tile').length,
           videos: document.querySelectorAll('#view-media-first video').length,
           images: document.querySelectorAll('#mf-content img:not([hidden])').length,
-          scrollY, rail: document.querySelector('[data-rail=recordings]')?.scrollLeft ?? null,
+          scrollY, rail: document.querySelector('[data-rail=\"rail:workshop\"]')?.scrollLeft ?? null,
           posterDecodedBytesEstimate: [...new Map([...document.querySelectorAll('#view-media-first img')]
             .filter(i=>i.complete&&i.naturalWidth).map(i=>[i.currentSrc,i.naturalWidth*i.naturalHeight*4])).values()].reduce((a,b)=>a+b,0),
           videoQuality: [...document.querySelectorAll('#view-media-first video')].map(v=>{
@@ -198,7 +198,8 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     else:
         page.mouse.move(500, 600)
         page.mouse.wheel(0, 450)
-    page.wait_for_function('scrollY > 0')
+    if page.evaluate('document.documentElement.scrollHeight > innerHeight'):
+        page.wait_for_function('scrollY > 0')
     measure('vertical browse')
     page.evaluate('window.scrollTo({top:0,behavior:"instant"})')
     rail.scroll_into_view_if_needed()
@@ -213,7 +214,7 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     else:
         page.mouse.move(x, y)
         page.mouse.wheel(550, 0)
-    page.wait_for_function("document.querySelector('[data-rail=recordings]').scrollLeft > 0")
+    page.wait_for_function("document.querySelector('[data-rail=\"rail:workshop\"]').scrollLeft > 0")
     page.wait_for_timeout(600)
     measure('horizontal browse')
     rail.evaluate('(n) => n.scrollTo({left: 0, behavior: "instant"})')
@@ -225,7 +226,7 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     page.get_by_role('button', name='Close preview').click()
     assert rail.locator('video').count() == 0
     measure('restored playback')
-    page.locator('[data-rail=compilations]').get_by_role('button', name='Open Landscape study').click()
+    page.locator('[data-rail="suggested:landscape"]').get_by_role('button', name='Open Landscape study').click()
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
     page.get_by_role('button', name='Expand video').click()
     page.wait_for_function('!!document.fullscreenElement')
@@ -240,7 +241,7 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     bounds = page.locator('.mf-tile[data-preview=true] .media-visual').bounding_box()
     page.mouse.move(bounds['x'] + bounds['width'] / 2, bounds['y'] + bounds['height'] / 2)
     page.get_by_role('button', name='Close preview').click()
-    assert page.locator('[data-rail=compilations] video').count() == 0
+    assert page.locator('[data-rail="suggested:landscape"] video').count() == 0
     measure('unrendered compilation seek')
     page.get_by_role('button', name='Grid browsing').click()
     page.locator('.mf-grid .mf-tile').first.wait_for()
@@ -257,9 +258,9 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     page.locator('#mf-content .mf-tile').first.wait_for()
     assert page.get_by_text('1 selected').is_visible()
     measure('selection across pages')
-    page.locator('#mf-content').get_by_label('Search assets').fill('landscape')
+    page.locator('#mf-content').get_by_label('Search assets').fill('woodworking')
     page.locator('#mf-content').get_by_label('Search assets').press('Enter')
-    page.get_by_text('Indexed interval').first.wait_for()
+    page.get_by_text('Sampled evidence').first.wait_for()
     measure('indexed search')
     cdp.detach()
     (folder / 'measurements.json').write_text(json.dumps(dict(
@@ -442,11 +443,17 @@ def main():
                         return r.fulfill(json=saved[0])
                     return r.fulfill(json=dict(compositions=saved))
                 if path == '/api/media/search' and args.assets_only:
-                    return r.fulfill(json=dict(matches=[dict(assets[0], provider='apple_photos',
-                        observation=dict(coverage='evidence_interval', start_seconds=1,
-                                         end_seconds=3, value='Landscape study'))]))
-                if path == '/api/media/clips' and args.assets_only:
-                    return r.fulfill(json=dict(clips=[dict(clip_id=str(n+1)*64, asset_id=ids[n],
+                    from urllib.parse import parse_qs
+                    term = parse_qs(urlsplit(r.request.url).query).get('query', [''])[0]
+                    if 'woodworking' not in term:
+                        return r.fulfill(json=dict(matches=[]))
+                    matches = [dict(assets[i % 4], asset_id=ids[i] if i < 4 else f'{i:064x}',
+                        provider='apple_photos', score=50-i, node_id=f'{i:064x}',
+                        observation=dict(predicate='sampled_video_description', coverage='sampled_frames',
+                                         value='Workshop footage')) for i in range(min(50, catalog_size[0]))]
+                    return r.fulfill(json=dict(matches=matches))
+                if path == '/api/media/interval-suggestions' and args.assets_only:
+                    return r.fulfill(json=dict(suggestions=[dict(clip_id=str(n+1)*64, asset_id=ids[n],
                         revision=REV, start=1, end=3, name='Landscape interval', stale=False,
                         review_topic='Landscape') for n in range(2)]))
                 if path == '/api/media/card-context' and args.assets_only:

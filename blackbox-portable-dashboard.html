@@ -818,6 +818,7 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 }
 /* Dense catalog: preview state never participates in layout. */
 #view-media-first .mf-asset-rail{margin:12px 0 14px;min-width:0}
+#view-media-first .mf-asset-rail[data-loading=true]{visibility:hidden;min-height:clamp(130px,17vw,210px)}
 #view-media-first .mf-rail-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;min-height:20px}
 #view-media-first .mf-rail-heading h2{font-size:12px;font-weight:600;letter-spacing:.055em;text-transform:uppercase;color:var(--mf-muted);margin:0}
 #view-media-first .mf-rail-heading .mf-link{font-size:11px;min-height:24px;padding:0 4px}
@@ -826,8 +827,8 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .mf-rail-pages{display:flex;flex-direction:column;justify-content:center;gap:6px;flex:none;margin:0}
 #view-media-first .mf-rail-pages[hidden]{display:none!important}
 #view-media-first .mf-rail-pages button{min-width:44px;min-height:40px;padding:6px 12px}
-#view-media-first .mf-rail-scroll{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x proximity;scrollbar-width:none;padding:2px 1px 4px}
-#view-media-first .mf-rail-scroll>.mf-tile{flex:0 0 clamp(150px,22%,270px);scroll-snap-align:start}
+#view-media-first .mf-rail-scroll{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px 1px 4px}
+#view-media-first .mf-rail-scroll>.mf-tile{flex:0 0 clamp(150px,22%,270px)}
 #view-media-first .mf-tile{gap:3px}
 #view-media-first .mf-tile .mf-card-host{width:100%;aspect-ratio:16/9;position:relative}
 #view-media-first .mf-tile .media-visual{aspect-ratio:16/9!important;border-radius:7px!important;max-height:none}
@@ -5404,6 +5405,105 @@ const MediaFirst=(()=>{
  const assetPositions=new Map(),railWindows=new Map(),assetCache=new Map();
  // History is observed playback in this page session, never inferred views.
  const recentAssets=new Map();
+ // Declarative browser registry. Search concepts are retrieval inputs, never tags.
+ // Unsupported contracts stay registered for documentation but cannot execute.
+ const railConcepts=Object.freeze({
+  workshop:{query:'woodworking CNC machining carving fabrication sanding milling workshop tools',topics:['workshop','woodwork','woodworking','cnc fabrication'],terms:['woodworking','wood','cnc','machining','carving','fabrication','sanding','milling','workshop']},
+  nature:{query:'natural landscapes forests mountains rivers lakes waterfalls outdoor scenery',topics:['landscape','landscapes','landscapes & nature','nature'],terms:['landscape','forest','mountain','river','lake','waterfall','woodland','outdoor','scenery']},
+  engineering:{query:'electronic circuit boards soldering electrical wiring industrial control mechanical engineering',topics:['engineering','electronics','engineering & electronics'],terms:['electronics','electronic','circuit','soldering','wiring','electrical','engineering','controller']},
+  speech:{query:'spoken explanation dialogue narration interview talking',topics:['spoken stories'],terms:[]}
+ });
+ const railDefaults=Object.freeze({pageSize:8,minimum:2,hideEmpty:true,acquisitionAllowed:false,
+  deduplicateBy:'asset_revision',tieBreak:'identity_asc'});
+ const railRegistry=Object.freeze([
+  {id:'continue_watching',title:'Continue watching',strategy:'activity',capability:'durable_playback',priority:10,sort:'last_played_desc',predicate:'unfinished'},
+  {id:'recently_added',title:'Recently added',strategy:'metadata',capability:'import_history',priority:20,sort:'imported_desc'},
+  {id:'favorites',title:'Favorites',strategy:'collection',capability:'favorites',priority:30,sort:'membership_added_desc'},
+  {id:'recently_watched',title:'Recently watched',strategy:'activity',capability:'durable_playback',priority:35,sort:'last_played_desc'},
+  {id:'recently_edited',title:'Recently edited',strategy:'editorial',capability:'editorial_history',priority:40,sort:'edited_desc'},
+  {id:'recently_kept',title:'Recently kept',strategy:'activity',capability:'keep_history',priority:45,sort:'kept_desc'},
+  {id:'workshop',title:'From your workshop',strategy:'hybrid',capability:'ranked_search',concept:'workshop',priority:50,sort:'search_rank'},
+  {id:'nature',title:'Landscapes & nature',strategy:'hybrid',capability:'ranked_search',concept:'nature',priority:60,sort:'search_rank'},
+  {id:'engineering',title:'Engineering & electronics',strategy:'hybrid',capability:'ranked_search',concept:'engineering',priority:70,sort:'search_rank'},
+  {id:'spoken_stories',title:'Spoken stories',strategy:'speech',capability:'ranked_search',concept:'speech',priority:80,sort:'search_rank'},
+  {id:'stock_candidates',title:'Stock footage candidates',strategy:'stock_review',capability:'private_stock_queue',priority:90,min:1,sort:'review_queue_order'},
+  {id:'rediscover',title:'Rediscover',strategy:'discovery',capability:'durable_attention',priority:100,sort:'older_infrequent_diverse'},
+  {id:'unexplored',title:'Unexplored footage',strategy:'activity',capability:'durable_attention',priority:110,sort:'indexed_desc',predicate:'not_reviewed_or_played'},
+  {id:'people',title:'People & moments',strategy:'hybrid',capability:'people_evidence',priority:120,sort:'search_rank'},
+  {id:'aerial',title:'Aerial footage',strategy:'hybrid',capability:'aerial_evidence',priority:130,sort:'search_rank'},
+  {id:'cinematic',title:'Cinematic moments',strategy:'evidence',capability:'quality_evidence',priority:140,sort:'quality_desc'},
+  {id:'ready_to_publish',title:'Ready to publish',strategy:'editorial',capability:'verified_readiness',priority:150,sort:'validated_desc'},
+  {id:'previously_submitted',title:'Previously submitted',strategy:'commercial',capability:'submission_history',priority:160,sort:'submitted_desc'},
+  {id:'related',title:'Related footage',strategy:'seed',capability:'seed_discovery',priority:170,sort:'evidence_rank'},
+  {id:'album',title:'Album',strategy:'album',capability:'photokit_albums',priority:180,sort:'membership_order',parameterized:true},
+  {id:'collection',title:'Collection',strategy:'collection',capability:'curated_membership',priority:181,sort:'membership_order',parameterized:true},
+  {id:'project',title:'Project',strategy:'editorial',capability:'project_membership',priority:182,sort:'timeline_order',parameterized:true},
+  {id:'session',title:'Recording session',strategy:'session',capability:'recording_sessions',priority:183,sort:'evidence_order',parameterized:true},
+  {id:'saved_topic',title:'Saved review topic',strategy:'saved_topic',capability:'saved_review_topics',priority:200,sort:'saved_order',parameterized:true},
+  {id:'suggested_topic',title:'Suggested topic',strategy:'suggested_topic',capability:'review_suggestions',priority:205,sort:'evidence_count',parameterized:true},
+  {id:'evidence_collection',title:'Evidence collection',strategy:'evidence_collection',capability:'evidence_collections',priority:210,sort:'saved_order',parameterized:true}
+ ]);
+ // Capability support is separate from category definitions and current-user access.
+ // Existing authenticated endpoints enforce access; failed reads never populate a rail.
+ const railCapabilities=Object.freeze({ranked_search:true,private_stock_queue:true,
+  saved_review_topics:false,review_suggestions:true,evidence_collections:true,recording_sessions:true});
+ function railDefinition(id){return railRegistry.find(r=>r.id===id)}
+ function railSupported(r){return !!r&&railCapabilities[r.capability]===true}
+ const railOffsets=new Map();
+ const exactSource=a=>assetId(a?.asset_id)&&assetHex(a?.revision)?a.asset_id+':'+a.revision:null;
+ function uniqueRailRows(rows){
+  const seen=new Set();return rows.filter(a=>{const key=a.revision_id?'production:'+a.revision_id:exactSource(a);
+   if(!key||seen.has(key))return false;seen.add(key);return true})
+ }
+ function searchEvidence(m,concept,strategy){
+  const o=m.observation;if(!exactSource(m)||typeof o?.value!=='string')return false;
+  if(strategy==='speech')return o.predicate==='spoken_text'&&o.value.trim().length>=40;
+  if(!['visible_frame_description','sampled_video_description','sampled_interval_description',
+       'visible_poster_description','sampled_frame_caption_summary','spoken_text'].includes(o.predicate))return false;
+  const text=o.value.toLowerCase();return concept.terms.some(t=>text.includes(t))
+ }
+ async function queryDefinedRail(id,index){
+  const def=railDefinition(id),size=railDefaults.pageSize;
+  if(!railSupported(def))return {rows:[],more:false};
+  if(def.strategy==='stock_review'){
+   let offset=index===0?0:railOffsets.get(id+':'+index);
+   if(offset==null)return {rows:[],more:false};
+   // Recheck the operator's authorized private queue on every page request.
+   let rows=[],next=null;
+   for(let scan=0;scan<4;scan++){
+    const r=await requestBridge('/api/media/private-review-queue?profile=blackbox_stock&limit='+size+'&offset='+offset);
+    rows=uniqueRailRows((r.items||[]).filter(x=>r.profile==='blackbox_stock'&&x.profile==='blackbox_stock'&&
+     ['private','personal'].includes(x.review_scope)&&x.review_state==='private_review_only'&&x.evidence_id&&x.asset)
+     .map(x=>sourceObject({...x.asset,railEvidence:'Private review · rights unknown'})));
+    next=Number.isInteger(r.next_offset)&&r.next_offset>offset?r.next_offset:null;
+    if(rows.length||next===null)break;offset=next
+   }
+   if(next!==null)railOffsets.set(id+':'+(index+1),next);
+   return {rows,more:next!==null}
+  }
+  if(!['hybrid','speech'].includes(def.strategy))return {rows:[],more:false};
+  const concept=railConcepts[def.concept];if(!concept)return {rows:[],more:false};
+  const path='/api/media/search?media_type=video&limit=50&query='+encodeURIComponent(concept.query);
+  const result=await assetCatalog(path,'search:'+path);
+  // RRF is a retrieval rank, not confidence. Require actual matching evidence.
+  const matches=(result.matches||[]).filter(m=>searchEvidence(m,concept,def.strategy))
+   .sort((a,b)=>(Number(b.score)||0)-(Number(a.score)||0)||String(a.node_id||a.asset_id).localeCompare(String(b.node_id||b.asset_id)));
+  const sources=uniqueRailRows(matches.map(m=>sourceObject({asset_id:m.asset_id,revision:m.revision,
+   filename:m.filename,source:m.provider,media_type:'video',duration:m.duration,geometry:m.geometry,
+   observation:m.observation,context:{description:m.observation.value}})));
+  // A compilation inherits relevance only from an exact constituent revision.
+  const ranked=new Map(sources.map((a,i)=>[exactSource(a),i]));
+  let comps=[];
+  if(ranked.size){
+   const saved=await assetCatalog('/api/media/compositions','compositions');
+   comps=(saved.compositions||[]).filter(c=>assetHex(c.revision_id))
+    .map(c=>({c,rank:Math.min(...(c.content?.timeline||[]).map(s=>ranked.get(exactSource(s.source))??Infinity))}))
+    .filter(x=>Number.isFinite(x.rank)).sort((a,b)=>a.rank-b.rank||a.c.revision_id.localeCompare(b.c.revision_id));
+  }
+  const all=uniqueRailRows([...sources.map((a,i)=>({a,rank:i})),...comps.map(x=>({a:productionObject(x.c),rank:x.rank}))]
+   .sort((a,b)=>a.rank-b.rank||Number(!!a.a.revision_id)-Number(!!b.a.revision_id)).map(x=>x.a));
+  return {rows:all.slice(index*size,(index+1)*size),more:all.length>(index+1)*size}
+ }
  function recordPlayed(a){
   const key=assetKey(a);recentAssets.delete(key);recentAssets.set(key,a);
   while(recentAssets.size>24)recentAssets.delete(recentAssets.keys().next().value)
@@ -5432,6 +5532,18 @@ const MediaFirst=(()=>{
  }
  async function assetPage(kind,index,size,q='',method='hybrid'){
   const term=q.trim(),match=n=>!term||String(n||'').toLowerCase().includes(term.toLowerCase());
+  if(kind.startsWith('rail:'))return queryDefinedRail(kind.slice(5),index);
+  if(kind.startsWith('session:')){
+   const groups=await assetCatalog('/api/media/relationships/collections?kind=recording_session_candidate&limit=12','sessions');
+   const group=(groups.relationships||[]).find(g=>g.relationship_id===kind.slice(8));
+   const all=Array.isArray(group?.sources)?[...group.sources].filter(s=>exactSource(s)&&Number.isFinite(s.capture_time_ms))
+    .sort((a,b)=>a.capture_time_ms-b.capture_time_ms||exactSource(a).localeCompare(exactSource(b))):[];
+   const batch=all.slice(index*size,(index+1)*size);
+   const ids=[...new Set(batch.map(s=>s.asset_id).filter(assetId))];
+   const ctx=ids.length?await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.join(','))):{assets:[]};
+    return {rows:uniqueRailRows(batch.flatMap(s=>{const a=(ctx.assets||[]).find(a=>exactSource(a)===exactSource(s));
+    return a&&match(a.filename)?[sourceObject(a)]:[]})),more:all.length>(index+1)*size}
+  }
   if(kind==='recent'){
    const all=[...recentAssets.values()].reverse().filter(a=>match(a.name||a.filename));
    const batch=all.slice(index*size,(index+1)*size),ids=[...new Set(batch.map(a=>a.asset_id).filter(assetId))];
@@ -5445,7 +5557,7 @@ const MediaFirst=(()=>{
    return {rows,more:all.length>(index+1)*size}
   }
   if(kind.startsWith('collection:')){
-   const groups=await assetCatalog('/api/media/relationships/collections?kind=contextual_collection_candidate&limit=3','collections');
+   const groups=await assetCatalog('/api/media/relationships/collections?kind=contextual_collection_candidate&limit=12','collections');
    const group=(groups.relationships||[]).find(g=>g.relationship_id===kind.slice(11));
    const all=Array.isArray(group?.sources)?group.sources:[],batch=all.slice(index*size,(index+1)*size);
    const ids=[...new Set(batch.map(s=>s.asset_id).filter(assetId))];
@@ -5482,19 +5594,22 @@ const MediaFirst=(()=>{
    }
    return {rows:rows.filter(a=>assetId(a.asset_id)&&assetHex(a.revision)),more}
   }
-  if(kind.startsWith('topic:')){
-   const [saved,productions]=await Promise.all([assetCatalog('/api/media/clips','clips'),
+  if(kind.startsWith('topic:')||kind.startsWith('suggested:')){
+   const suggested=kind.startsWith('suggested:'),topic=kind.slice(suggested?10:6);
+   const [saved,productions]=await Promise.all([suggested?assetCatalog('/api/media/interval-suggestions','suggestions'):
+    assetCatalog('/api/media/clips','clips'),
     assetCatalog('/api/media/compositions','compositions')]);
-   const clips=(saved.clips||[]).filter(c=>c.stale===false&&String(c.review_topic||'').trim().toLowerCase()===kind.slice(6)&&
+   const clips=(suggested?saved.suggestions||[]:saved.clips||[]).filter(c=>c.stale===false&&String(c.review_topic||'').trim().toLowerCase()===topic&&
     assetId(c.asset_id)&&assetHex(c.revision)&&Number.isFinite(c.start)&&c.end>c.start);
-   const refs=[...new Map(clips.map(c=>[c.asset_id+':'+c.revision,c])).values()];
+   const refs=[...new Map(clips.map(c=>[c.asset_id+':'+c.revision,c])).values()]
+    .sort((a,b)=>(a.asset_id+':'+a.revision).localeCompare(b.asset_id+':'+b.revision));
    const keys=new Set(refs.map(c=>c.asset_id+':'+c.revision));
    // A production belongs here only when its immutable timeline references a
    // current source with a saved review in this topic.
    const comps=(productions.compositions||[]).filter(c=>assetHex(c.revision_id)&&
-    (c.content?.timeline||[]).some(s=>keys.has(s.source?.asset_id+':'+s.source?.revision))&&match(c.name));
-   const entries=[...refs.map(c=>({kind:'source',c})),...comps.map(c=>({kind:'production',c})),
-    ...clips.filter(c=>match(c.name)).map(c=>({kind:'clip',c}))];
+    (c.content?.timeline||[]).some(s=>keys.has(s.source?.asset_id+':'+s.source?.revision))&&match(c.name))
+    .sort((a,b)=>a.revision_id.localeCompare(b.revision_id));
+   const entries=[...refs.map(c=>({kind:'source',c})),...comps.map(c=>({kind:'production',c}))];
    const batch=entries.slice(index*size,(index+1)*size),ids=[...new Set(batch.filter(e=>e.kind!=='production').map(e=>e.c.asset_id))];
    const ctx=ids.length?await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.join(','))):{assets:[]};
    const rows=batch.flatMap(({kind:k,c})=>{
@@ -5941,6 +6056,7 @@ const MediaFirst=(()=>{
   const clock=Number.isFinite(dur)&&dur>0?Math.floor(dur/60)+':'+String(Math.floor(dur%60)).padStart(2,'0'):'';
   const detail=production?(count?count+' clips':a.sources.length+' sources'):a.kind==='photo'?'Photo':a.kind==='moment'?'Indexed moment':a.kind==='kept'?'Kept interval':'';
   tile.append(el('small','mf-asset-caption',[detail,clock].filter(Boolean).join(' · ')));
+  if(a.railEvidence)tile.append(el('small','mf-asset-caption',a.railEvidence));
   if(a.observation?.coverage&&a.kind!=='kept'){
    const evidence=a.observation.predicate==='spoken_text'?'Matched speech':{evidence_interval:'Indexed interval',continuous_interval:'Indexed interval',sampled_frames:'Sampled evidence',ordered_sampled_frames:'Ordered visual evidence'}[a.observation.coverage];
    if(evidence)tile.append(el('small','mf-asset-caption',evidence))
@@ -6082,43 +6198,87 @@ const MediaFirst=(()=>{
    if(!alive())return;paintPicks();
    requestAnimationFrame(()=>{if(alive())window.scrollTo({top:assetPositions.get(key)||0,behavior:'instant'})})
   }
-  let kinds=assetMode==='spatial'&&assetKind==='all'&&!query?
-    [['recordings','Individual recordings'],['compilations','Compilations'],['rendered','Rendered productions'],['kept','Kept intervals']]:null;
-  if(kinds){
-   if(recentAssets.size)kinds.unshift(['recent','Recently played · this session']);
+  const spatial=assetMode==='spatial'&&assetKind==='all'&&!query;
+  if(spatial){
    const extra=await Promise.allSettled([
-    assetCatalog('/api/media/clips','clips'),
-    assetCatalog('/api/media/relationships/collections?kind=contextual_collection_candidate&limit=3','collections')
+    assetCatalog('/api/media/interval-suggestions','suggestions'),
+    assetCatalog('/api/media/relationships/collections?kind=contextual_collection_candidate&limit=12','collections'),
+    assetCatalog('/api/media/relationships/collections?kind=recording_session_candidate&limit=12','sessions'),
+    railSupported(railDefinition('saved_topic'))?assetCatalog('/api/media/clips','clips'):Promise.resolve({clips:[]})
    ]);
    if(!alive())return;
-   const clips=extra[0].status==='fulfilled'?extra[0].value.clips||[]:[];
+   const clips=extra[0].status==='fulfilled'?extra[0].value.suggestions||[]:[];
    const groups=extra[1].status==='fulfilled'?extra[1].value.relationships||[]:[];
-   for(const topic of discoveryTopics(clips).slice(0,3))kinds.push(['topic:'+topic.label.toLowerCase(),'Kept · '+topic.label]);
-   for(const group of groups)if(assetHex(group.relationship_id)&&Array.isArray(group.sources)&&group.sources.length)
-    kinds.push(['collection:'+group.relationship_id,'Evidence collection · '+(group.title||group.query||'Saved group')]);
-   await Promise.all(kinds.map(async ([kind,label])=>{
-    const section=el('section','mf-asset-rail');section.dataset.kind=kind;
+   const topics=discoveryTopics(clips).filter(t=>t.label.toLowerCase()!=='described footage').slice(0,6);
+   const savedTopics=extra[3].status==='fulfilled'?discoveryTopics(extra[3].value.clips||[]).slice(0,6):[];
+   const claimed=new Set();
+   const savedDefinitions=savedTopics.map(topic=>{
+    const configured=railRegistry.find(r=>r.concept&&!claimed.has(r.id)&&
+     railConcepts[r.concept]?.topics.includes(topic.label.toLowerCase()));
+    if(configured)claimed.add(configured.id);
+    return {...railDefinition('saved_topic'),kind:'topic:'+topic.label.toLowerCase(),
+     title:configured?.title||topic.label,priority:configured?.priority??200,minimum:railDefaults.minimum}
+   });
+   const topicDefinitions=topics.map(topic=>{
+    return {...railDefinition('suggested_topic'),kind:'suggested:'+topic.label.toLowerCase(),
+     title:'Suggested · '+topic.label,minimum:railDefaults.minimum}
+   });
+   const definitions=railRegistry.filter(r=>!r.parameterized&&railSupported(r)&&!claimed.has(r.id)).map(r=>({
+    ...r,kind:'rail:'+r.id,minimum:r.min??railDefaults.minimum
+   }));
+   if(railSupported(railDefinition('suggested_topic'))){
+    definitions.push(...savedDefinitions,...topicDefinitions)
+   }
+   if(railSupported(railDefinition('evidence_collection'))){
+    for(const group of groups)if(assetHex(group.relationship_id)&&Array.isArray(group.sources)&&group.sources.length)
+     definitions.push({...railDefinition('evidence_collection'),kind:'collection:'+group.relationship_id,
+      title:group.title||group.query||'Evidence collection',minimum:railDefaults.minimum})
+   }
+   if(railSupported(railDefinition('session'))&&extra[2].status==='fulfilled'){
+    for(const group of extra[2].value.relationships||[])if(group.kind==='recording_session_candidate'&&
+     assetHex(group.relationship_id)&&Array.isArray(group.sources)&&group.sources.length&&Number.isFinite(group.start_ms)){
+     const date=new Date(group.start_ms);if(!Number.isFinite(date.getTime()))continue;
+     definitions.push({...railDefinition('session'),kind:'session:'+group.relationship_id,
+      title:'Recording session · '+date.toLocaleDateString(),minimum:railDefaults.minimum})
+    }
+   }
+   const sections=[],empty=el('p','mf-muted','No eligible rails are available. Search or switch to grid browsing.');
+   empty.hidden=true;
+   const updateEmpty=()=>{empty.hidden=!sections.length||!sections.every(s=>s.hidden)};
+   const observer=new IntersectionObserver(entries=>{
+    for(const entry of entries)if(entry.isIntersecting){observer.unobserve(entry.target);entry.target.loadRail?.()}
+   },{rootMargin:'80px 0px'});
+   for(const def of definitions.sort((a,b)=>a.priority-b.priority)){
+    const kind=def.kind,label=def.title,section=el('section','mf-asset-rail');section.dataset.kind=kind;section.dataset.loading='true';
     const head=el('div','mf-rail-heading'),all=button('View all ›',()=>changeAssets(()=>{assetKind=kind;assetMode='grid';page=0}),'mf-link');
     const nav=el('div','mf-rail-pages');head.append(el('h2','',label),all);section.append(head);browser.append(section);
-    const rail=el('div','mf-rail-scroll');rail.dataset.rail=kind;rail.tabIndex=0;rail.setAttribute('aria-label',label);
-    const state=railWindows.get(kind)||{page:0,left:0};section.append(rail);
-    let index=state.page;
+    const rail=el('div','mf-rail-scroll');rail.dataset.rail=kind;rail.tabIndex=0;rail.setAttribute('aria-label',label);section.append(rail);
+    let index=railWindows.get(kind)?.page||0,loading=false;
     async function load(){
-     nav.replaceChildren();try{
-      const result=await assetPage(kind,index,8,query,assetSearch);if(!alive())return;
+     if(loading||!alive())return;loading=true;nav.replaceChildren();
+     try{
+      const result=await assetPage(kind,index,railDefaults.pageSize,query,assetSearch);if(!alive())return;
+      const rows=uniqueRailRows(result.rows);
       discardAssets(rail);rail.dataset.page=String(index);
-      for(const a of result.rows)mount(rail,a);
-      section.hidden=!result.rows.length&&index===0;
-      const prev=button('Previous',()=>{index--;void load()}),next=button('More',()=>{index++;void load()});
+      for(const a of rows)mount(rail,a);
+      section.hidden=rows.length<(index===0?(def.minimum??railDefaults.minimum):1);
+      delete section.dataset.loading;
+      const prev=button('Previous',()=>{if(!loading){index--;void load()}}),next=button('More',()=>{if(!loading){index++;void load()}});
       prev.setAttribute('aria-label','Previous '+label.toLowerCase());next.setAttribute('aria-label','More '+label.toLowerCase());
       prev.disabled=index===0;next.disabled=!result.more;nav.append(prev,next);nav.hidden=prev.disabled&&next.disabled;rail.append(nav);
       rail.scrollLeft=railWindows.get(kind)?.page===index?(railWindows.get(kind)?.left||0):0;
       railWindows.set(kind,{page:index,left:rail.scrollLeft});
       rail.onscroll=()=>railWindows.set(kind,{page:index,left:rail.scrollLeft})
-     }catch(e){if(alive())status(rail,'Context unavailable · '+e.message)}
+     }catch(e){if(alive()){discardAssets(rail);rail.replaceChildren();section.hidden=true}}
+     finally{loading=false;if(alive())updateEmpty()}
     }
-    await load()
-   }));
+    sections.push(section);section.loadRail=()=>void load();observer.observe(section)
+   }
+   browser.append(empty);
+   // Disconnect observers when this browser is replaced.
+   const cleanup=new MutationObserver(()=>{if(!browser.isConnected){observer.disconnect();cleanup.disconnect()}});
+   cleanup.observe(content,{childList:true});
+
   }else{
    const grid=el('div','mf-grid'),info=status(browser,'Loading assets…');browser.append(grid);
    try{
