@@ -119,6 +119,7 @@ workflow. Composition still requires the existing explicit sequence actions.
 Signing out or losing the operator session closes playback.
 
 **VIS-10:** Portfolio now uses the workspace shell and photographic grid.
+The cumulative pre-VIS-10 visual reference remains commit `7b7fd75`.
 The existing inventory controls, search, collection selection, pagination,
 export, import and earnings remain backed by the original contracts. Only
 Portfolio receives new visual checks; all prior baselines remain available.
@@ -161,6 +162,8 @@ at zero and holds its final frame until the full sheet loops. The mobile and
 desktop GIF contacts accompany individual GIFs, static storyboards, native frames
 and a commit/route/fixture manifest. No production media is accessed. The
 backdrop and expansion views intentionally share the same interaction capture.
+Contact sheets use a shared palette and changed-region encoding to reduce
+mobile transfer size while retaining the sampled clock.
 
 VIS-09 regression: a detached dock tile previously retained its catalog title
 at the session plane's zero-size origin, leaking text over Library. Hide

@@ -97,6 +97,13 @@ def package_demos(frames, out, head):
         label_h, header, gap = 48, 60, 8
         duration = max(r[3] for r in recordings.values())
         clock = max(2, int(duration * fps) + 1)
+        # One palette lets GIF encoders store only changed regions between frames.
+        swatches = Image.new('RGB', (160 * 3, 120 * 6))
+        for i, (folder, samples, times, length, _, _) in enumerate(recordings.values()):
+            for j, sample in enumerate((samples[0], samples[-1])):
+                im = Image.open(folder / sample['file']).convert('RGB')
+                swatches.paste(im.resize((160, 120)), ((i % 3)*160, (i // 3 * 2 + j)*120))
+        palette = swatches.quantize(colors=256)
         composite = []
         cache = {}
         for tick in range(clock):
@@ -118,10 +125,10 @@ def package_demos(frames, out, head):
                 draw.text((x+3, y+1), label, font=font, fill='white')
                 draw.text((x+3, y+22), route, font=small_font, fill='#c9d6d0')
                 canvas.paste(cache[name][1], (x, y+label_h))
-            composite.append(canvas.quantize(colors=128))
+            composite.append(canvas.quantize(palette=palette, dither=Image.Dither.NONE))
         dest = out / f'{device}-animated-contact.gif'
         composite[0].save(dest, save_all=True, append_images=composite[1:],
-            duration=round(1000/fps), loop=0, optimize=False, disposal=2)
+            duration=round(1000/fps), loop=0, optimize=True, disposal=1)
         entries.append(dict(kind='animated-contact', device=device, viewport=list(native),
             file=dest.name, fps=fps, duration_seconds=clock/fps, commit=head,
             timing='shared clock; final frame held until loop'))

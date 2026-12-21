@@ -225,7 +225,7 @@ def test_vis10_dense_evidence(photo_playback, device, size):
         expect(page.locator('#mf-session-layer .mf-tile-title')).to_be_hidden()
         page.wait_for_timeout(400)
         navigate(page, 'Projects')
-    record('browsing-docked', 'Library → Projects / docked playback', browse, 450)
+    record('browsing-docked', 'Library to Projects / docked playback', browse, 450)
     record('restoration', 'Projects / restore player',
            lambda: page.get_by_role('button', name='Restore player').click(), 450)
     record('dismissal', 'Projects / close preview',
