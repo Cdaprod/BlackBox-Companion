@@ -118,12 +118,16 @@ or Add to project action transfers a source session into the corresponding
 workflow. Composition still requires the existing explicit sequence actions.
 Signing out or losing the operator session closes playback.
 
-**VIS-10, identified migration work:** Portfolio currently opens the legacy
-navy shell and its existing portfolio operations. This is an intentional
-compatibility route, not a regression in the Assets presentation. Migrate its
-presentation only under a separate visual contract, preserving commercial
-submission and earnings responsibilities. Do not infer that Portfolio is
-already on the shared media workspace.
+**VIS-10:** Portfolio now uses the workspace shell and photographic grid.
+The existing inventory controls, search, collection selection, pagination,
+export, import and earnings remain backed by the original contracts. Only
+Portfolio receives new visual checks; all prior baselines remain available.
+The primary tabs remain Home, Assets, Library, Projects and Portfolio.
+Portfolio checks use low resolution color features in
+`tests/portfolio-visual-signatures.json` plus browser interaction assertions.
+These detect broad visual changes; inspect native captures for fine detail.
+The local reference captures were reviewed, but are not committed because the
+source review tool does not inspect binary files.
 
 The Assets photographic surface is the intended shared presentation language
 for future Home, Library, Projects and Discovery refinement. Adoption requires
@@ -139,7 +143,7 @@ and image hashes. Native viewport images and labeled PNG sheets contain current
 populated offline captures only. Protected baselines remain in
 `tests/visual-baselines`; they are never substituted for current screenshots.
 The fixture uses local photographs and mocked authenticated API responses, not
-production media. Portfolio captures show the legacy shell. Delivery shows
+production media. Portfolio captures show the migrated shell. Delivery shows
 source artwork, not a validated rendered output.
 
 Use `--demos` to add separately labeled mobile and desktop GIFs, chronological
@@ -147,3 +151,18 @@ PNG storyboards and native screenshot frames for the nine VIS-09 interactions.
 The playback fixtures are locally generated from the repository photographs;
 the deterministic test-pattern fixture remains separate. GIF timing is sampled
 for review and does not establish physical device or production acceptance.
+
+### Animated review contacts
+
+Run `python tests/package_visual_review.py --output /absolute/review --demos`
+from a clean committed checkout. Chromium compositor captures are timestamped
+and sampled on a shared 20 fps clock. Each of the nine labeled viewports starts
+at zero and holds its final frame until the full sheet loops. The mobile and
+desktop GIF contacts accompany individual GIFs, static storyboards, native frames
+and a commit/route/fixture manifest. No production media is accessed. The
+backdrop and expansion views intentionally share the same interaction capture.
+
+VIS-09 regression: a detached dock tile previously retained its catalog title
+at the session plane's zero-size origin, leaking text over Library. Hide
+catalog-only descendants and origin artwork on the detached plane; the
+popover player remains visible and owns the same video element.

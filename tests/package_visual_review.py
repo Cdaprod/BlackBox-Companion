@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import bisect
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -20,7 +21,7 @@ SURFACES = {
     'assets': ('Media workspace / Assets', 'Spatial catalog; resting artwork'),
     'library': ('Media workspace / Library', 'Photographic grid'),
     'projects': ('Media workspace / Projects', 'Saved compilation grid'),
-    'portfolio': ('Legacy / Portfolio', 'Submitted content; legacy shell'),
+    'portfolio': ('Media workspace / Portfolio', 'Submitted content and earnings'),
     'discovery': ('Home / Create a production', 'Contextual discovery grid'),
     'review': ('Discovery / Review interval', 'Selected source interval'),
     'composition': ('Review / Add to project', 'Two source draft in editor'),
@@ -37,7 +38,7 @@ def digest(path):
 
 
 def package_demos(frames, out, head):
-    """Keep native frames; GIFs and three-frame sheets are accessible derivatives."""
+    """Package compositor recordings on one clock, retaining native evidence."""
     labels = {
         'resting': 'Resting artwork to inline', 'inline': 'Inline playback',
         'expansion': 'Shared element expansion', 'backdrop': 'Backdrop during expansion',
@@ -46,21 +47,34 @@ def package_demos(frames, out, head):
     }
     entries = []
     font = ImageFont.load_default(size=16)
+    small_font = ImageFont.load_default(size=13)
+    fps = 20
     for device in ('mobile', 'desktop'):
+        recordings = {}
         for name, label in labels.items():
-            paths = sorted((frames / device / name).glob('*.png'))
-            if not paths:
-                raise ValueError(f'Missing demo: {device}/{name}')
-            images = [Image.open(p).convert('RGB') for p in paths]
-            native = images[0].size
+            folder = frames / device / name
+            timing = json.loads((folder / 'frames.json').read_text())
+            samples = timing['frames']
+            if not samples:
+                raise ValueError(f'Empty recording: {folder}')
+            times = [0.0] + [float(f['time']) for f in samples[1:]]
+            if times != sorted(times):
+                raise ValueError(f'Nonmonotonic recording: {folder}')
+            native = Image.open(folder / samples[0]['file']).size
+            recordings[name] = (folder, samples, times, float(timing['duration']), timing['route'], native)
             dest = out / 'demonstrations' / device
             dest.mkdir(parents=True, exist_ok=True)
             width = 390 if device == 'mobile' else 800
             height = round(native[1] * width / native[0])
-            small = [im.resize((width, height), Image.Resampling.LANCZOS) for im in images]
+            # A uniform clock preserves elapsed time even when CDP omits unchanged frames.
+            def frame_at(t):
+                index = max(0, bisect.bisect_right(times, t) - 1)
+                return Image.open(folder / samples[index]['file']).convert('RGB')
+            count = max(2, int(float(timing['duration']) * fps) + 1)
+            small = [frame_at(i / fps).resize((width, height), Image.Resampling.LANCZOS)
+                     .quantize(colors=128) for i in range(count)]
             small[0].save(dest / (name + '.gif'), save_all=True, append_images=small[1:],
-                          duration=90 if name in ('expansion', 'backdrop', 'docking', 'restoration') else 600,
-                          loop=0, optimize=False)
+                          duration=round(1000 / fps), loop=0, optimize=False, disposal=2)
             chosen = sorted(set([0, len(small)//2, len(small)-1]))
             sheet = Image.new('RGB', (width * len(chosen), height + 48), '#202624')
             draw = ImageDraw.Draw(sheet)
@@ -73,7 +87,44 @@ def package_demos(frames, out, head):
                 gif=str((dest / (name+'.gif')).relative_to(out)),
                 storyboard=str((dest / (name+'.png')).relative_to(out)),
                 native_frames=str((frames / device / name).relative_to(out)),
+                route=timing['route'], label=label, captured_frames=len(samples),
+                duration_seconds=timing['duration'],
                 fixture='locally generated photographic video; mocked authorized previews'))
+        # Every cell starts at t=0. Shorter recordings hold their last frame.
+        cell_w = 300 if device == 'mobile' else 480
+        native = next(iter(recordings.values()))[-1]
+        cell_h = round(cell_w * native[1] / native[0])
+        label_h, header, gap = 48, 60, 8
+        duration = max(r[3] for r in recordings.values())
+        clock = max(2, int(duration * fps) + 1)
+        composite = []
+        cache = {}
+        for tick in range(clock):
+            canvas = Image.new('RGB', (cell_w * 3 + gap * 4,
+                header + (cell_h + label_h) * 3 + gap * 4), '#202624')
+            draw = ImageDraw.Draw(canvas)
+            draw.text((gap, 3), f'{device.title()} | {native[0]}x{native[1]} | {fps} fps',
+                      font=font, fill='white')
+            draw.text((gap, 23), f'Commit {head} | {tick/fps:.2f}s',
+                      font=small_font, fill='#c9d6d0')
+            for i, (name, label) in enumerate(labels.items()):
+                folder, samples, times, _, route, _ = recordings[name]
+                index = max(0, bisect.bisect_right(times, tick / fps) - 1)
+                if name not in cache or cache[name][0] != index:
+                    im = Image.open(folder / samples[index]['file']).convert('RGB')
+                    cache[name] = (index, im.resize((cell_w, cell_h), Image.Resampling.LANCZOS))
+                x = gap + (i % 3) * (cell_w + gap)
+                y = header + gap + (i // 3) * (cell_h + label_h + gap)
+                draw.text((x+3, y+1), label, font=font, fill='white')
+                draw.text((x+3, y+22), route, font=small_font, fill='#c9d6d0')
+                canvas.paste(cache[name][1], (x, y+label_h))
+            composite.append(canvas.quantize(colors=128))
+        dest = out / f'{device}-animated-contact.gif'
+        composite[0].save(dest, save_all=True, append_images=composite[1:],
+            duration=round(1000/fps), loop=0, optimize=False, disposal=2)
+        entries.append(dict(kind='animated-contact', device=device, viewport=list(native),
+            file=dest.name, fps=fps, duration_seconds=clock/fps, commit=head,
+            timing='shared clock; final frame held until loop'))
     return entries
 
 
@@ -87,11 +138,14 @@ def main():
     head = git('rev-parse', 'HEAD')
     if git('diff', '--name-only', 'HEAD', '--', 'blackbox-portable-dashboard.html',
            'tests/test_visual_contracts.py', 'tests/test_media_first_browser.py',
+           'tests/test_vis09.py', 'tests/package_visual_review.py',
            'tests/fixtures/vis-photography'):
         raise SystemExit('Capture source differs from HEAD')
     if a.raw and a.revision != head:
         raise SystemExit('Raw capture revision must equal HEAD')
     out = a.output.resolve()
+    if out.exists() and any(out.iterdir()):
+        raise SystemExit('Use an empty output directory to avoid mixing revisions')
     out.mkdir(parents=True, exist_ok=True)
     raw = a.raw
     if not raw:
@@ -147,7 +201,7 @@ def main():
         env.pop('VIS_CAPTURE_OUTPUT', None)
         env.pop('VIS_RECORD_DIR', None)
         subprocess.run([sys.executable, '-m', 'pytest', '-q',
-                        'tests/test_vis09.py::test_vis09_interaction_evidence'],
+                        'tests/test_vis09.py::test_vis10_dense_evidence'],
                        cwd=ROOT, env=env, check=True)
         manifest['demonstrations'] = package_demos(frames, out, head)
     (out/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')

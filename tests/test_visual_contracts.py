@@ -19,6 +19,17 @@ CAPTURE = os.environ.get('VIS_BASELINE_CAPTURE', '')
 PHOTO_BASE = BASE.parent / 'vis-03'
 PHOTO_CAPTURE = os.environ.get('VIS_POPULATED_CAPTURE', '')
 PHOTOS = Path(__file__).resolve().parent / 'fixtures' / 'vis-photography'
+PORTFOLIO_SIGNATURES = Path(__file__).resolve().parent / 'portfolio-visual-signatures.json'
+
+
+def portfolio_signature(data, key):
+    """Compare low resolution color features without storing binary screenshots."""
+    actual = Image.open(BytesIO(data)).convert('RGB').resize((16, 24), Image.Resampling.BOX)
+    expected = json.loads(PORTFOLIO_SIGNATURES.read_text())[key]
+    differences = [max(abs(a - b) for a, b in zip(pixel, target))
+                   for pixel, target in zip(actual.getdata(), expected)]
+    assert sum(differences) / len(differences) < 5, f'{key}: visual signature changed'
+    assert sum(d > 18 for d in differences) / len(differences) < .05, f'{key}: visual regions changed'
 
 
 @pytest.fixture
@@ -83,6 +94,9 @@ def photo_snapshot(page, device, name):
         dest = Path(output) / 'populated' / device / (name + '.png')
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
+    if name in ('portfolio', 'portfolio-inventory'):
+        portfolio_signature(data, f'{device}/{name}')
+        return
     base = PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04'
     path = base / device / (('assets-photo' if name == 'assets' and base.name == 'vis-04' else name) + '.png')
     if PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
@@ -121,11 +135,11 @@ def test_populated_surfaces(photo_surface):
         page.locator('#view-media-first .mf-menu summary').click()
         page.locator('#view-media-first [data-view="portfolio"]').click()
         page.locator('#inventory-search').click()
-        expect(page.get_by_text('Coffee study', exact=True)).to_be_visible()
+        expect(page.get_by_text('Coffee study', exact=True).first).to_be_visible()
         photo_snapshot(page, device, 'portfolio')
-        page.get_by_text('Coffee study', exact=True).scroll_into_view_if_needed()
+        page.get_by_text('Coffee study', exact=True).first.scroll_into_view_if_needed()
         photo_snapshot(page, device, 'portfolio-inventory')
-        page.locator('[data-view="media-first"]').click()
+        navigate(page, 'Home')
         page.get_by_role('button', name='Create a production').click()
         expect(page.get_by_role('heading', name='Discover footage')).to_be_visible()
         photo_snapshot(page, device, 'discovery')
@@ -171,6 +185,9 @@ def snapshot(page, device, name):
         capture = Path(output) / device / (name + '.png')
         capture.parent.mkdir(parents=True, exist_ok=True)
         capture.write_bytes(data)
+    if name == 'portfolio':
+        portfolio_signature(data, f'protected/{device}/{name}')
+        return
     if CAPTURE == '1' or CAPTURE == name:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -199,7 +216,7 @@ def test_protected_surfaces(surface):
         page.locator('#view-media-first [data-view="portfolio"]').click()
         expect(page.locator('#view-portfolio')).to_be_visible()
         snapshot(page, device, 'portfolio')
-        page.locator('[data-view="media-first"]').click()
+        navigate(page, 'Home')
         page.get_by_role('button', name='Create a production').click()
         expect(page.get_by_role('heading', name='Discover footage')).to_be_visible()
         snapshot(page, device, 'discovery')

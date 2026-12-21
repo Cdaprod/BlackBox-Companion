@@ -67,6 +67,7 @@ def test_dock_navigation_and_editorial_handoff(photo_playback):
     for destination in ('Home', 'Library', 'Projects', 'Assets'):
         navigate(page, destination)
         expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
+        assert page.locator('#mf-session-layer .mf-tile-title:visible').count() == 0
         assert page.evaluate("""() => {
           const v=document.querySelector('.mf-spatial-player video');
           return v===window.originalVideo && v.currentSrc===window.originalSrc;
@@ -77,7 +78,7 @@ def test_dock_navigation_and_editorial_handoff(photo_playback):
     expect(page.locator('#view-portfolio')).to_be_visible()
     expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
     assert page.evaluate("document.querySelector('.mf-spatial-player video') === window.originalVideo")
-    page.locator('[data-view="media-first"]').click()
+    navigate(page, 'Home')
     page.get_by_role('button', name='Restore player').click()
     page.get_by_role('button', name='Media actions').click()
     page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
@@ -154,4 +155,111 @@ def test_vis09_interaction_evidence(photo_playback, device, size):
         }""", timeout=8000)
         page.evaluate("window.firstSequenceSrc=window.sequenceVideo.currentSrc")
         demo_frame(page, device, 'cross-source')
+    assert not errors
+
+
+@pytest.mark.parametrize('device,size', [('mobile', (390, 844)), ('desktop', (1440, 900))])
+def test_vis10_dense_evidence(photo_playback, device, size):
+    """Capture actual Chromium compositor frames for the revision review clock."""
+    if not os.getenv('VIS09_DEMO_DIR'):
+        pytest.skip('Set VIS09_DEMO_DIR to capture interaction evidence')
+    import base64
+    import json
+    import shutil
+    import time
+    page, errors = photo_playback
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.emulate_media(reduced_motion='no-preference')
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    navigate(page, 'Assets')
+    tile = page.locator('.mf-catalog-artwork .mf-tile').first
+    tile.locator('img[src]').first.wait_for()
+    tile.scroll_into_view_if_needed()
+
+    def record(name, route, action, duration):
+        folder = Path(os.environ['VIS09_DEMO_DIR']) / device / name
+        folder.mkdir(parents=True, exist_ok=True)
+        frames = []
+        initial = page.screenshot(animations='allow', caret='hide')
+        start = time.monotonic()
+        epoch = time.time()
+        def save(data, suffix, at=None):
+            filename = f'{len(frames):05d}.{suffix}'
+            (folder / filename).write_bytes(data)
+            t = time.monotonic() - start if at is None else at
+            frames.append({'file': filename, 'time': max(0, t, frames[-1]['time'] if frames else 0)})
+        save(initial, 'png', 0)
+        cdp = page.context.new_cdp_session(page)
+        def frame(event):
+            save(base64.b64decode(event['data']), 'jpg', event.get('metadata', {}).get('timestamp', time.time()) - epoch)
+            cdp.send('Page.screencastFrameAck', {'sessionId': event['sessionId']})
+        cdp.on('Page.screencastFrame', frame)
+        cdp.send('Page.startScreencast', {'format': 'jpeg', 'quality': 90,
+            'maxWidth': size[0], 'maxHeight': size[1], 'everyNthFrame': 1})
+        action()
+        page.wait_for_timeout(duration)
+        cdp.send('Page.stopScreencast')
+        cdp.detach()
+        save(page.screenshot(animations='allow', caret='hide'), 'png')
+        (folder / 'frames.json').write_text(json.dumps(
+            {'route': route, 'duration': time.monotonic() - start, 'frames': frames}))
+
+    record('resting', 'Assets / resting artwork', lambda: None, 300)
+    record('inline', 'Assets / inline playback', lambda: tile.locator('.media-visual').click(), 800)
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    record('expansion', 'Assets / expand player',
+           lambda: page.get_by_role('button', name='Expand video').click(), 450)
+    base = Path(os.environ['VIS09_DEMO_DIR']) / device
+    shutil.copytree(base / 'expansion', base / 'backdrop', dirs_exist_ok=True)
+    import json
+    backdrop = base / 'backdrop' / 'frames.json'
+    timing = json.loads(backdrop.read_text())
+    timing['route'] = 'Assets / backdrop during expansion'
+    backdrop.write_text(json.dumps(timing))
+    record('docking', 'Assets / minimize player',
+           lambda: page.get_by_role('button', name='Minimize player').click(), 450)
+    def browse():
+        navigate(page, 'Library')
+        expect(page.locator('#mf-session-layer .mf-tile-title')).to_be_hidden()
+        page.wait_for_timeout(400)
+        navigate(page, 'Projects')
+    record('browsing-docked', 'Library → Projects / docked playback', browse, 450)
+    record('restoration', 'Projects / restore player',
+           lambda: page.get_by_role('button', name='Restore player').click(), 450)
+    record('dismissal', 'Projects / close preview',
+           lambda: page.get_by_role('button', name='Close preview').click(), 350)
+    tile = page.locator('.mf-production-card').first
+    record('cross-source', 'Projects / four-source composition playback',
+           lambda: tile.locator('.media-visual').click(), 4500)
+    assert not errors
+
+
+def test_portfolio_workspace_and_dock(photo_playback):
+    page, errors = photo_playback
+    requests = []
+    page.on('request', lambda r: requests.append(r.url))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    navigate(page, 'Assets')
+    page.locator('.mf-catalog-artwork .mf-tile .media-visual').first.click()
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    page.get_by_role('button', name='Expand video').click()
+    page.get_by_role('button', name='Minimize player').click()
+    navigate(page, 'Library')
+    expect(page.locator('#mf-session-layer .mf-tile-title')).to_be_hidden()
+    page.locator('.mf-app-nav').get_by_role('button', name='Portfolio').click()
+    expect(page.locator('#view-media-first[data-stage=portfolio] #view-portfolio')).to_be_visible()
+    expect(page.locator('.mf-app-nav button')).to_have_count(5)
+    expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
+    page.locator('#inventory-collection').select_option('workspace')
+    page.locator('#inventory-query').fill('coffee')
+    page.locator('#inventory-search').click()
+    expect(page.locator('#inventory-results .portfolio-art-label').first).to_be_visible()
+    assert any('/api/inventory?' in url and 'collection=workspace' in url and 'query=coffee' in url
+               for url in requests)
+    page.locator('.mf-app-nav').get_by_role('button', name='Home').click()
+    expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
     assert not errors
