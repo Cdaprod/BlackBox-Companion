@@ -5532,7 +5532,7 @@ const MediaFirst=(()=>{
   deduplicateBy:'asset_revision',tieBreak:'identity_asc'});
  const railRegistry=Object.freeze([
   {id:'played_session',title:'Played this session',strategy:'activity',capability:'session_playback',priority:5,sort:'last_played_desc',min:1},
-  {id:'saved_productions',title:'Saved productions',strategy:'editorial',capability:'saved_productions',priority:15,sort:'saved_order',min:1},
+  {id:'saved_productions',title:'Saved productions',strategy:'editorial',capability:'saved_productions',priority:85,sort:'saved_order'},
   {id:'continue_watching',title:'Continue watching',strategy:'activity',capability:'durable_playback',priority:10,sort:'last_played_desc',predicate:'unfinished'},
   {id:'recently_added',title:'Recently added',strategy:'metadata',capability:'import_history',priority:20,sort:'imported_desc'},
   {id:'favorites',title:'Favorites',strategy:'collection',capability:'favorites',priority:30,sort:'membership_added_desc'},

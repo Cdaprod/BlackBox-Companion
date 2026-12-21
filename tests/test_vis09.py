@@ -127,6 +127,14 @@ def multidirectional_fixture(page):
     page.route('**/api/assets/*/thumbnail?*', thumbnail)
     page.route('**/api/media/search?*', search)
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
+    productions = [dict(name=f'Saved study {i}', revision_id=f'{i+100:064x}',
+                        content=dict(duration=4000000, timeline=[
+                            dict(source=dict(asset_id=a['asset_id'], revision=REV),
+                                 source_interval=dict(start=0, end=1000000),
+                                 timeline_start=j*1000000, duration=1000000)
+                            for j, a in enumerate(assets[i:i+4])]))
+                   for i in (1, 5)]
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': productions}))
     group = dict(relationship_id='d'*64, kind='recording_session_candidate', start_ms=1700000000000,
                  sources=[dict(asset_id=a['asset_id'], revision=REV,
                                capture_time_ms=1700000000000+i*1000)
@@ -156,7 +164,7 @@ def test_assets_distinct_spatial_rails(photo_playback):
     assert nature.locator('.mf-tile').count() <= 24
     production = page.locator('[data-rail="rail:saved_productions"]')
     production.scroll_into_view_if_needed()
-    expect(production.locator('.mf-tile')).to_have_count(1)
+    expect(production.locator('.mf-tile')).to_have_count(2)
     first = workshop.locator('.mf-tile').first
     first.locator('.media-visual').click()
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
