@@ -146,9 +146,12 @@ def test_vis09_interaction_evidence(photo_playback, device, size):
     # The sequence reuses the video element as its authorized source changes.
     video = page.locator('.mf-production-card video')
     video.evaluate('(v) => {window.sequenceVideo=v;window.firstSequenceSrc=v.currentSrc}')
-    page.wait_for_function("""() => {
-      const v=document.querySelector('.mf-production-card video');
-      return v && v === window.sequenceVideo && v.currentSrc && v.currentSrc !== window.firstSequenceSrc
-    }""", timeout=8000)
-    demo_frame(page, device, 'cross-source')
+    for _ in range(3):
+        page.wait_for_function("""() => {
+          const v=document.querySelector('.mf-production-card video');
+          return v && v === window.sequenceVideo && v.currentSrc && v.currentSrc !== window.firstSequenceSrc
+            && v.readyState >= 2
+        }""", timeout=8000)
+        page.evaluate("window.firstSequenceSrc=window.sequenceVideo.currentSrc")
+        demo_frame(page, device, 'cross-source')
     assert not errors

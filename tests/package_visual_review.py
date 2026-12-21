@@ -59,7 +59,8 @@ def package_demos(frames, out, head):
             height = round(native[1] * width / native[0])
             small = [im.resize((width, height), Image.Resampling.LANCZOS) for im in images]
             small[0].save(dest / (name + '.gif'), save_all=True, append_images=small[1:],
-                          duration=180, loop=0, optimize=False)
+                          duration=90 if name in ('expansion', 'backdrop', 'docking', 'restoration') else 600,
+                          loop=0, optimize=False)
             chosen = sorted(set([0, len(small)//2, len(small)-1]))
             sheet = Image.new('RGB', (width * len(chosen), height + 48), '#202624')
             draw = ImageDraw.Draw(sheet)
