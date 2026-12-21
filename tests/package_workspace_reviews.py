@@ -16,17 +16,27 @@ from PIL import Image, ImageDraw, ImageFont
 from package_visual_review import ROOT, git, digest
 
 SCENES = {
-    'home': ['creative-intent', 'library-entry', 'resume-project'],
+    'home': ['home-overview', 'creative-intent', 'library-entry', 'resume-project'],
     'assets': ['spatial-browse', 'rail-navigation', 'preview-and-dock', 'restore'],
-    'library': ['curated-references', 'return-to-media', 'return-to-timeline'],
-    'projects': ['open-revision', 'scrub-split-reorder-zoom', 'trim-and-insert',
+    'library': ['library-overview', 'curated-references', 'return-to-media', 'return-to-timeline'],
+    'projects': ['projects-overview', 'open-revision', 'scrub-split-reorder-zoom', 'trim-and-insert',
                  'switch-and-restore', 'prepare-delivery'],
-    'portfolio': ['inventory-search', 'local-lifecycle', 'delivery-handoff'],
+    'portfolio': ['portfolio-overview', 'inventory-search', 'local-lifecycle', 'delivery-handoff'],
 }
 SIZES = {'mobile': (390, 844), 'desktop': (1440, 900)}
+# Prefer a settled view of the tab itself for the static contact, even when
+# the recorded action ends in another workspace.
+OVERVIEWS = {
+    'home': ('home-overview', -1),
+    'assets': ('spatial-browse', -1),
+    'library': ('library-overview', -1),
+    'projects': ('projects-overview', -1),
+    'portfolio': ('portfolio-overview', -1),
+}
 
 
-def package(out, head):
+def package(out, head, capture_root=None):
+    capture_root = capture_root or out / 'capture'
     font = ImageFont.load_default(size=16)
     small = ImageFont.load_default(size=13)
     manifest = dict(commit=head, fixture='offline photographic fixtures; mocked authorized APIs',
@@ -39,7 +49,7 @@ def package(out, head):
         for device, size in SIZES.items():
             recordings = []
             for scene in scenes:
-                folder = out / 'capture' / device / tab / scene
+                folder = capture_root / device / tab / scene
                 timing = json.loads((folder / 'frames.json').read_text())
                 samples = timing['frames']
                 times = [float(s['time']) for s in samples]
@@ -58,13 +68,15 @@ def package(out, head):
             gap, header, label = 8, 56, 27
             dimensions = (cols*(width+gap)+gap, header+rows*(height+label+gap)+gap)
 
-            def sheet(images, tick=None):
-                canvas = Image.new('RGB', dimensions, '#202624')
+            def sheet(images, tick=None, captions=None):
+                captions = captions or scenes
+                height_needed = header+((len(images)+cols-1)//cols)*(height+label+gap)+gap
+                canvas = Image.new('RGB', (dimensions[0], height_needed), '#202624')
                 draw = ImageDraw.Draw(canvas)
                 draw.text((gap, 3), f'{tab.title()} | {device} {size[0]}x{size[1]}', font=font, fill='white')
                 draw.text((gap, 24), f'{head}'+(f' | {tick:.2f}s' if tick is not None else ' | final states'),
                           font=small, fill='#c9d6d0')
-                for i, (scene, im) in enumerate(zip(scenes, images)):
+                for i, (scene, im) in enumerate(zip(captions, images)):
                     x = gap+(i % cols)*(width+gap)
                     y = header+(i // cols)*(height+label+gap)
                     draw.text((x+3, y+2), scene, font=small, fill='white')
@@ -72,6 +84,10 @@ def package(out, head):
                 return canvas
 
             finals = [Image.open(f / s[-1]['file']).convert('RGB') for _, f, s, _, _ in recordings]
+            overview_scene, overview_index = OVERVIEWS[tab]
+            _, folder, samples, _, _ = next(r for r in recordings if r[0] == overview_scene)
+            overview = Image.open(folder / samples[overview_index]['file']).convert('RGB')
+            overview.save(tab_dir / f'{device}-overview.png')
             static = tab_dir / f'{device}-static.png'
             sheet(finals).save(static)
             # Shared 20 Hz clock; unchanged and completed recordings hold their last frame.

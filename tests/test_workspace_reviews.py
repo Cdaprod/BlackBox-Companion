@@ -142,6 +142,7 @@ def test_workspace_review_capture(photo_playback, device, size):
         (folder / 'frames.json').write_text(json.dumps(dict(duration=time.monotonic()-start, frames=frames)))
 
     expect(page.get_by_role('button', name='Open Workshop cut').first).to_be_visible()
+    record('home', 'home-overview', lambda: expect(page.get_by_role('heading', name='What are we making?')).to_be_visible())
     record('home', 'creative-intent', lambda: page.get_by_role('button', name='Create a production').click())
     record('home', 'library-entry', lambda: (primary(page, 'Home'), page.get_by_role('button', name='Explore library').click()))
     record('home', 'resume-project', lambda: (primary(page, 'Home'),
@@ -174,6 +175,9 @@ def test_workspace_review_capture(photo_playback, device, size):
         primary(page, 'Library')
         page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
         page.get_by_role('button', name='Organize library').click()
+    primary(page, 'Library')
+    page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
+    record('library', 'library-overview', lambda: expect(page.get_by_role('button', name='Organize library')).to_be_visible())
     record('library', 'curated-references', library_views)
     record('library', 'return-to-media', lambda: page.keyboard.press('Escape'))
     record('library', 'return-to-timeline', lambda: (primary(page, 'Projects'),
@@ -182,6 +186,9 @@ def test_workspace_review_capture(photo_playback, device, size):
         if page.get_by_role('button', name='Resume timeline · My composition').count() else
         page.locator('.mf-project-workspaces button').filter(has_text='Resume timeline').first.click()))
     primary(page, 'Projects')
+    page.get_by_role('button', name='Open Workshop cut').first.wait_for()
+    page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
+    record('projects', 'projects-overview', lambda: expect(page.get_by_role('button', name='Open Workshop cut').first).to_be_visible())
     record('projects', 'open-revision', lambda: open_timeline(page, 'Workshop cut'))
     def edit():
         panel = page.locator('#composition-builder')
@@ -220,6 +227,9 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.locator('#inventory-collection').select_option('workspace')
         page.locator('#inventory-query').fill('coffee')
         page.locator('#inventory-search').click()
+    primary(page, 'Portfolio')
+    page.get_by_text('Coffee study', exact=True).first.wait_for()
+    record('portfolio', 'portfolio-overview', lambda: expect(page.locator('#view-portfolio')).to_be_visible())
     record('portfolio', 'inventory-search', portfolio)
     record('portfolio', 'local-lifecycle', lambda: page.get_by_text('Local productions and receipts').click())
     record('portfolio', 'delivery-handoff', lambda: page.get_by_role('button', name='Prepare delivery').first.click())
