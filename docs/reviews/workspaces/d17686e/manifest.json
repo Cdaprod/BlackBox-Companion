@@ -1,0 +1,469 @@
+{
+  "commit": "d17686e81aede1efbd4b9528257535d6af35799a",
+  "packager_commit": "c8789afd2826a74a0cdfbf9304a08de7af3bb3b5",
+  "fixture": "offline photographic fixtures; mocked authorized APIs",
+  "capture": "Chromium CDP interaction frames; native viewport screenshots",
+  "qualification": "Browser emulation, not physical-device acceptance",
+  "tabs": {
+    "home": {
+      "mobile": {
+        "viewport": [
+          390,
+          844
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "home-overview",
+            "duration_seconds": 0.5488917089533061,
+            "captured_frames": 3,
+            "screenshot": "home/mobile-home-overview.png"
+          },
+          {
+            "name": "creative-intent",
+            "duration_seconds": 0.6022849581204355,
+            "captured_frames": 6,
+            "screenshot": "home/mobile-creative-intent.png"
+          },
+          {
+            "name": "library-entry",
+            "duration_seconds": 0.6686779998708516,
+            "captured_frames": 10,
+            "screenshot": "home/mobile-library-entry.png"
+          },
+          {
+            "name": "resume-project",
+            "duration_seconds": 0.7012819999363273,
+            "captured_frames": 10,
+            "screenshot": "home/mobile-resume-project.png"
+          }
+        ],
+        "static": "home/mobile-static.png",
+        "animated": "home/mobile-animated.gif"
+      },
+      "desktop": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "home-overview",
+            "duration_seconds": 0.5783580411225557,
+            "captured_frames": 3,
+            "screenshot": "home/desktop-home-overview.png"
+          },
+          {
+            "name": "creative-intent",
+            "duration_seconds": 0.6389117080252618,
+            "captured_frames": 6,
+            "screenshot": "home/desktop-creative-intent.png"
+          },
+          {
+            "name": "library-entry",
+            "duration_seconds": 0.6846779170446098,
+            "captured_frames": 9,
+            "screenshot": "home/desktop-library-entry.png"
+          },
+          {
+            "name": "resume-project",
+            "duration_seconds": 0.7923569579143077,
+            "captured_frames": 10,
+            "screenshot": "home/desktop-resume-project.png"
+          }
+        ],
+        "static": "home/desktop-static.png",
+        "animated": "home/desktop-animated.gif"
+      }
+    },
+    "assets": {
+      "mobile": {
+        "viewport": [
+          390,
+          844
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "spatial-browse",
+            "duration_seconds": 0.7062252080067992,
+            "captured_frames": 10,
+            "screenshot": "assets/mobile-spatial-browse.png"
+          },
+          {
+            "name": "rail-navigation",
+            "duration_seconds": 1.3985512091312557,
+            "captured_frames": 31,
+            "screenshot": "assets/mobile-rail-navigation.png"
+          },
+          {
+            "name": "preview-and-dock",
+            "duration_seconds": 1.0688717919401824,
+            "captured_frames": 53,
+            "screenshot": "assets/mobile-preview-and-dock.png"
+          },
+          {
+            "name": "restore",
+            "duration_seconds": 0.9638847499154508,
+            "captured_frames": 38,
+            "screenshot": "assets/mobile-restore.png"
+          }
+        ],
+        "static": "assets/mobile-static.png",
+        "animated": "assets/mobile-animated.gif"
+      },
+      "desktop": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "spatial-browse",
+            "duration_seconds": 0.8116358751431108,
+            "captured_frames": 9,
+            "screenshot": "assets/desktop-spatial-browse.png"
+          },
+          {
+            "name": "rail-navigation",
+            "duration_seconds": 1.578478500014171,
+            "captured_frames": 33,
+            "screenshot": "assets/desktop-rail-navigation.png"
+          },
+          {
+            "name": "preview-and-dock",
+            "duration_seconds": 1.4531703751999885,
+            "captured_frames": 55,
+            "screenshot": "assets/desktop-preview-and-dock.png"
+          },
+          {
+            "name": "restore",
+            "duration_seconds": 1.1089344581123441,
+            "captured_frames": 31,
+            "screenshot": "assets/desktop-restore.png"
+          }
+        ],
+        "static": "assets/desktop-static.png",
+        "animated": "assets/desktop-animated.gif"
+      }
+    },
+    "library": {
+      "mobile": {
+        "viewport": [
+          390,
+          844
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "library-overview",
+            "duration_seconds": 0.5473416249733418,
+            "captured_frames": 4,
+            "screenshot": "library/mobile-library-overview.png"
+          },
+          {
+            "name": "curated-references",
+            "duration_seconds": 0.6662537921220064,
+            "captured_frames": 8,
+            "screenshot": "library/mobile-curated-references.png"
+          },
+          {
+            "name": "return-to-media",
+            "duration_seconds": 0.5505977501161397,
+            "captured_frames": 4,
+            "screenshot": "library/mobile-return-to-media.png"
+          },
+          {
+            "name": "return-to-timeline",
+            "duration_seconds": 0.6182707918342203,
+            "captured_frames": 6,
+            "screenshot": "library/mobile-return-to-timeline.png"
+          }
+        ],
+        "static": "library/mobile-static.png",
+        "animated": "library/mobile-animated.gif"
+      },
+      "desktop": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "library-overview",
+            "duration_seconds": 0.6004817080684006,
+            "captured_frames": 3,
+            "screenshot": "library/desktop-library-overview.png"
+          },
+          {
+            "name": "curated-references",
+            "duration_seconds": 0.7023400000762194,
+            "captured_frames": 7,
+            "screenshot": "library/desktop-curated-references.png"
+          },
+          {
+            "name": "return-to-media",
+            "duration_seconds": 0.5989606250077486,
+            "captured_frames": 4,
+            "screenshot": "library/desktop-return-to-media.png"
+          },
+          {
+            "name": "return-to-timeline",
+            "duration_seconds": 0.716504167066887,
+            "captured_frames": 6,
+            "screenshot": "library/desktop-return-to-timeline.png"
+          }
+        ],
+        "static": "library/desktop-static.png",
+        "animated": "library/desktop-animated.gif"
+      }
+    },
+    "projects": {
+      "mobile": {
+        "viewport": [
+          390,
+          844
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "projects-overview",
+            "duration_seconds": 0.5325900830794126,
+            "captured_frames": 3,
+            "screenshot": "projects/mobile-projects-overview.png"
+          },
+          {
+            "name": "open-revision",
+            "duration_seconds": 0.7418458750471473,
+            "captured_frames": 10,
+            "screenshot": "projects/mobile-open-revision.png"
+          },
+          {
+            "name": "scrub-split-reorder-zoom",
+            "duration_seconds": 0.8662771668750793,
+            "captured_frames": 18,
+            "screenshot": "projects/mobile-scrub-split-reorder-zoom.png"
+          },
+          {
+            "name": "trim-and-insert",
+            "duration_seconds": 0.8479148747865111,
+            "captured_frames": 20,
+            "screenshot": "projects/mobile-trim-and-insert.png"
+          },
+          {
+            "name": "switch-and-restore",
+            "duration_seconds": 0.9352685827761889,
+            "captured_frames": 19,
+            "screenshot": "projects/mobile-switch-and-restore.png"
+          },
+          {
+            "name": "prepare-delivery",
+            "duration_seconds": 0.8668207498267293,
+            "captured_frames": 16,
+            "screenshot": "projects/mobile-prepare-delivery.png"
+          }
+        ],
+        "static": "projects/mobile-static.png",
+        "animated": "projects/mobile-animated.gif"
+      },
+      "desktop": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "projects-overview",
+            "duration_seconds": 0.5651736669242382,
+            "captured_frames": 3,
+            "screenshot": "projects/desktop-projects-overview.png"
+          },
+          {
+            "name": "open-revision",
+            "duration_seconds": 0.8081000000238419,
+            "captured_frames": 10,
+            "screenshot": "projects/desktop-open-revision.png"
+          },
+          {
+            "name": "scrub-split-reorder-zoom",
+            "duration_seconds": 0.9156303340569139,
+            "captured_frames": 18,
+            "screenshot": "projects/desktop-scrub-split-reorder-zoom.png"
+          },
+          {
+            "name": "trim-and-insert",
+            "duration_seconds": 0.9358564999420196,
+            "captured_frames": 20,
+            "screenshot": "projects/desktop-trim-and-insert.png"
+          },
+          {
+            "name": "switch-and-restore",
+            "duration_seconds": 1.001328291837126,
+            "captured_frames": 18,
+            "screenshot": "projects/desktop-switch-and-restore.png"
+          },
+          {
+            "name": "prepare-delivery",
+            "duration_seconds": 0.8967715408653021,
+            "captured_frames": 14,
+            "screenshot": "projects/desktop-prepare-delivery.png"
+          }
+        ],
+        "static": "projects/desktop-static.png",
+        "animated": "projects/desktop-animated.gif"
+      }
+    },
+    "portfolio": {
+      "mobile": {
+        "viewport": [
+          390,
+          844
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "portfolio-overview",
+            "duration_seconds": 0.5285658750217408,
+            "captured_frames": 4,
+            "screenshot": "portfolio/mobile-portfolio-overview.png"
+          },
+          {
+            "name": "inventory-search",
+            "duration_seconds": 0.6161501249298453,
+            "captured_frames": 8,
+            "screenshot": "portfolio/mobile-inventory-search.png"
+          },
+          {
+            "name": "local-lifecycle",
+            "duration_seconds": 0.5619466661009938,
+            "captured_frames": 5,
+            "screenshot": "portfolio/mobile-local-lifecycle.png"
+          },
+          {
+            "name": "delivery-handoff",
+            "duration_seconds": 0.5774057500530034,
+            "captured_frames": 6,
+            "screenshot": "portfolio/mobile-delivery-handoff.png"
+          }
+        ],
+        "static": "portfolio/mobile-static.png",
+        "animated": "portfolio/mobile-animated.gif"
+      },
+      "desktop": {
+        "viewport": [
+          1440,
+          900
+        ],
+        "fps": 20,
+        "scenes": [
+          {
+            "name": "portfolio-overview",
+            "duration_seconds": 0.5508677498437464,
+            "captured_frames": 4,
+            "screenshot": "portfolio/desktop-portfolio-overview.png"
+          },
+          {
+            "name": "inventory-search",
+            "duration_seconds": 0.6691520840395242,
+            "captured_frames": 8,
+            "screenshot": "portfolio/desktop-inventory-search.png"
+          },
+          {
+            "name": "local-lifecycle",
+            "duration_seconds": 0.585995458997786,
+            "captured_frames": 6,
+            "screenshot": "portfolio/desktop-local-lifecycle.png"
+          },
+          {
+            "name": "delivery-handoff",
+            "duration_seconds": 0.6714248331263661,
+            "captured_frames": 5,
+            "screenshot": "portfolio/desktop-delivery-handoff.png"
+          }
+        ],
+        "static": "portfolio/desktop-static.png",
+        "animated": "portfolio/desktop-animated.gif"
+      }
+    }
+  },
+  "files": {
+    "home/desktop-animated.gif": "a5effac20549b28bd18d02ecb57fac9053d10f680b134b3541e7f373bf951faa",
+    "home/desktop-creative-intent.png": "ccbb1c7ecabeea25263647c55462d0610afc0f399365994fdcdfe9a472b6ec3e",
+    "home/desktop-home-overview.png": "b5a082109ddd0ed5c59a2d298762fff7c91ac1140cd6f88faaf50611ffccd153",
+    "home/desktop-library-entry.png": "d5ef3554bcfa1965170b84f79379ee7aa54e1b15936a49b88ab9e7e271970132",
+    "home/desktop-overview.png": "b5a082109ddd0ed5c59a2d298762fff7c91ac1140cd6f88faaf50611ffccd153",
+    "home/desktop-resume-project.png": "846aa98e01605e8e60da9b4cc01f68b9de4921701c759634440b9c0f2fc0add6",
+    "home/desktop-static.png": "f68369d496de9160c5a466d853f589dac8ab817a82573a29638e16cd376460ca",
+    "home/mobile-animated.gif": "70af3a294dfec25fd97b9bd968b7cac673e05903ad884e619853bca85070c651",
+    "home/mobile-creative-intent.png": "8b06ba6e558d78670eee2b4548875bd59b242ad123cb26eb36a4d9be1e046910",
+    "home/mobile-home-overview.png": "992d61be792de03594034818b465d2986e8aaf5f45e631d6d0643e60e5ad5411",
+    "home/mobile-library-entry.png": "d456ecff47ec0cd3a6ae56c72445b7021bebd2646e7be3add987b714fab63185",
+    "home/mobile-overview.png": "992d61be792de03594034818b465d2986e8aaf5f45e631d6d0643e60e5ad5411",
+    "home/mobile-resume-project.png": "55836b041f246e06f3c286323939cc4cd0ae051ed1334cc6dca1f9a61bed4ddb",
+    "home/mobile-static.png": "a20e64171fe8df2c70a95dc3d55419447a16b150417e0124b2d2f7964b813ceb",
+    "assets/desktop-animated.gif": "b8d135b9d3c7e49960c8530483c9ebcc321191a917b93c7dd108d768df0f114a",
+    "assets/desktop-overview.png": "394c494f0addef8f3ff09677b2414f5ede7db1c8c953c636ec59f7246f9f954d",
+    "assets/desktop-preview-and-dock.png": "eda832ba480f0b7bbc97506dd4362338397529e7dfc163ffff0f81c3030ae396",
+    "assets/desktop-rail-navigation.png": "14efc04e364503b21f5a1bb10319184f0e94995bca8267825a470474df35e525",
+    "assets/desktop-restore.png": "20159be3bf3a3bf3a662c8d1fc35613bdf7c53b458cf92332c2a44348c6660b0",
+    "assets/desktop-spatial-browse.png": "394c494f0addef8f3ff09677b2414f5ede7db1c8c953c636ec59f7246f9f954d",
+    "assets/desktop-static.png": "3e155656614e48ae69cb6388e0cc64f372d680f15ef6471f4ddee0e7e6d49ae5",
+    "assets/mobile-animated.gif": "e7dadcd1e1d5e0dcef2f6491c1962ed986dacf74c0cc54bbe2610dfc55c1aa56",
+    "assets/mobile-overview.png": "13899e25cccca19e73a8d7826b48187e4e4cfabca2f6ea6a303f6db2b70d5cb9",
+    "assets/mobile-preview-and-dock.png": "c0087034cd171946ad0fcf8fe05c670fd16a3ca07aff23509e85a4a54144eca8",
+    "assets/mobile-rail-navigation.png": "af49bc1e71550f7329a8cc7a4d1ab1ca8f5ce12702b2d006d4672c99d2cc73a3",
+    "assets/mobile-restore.png": "a2ba24d0ed56be0872877ba33f33caa3e70dbb3fd73b0f919a35028d28d65954",
+    "assets/mobile-spatial-browse.png": "13899e25cccca19e73a8d7826b48187e4e4cfabca2f6ea6a303f6db2b70d5cb9",
+    "assets/mobile-static.png": "6ae7893ecb53d98849e09158add69c2342b3f6ece7029963bacb2edfa6f1167f",
+    "library/desktop-animated.gif": "0ccce757bcc0f1fd82ed5b3f650853005b30bb932723ed9c12f6a4c0f66b11a0",
+    "library/desktop-curated-references.png": "c7f45dc20ca20d4c3ba63b63c0e851173355cc96063241105106633b13932453",
+    "library/desktop-library-overview.png": "d5ef3554bcfa1965170b84f79379ee7aa54e1b15936a49b88ab9e7e271970132",
+    "library/desktop-overview.png": "d5ef3554bcfa1965170b84f79379ee7aa54e1b15936a49b88ab9e7e271970132",
+    "library/desktop-return-to-media.png": "a4666ae350dfe9edef29f691cc00bf6d92e04f38b124ee0ff8827ee7ce27124d",
+    "library/desktop-return-to-timeline.png": "bbfa67bcf77903da03044b76f27c19582890eb8ff4e7485fba765f073e643702",
+    "library/desktop-static.png": "9d4d735bd233629579ce715724e6054b04d973964e5fbcbe234ba2b4f0c9626b",
+    "library/mobile-animated.gif": "ae70dcba4f54e767490bfd8d9aea99990c90ed8f951d02aacf1a209b4bc7bc50",
+    "library/mobile-curated-references.png": "1d46eac73b5e19c7879cb484ce5f88711bdd428d40a10faac64be1d3d96c5045",
+    "library/mobile-library-overview.png": "d456ecff47ec0cd3a6ae56c72445b7021bebd2646e7be3add987b714fab63185",
+    "library/mobile-overview.png": "d456ecff47ec0cd3a6ae56c72445b7021bebd2646e7be3add987b714fab63185",
+    "library/mobile-return-to-media.png": "a352e8951eabc25462f982a445fbbb7318120c00c86aa3ae6971e7d9a93b93f6",
+    "library/mobile-return-to-timeline.png": "dd97a719ed83fe00c12a82ea0cb5d737d0931cd2b3ab390099b161facd03b8f8",
+    "library/mobile-static.png": "20d48a0c83e04130b98280e21dcb73852e9e53fa332eecf456fa87ca0fa3fe9d",
+    "projects/desktop-animated.gif": "63c4e3a2e5b0fd561388b3a70bca28503fa27998790a26281ec696a774e838a2",
+    "projects/desktop-open-revision.png": "bbfa67bcf77903da03044b76f27c19582890eb8ff4e7485fba765f073e643702",
+    "projects/desktop-overview.png": "31f7dc3a24debd2404a245049697d022d9066a1dd37e8e7b7d1abc636b1795c8",
+    "projects/desktop-prepare-delivery.png": "082fd1d3ae05570173b0571aaad375014ec568e671fedb4be9aa204b4d28e691",
+    "projects/desktop-projects-overview.png": "31f7dc3a24debd2404a245049697d022d9066a1dd37e8e7b7d1abc636b1795c8",
+    "projects/desktop-scrub-split-reorder-zoom.png": "08230766281e207abe0f967ec28865dfcd47b281334b938a3295b7167ae2788b",
+    "projects/desktop-static.png": "a4904fa42a53a4c746cc4b37734daa4565bf68317fd9cfd5eb220fbeca0201c8",
+    "projects/desktop-switch-and-restore.png": "37e048f5cd26d9708ec6f33ae40749f8d1627fe8ef3d738c749a45b34c5c9316",
+    "projects/desktop-trim-and-insert.png": "37e048f5cd26d9708ec6f33ae40749f8d1627fe8ef3d738c749a45b34c5c9316",
+    "projects/mobile-animated.gif": "cf4ff40b1c3ce665fe9f0ef3fc77e8ba74604010caf64ec21c787c7511a74f1b",
+    "projects/mobile-open-revision.png": "dd97a719ed83fe00c12a82ea0cb5d737d0931cd2b3ab390099b161facd03b8f8",
+    "projects/mobile-overview.png": "578100d0780391c74077113d804c925915e02b45fed5b4da5d269794fa635599",
+    "projects/mobile-prepare-delivery.png": "d3d938420836e859aedd5dddc268a0355061c54fa60a50b37c3754ead96aa8d3",
+    "projects/mobile-projects-overview.png": "578100d0780391c74077113d804c925915e02b45fed5b4da5d269794fa635599",
+    "projects/mobile-scrub-split-reorder-zoom.png": "03d3192fa67b96c34f779fa6b74d1a9f7dc70d5703a032953ed41c9520a7b337",
+    "projects/mobile-static.png": "1400b9a3ba43430301f299f57f1262f2d4fc4e4a32f0843efa21b42d373e9ebf",
+    "projects/mobile-switch-and-restore.png": "62c9c6a5ba0d863b2c4cc8ee60e3278dea20d8a3c322e2e52097b70ac6d58356",
+    "projects/mobile-trim-and-insert.png": "523225e9d06b65030bbe4865ce4d124ff05861f3b5fbfe79019ed26951f29904",
+    "portfolio/desktop-animated.gif": "dc0fbf60d7f507f83754d21b8c97aa7bdeac83f522ed371f75670553cfc25992",
+    "portfolio/desktop-delivery-handoff.png": "082fd1d3ae05570173b0571aaad375014ec568e671fedb4be9aa204b4d28e691",
+    "portfolio/desktop-inventory-search.png": "bffaa502d24c10971b9ad3c3544d0b305343d66dfe68b150267572f8cf061c3a",
+    "portfolio/desktop-local-lifecycle.png": "c88dbd37608682b904493c8812621c910f95f8469ded6370115a9afa586c918d",
+    "portfolio/desktop-overview.png": "f2b779a3274daa5107fa19be1b6f576360a7abeb0c02bddbd0cf2a7021f2305a",
+    "portfolio/desktop-portfolio-overview.png": "f2b779a3274daa5107fa19be1b6f576360a7abeb0c02bddbd0cf2a7021f2305a",
+    "portfolio/desktop-static.png": "6768ff737ca631ea316edd591a58d283fcf8412f43d5c1eb716f115156134c3a",
+    "portfolio/mobile-animated.gif": "0e9846d668b96db1e3d022178dc0e4678ae76b2e0501a32320a48a4ee2c6c312",
+    "portfolio/mobile-delivery-handoff.png": "d3d938420836e859aedd5dddc268a0355061c54fa60a50b37c3754ead96aa8d3",
+    "portfolio/mobile-inventory-search.png": "d33f90c40cc22a6bf41aca0a9ed2a7b5ee9dd63708db8ac08f80d3f17c2f6b3f",
+    "portfolio/mobile-local-lifecycle.png": "ef632288e69a8f844cd5cff179757bd1e85a2deba194ad5508c6e9772aa30a40",
+    "portfolio/mobile-overview.png": "009032b86a577d07976a262b9f659b8edc78530538647d181c14b2772583fa57",
+    "portfolio/mobile-portfolio-overview.png": "009032b86a577d07976a262b9f659b8edc78530538647d181c14b2772583fa57",
+    "portfolio/mobile-static.png": "38ac47b73d16212b874de642b878493d25483a076cd619b9bc542c10cb98a1d9"
+  }
+}
