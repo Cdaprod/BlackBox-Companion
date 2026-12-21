@@ -1,10 +1,12 @@
 # Workspace visual review
 
 Browser captures: `d17686e81aede1efbd4b9528257535d6af35799a`.
-Packaging: `c8789af`. See [manifest](manifest.json) for file hashes,
+Packaging: `ffb512c`. See [manifest](manifest.json) for file hashes,
 viewport dimensions, timing and native screenshots. Each tab has mobile
 (390×844) and desktop (1440×900) static and animated sheets. GIFs use
-recorded Chromium frames on a shared 20 Hz clock.
+recorded Chromium frames on a shared 20 Hz clock. Each loop lasts six seconds:
+0.5 seconds of lead-in, 4.5 seconds of slowed recorded motion and a one-second
+final hold. Encoded GIF durations were verified.
 
 The fixtures use the repository's licensed photographic test images and
 locally generated video with mocked authorized API responses. Asset search
