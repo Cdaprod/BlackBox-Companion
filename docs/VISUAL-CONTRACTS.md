@@ -255,6 +255,8 @@ The package captures populated offline photographic fixtures in Chromium at
 390×844 and 1440×900. Each tab receives separate static and animated sheets,
 native viewport PNGs, and a manifest with the source commit and file hashes.
 Animations use actual compositor frames on a shared 20 Hz clock and hold the
-last frame. The capture directory retains the original recordings. These are
+last frame. Review loops last six seconds: a 0.5 second lead, 4.5 seconds of
+recorded motion and a one second final hold. The capture directory retains
+the original recordings. These are
 browser-emulated reviews, not physical-device or production acceptance.
 Embed review images at about 300px or 48% width, linking to the full file.
