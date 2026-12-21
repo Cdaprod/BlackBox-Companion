@@ -257,13 +257,14 @@ Thematic rails also include saved productions whose exact source revisions match
 the topic's reviewed footage. Single and multi-source tiles share the same
 geometry. Two sources use a split photograph; three or more use a hero with up
 to three supporting frames sampled in source order. Clip counts describe the
-timeline, and artwork loads through the existing bounded poster queue. Opening
-an asset opens a viewport constrained contextual preview outside the rail or
-grid. Resting tiles contain artwork, title and metadata; the artwork is the
-keyboard accessible interaction target. The browsing anchor remains a still
-image and updates when its posters finish loading. Closing stops playback and
-restores the original scroll and focus. The filmstrip and actions appear in
-the preview, never in the scrolling tile.
+timeline, and artwork loads through the existing bounded poster queue.
+Resting tiles contain artwork, title and concise metadata; the artwork is the
+keyboard accessible interaction target. Playback replaces artwork within the
+same fixed aspect ratio, without moving neighboring tiles or categories. Active
+controls recede during playback and return on interaction. Fullscreen uses the
+same media surface and decoder in the browser top layer, with the composition
+filmstrip visible only there. Closing stops playback and restores the artwork
+and focus without inserting or resizing catalog content.
 
 Local interaction evidence can be regenerated with
 `tests/capture_media_first_visuals.py --assets-only --fixtures DIR --output DIR
@@ -273,11 +274,13 @@ unrendered playback using local source videos and simulated API responses.
 The self-contained HTML gallery embeds H.264 recordings and needs no sign-in or
 network access. Keep private media and generated recordings out of Git.
 
-Dashboard SHA-256: `525ad8908306c854583b42e78596da3a318ae7bf85476badf0bfefe3a3a1c73b`.
-Local Chrome 159 gallery: `.runtime/media-assets-chrome-free-final/index.html`.
-The mobile and desktop captures include the resting catalog, contextual playback,
-cross-source seeking and collapse. The gallery embeds H.264 recordings for
-offline viewing. The browser suite passed 21 tests.
+Dashboard SHA-256: `81f3e37bd7bb82fd1008de2cfc48811cfa803cdd3a3bb64c3cac7132bf5ba61c`.
+Local Chrome 159 gallery: `.runtime/media-assets-density-verified/index.html`.
+The mobile and desktop captures include the resting catalog, inline playback,
+fullscreen cross-source seeking and collapse. Browser regressions compare tile
+rectangles, rail bounds, subsequent category positions and scroll offsets before,
+during and after playback. The gallery embeds H.264 recordings for offline
+viewing. The browser suite passed 23 tests.
 
 At simulated catalog sizes 50, 500 and 5,000, the sampled spatial view mounted
 21–22 tiles and zero videos at rest; grid mounted 11 tiles. Playback uses a

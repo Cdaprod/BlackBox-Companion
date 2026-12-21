@@ -816,34 +816,60 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
  #view-media-first .mf-app-nav{position:fixed;z-index:35;inset:auto 0 0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;background:#141817;border:0;border-top:1px solid var(--mf-line);margin:0;padding:5px 4px max(5px,env(safe-area-inset-bottom))}
  #view-media-first .mf-app-nav button{flex-direction:column;gap:2px;padding:4px 0;font-size:.7rem;min-width:0}
 }
-#view-media-first .mf-asset-rail{margin:18px 0 26px;min-width:0}
-#view-media-first .mf-rail-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px}
-#view-media-first .mf-rail-heading h2{font-size:1.2rem;margin:0}
-#view-media-first .mf-asset-browser .mf-categories{overflow-x:auto;white-space:nowrap;gap:18px;scrollbar-width:none}
+/* Dense catalog: preview state never participates in layout. */
+#view-media-first .mf-asset-rail{margin:12px 0 14px;min-width:0}
+#view-media-first .mf-rail-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;min-height:20px}
+#view-media-first .mf-rail-heading h2{font-size:12px;font-weight:600;letter-spacing:.055em;text-transform:uppercase;color:var(--mf-muted);margin:0}
+#view-media-first .mf-rail-heading .mf-link{font-size:11px;min-height:24px;padding:0 4px}
+#view-media-first .mf-asset-browser .mf-categories{overflow-x:auto;white-space:nowrap;gap:12px;scrollbar-width:none}
 #view-media-first .mf-asset-browser .mf-categories button{flex:none}
 #view-media-first .mf-rail-pages{display:flex;flex-direction:column;justify-content:center;gap:6px;flex:none;margin:0}
 #view-media-first .mf-rail-pages[hidden]{display:none!important}
 #view-media-first .mf-rail-pages button{min-width:44px;min-height:40px;padding:6px 12px}
-#view-media-first .mf-rail-scroll{display:flex;gap:14px;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x proximity;scrollbar-width:thin;padding:3px 2px 10px}
-#view-media-first .mf-rail-scroll>.mf-tile{flex:0 0 clamp(180px,27%,300px);scroll-snap-align:start}
-#view-media-first .mf-asset-rail .mf-media .media-visual{aspect-ratio:16/10!important;max-height:none}
-#view-media-first .mf-asset-caption{display:block;color:var(--mf-muted);font-size:.82rem}
-#view-media-first .mf-asset-grow{position:absolute;bottom:8px;right:8px;z-index:17;width:36px;height:36px;border:0;border-radius:50%;background:#17211dcc;color:white;display:grid;place-items:center}
-#view-media-first .mf-asset-grow svg{width:19px;height:19px;stroke:currentColor;fill:none;stroke-width:2}
-#view-media-first .mf-inline-expansion{width:100%;max-width:960px;min-width:0;margin:12px auto 20px;display:grid;gap:8px;grid-column:1/-1;scroll-margin-top:12px}
-#view-media-first .mf-inline-expansion{width:min(100%,960px,104dvh);max-height:calc(100dvh - 90px);overflow:auto;overscroll-behavior:contain}
-#view-media-first .mf-inline-expansion .mf-media .media-visual{max-height:65dvh}
+#view-media-first .mf-rail-scroll{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scroll-snap-type:x proximity;scrollbar-width:none;padding:2px 1px 4px}
+#view-media-first .mf-rail-scroll>.mf-tile{flex:0 0 clamp(150px,22%,270px);scroll-snap-align:start}
+#view-media-first .mf-tile{gap:3px}
+#view-media-first .mf-tile .mf-card-host{width:100%;aspect-ratio:16/9;position:relative}
+#view-media-first .mf-tile .media-visual{aspect-ratio:16/9!important;border-radius:7px!important;max-height:none}
+#view-media-first .mf-tile-title{font-size:13px;line-height:1.25;min-height:0;padding:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#view-media-first .mf-asset-caption{display:block;color:var(--mf-muted);font-size:11px;line-height:1.25}
 #view-media-first .mf-tile :is(button,input,.immersive-tools,.mf-transport,.mf-sequence-strip){display:none!important}
 #view-media-first .mf-tile .mf-card-host .mf-asset-caption{display:none}
 #view-media-first .mf-tile .media-visual[role=button]{cursor:pointer}
 #view-media-first .mf-tile .media-visual[role=button]:focus-visible{outline:2px solid var(--mf-accent);outline-offset:2px}
-#view-media-first .mf-inline-expansion-head,#view-media-first .mf-inline-expansion-actions{display:flex;align-items:center;gap:10px;justify-content:space-between;flex-wrap:wrap}
-#view-media-first .mf-inline-expansion .mf-media{width:100%;min-width:0}
-#view-media-first .mf-inline-expansion .mf-media .media-visual{aspect-ratio:16/10!important}
-#view-media-first .mf-inline-expansion .immersive-tools{display:none!important}
-#view-media-first .mf-inline-expansion :is(.mf-surface,.story-card):focus-within{outline:none}
-#view-media-first .mf-inline-expansion .mf-asset-grow:not(.mf-production-play){display:none}
-#view-media-first .mf-asset-placeholder{cursor:pointer}
+#view-media-first .mf-tile[data-preview=true] .mf-transport{display:flex!important;padding:3px;gap:3px}
+#view-media-first .mf-tile[data-preview=true] .mf-transport :is(button,input){display:block!important}
+#view-media-first .mf-tile[data-preview=true] .mf-transport button{min-width:28px;min-height:28px;width:28px;height:28px;padding:3px}
+#view-media-first .mf-tile[data-preview=true] .mf-transport button svg{width:16px;height:16px}
+#view-media-first .mf-tile[data-preview=true] .mf-transport input{min-height:20px!important}
+#view-media-first .mf-tile[data-preview=true] .mf-transport output,#view-media-first .mf-tile[data-preview=true] .mf-transport button[aria-label*=audio]{display:none!important}
+#view-media-first .mf-preview-controls{display:none}
+#view-media-first .mf-tile[data-preview=true] .mf-preview-controls{display:flex;position:absolute;top:4px;right:4px;gap:3px;z-index:22}
+#view-media-first .mf-tile[data-preview=true][data-controls=false] :is(.mf-transport,.mf-preview-controls,.inline-playback-status,.mf-production-card > .mf-asset-caption){opacity:0;pointer-events:none}
+#view-media-first .mf-tile[data-preview=true] :is(.mf-transport,.mf-preview-controls){transition:opacity .16s}
+@media(prefers-reduced-motion:reduce){#view-media-first .mf-tile[data-preview=true] :is(.mf-transport,.mf-preview-controls){transition:none}}
+#view-media-first .mf-tile[data-preview=true] .mf-preview-action{display:grid!important;place-items:center;border:0;border-radius:50%;background:#17211ddb;color:white;width:30px;height:30px;padding:0;font-size:18px}
+#view-media-first .mf-preview-menu{position:fixed;inset:auto 12px 12px auto;margin:0;border:1px solid var(--mf-line);border-radius:12px;background:var(--mf-panel);color:inherit;padding:8px;max-width:min(90vw,300px)}
+#view-media-first .mf-preview-menu:popover-open{display:grid;gap:5px}
+#view-media-first .mf-tile[data-preview=true] .mf-preview-menu button{display:block!important;text-align:left}
+#view-media-first .mf-tile:not([data-preview=true]) :is(.inline-playback-status,.inline-playback-next){display:none!important}
+#view-media-first .mf-tile[data-preview=true] .inline-playback-status{position:absolute;top:0;left:0;z-index:20;max-width:65%;font-size:10px;background:#101715dc;padding:3px}
+#view-media-first .mf-tile[data-preview=true] .inline-playback-next:not([hidden]){display:block!important;position:absolute;top:28px;left:2px;z-index:21;font-size:10px}
+#view-media-first .mf-tile[data-preview=true] .media-authorization-prompt:popover-open{display:grid!important;position:fixed;inset:0;margin:auto;width:min(90vw,360px);height:fit-content;padding:16px;background:var(--mf-panel);color:inherit;border-radius:12px;z-index:50}
+#view-media-first .mf-tile[data-preview=true] .media-authorization-prompt:popover-open button{display:block!important}
+#view-media-first .mf-tile .mf-surface.mf-viewport{position:fixed!important;inset:0!important;margin:0!important;padding:0!important;border:0!important;max-width:none!important;max-height:none!important}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport){width:100vw!important;height:100dvh!important;background:#101312!important;overflow:hidden!important}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) .media-visual{width:100%!important;height:100%!important;aspect-ratio:auto!important;border-radius:0!important}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) .mf-transport :is(button,input,output){display:block!important}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) .mf-transport{padding:12px 20px max(12px,env(safe-area-inset-bottom));gap:12px}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) .mf-transport button{width:44px;height:44px}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) video{object-fit:contain!important}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport):has(.mf-sequence-strip:not([hidden])) .media-visual{height:calc(100% - 100px)!important}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) .mf-sequence-strip:not([hidden]){display:flex!important;height:100px;position:absolute;inset:auto 0 0;background:#101312;padding:6px 12px}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) .mf-sequence-clip{display:block!important;flex:0 0 120px}
+#view-media-first .mf-tile .mf-surface:is(:fullscreen,.mf-viewport) .mf-sequence-clip img{position:static!important;width:100%!important;height:auto!important;aspect-ratio:16/9}
+#view-media-first .mf-tile[data-preview=true] .mf-production-card > .mf-asset-caption:not([hidden]){display:block;position:absolute;top:0;left:0;max-width:65%;z-index:20;background:#101715dc}
+
 #view-media-first .mf-production-play{left:50%;top:50%;right:auto;bottom:auto;transform:translate(-50%,-50%);width:44px;height:44px}
 #view-media-first .mf-production-media{position:relative;aspect-ratio:16/10;overflow:hidden;border-radius:14px;background:var(--mf-panel)}
 #view-media-first .mf-production-media img,#view-media-first .mf-production-media video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
@@ -871,15 +897,12 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .mf-sequence-clip[aria-current=true]{border-color:var(--mf-accent)}
 #view-media-first .mf-sequence-clip[aria-current=true]::after{content:'';position:absolute;top:0;bottom:0;left:var(--clip-progress,0%);width:2px;background:var(--mf-accent);pointer-events:none}
 #view-media-first .mf-asset-picker .mf-grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr))}
-#view-media-first .mf-asset-mini{position:fixed;z-index:40;right:12px;bottom:max(12px,env(safe-area-inset-bottom));width:min(300px,72vw);padding:8px;background:#19211d;border-radius:14px;box-shadow:0 8px 30px #0008}
-#view-media-first .mf-asset-mini>button{width:100%;margin-bottom:6px}
-@media(max-width:760px){#view-media-first .mf-asset-mini{bottom:calc(76px + env(safe-area-inset-bottom))}}
 @media(max-width:600px){
- #view-media-first .mf-rail-scroll>.mf-tile{flex-basis:68%}
- #view-media-first .mf-rail-scroll>.mf-tile{flex-basis:58%}
- #view-media-first .mf-inline-expansion{margin:8px 0 16px}
+ #view-media-first .mf-rail-scroll>.mf-tile{flex-basis:calc((100% - 20px)/2.65)}
+ #view-media-first .mf-asset-rail{margin:10px 0 12px}
+ #view-media-first .mf-tile-title{font-size:12px}
+ #view-media-first .mf-asset-caption{font-size:10px}
 }
-@media(prefers-reduced-motion:reduce){#view-media-first .mf-inline-expansion *{scroll-behavior:auto!important;animation-duration:.01ms!important;transition-duration:.01ms!important}}
 </style>
 </head>
 <body>
@@ -2989,7 +3012,8 @@ function attachImmersiveMedia(card,visual,image,options={}){
    yes.type=no.type='button';yes.textContent='Allow once';no.textContent='Not now';
    const finish=value=>{if(inlineApproval!==finish)return;inlineApproval=null;prompt.remove();resolve(value)};
    inlineApproval=finish;yes.onclick=()=>finish(true);no.onclick=()=>finish(false);
-   prompt.append(text,yes,no);card.append(prompt);yes.focus();
+   if(card.closest('.mf-tile'))prompt.setAttribute('popover','manual');
+   prompt.append(text,yes,no);card.append(prompt);if(prompt.hasAttribute('popover'))prompt.showPopover();yes.focus();
   })
  }
  async function playInline(resume=null){
@@ -3013,7 +3037,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
    inline.unbind=bindPlayback(playable,stream,'inline');
    visual.append(playable);
    playable.src=stream.url;playable.hidden=false;image.hidden=true;card.dataset.previewMotion='video';
-   playable.controls=true;playable.loop=false;
+   playable.controls=!card.closest('.mf-tile');playable.loop=false;
    playable.onended=()=>{
     if(!inline||!stream.temporary)return;
     const limit=inline.limit??options.bounds?.end??stream.duration;
@@ -5282,6 +5306,25 @@ function assetSequencePlayer(video,production,report,onPosition){
  return {seek,toggle,stop,get audioAllowed(){return production.audio!=='remove'},get time(){return position/1000000},get duration(){return total/1000000},
   get playing(){return playing},get index(){return index},start:()=>void load(0,0,true)}
 }
+// Keep the original surface in the browser top layer on devices without
+// element fullscreen. Its catalog slot retains its aspect ratio throughout.
+function mediaViewportActive(surface){
+ return document.fullscreenElement===surface||surface.classList.contains('mf-viewport')
+}
+async function toggleMediaViewport(surface){
+ if(document.fullscreenElement===surface){await document.exitFullscreen();return}
+ if(surface.classList.contains('mf-viewport')){
+  surface.hidePopover();surface.classList.remove('mf-viewport');surface.removeAttribute('popover');
+  surface.dispatchEvent(new Event('companion:viewport'));return
+ }
+ if(document.fullscreenEnabled&&surface.requestFullscreen){
+  try{await surface.requestFullscreen();return}catch{}
+ }
+ if(!surface.closest('.mf-tile')||!surface.showPopover)return;
+ surface.setAttribute('popover','manual');surface.classList.add('mf-viewport');
+ try{surface.showPopover();surface.dispatchEvent(new Event('companion:viewport'))}
+ catch{surface.classList.remove('mf-viewport');surface.removeAttribute('popover')}
+}
 function companionMediaSurface(surface,{video=null,bounds=()=>null,start=null,seek=null,always=false,timeline=()=>null}={}){
  if(surface.companionTransport)return surface.companionTransport;
  surface.classList.add('mf-surface');
@@ -5324,7 +5367,7 @@ function companionMediaSurface(surface,{video=null,bounds=()=>null,start=null,se
   sound.hidden=!ready||sequence?.audioAllowed===false;sound.setAttribute('aria-label',v&&!v.muted?'Mute audio':'Unmute audio');
   const audioIcon=v&&!v.muted?'sound':'mute';
   if(sound.dataset.glyph!==audioIcon){sound.dataset.glyph=audioIcon;sound.replaceChildren(glyph(audioIcon))}
-  expand.hidden=!document.fullscreenEnabled;
+  expand.hidden=!document.fullscreenEnabled&&!(surface.closest('.mf-tile')&&surface.showPopover);
  }
  function bind(){
   const v=getVideo();if(v!==current){
@@ -5343,13 +5386,13 @@ function companionMediaSurface(surface,{video=null,bounds=()=>null,start=null,se
   const t=Number(slider.value);if(seek)seek(t+offset);else v.currentTime=t;paint()
  };
  sound.onclick=()=>{const v=getVideo();if(v){v.muted=!v.muted;paint()}};
- expand.onclick=()=>{if(document.fullscreenElement)void document.exitFullscreen();else void surface.requestFullscreen().catch(()=>{})};
- const fullscreen=()=>expand.setAttribute('aria-label',document.fullscreenElement===surface?'Exit fullscreen':'Expand video');
- surface.addEventListener('fullscreenchange',fullscreen);
+ expand.onclick=()=>void toggleMediaViewport(surface);
+ const fullscreen=()=>{expand.setAttribute('aria-label',mediaViewportActive(surface)?'Exit fullscreen':'Expand video');surface.refreshSequenceStrip?.()};
+ surface.addEventListener('fullscreenchange',fullscreen);surface.addEventListener('companion:viewport',fullscreen);
  const observer=new MutationObserver(records=>{if(records.some(r=>!bar.contains(r.target)))bind()});
  observer.observe(surface,{subtree:true,childList:true,attributes:true,attributeFilter:['src','hidden','controls']});
  bind();
- const api={bar,refresh:bind,dispose(){observer.disconnect();events?.abort();surface.removeEventListener('fullscreenchange',fullscreen);bar.remove();surface.classList.remove('mf-surface');delete surface.dataset.playing;delete surface.companionTransport}};
+ const api={bar,refresh:bind,dispose(){observer.disconnect();events?.abort();surface.removeEventListener('fullscreenchange',fullscreen);surface.removeEventListener('companion:viewport',fullscreen);bar.remove();surface.classList.remove('mf-surface');delete surface.dataset.playing;delete surface.companionTransport}};
  surface.companionTransport=api;return api
 }
 const MediaFirst=(()=>{
@@ -5358,7 +5401,7 @@ const MediaFirst=(()=>{
  let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
  let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null;
- const assetPositions=new Map(),railWindows=new Map(),assetCache=new Map();let parkedAsset=null;
+ const assetPositions=new Map(),railWindows=new Map(),assetCache=new Map();
  // History is observed playback in this page session, never inferred views.
  const recentAssets=new Map();
  function recordPlayed(a){
@@ -5673,71 +5716,72 @@ const MediaFirst=(()=>{
  },{rootMargin:'120px'});
  function closeAssetOverlay(){
   if(!assetOverlay)return;
-  const {shell,card,marker,snapshot,focus,focusLabel,scrollY,rail,left,host,oldHeight,artObserver}=assetOverlay;assetOverlay=null;artObserver?.disconnect();
-  if(marker.isConnected){
-   // Stop playback before returning to the catalog: tiles never contain a player.
-   card.stopImmersive?.();moveMedia(marker.parentNode,card,marker);marker.remove()
-  }else{card.stopImmersive?.();card.clearMedia?.()}
-  focus?.setAttribute('role','button');if(focus){focus.tabIndex=0;focus.setAttribute('aria-label',focusLabel)}
-  snapshot.remove();host.style.minHeight=oldHeight;shell.remove();
-  card.refreshSequenceStrip?.();card.companionTransport?.refresh();
-  if(rail?.isConnected)rail.scrollTo({left,behavior:'instant'});
-  window.scrollTo({top:scrollY,behavior:'instant'});focus?.focus({preventScroll:true})
+  const {card,tile,focus,focusLabel,controls,menu,stopVisibility}=assetOverlay;assetOverlay=null;
+  if(mediaViewportActive(card))void toggleMediaViewport(card);
+  stopVisibility();menu.remove();controls.dispose?.();controls.remove();card.stopImmersive?.();
+  card.querySelectorAll('.inline-playback-status,.inline-playback-next').forEach(n=>n.hidden=true);
+  if(!card.companionTransport)card.classList.remove('mf-surface');
+  delete tile.dataset.preview;delete tile.dataset.controls;
+  focus.setAttribute('role','button');focus.tabIndex=0;focus.setAttribute('aria-label',focusLabel);
+  card.companionTransport?.refresh();focus.focus({preventScroll:true})
  }
  function growAsset(card,a,focus,actions=[]){
   if(assetOverlay?.card===card)return;
   if(assetOverlay)closeAssetOverlay();
-  const visual=card.querySelector('.media-visual'),origin=visual?.getBoundingClientRect();
-  const marker=document.createComment('Asset browsing position'),rail=card.closest('.mf-rail-scroll');
-  const host=card.parentElement,oldHeight=host.style.minHeight,scrollY=window.scrollY,left=rail?.scrollLeft||0;
-  // The catalog keeps a still photograph at its original size. No player or
-  // controls are cloned, and the contextual region lives outside the rail.
-  const snapshot=el('div','mf-media mf-asset-placeholder');snapshot.setAttribute('aria-hidden','true');
-  let artObserver=null;
-  if(visual){
-   const syncArtwork=()=>{
-    const copy=visual.cloneNode(false),art=visual.querySelector('.mf-production-mosaic');
-    copy.removeAttribute('role');copy.removeAttribute('tabindex');copy.removeAttribute('aria-label');
-    copy.removeAttribute('data-playing');
-    if(art){const mosaic=art.cloneNode(false);mosaic.hidden=false;
-     for(const cell of art.children){const poster=cell.querySelector('img[src]');if(!poster||cell.hidden)continue;
-      const tile=cell.cloneNode(false);tile.hidden=false;const image=poster.cloneNode(false);image.hidden=false;tile.append(image);mosaic.append(tile)}
-     if(mosaic.children.length)copy.append(mosaic)
-    }else{const poster=visual.querySelector('img[src]');if(poster){const image=poster.cloneNode(false);image.hidden=false;copy.append(image)}}
-    snapshot.replaceChildren(copy)
-   };
-   syncArtwork();host.append(snapshot);
-   // Posters may finish resolving after the preview opens. Keep the still
-   // anchor current without copying video, controls or requesting more media.
-   artObserver=new MutationObserver(syncArtwork);
-   artObserver.observe(visual,{subtree:true,childList:true,attributes:true,attributeFilter:['src','hidden','data-count']})
+  const tile=card.closest('.mf-tile'),visual=card.querySelector('.media-visual');
+  if(!tile||!visual)return;
+  const focusLabel=focus.getAttribute('aria-label')||'Open media';
+  // Keep the same card, poster and decoder in place. Fullscreen uses the
+  // browser top layer, so neither action changes catalog layout.
+  const controls=el('div','mf-preview-controls'),menu=el('div','mf-preview-menu');
+  menu.setAttribute('popover','auto');menu.setAttribute('role','group');menu.setAttribute('aria-label','Media actions');
+  const actionsButton=button('⋯',()=>{
+   if(menu.matches(':popover-open')){menu.hidePopover();return}
+   const r=actionsButton.getBoundingClientRect();menu.showPopover();
+   const box=menu.getBoundingClientRect();
+   menu.style.inset='auto';menu.style.left=Math.max(8,Math.min(innerWidth-box.width-8,r.right-box.width))+'px';
+   menu.style.top=Math.max(8,Math.min(innerHeight-box.height-8,r.bottom+4))+'px'
+  },'mf-preview-action');
+  actionsButton.setAttribute('aria-label','Media actions');actionsButton.title='Media actions';
+  actionsButton.setAttribute('aria-expanded','false');
+  menu.addEventListener('toggle',e=>actionsButton.setAttribute('aria-expanded',String(e.newState==='open')));
+  for(const [label,fn] of actions)menu.append(button(label,()=>{closeAssetOverlay();fn()},'mf-button'));
+  if(!card.companionTransport){
+   card.classList.add('mf-surface');
+   const expand=button('⛶',()=>void toggleMediaViewport(card),'mf-preview-action');
+   expand.setAttribute('aria-label','Expand video');controls.append(expand);
+   const update=()=>expand.setAttribute('aria-label',mediaViewportActive(card)?'Exit fullscreen':'Expand video');
+   card.addEventListener('fullscreenchange',update);card.addEventListener('companion:viewport',update);
+   controls.dispose=()=>{card.removeEventListener('fullscreenchange',update);card.removeEventListener('companion:viewport',update)}
   }
-  host.style.minHeight=(card.offsetHeight||0)+'px';card.before(marker);
-  const shell=el('section','mf-inline-expansion');shell.setAttribute('role','region');shell.setAttribute('aria-label',a.name||a.filename||'Media preview');
-  snapshot.removeAttribute('aria-hidden');snapshot.setAttribute('role','button');snapshot.tabIndex=0;
-  snapshot.setAttribute('aria-label','Return to preview '+(a.name||a.filename||'media'));
-  const reveal=()=>{shell.scrollIntoView({block:'nearest',behavior:'instant'});shell.querySelector('button')?.focus({preventScroll:true})};
-  snapshot.addEventListener('click',reveal);snapshot.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();reveal()}});
-  const head=el('div','mf-inline-expansion-head'),close=button('Close preview',closeAssetOverlay,'mf-button');
-  head.append(el('strong','',a.name||semanticMediaTitle(a.context,a.filename)),close);
-  const body=el('div','mf-inline-expansion-body'),foot=el('div','mf-inline-expansion-actions');
-  for(const [label,fn] of actions)foot.append(button(label,()=>{closeAssetOverlay();fn()},'mf-button'));
-  shell.append(head,body,foot);
-  const grid=card.closest('.mf-grid');
-  if(rail)rail.after(shell);else if(grid)grid.after(shell);else host.after(shell);
-  const focusLabel=focus?.getAttribute('aria-label')||'Open media';
-  assetOverlay={shell,card,marker,snapshot,focus,focusLabel,scrollY,rail,left,host,oldHeight,artObserver};
-  focus?.removeAttribute('role');focus?.removeAttribute('tabindex');focus?.removeAttribute('aria-label');
-  moveMedia(body,card);card.refreshSequenceStrip?.();card.companionTransport?.refresh();
-  close.focus({preventScroll:true});
-  const bounds=shell.getBoundingClientRect();
-  if(bounds.top<0||bounds.top>window.innerHeight*.35)shell.scrollIntoView({block:'start',behavior:'instant'});
-  shell.addEventListener('keydown',e=>{if(e.key==='Escape'){e.preventDefault();closeAssetOverlay()}});
-  if(visual&&origin?.width&&!matchMedia('(prefers-reduced-motion: reduce)').matches){
-   const target=visual.getBoundingClientRect();if(target.width&&target.height)visual.animate([
-    {transformOrigin:'top left',transform:'translate('+(origin.left-target.left)+'px,'+(origin.top-target.top)+'px) scale('+origin.width/target.width+','+origin.height/target.height+')'},
-    {transformOrigin:'top left',transform:'none'}],{duration:220,easing:'ease-out'})
+  const close=button('×',closeAssetOverlay,'mf-preview-action');close.setAttribute('aria-label','Close preview');close.title='Close preview';
+  controls.append(actionsButton,close);card.append(controls,menu);
+  const visibility=new AbortController();let fade=0;
+  const reveal=()=>{
+   tile.dataset.controls='true';clearTimeout(fade);
+   fade=setTimeout(()=>{
+    const video=card.querySelector('video:not([hidden])');
+    if(video&&!video.paused&&!video.ended&&!card.querySelector(':focus-visible')&&!menu.matches(':popover-open'))
+     tile.dataset.controls='false'
+   },2200)
+  };
+  for(const event of ['pointermove','pointerdown','focusin','focusout','play','pause','ended'])
+   card.addEventListener(event,reveal,{capture:true,signal:visibility.signal});
+  menu.addEventListener('toggle',reveal,{signal:visibility.signal});
+  const stopVisibility=()=>{visibility.abort();clearTimeout(fade)};
+  assetOverlay={card,tile,focus,focusLabel,controls,menu,stopVisibility};tile.dataset.preview='true';reveal();
+  const keyboardFocus=focus.matches(':focus-visible');
+  if(document.activeElement===focus&&!keyboardFocus)focus.blur();
+  focus.removeAttribute('role');focus.removeAttribute('tabindex');focus.removeAttribute('aria-label');
+  card.refreshSequenceStrip?.();card.companionTransport?.refresh();
+  // Start only on explicit activation. Source access still goes through the
+  // existing stream authorization and any required approval prompt.
+  if(a.media_type!=='image'){
+   if(card.classList.contains('mf-production-card'))card.querySelector('.mf-production-play')?.click();
+   else {const b=card.spatialBounds?.();card.playImmersiveAt?.(b?.start||0,b?.end??a.duration)}
   }
+  card.companionTransport?.refresh();
+  if(keyboardFocus)(card.companionTransport?.bar.querySelector('button')||actionsButton).focus({preventScroll:true})
  }
  function productionCard(a){
   const card=el('article','mf-media mf-production-card'),visual=el('div','media-visual mf-production-media');
@@ -5774,8 +5818,12 @@ const MediaFirst=(()=>{
    void play();sequence?.seek(time)
   }
   function paintStrip(index=0,time=sequence?.time||0){
-   const visible=assetOverlay?.card===card&&Array.isArray(a.timeline)&&a.timeline.length>0;
-   strip.hidden=!visible;if(!visible)return;
+   const visible=assetOverlay?.card===card&&mediaViewportActive(card)&&Array.isArray(a.timeline)&&a.timeline.length>0;
+   if(!visible){
+    if(strip.childElementCount){stripGeneration++;strip.replaceChildren();stripWindow=-1}
+    strip.hidden=true;return
+   }
+   strip.hidden=false;
    const first=Math.floor(Math.max(0,index)/8)*8;
    if(first!==stripWindow){
     stripWindow=first;const ticket=++stripGeneration;strip.replaceChildren();
@@ -5816,6 +5864,7 @@ const MediaFirst=(()=>{
   })
   }
   card.refreshSequenceStrip=()=>paintStrip(sequence?.index??0);
+  card.addEventListener('fullscreenchange',card.refreshSequenceStrip);
   const message=el('p','mf-asset-caption');message.setAttribute('role','status');message.hidden=true;card.append(message);
   const canReview=Array.isArray(a.timeline)&&a.timeline.length>0&&a.timeline.every(s=>s.source_interval&&Number.isSafeInteger(s.timeline_start));
   const startButton=button(a.job||canReview?'▶':'⌕',()=>void play(),'mf-asset-grow mf-production-play');
@@ -5890,7 +5939,8 @@ const MediaFirst=(()=>{
   const dur=production?a.duration:a.observation?Number(a.observation.end_seconds)-Number(a.observation.start_seconds):a.duration;
   const count=production&&Array.isArray(a.timeline)&&a.timeline.length?a.timeline.length:null;
   const clock=Number.isFinite(dur)&&dur>0?Math.floor(dur/60)+':'+String(Math.floor(dur%60)).padStart(2,'0'):'';
-  tile.append(el('small','mf-asset-caption',type+(production?(count?' · '+count+' clips':' · '+a.sources.length+' sources'):'')+(clock?' · '+clock:'')));
+  const detail=production?(count?count+' clips':a.sources.length+' sources'):a.kind==='photo'?'Photo':a.kind==='moment'?'Indexed moment':a.kind==='kept'?'Kept interval':'';
+  tile.append(el('small','mf-asset-caption',[detail,clock].filter(Boolean).join(' · ')));
   if(a.observation?.coverage&&a.kind!=='kept'){
    const evidence=a.observation.predicate==='spoken_text'?'Matched speech':{evidence_interval:'Indexed interval',continuous_interval:'Indexed interval',sampled_frames:'Sampled evidence',ordered_sampled_frames:'Ordered visual evidence'}[a.observation.coverage];
    if(evidence)tile.append(el('small','mf-asset-caption',evidence))
@@ -5939,7 +5989,6 @@ const MediaFirst=(()=>{
  }
  function go(next){
   if(assetOverlay)closeAssetOverlay();
-  if(next!=='discover'&&next!=='review')clearParkedAsset();
   if(next==='discover'&&!assetsActive&&stage!=='review'){
    assetSurface='discovery';assetMode='grid';assetKind=category
   }
@@ -5966,19 +6015,7 @@ const MediaFirst=(()=>{
   while(assetPositions.size>32)assetPositions.delete(assetPositions.keys().next().value);
   content.querySelectorAll('.mf-rail-scroll').forEach(n=>railWindows.set(n.dataset.rail,{page:Number(n.dataset.page)||0,left:n.scrollLeft}))
  }
- function clearParkedAsset(){
-  if(!parkedAsset)return;
-  discardAssets(parkedAsset.shell);parkedAsset.shell.remove();parkedAsset=null
- }
- function parkPlayingAsset(){
-  if(parkedAsset)return;
-  const tile=content.querySelector('.mf-tile video:not([hidden])')?.closest('.mf-tile');
-  if(!tile)return;
-  const shell=el('aside','mf-asset-mini');shell.setAttribute('aria-label','Continuing playback');
-  shell.append(button('Close playback',clearParkedAsset,'mf-button'));root.append(shell);
-  moveMedia(shell,tile);parkedAsset={shell,tile,key:tile.dataset.assetKey}
- }
- function changeAssets(fn){rememberAssetBrowse();parkPlayingAsset();fn();go('discover')}
+ function changeAssets(fn){rememberAssetBrowse();closeAssetOverlay();fn();go('discover')}
  function launchAssets(){
   if(assetsActive&&assetSurface==='assets'&&stage==='discover')return;
   const state=assetSession||{mode:'spatial',kind:'all',query:'',search:'hybrid',page:0};
@@ -6039,11 +6076,6 @@ const MediaFirst=(()=>{
   }
   const alive=()=>g===epoch&&browser.isConnected;
   function mount(parent,a){
-   if(parkedAsset?.key===assetKey(a)){
-    const {tile,shell}=parkedAsset;parkedAsset=null;moveMedia(parent,tile);shell.remove();
-    const card=tile.querySelector('.mf-media'),host=tile.querySelector('.mf-card-host');
-    card.companionTransport?.refresh();cardSlots.set(assetKey(a),{card,host});return tile
-   }
    const {tile,card,host}=assetTile(a,{contextual});parent.append(tile);cardSlots.set(assetKey(a),{card,host});return tile
   }
   function restore(){
@@ -6113,7 +6145,7 @@ const MediaFirst=(()=>{
   if(contextual&&pendingReview){pendingReview=false;reviewQueue=picks.size?[...picks.values()].filter(a=>a.asset_id):selected?[selected]:[];if(reviewQueue.length)openQueue(0)}
  }
  function show(){if(active)return;active=true;root.hidden=false;go('home')}
- function hide(){if(!active)return;closeAssetOverlay();clearParkedAsset();root.querySelector('.mf-menu').open=false;parkComposer();active=false;epoch++;reviewCard?.stopImmersive?.();disposeDraft();clearGrid();root.hidden=true}
+ function hide(){if(!active)return;closeAssetOverlay();root.querySelector('.mf-menu').open=false;parkComposer();active=false;epoch++;reviewCard?.stopImmersive?.();disposeDraft();clearGrid();root.hidden=true}
  async function home(){
   heading('Workspace / Home','What are we making?','Discover the possibilities within your footage.');
   const actions=el('div','mf-home-actions');
@@ -6382,7 +6414,13 @@ const MediaFirst=(()=>{
   go(next)
  });
  const primary=root.querySelector('.mf-app-nav');
- root.addEventListener('play',e=>{if(parkedAsset&&!parkedAsset.shell.contains(e.target))clearParkedAsset()},true);
+ root.addEventListener('keydown',e=>{
+  if(e.key!=='Escape'||!assetOverlay||document.fullscreenElement)return;
+  if(document.querySelector('.mf-preview-menu:popover-open,.media-authorization-prompt:popover-open'))return;
+  e.preventDefault();
+  if(assetOverlay.card.classList.contains('mf-viewport'))void toggleMediaViewport(assetOverlay.card);
+  else closeAssetOverlay()
+ });
  primary.querySelectorAll('button').forEach(b=>{
   const id=b.dataset.primary,mark=icon({home:'home',assets:'assets',library:'library',projects:'projects',portfolio:'portfolio'}[id]);
   b.prepend(mark);b.onclick=()=>id==='portfolio'?switchView('portfolio'):nav.querySelector('[data-stage="'+id+'"]').click()

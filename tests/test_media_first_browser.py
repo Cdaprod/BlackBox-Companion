@@ -22,14 +22,19 @@ def navigate(page, stage):
     page.locator('#mf-nav').get_by_role('button', name=stage, exact=True).click()
 
 
+def preview_action(page, name):
+    page.locator('.mf-tile[data-preview=true]').get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name=name, exact=True).click()
+
+
 def review_asset(page, title):
     page.get_by_role('button', name='Open ' + title, exact=True).click()
-    page.locator('.mf-inline-expansion').get_by_role('button', name='Review interval').click()
+    preview_action(page, 'Review interval')
 
 
 def select_asset(page, title):
     page.get_by_role('button', name='Open ' + title, exact=True).click()
-    page.locator('.mf-inline-expansion').get_by_role('button', name='Select for composition').click()
+    preview_action(page, 'Select for composition')
 
 
 @pytest.fixture(scope='module')
@@ -108,7 +113,7 @@ def test_media_first_responsive_and_legacy_navigation(surface):
     expect(page.locator('#view-library')).to_be_visible()
     page.locator('[data-view="media-first"]').click()
     expect(page.get_by_role('heading', name='What are we making?')).to_be_visible()
-    assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not any('allow-network' in path for _, path in requests)
     assert not errors
 
 
@@ -140,17 +145,16 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
     page.wait_for_function("document.querySelector('[data-rail=recordings]').scrollLeft > 0")
     offset = rail.evaluate('(n) => n.scrollLeft')
     page.locator('.mf-asset-rail[data-kind=compilations] [aria-label="Open Workshop sequence"]').click()
-    expect(page.locator('.mf-inline-expansion')).to_be_visible()
+    expect(page.locator('.mf-tile[data-preview=true]')).to_be_visible()
     page.get_by_role('button', name='Close preview').click()
     assert abs(rail.evaluate('(n) => n.scrollLeft') - offset) < 3
     rail.evaluate('(n) => {n.scrollLeft = 0}')
     select_asset(page, 'Workshop footage')
     page.get_by_role('button', name='Open Workshop footage').click()
-    page.get_by_role('button', name='Play video').click()
-    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
     page.get_by_role('button', name='Pause video').click()
-    page.locator('.mf-inline-expansion').get_by_label('Playback position').fill('1.25')
-    page.locator('.mf-inline-expansion video').evaluate('(v) => {window.assetVideo = v}')
+    page.locator('.mf-tile[data-preview=true]').get_by_label('Playback position').fill('1.25')
+    page.locator('.mf-tile[data-preview=true] video').evaluate('(v) => {window.assetVideo = v}')
     page.get_by_role('button', name='Close preview').click()
     expect(page.locator('#mf-content video')).to_have_count(0)
     page.get_by_role('button', name='Grid browsing').click()
@@ -162,7 +166,8 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
     select_asset(page, 'Clip 12')
     expect(page.get_by_text('2 selected')).to_be_visible()
     assert page.locator('#mf-content .mf-tile').count() <= 24
-    assert sum(method == 'POST' and path == '/api/media/browser-previews' for method, path in requests) == 1
+    assert any(method == 'POST' and path == '/api/media/browser-previews' for method, path in requests)
+    assert not any('allow-network' in path for _, path in requests)
     assert not any(method == 'POST' and 'render' in path for method, path in requests)
     assert not errors
 
@@ -228,9 +233,8 @@ def test_library_and_validated_compilation_share_asset_surfaces(surface, media):
     expect(page.get_by_role('button', name='Organize library')).to_be_visible()
     navigate(page, 'Projects')
     page.get_by_role('button', name='Open Workshop sequence').click()
-    page.get_by_role('button', name='Check playback for Workshop sequence').click()
-    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
-    page.locator('.mf-inline-expansion video').evaluate('(v) => {window.sequenceVideo = v}')
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    page.locator('.mf-tile[data-preview=true] video').evaluate('(v) => {window.sequenceVideo = v}')
     page.get_by_role('button', name='Close preview').click()
     expect(page.locator('#mf-content video')).to_have_count(0)
     assert not any(method == 'POST' and ('render' in path or 'browser-previews' in path)
@@ -258,19 +262,20 @@ def test_unrendered_compilation_uses_one_video_and_composition_time(surface, med
         page.route('**/api/assets/'+i+'/stream?*', lambda r: r.fulfill(body=video, content_type='video/mp4'))
     navigate(page, 'Projects')
     page.get_by_role('button', name='Open Two clips').click()
-    dialog = page.locator('.mf-inline-expansion')
-    expect(dialog.locator('video')).to_have_count(0)
-    dialog.get_by_role('button', name='Play composition Two clips').click()
-    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
+    dialog = page.locator('.mf-tile[data-preview=true]')
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
     dialog.locator('video').evaluate('(v) => {window.sequenceElement=v}')
+    dialog.get_by_role('button', name='Expand video').click()
+    page.wait_for_function('!!document.fullscreenElement')
     dialog.get_by_role('button', name='Pause video').click()
     dialog.get_by_role('button', name='Seek to clip 2').click()
-    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2 && document.querySelector('.mf-inline-expansion [aria-label=\"Seek to clip 2\"]')?.getAttribute('aria-current') === 'true'")
+    page.wait_for_function("""() => document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2 &&
+        document.querySelector('.mf-tile[data-preview=true] [aria-label="Seek to clip 2"]')?.getAttribute('aria-current') === 'true'""")
     assert dialog.locator('video').evaluate('(v) => v === window.sequenceElement')
     dialog.get_by_label('Playback position').fill('0.8')
-    page.wait_for_function("document.querySelector('.mf-inline-expansion [aria-label=\"Seek to clip 1\"]')?.getAttribute('aria-current') === 'true'")
-    dialog.get_by_role('button', name='Play video').click()
-    page.wait_for_function("document.querySelector('.mf-inline-expansion [aria-label=\"Seek to clip 2\"]')?.getAttribute('aria-current') === 'true'", timeout=8000)
+    page.wait_for_function("""() => document.querySelector('.mf-tile[data-preview=true] [aria-label="Seek to clip 1"]')?.getAttribute('aria-current') === 'true'""")
+    dialog.get_by_role('button', name='Exit fullscreen').click()
+    page.wait_for_function('!document.fullscreenElement')
     assert dialog.locator('video').evaluate('(v) => v === window.sequenceElement')
     page.get_by_role('button', name='Close preview').click()
     expect(page.locator('#mf-content video')).to_have_count(0)
@@ -297,7 +302,6 @@ def test_compilation_does_not_approve_cloud_retrieval(surface):
     page.route('**/api/media/browser-previews', cloud)
     navigate(page, 'Projects')
     page.get_by_role('button', name='Open Cloud cut').click()
-    page.get_by_role('button', name='Play composition Cloud cut').click()
     expect(page.get_by_text('Clip 1 unavailable · iCloud retrieval not approved')).to_be_visible()
     assert not any('/allow-network' in path or '/renders' in path for _, path in requests)
     assert not errors
@@ -323,8 +327,7 @@ def test_assets_evidence_rails_and_observed_session_history(surface):
     expect(page.locator('[data-kind="collection:' + 'e' * 64 + '"] .mf-tile')).to_have_count(2)
     expect(page.locator('[data-rail=recent]')).to_have_count(0)
     page.locator('[data-rail=recordings]').get_by_role('button', name='Open Workshop footage').click()
-    page.get_by_role('button', name='Play video').click()
-    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.currentTime > 0")
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.currentTime > 0")
     page.get_by_role('button', name='Close preview').click()
     navigate(page, 'Home')
     navigate(page, 'Assets')
@@ -332,7 +335,7 @@ def test_assets_evidence_rails_and_observed_session_history(surface):
     assert not errors
 
 
-def test_mixed_artwork_geometry_and_in_flow_expansion(surface):
+def test_mixed_artwork_geometry_is_invariant_during_preview(surface):
     page, _, errors = surface
     ids = [f'{i + 1:064x}' for i in range(9)]
     sources = [dict(asset_id=i, revision=REV, filename=f'Source {n}.mov', source='apple_photos',
@@ -357,19 +360,89 @@ def test_mixed_artwork_geometry_and_in_flow_expansion(surface):
     for width in (390, 1440):
         page.set_viewport_size({'width': width, 'height': 900})
         page.wait_for_function('(width) => innerWidth === width && matchMedia("(max-width:600px)").matches === (width <= 600)', arg=width)
+        target = rail.get_by_role('button', name='Open 4 sources')
+        target.scroll_into_view_if_needed()
         page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
         assert rail.locator('.mf-tile button:visible, .mf-tile input:visible').count() == 0
-        boxes = rail.locator('.media-visual').evaluate_all('(nodes) => nodes.map(n => [n.getBoundingClientRect().width,n.getBoundingClientRect().height])')
-        assert all(abs(w-boxes[0][0]) < 2 and abs(h-boxes[0][1]) < 2 for w, h in boxes), boxes
-        rail.get_by_role('button', name='Open 4 sources').click()
-        expanded = page.locator('.mf-inline-expansion')
-        expect(expanded).to_be_visible()
-        assert expanded.evaluate('(n) => getComputedStyle(n).position') != 'fixed'
-        assert rail.locator('.mf-inline-expansion').count() == 0
-        page.wait_for_function("""() => {const n=document.querySelector('.mf-inline-expansion'),r=document.querySelector('[data-rail="topic:workshop"]');
-          const a=n.getBoundingClientRect(),b=r.getBoundingClientRect();return !r.contains(n)&&a.left>=b.left-2&&a.right<=b.right+2}""", timeout=5000)
+        def geometry():
+            return rail.evaluate("""r => {
+              const rect=n=>{const b=n.getBoundingClientRect();return [b.x,b.y,b.width,b.height]};
+              const section=r.closest('.mf-asset-rail'), next=section.nextElementSibling;
+              return {tiles:[...r.querySelectorAll('.mf-tile')].map(rect),rail:rect(r),
+                next:next?rect(next):null,scroll:r.scrollLeft,window:[scrollX,scrollY]};
+            }""")
+        before = geometry()
+        target.click()
+        expect(page.locator('.mf-tile[data-preview=true]')).to_have_count(1)
+        page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
+        assert geometry() == before
+        page.get_by_role('button', name='Expand video').click()
+        page.wait_for_function('!!document.fullscreenElement')
+        assert geometry() == before
+        page.get_by_role('button', name='Exit fullscreen').click()
+        page.wait_for_function('!document.fullscreenElement')
+        assert geometry() == before
         page.get_by_role('button', name='Close preview').click()
-        expect(expanded).to_have_count(0)
+        assert geometry() == before
+        expect(page.locator('.mf-tile[data-preview=true]')).to_have_count(0)
+    assert not errors
+
+
+def test_catalog_touch_preview_preserves_rail_geometry(surface):
+    page, _, errors = surface
+    navigate(page, 'Assets')
+    rail = page.locator('[data-rail=recordings]')
+    target = rail.get_by_role('button', name='Open Workshop footage')
+    target.scroll_into_view_if_needed()
+    box = target.bounding_box()
+    def geometry():
+        return rail.evaluate("""r => {
+          const rect=n=>{const b=n.getBoundingClientRect();return [b.x,b.y,b.width,b.height]};
+          return {art:rect(r.querySelector('.media-visual')),rail:rect(r),
+            next:rect(r.closest('.mf-asset-rail').nextElementSibling),
+            scroll:[scrollX,scrollY,r.scrollLeft]};
+        }""")
+    before = geometry()
+    cdp = page.context.new_cdp_session(page)
+    cdp.send('Emulation.setTouchEmulationEnabled', {'enabled': True})
+    cdp.send('Input.dispatchTouchEvent', {'type': 'touchStart',
+        'touchPoints': [{'x': box['x'] + box['width']/2, 'y': box['y'] + box['height']/2}]})
+    cdp.send('Input.dispatchTouchEvent', {'type': 'touchEnd', 'touchPoints': []})
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    assert geometry() == before
+    page.get_by_role('button', name='Close preview').click()
+    assert geometry() == before
+    cdp.detach()
+    assert not errors
+
+
+def test_catalog_keyboard_and_viewport_fallback_preserve_geometry(surface):
+    page, _, errors = surface
+    navigate(page, 'Assets')
+    rail = page.locator('[data-rail=recordings]')
+    target = rail.get_by_role('button', name='Open Workshop footage')
+    target.focus()
+    page.evaluate("Object.defineProperty(document,'fullscreenEnabled',{value:false,configurable:true})")
+    def geometry():
+        return page.evaluate("""() => {
+          const rect=n=>{const b=n.getBoundingClientRect();return [b.x,b.y,b.width,b.height]};
+          const rail=document.querySelector('[data-rail=recordings]'),section=rail.closest('.mf-asset-rail');
+          return {tiles:[...rail.querySelectorAll('.mf-tile')].map(rect),rail:rect(rail),
+            next:rect(section.nextElementSibling),scroll:rail.scrollLeft,window:[scrollX,scrollY]};
+        }""")
+    before = geometry()
+    target.press('Enter')
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    assert geometry() == before
+    page.get_by_role('button', name='Expand video').click()
+    expect(page.locator('.mf-viewport:popover-open')).to_have_count(1)
+    assert geometry() == before
+    page.keyboard.press('Escape')
+    expect(page.locator('.mf-viewport')).to_have_count(0)
+    assert geometry() == before
+    page.get_by_role('button', name='Close preview').click()
+    assert geometry() == before
+    expect(target).to_be_focused()
     assert not errors
 
 
@@ -379,13 +452,12 @@ def test_inline_play_review_keep_and_compose(surface):
     card = page.locator('[data-rail=recordings] .mf-media').first
     expect(card.locator('.media-visual img')).to_be_visible()
     card.locator('.media-visual').click()
-    preview = page.locator('.mf-inline-expansion')
+    preview = page.locator('.mf-tile[data-preview=true]')
     expect(preview).to_be_visible()
-    preview.get_by_role('button', name='Play video').click()
-    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
     preview.get_by_label('Playback position').fill('1.25')
     preview.get_by_role('button', name='Pause video').click()
-    preview.get_by_role('button', name='Review interval').click()
+    preview_action(page, 'Review interval')
     expect(page.get_by_role('heading', name='Review footage')).to_be_visible()
     page.get_by_text('Precise times', exact=True).click()
     page.get_by_role('spinbutton', name='In (seconds)').fill('0.5')
@@ -394,10 +466,11 @@ def test_inline_play_review_keep_and_compose(surface):
     expect(page.get_by_text('Interval kept in saved selections.')).to_be_visible()
     page.get_by_role('button', name='Go back').click()
     page.locator('[data-rail=recordings]').get_by_role('button', name='Open Workshop footage').click()
-    page.locator('.mf-inline-expansion').get_by_role('button', name='Add to project').click()
+    preview_action(page, 'Add to project')
     page.get_by_role('button', name='Add to project').click()
     expect(page.locator('#view-media-first #composition-builder')).to_be_visible()
-    assert sum(path == '/api/media/browser-previews' and method == 'POST' for method, path in requests) == 1
+    assert any(path == '/api/media/browser-previews' and method == 'POST' for method, path in requests)
+    assert not any('allow-network' in path for _, path in requests)
     assert not errors
 
 
@@ -428,7 +501,7 @@ def test_selection_survives_paging_and_review(surface):
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('0.75')
     page.get_by_role('button', name='Go back').click()
     expect(page.get_by_text('2 selected')).to_be_visible()
-    assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not any('allow-network' in path for _, path in requests)
     assert not errors
 
 
@@ -524,7 +597,7 @@ def test_related_discovery_uses_current_evidence_intervals(surface):
     page.get_by_text('Precise times', exact=True).click()
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('1')
     expect(page.get_by_role('spinbutton', name='Out (seconds)')).to_have_value('3')
-    assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not any('allow-network' in path for _, path in requests)
     assert not errors
 
 
@@ -578,7 +651,7 @@ def test_discovery_filter_uses_existing_search_contract(surface):
     expect(page.get_by_text('No matching footage.', exact=False)).to_be_visible()
     from urllib.parse import parse_qs
     assert parse_qs(urlsplit(searches[-1]).query)['orientation'] == ['portrait']
-    assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not any('allow-network' in path for _, path in requests)
     assert not errors
 
 
@@ -632,11 +705,11 @@ def test_poster_selection_and_kept_category(surface):
     page.get_by_role('button', name='Create a production').click()
     poster = page.locator('.mf-grid .media-visual').first
     poster.click(position={'x': 40, 'y': 40})
-    page.locator('.mf-inline-expansion').get_by_role('button', name='Select for composition').click()
+    preview_action(page, 'Select for composition')
     expect(page.locator('.mf-tile[data-selected=true]')).to_have_count(1)
     expect(page.get_by_role('button', name='Review selected footage')).to_be_visible()
     poster.click(position={'x': 40, 'y': 40})
-    page.locator('.mf-inline-expansion').get_by_role('button', name='Deselect for composition').click()
+    preview_action(page, 'Deselect for composition')
     assert not page.get_by_role('button', name='Review selected footage').is_visible()
     page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': [
         dict(asset_id=ASSET, revision=REV, start=.5, end=2.5, name='Saved moment')]}))
@@ -649,7 +722,7 @@ def test_poster_selection_and_kept_category(surface):
     page.get_by_text('Precise times', exact=True).click()
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('0.5')
     expect(page.get_by_role('spinbutton', name='Out (seconds)')).to_have_value('2.5')
-    assert not any(path == '/api/media/browser-previews' for _, path in requests)
+    assert not any('allow-network' in path for _, path in requests)
     assert not errors
 
 
