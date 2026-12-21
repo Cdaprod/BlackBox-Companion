@@ -49,7 +49,7 @@ def media(tmp_path_factory):
 
 
 @pytest.fixture
-def surface(media):
+def surface(media, request):
     video, poster = media
     requests = []
     asset = dict(asset_id=ASSET, revision=REV, filename='Workshop.mov',
@@ -58,7 +58,11 @@ def surface(media):
                  context=dict(description='Workshop footage'))
     with sync_playwright() as pw:
         browser = pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'), headless=True)
-        page = browser.new_page(viewport={'width': 390, 'height': 844}, reduced_motion='reduce')
+        recording = os.getenv('VIS_RECORD_DIR')
+        size = getattr(getattr(request.node, 'callspec', None), 'params', {}).get('size', (390, 844))
+        page = browser.new_page(viewport={'width': 390, 'height': 844}, reduced_motion='reduce',
+                                **({'record_video_dir': recording, 'record_video_size':
+                                    {'width': size[0], 'height': size[1]}} if recording else {}))
         errors = []
         page.set_default_timeout(6500)
         page.on('pageerror', lambda e: errors.append(str(e)))
@@ -105,6 +109,13 @@ def surface(media):
         page.locator('[data-view="media-first"]').click()
         expect(page.get_by_role('heading', name='What are we making?')).to_be_visible()
         yield page, requests, errors
+        # Playwright finalizes video only when the context closes gracefully.
+        video_recording = page.video if recording else None
+        page.context.close()
+        if video_recording:
+            source = Path(video_recording.path())
+            named = source.with_name(f'assets-{size[0]}x{size[1]}-{source.stem}.webm')
+            source.rename(named)
         browser.close()
 
 
@@ -497,10 +508,10 @@ def test_rail_automatically_windows_and_restores(surface):
     assert not errors
 
 
-def test_mixed_artwork_geometry_is_invariant_during_preview(surface):
+def test_mixed_artwork_geometry_is_invariant_during_preview(surface, media):
     page, _, errors = surface
-    ids = [f'{i + 1:064x}' for i in range(9)]
-    sources = [dict(asset_id=i, revision=REV, filename=f'Source {n}.mov', source='apple_photos',
+    ids = [f'{i + 1:064x}' for i in range(256)]
+    sources = [dict(asset_id=i, revision=REV, filename=f'Source {n}.mov', source='local',
                     media_type='video', duration=4, context={'description': f'Source {n}'})
                for n, i in enumerate(ids)]
     clips = [dict(clip_id=str(n), asset_id=a['asset_id'], revision=REV, name=a['filename'],
@@ -509,14 +520,25 @@ def test_mixed_artwork_geometry_is_invariant_during_preview(surface):
     comps = [dict(name=f'{n} sources', revision_id=f'{n:064x}', content=dict(duration=n*1000000,
         timeline=[dict(source=dict(asset_id=i, revision=REV), source_interval=dict(start=0, end=1000000),
                        timeline_start=j*1000000, duration=1000000) for j, i in enumerate(ids[:n])]))
-             for n in (2, 4, 9)]
+             for n in (2, 4, 9, 256)]
     page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}))
     page.route('**/api/media/interval-suggestions', lambda r: r.fulfill(json={'suggestions': clips}))
     page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': comps}))
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': sources}))
+    def playback(r):
+        asset_id = urlsplit(r.request.url).path.split('/')[3]
+        r.fulfill(json=dict(asset_id=asset_id, revision=REV,
+            url=f'/api/assets/{asset_id}/stream?revision={REV}',
+            capabilities=['read', 'seek', 'stream'], requires_operator_session=True))
+    page.route('**/api/assets/*/playback', playback)
+    page.route('**/api/assets/*/stream?*', lambda r: r.fulfill(body=media[0], content_type='video/mp4'))
     navigate(page, 'Assets')
     rail = page.locator('[data-rail="suggested:workshop"]')
-    expect(rail.locator('.mf-tile')).to_have_count(5)
+    expect(rail.locator('.mf-tile')).to_have_count(6)
+    large = rail.locator('.mf-tile').filter(has=page.get_by_role('button', name='Open 256 sources'))
+    large.scroll_into_view_if_needed()
+    expect(large.locator('.mf-production-mosaic img')).to_have_count(4)
+    expect(large.get_by_text('256 clips · 4:16')).to_be_attached()
     rail.scroll_into_view_if_needed()
     rail.get_by_role('button', name='Open 4 sources').scroll_into_view_if_needed()
     page.wait_for_function("document.querySelector('[data-rail=\"suggested:workshop\"] [data-count=\"4\"]')")
@@ -540,14 +562,24 @@ def test_mixed_artwork_geometry_is_invariant_during_preview(surface):
         page.evaluate('() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))')
         assert geometry() == before
         page.get_by_role('button', name='Expand video').click()
-        page.wait_for_function('!!document.fullscreenElement')
+        expect(page.locator('.mf-spatial-player:popover-open')).to_have_count(1)
         assert geometry() == before
         page.get_by_role('button', name='Exit fullscreen').click()
-        page.wait_for_function('!document.fullscreenElement')
+        expect(page.locator('.mf-spatial-player:popover-open')).to_have_count(0)
         assert geometry() == before
         page.get_by_role('button', name='Close preview').click()
         assert geometry() == before
         expect(page.locator('.mf-tile[data-preview=true]')).to_have_count(0)
+    large.get_by_role('button', name='Open 256 sources').click()
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    active = page.locator('.mf-tile[data-preview=true]')
+    active.locator('video').evaluate('(v) => {window.largeVideo=v}')
+    page.get_by_role('button', name='Pause video').click()
+    active.get_by_label('Playback position').fill('1.2')
+    page.wait_for_function("""() => window.largeVideo?.readyState >= 2 &&
+      window.largeVideo.getAttribute('src')?.includes('0002/stream')""")
+    assert active.locator('video').evaluate('(v) => v === window.largeVideo')
+    page.get_by_role('button', name='Close preview').click()
     assert not errors
 
 
@@ -598,10 +630,10 @@ def test_catalog_keyboard_and_viewport_fallback_preserve_geometry(surface):
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
     assert geometry() == before
     page.get_by_role('button', name='Expand video').click()
-    expect(page.locator('.mf-viewport:popover-open')).to_have_count(1)
+    expect(page.locator('.mf-spatial-player:popover-open')).to_have_count(1)
     assert geometry() == before
     page.keyboard.press('Escape')
-    expect(page.locator('.mf-viewport')).to_have_count(0)
+    expect(page.locator('.mf-spatial-player:popover-open')).to_have_count(0)
     assert geometry() == before
     page.get_by_role('button', name='Close preview').click()
     assert geometry() == before

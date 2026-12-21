@@ -27,3 +27,38 @@ Changes to the Assets poster and player are scoped to catalog tiles; the
 remaining surfaces retain their existing geometry and behavior. Browser
 fixtures exercise the real presentation with synthetic media and never access
 Photos, acquisition, rendering or production services.
+
+## VIS-02 through VIS-08: catalog spatial player
+
+The intentional Assets change is recorded in `vis-02/{mobile,desktop}/assets.png`.
+The VIS-01 images remain unchanged. All other snapshots still compare against
+VIS-01. The Assets tile has a fixed 16:9 slot: title, type, duration and evidence
+are artwork overlays. Compilation artwork samples at most four constituent
+posters; this is an artwork budget, not a timeline or eligibility limit.
+
+Activation uses the existing media surface and playback controller. Expansion
+uses the same card in the browser top layer, with a separate backdrop and a
+rectangle-based animation. Docking keeps that element alive; restoring or
+closing does not request a new stream. The original slot stays in flow and
+retains its artwork. If its slot is offscreen, returning docks the player.
+Closing releases playback. Browsers without Popover support retain the existing
+fullscreen fallback. Reduced motion skips the animation. Only Assets catalog
+tiles use this presentation; other workflows retain their own layouts.
+
+`test_spatial_player_geometry_and_ownership` checks the slot, rail, next category,
+scroll offsets and video identity during expansion, docking, restoration and
+dismissal at both viewports. `test_mixed_artwork_geometry_is_invariant_during_preview`
+also exercises a 256-clip fixture. Existing sequence tests cover seeking and
+source transitions. These tests use local video and mocked authorization;
+they do not establish physical-device acceptance or production media access.
+
+To capture review artifacts without changing references:
+
+```sh
+VIS_CAPTURE_OUTPUT=/path/to/comparisons python -m pytest tests/test_visual_contracts.py::test_protected_surfaces
+VIS_RECORD_DIR=/path/to/recordings python -m pytest tests/test_visual_contracts.py::test_spatial_player_geometry_and_ownership
+```
+
+Playwright writes recordings when each browser context closes. Review them at
+the corresponding viewport sizes. Physical touch, hardware decoder memory and
+real media continuity still require device and authorized runtime qualification.
