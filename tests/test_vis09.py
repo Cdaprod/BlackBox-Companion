@@ -361,3 +361,26 @@ def test_portfolio_workspace_and_dock(photo_playback):
     page.locator('.mf-app-nav').get_by_role('button', name='Home').click()
     expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
     assert not errors
+
+
+def test_portfolio_local_lifecycle_is_not_publication(photo_playback):
+    page, errors = photo_playback
+    writes = []
+    page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' else None)
+    page.route('**/api/media/destination-receipts?*', lambda r: r.fulfill(json={'receipts': [
+        dict(receipt_id='a'*32, state='response_sent', review={'profile': 'personal_story'},
+             output_validation={'sha256': 'b'*64})]}))
+    page.route('**/api/media/destination-delivery', lambda r: r.fulfill(json={
+        'youtube': {'state': 'not_connected', 'upload_authorized': False}}))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    page.locator('.mf-app-nav').get_by_role('button', name='Portfolio').click()
+    page.get_by_text('Local productions and receipts').click()
+    expect(page.get_by_text('personal_story · response sent', exact=False)).to_be_visible()
+    expect(page.get_by_text('YouTube: not_connected', exact=False)).to_be_visible()
+    page.locator('#inventory-collection').select_option('workspace')
+    expect(page.locator('#inventory-collection')).to_have_value('workspace')
+    expect(page.locator('#inventory-results .portfolio-art-label').first).to_be_visible()
+    assert not writes
+    assert not errors

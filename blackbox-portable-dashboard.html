@@ -5260,7 +5260,10 @@ function portfolioMediaCard(video){
  }else{card.dataset.frameState='pending'}
  return card
 }
-async function loadInventory(){try{const q=new URLSearchParams({collection:$('inventory-collection').value,query:$('inventory-query').value,offset:inventoryOffset,limit:20});const r=await requestBridge('/api/inventory?'+q);inventoryTotal=r.total;$('inventory-status').textContent=r.sync_history.length?'Showing '+(r.total?inventoryOffset+1:0)+'–'+Math.min(inventoryOffset+20,r.total)+' of '+r.total+' matching records. Latest capture: '+r.sync_history[0].observed_at:'Inventory has not been synchronized.';$('inventory-results').replaceChildren(...r.videos.map(portfolioMediaCard));$('inventory-prev').disabled=inventoryOffset===0;$('inventory-next').disabled=inventoryOffset+20>=r.total}catch(e){$('inventory-status').textContent=e.message}}
+async function loadInventory(){try{const collection=$('inventory-collection').value;
+ $('view-portfolio').querySelector('.panelhead h2').textContent=collection==='workspace'?'Provider workspace':'Submitted content';
+ const q=new URLSearchParams({collection,query:$('inventory-query').value,offset:inventoryOffset,limit:20});const r=await requestBridge('/api/inventory?'+q);inventoryTotal=r.total;$('inventory-status').textContent=r.sync_history.length?'Showing '+(r.total?inventoryOffset+1:0)+'–'+Math.min(inventoryOffset+20,r.total)+' of '+r.total+' matching records. Latest capture: '+r.sync_history[0].observed_at:'Inventory has not been synchronized.';$('inventory-results').replaceChildren(...r.videos.map(portfolioMediaCard));$('inventory-prev').disabled=inventoryOffset===0;$('inventory-next').disabled=inventoryOffset+20>=r.total}catch(e){$('inventory-status').textContent=e.message}}
+$('inventory-collection').onchange=()=>{inventoryOffset=0;void loadInventory()};
 $('inventory-search').onclick=()=>{inventoryOffset=0;loadInventory()};
 $('inventory-prev').onclick=()=>{inventoryOffset=Math.max(0,inventoryOffset-20);loadInventory()};
 $('inventory-next').onclick=()=>{if(inventoryOffset+20<inventoryTotal){inventoryOffset+=20;loadInventory()}};
@@ -6496,7 +6499,47 @@ const MediaFirst=(()=>{
  }
  function portfolio(){
   content.append(portfolioView);portfolioView.classList.remove('hidden');
-  void loadInventory()
+  void loadInventory();
+  let lifecycle=portfolioView.querySelector('.mf-portfolio-lifecycle');
+  if(!lifecycle){
+   lifecycle=el('details','mf-portfolio-lifecycle');lifecycle.append(el('summary','','Local productions and receipts'));
+   const body=el('div');lifecycle.append(body);portfolioView.append(lifecycle);
+   let ticket=0;
+   lifecycle.addEventListener('toggle',async()=>{
+    if(!lifecycle.open)return;
+    const n=++ticket;body.replaceChildren();status(body,'Loading local lifecycle…');
+    const results=await Promise.allSettled([
+     requestBridge('/api/media/compositions'),requestBridge('/api/media/destination-receipts?limit=20'),
+     requestBridge('/api/media/destination-delivery')]);
+    if(n!==ticket||!lifecycle.open)return;
+    body.replaceChildren();
+    const [projects,receipts,provider]=results;
+    body.append(el('h3','','Saved drafts'));
+    if(projects.status==='fulfilled'){
+     const rows=projects.value.compositions||[];
+     if(!rows.length)status(body,'No saved productions.');
+     for(const c of rows.slice(0,20))if(assetHex(c.revision_id)){
+      const row=el('p');row.append(el('span','',c.name+' · draft '),
+       button('Open project',()=>openProject(c.revision_id),'mf-link'),
+       button('Prepare delivery',()=>{savedRevision=c.revision_id;go('deliver')},'mf-link'));body.append(row)
+     }
+     if(rows.length>20)status(body,'Additional drafts are available in Projects.')
+    }else status(body,'Saved drafts unavailable.')
+    body.append(el('h3','','Local destination receipts'));
+    if(receipts.status==='fulfilled'){
+     const rows=receipts.value.receipts||[];
+     if(!rows.length)status(body,'No local destination receipts.')
+     for(const r of rows){
+      const hash=r.output_validation?.sha256;
+      if(!assetHex(hash)||!r.review?.profile)continue;
+      const row=el('p','',r.review.profile+' · '+(r.state==='response_sent'?'response sent':r.state==='validated'?'validated':r.state)+' · '+hash.slice(0,12));
+      row.append(el('small','',' · local receipt; publication unverified'));body.append(row)
+     }
+    }else status(body,'Local receipts unavailable.')
+    const state=provider.status==='fulfilled'?provider.value.youtube?.state:null;
+    status(body,'YouTube: '+(state||'unavailable')+' · upload and publication require separate authorization.')
+   })
+  }
  }
  function go(next){
   restorePortfolio();
