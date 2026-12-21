@@ -76,7 +76,7 @@ def surface(media):
                 from urllib.parse import parse_qs
                 term = parse_qs(urlsplit(r.request.url).query).get('query', [''])[0]
                 matches = [dict(asset_id=i, revision=REV, filename=name, duration=4,
-                    provider='apple_photos', score=score, node_id=i,
+                    provider='apple_photos', score=score, node_id=i, signals={'lexical': {'rank': 1}},
                     observation=dict(predicate='sampled_video_description', coverage='sampled_frames',
                                      value=name)) for i, name, score in
                     [(ASSET, 'Workshop footage', 2), ('d'*64, 'Workshop detail', 1)]] if 'woodworking' in term else []
@@ -146,7 +146,7 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
     def ranked(route):
         matches = [dict(asset_id=ASSET if i == 0 else f'{i:064x}', revision=REV,
             filename=f'Clip {i}.mov', provider='apple_photos', duration=4, score=50-i,
-            node_id=f'{i:064x}', observation=dict(predicate='sampled_video_description',
+            node_id=f'{i:064x}', signals={'lexical': {'rank': 1}}, observation=dict(predicate='sampled_video_description',
             coverage='sampled_frames', value='Workshop footage' if i == 0 else f'Workshop {i}'))
             for i in range(50)] if 'woodworking' in route.request.url else []
         route.fulfill(json={'matches': matches})
@@ -162,9 +162,10 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
     expect(page.locator('.mf-tile[data-preview=true]')).to_be_visible()
     page.get_by_role('button', name='Close preview').click()
     rail.evaluate('(n) => {n.scrollLeft = n.scrollWidth}')
-    page.wait_for_function("document.querySelector('[data-rail=\"rail:workshop\"]').scrollLeft > 0")
+    expect(rail.locator('.mf-tile')).to_have_count(16)
+    rail.evaluate('(n) => {n.scrollLeft = 200}')
     offset = rail.evaluate('(n) => n.scrollLeft')
-    rail.locator('.mf-tile .media-visual').last.click()
+    rail.locator('.mf-tile .media-visual').nth(2).click()
     expect(page.locator('.mf-tile[data-preview=true]')).to_be_visible()
     page.get_by_role('button', name='Close preview').click()
     assert abs(rail.evaluate('(n) => n.scrollLeft') - offset) < 3
@@ -332,12 +333,13 @@ def test_assets_evidence_rails_and_observed_session_history(surface):
     second = 'd' * 64
     sources = [dict(asset_id=i, revision=REV, filename=name, source='apple_photos',
                     media_type='video', duration=4, context={'description': name})
-               for i, name in [(ASSET, 'Workshop.mov'), (second, 'Carving.mov')]]
+               for i, name in [(ASSET, 'Workshop.mov'), (second, 'Carving.mov'), ('e'*64, 'Tools.mov')]]
     clips = [dict(clip_id=str(n), asset_id=a['asset_id'], revision=REV, name=a['filename'],
                   start=.5, end=2, stale=False, review_topic='Woodwork')
-             for n, a in enumerate(sources)]
+                 for n, a in enumerate(sources[:2])]
     group = dict(relationship_id='e' * 64, title='Workshop evidence', sources=[
-        dict(asset_id=a['asset_id'], revision=REV) for a in sources])
+        dict(asset_id=a['asset_id'], revision=REV) for a in (sources[0], sources[2])])
+    page.route('**/api/media/search?**', lambda r: r.fulfill(json={'matches': []}))
     page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}))
     page.route('**/api/media/interval-suggestions', lambda r: r.fulfill(json={'suggestions': clips}))
     page.route('**/api/media/relationships/collections?*',
@@ -362,7 +364,7 @@ def test_rail_registry_evidence_ranking_and_authorization(surface):
     def search(route):
         rows = [
             dict(asset_id=i, revision=REV, filename=n, duration=4, provider='apple_photos',
-                 score=score, node_id=key, observation=dict(predicate='sampled_video_description',
+                 score=score, node_id=key, signals={'lexical': {'rank': 1}}, observation=dict(predicate='sampled_video_description',
                  coverage='sampled_frames', value=value))
             for i, n, score, key, value in [
                 (second, 'Second.mov', 1, 'z', 'CNC machining'),
@@ -412,9 +414,9 @@ def test_private_stock_rail_rechecks_authorization_on_next_page(surface):
         if offset:
             return route.fulfill(status=403, json={'detail': 'Access revoked'})
         return route.fulfill(json={'profile': 'blackbox_stock', 'next_offset': 17, 'items': [
-            dict(profile='blackbox_stock', review_scope='private', review_state='private_review_only',
-                 evidence_id='e'*64, asset=dict(asset_id=ASSET, revision=REV, filename='Private.mov',
-                 source='apple_photos', media_type='video', duration=4)),
+            *[dict(profile='blackbox_stock', review_scope='private', review_state='private_review_only',
+                 evidence_id='e'*64, asset=dict(asset_id=f'{n+1:064x}', revision=REV, filename=f'Private {n}.mov',
+                 source='apple_photos', media_type='video', duration=4)) for n in range(8)],
             dict(profile='blackbox_stock', review_scope='public', review_state='private_review_only',
                  evidence_id='f'*64, asset=dict(asset_id='d'*64, revision=REV, filename='Excluded.mov'))]})
     page.route('**/api/media/private-review-queue?**', queue)
@@ -425,12 +427,73 @@ def test_private_stock_rail_rechecks_authorization_on_next_page(surface):
         n.scrollIntoView({block:'center',behavior:'instant'});await new Promise(requestAnimationFrame);
       }
     }""")
-    expect(stock.locator('.mf-tile')).to_have_count(1)
-    expect(stock.get_by_text('Private review · rights unknown')).to_be_visible()
-    stock.get_by_role('button', name='More stock footage candidates').click()
+    expect(stock.locator('.mf-tile')).to_have_count(8)
+    expect(stock.get_by_text('Private review · rights unknown').first).to_be_visible()
+    stock.locator('.mf-rail-scroll').evaluate('(n) => {n.scrollLeft=n.scrollWidth}')
     expect(stock).to_be_hidden()
     expect(stock.locator('.mf-tile')).to_have_count(0)
     assert offsets == [0, 17]
+    assert not errors
+
+
+def test_semantic_retrieval_diversity_and_ranked_browse(surface):
+    page, _, errors = surface
+    from urllib.parse import parse_qs
+
+    def search(route):
+        query = parse_qs(urlsplit(route.request.url).query)['query'][0]
+        if 'woodworking' in query or 'landscapes' in query:
+            ids = [ASSET, 'd'*64]
+        elif 'electronic' in query:
+            ids = ['e'*64, 'f'*64]
+        else:
+            ids = []
+        route.fulfill(json={'matches': [dict(asset_id=i, revision=REV, filename=f'{i[0]}.mov',
+            provider='apple_photos', duration=4, score=2-n/10, node_id=i,
+            signals={'semantic': .65}, observation=dict(predicate='sampled_video_description',
+                coverage='sampled_frames', value='A rotating cutting tool removes material from a hardwood blank'))
+            for n, i in enumerate(ids)]})
+
+    page.route('**/api/media/search?**', search)
+    navigate(page, 'Assets')
+    workshop = page.locator('[data-kind="rail:workshop"]')
+    expect(workshop.locator('.mf-tile')).to_have_count(2)
+    expect(workshop.get_by_text('Semantic match').first).to_be_visible()
+    expect(page.locator('[data-kind="rail:nature"]')).to_have_count(0)
+    expect(page.locator('[data-kind="rail:engineering"] .mf-tile')).to_have_count(2)
+    workshop.get_by_role('button', name='Browse ranked matches ›').click()
+    expect(page.get_by_text('2 ranked matches on this page · search limited to 50 hits')).to_be_visible()
+    assert not errors
+
+
+def test_rail_automatically_windows_and_restores(surface):
+    page, _, errors = surface
+    def search(route):
+        if 'woodworking' not in route.request.url:
+            return route.fulfill(json={'matches': []})
+        route.fulfill(json={'matches': [dict(asset_id=f'{n+1:064x}', revision=REV,
+            filename=f'Clip {n}.mov', provider='apple_photos', duration=4, score=50-n,
+            node_id=f'{n:064x}', signals={'semantic': .5}, observation=dict(
+                predicate='sampled_video_description', coverage='sampled_frames', value='A cutting tool'))
+            for n in range(50)]})
+    page.route('**/api/media/search?**', search)
+    navigate(page, 'Assets')
+    rail = page.locator('[data-rail="rail:workshop"]')
+    expect(rail.locator('.mf-tile')).to_have_count(8)
+    for _ in range(3):
+        rail.evaluate('(n) => {n.scrollLeft=n.scrollWidth}')
+        page.wait_for_timeout(200)
+    assert rail.locator('.mf-tile').count() <= 24
+    assert int(rail.get_attribute('data-page')) > 0
+    left = rail.evaluate('(n) => n.scrollLeft')
+    navigate(page, 'Home')
+    navigate(page, 'Assets')
+    expect(rail.locator('.mf-tile').first).to_be_attached()
+    page.wait_for_function("x => Math.abs(document.querySelector('[data-rail=\"rail:workshop\"]').scrollLeft-x)<3", arg=left)
+    assert rail.evaluate("n => {const r=n.getBoundingClientRect();return [...n.querySelectorAll('.mf-tile')].some(t=>{const b=t.getBoundingClientRect();return b.right>r.left&&b.left<r.right})}")
+    rail.evaluate('(n) => {n.scrollLeft=0}')
+    page.wait_for_function("document.querySelector('[data-rail=\"rail:workshop\"]').dataset.page === '0'")
+    assert rail.locator('.mf-tile').count() <= 24
     assert not errors
 
 

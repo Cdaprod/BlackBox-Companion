@@ -448,7 +448,7 @@ def main():
                     if 'woodworking' not in term:
                         return r.fulfill(json=dict(matches=[]))
                     matches = [dict(assets[i % 4], asset_id=ids[i] if i < 4 else f'{i:064x}',
-                        provider='apple_photos', score=50-i, node_id=f'{i:064x}',
+                        provider='apple_photos', score=50-i, node_id=f'{i:064x}', signals={'lexical': {'rank': i+1}},
                         observation=dict(predicate='sampled_video_description', coverage='sampled_frames',
                                          value='Workshop footage')) for i in range(min(50, catalog_size[0]))]
                     return r.fulfill(json=dict(matches=matches))

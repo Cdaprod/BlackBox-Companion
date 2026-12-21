@@ -27,9 +27,14 @@ its immutable revision. Search hits for the same source collapse to the
 highest ranked hit. A composition is included only when an exact constituent
 source revision matches. No render is required.
 
-The mounted page is eight tiles. Horizontal scrolling is native; More and
-Previous move the bounded window. View all opens the same query in the grid.
-Search is capped at 50 server hits; it is not an exhaustive catalog query.
+The page size is eight tiles. Native horizontal scrolling automatically loads
+adjacent pages near the mounted edge. At most three pages are mounted; spacers
+preserve the geometry of evicted pages. A focused or active preview prevents
+eviction until it is safe. Page geometry and scroll offsets are retained for
+the browsing session. Stock pages are authorized again when loaded.
+Browse ranked matches opens the same search in the grid. Search is capped at
+50 server hits plus matching saved compositions; it is not exhaustive category
+membership. There is no cursor or exhaustive search endpoint in this contract.
 The suggestion service returns a bounded review shortlist, compositions at 50, and relationship
 lists at 12 per request. The stock queue uses its returned next offset and scans at most four empty windows per request.
 Rail requests start near the viewport; posters retain the existing bounded
@@ -48,7 +53,7 @@ are separately labeled and do not suppress configured searches.
 
 | Definition | Query and eligibility | Ordering / provenance |
 | --- | --- | --- |
-| Workshop, Landscapes & nature, Engineering & electronics | `GET /api/media/search?media_type=video&limit=50&query=...` using the corresponding `railConcepts` phrase. Require a current ID/revision and a supported visual or speech description containing a configured concept term. | RRF score descending, node ID ascending; `bridge.native_agents.NativeAgents.search` → `bridge.retrieval` search. A score is rank, not confidence. Lexical fallback can still return matching evidence. |
+| Workshop, Landscapes & nature, Engineering & electronics | `GET /api/media/search?media_type=video&limit=50&query=...` using the corresponding `railConcepts` phrase. Require a current ID/revision and supported observation. A positive numeric `signals.semantic` admits a match without literal terms; otherwise require a lexical signal and a configured term in the observation. | RRF score descending, node ID ascending; `bridge.native_agents.NativeAgents.search` → `bridge.retrieval` search. Semantic cosine and lexical rank are retrieval signals, not authoritative classification or confidence. Semantic matches may be weak; inspect the evidence. Lexical-only fallback remains available. |
 | Spoken stories | Same search with the speech phrase; require `predicate=spoken_text` and at least 40 trimmed characters. | Same rank; recognized speech, not a claim of speaker identity or a complete story. |
 | Private stock candidates | `GET /api/media/private-review-queue?profile=blackbox_stock&limit=8&offset=...`; require matching profile, private/personal scope, `private_review_only` and evidence ID. | `bridge.production` editorial `review_queue` order; follow `next_offset`. Rights remain unknown; no commercial clearance, render or publication is implied. |
 | Suggested topic | `GET /api/media/interval-suggestions` → `discoveryTopics`; group current suggestions by `review_topic`, requiring multiple source IDs. Hydrate via `GET /api/media/card-context?asset_ids=...`, checking exact revisions; join `GET /api/media/compositions` by timeline source revision. | `bridge.quality.Quality.suggestions` and `rank_review_candidates` derive the topic from candidate concepts. It is a suggestion, not a saved user channel or verified classification. |
@@ -61,6 +66,51 @@ from a production title. Search observations retain their actual temporal
 coverage; sampled evidence does not establish continuous footage.
 Technical types remain available through the existing All assets,
 Recordings, Compilations, Rendered, Moments and Kept filters.
+
+## Diversity and session stability
+
+The browser samples the first eight ranked assets for configured queries,
+and uses authoritative source IDs and revisions from relationship and suggestion
+records for other candidates. Compilations contribute their constituent
+identities. It greedily orders candidates by declared priority plus a penalty
+of 100 times the fraction already covered; ties use the rail ID. A candidate
+is suppressed when its sampled source set has Jaccard overlap of at least 0.8
+with an accepted set and at least two shared sources. Unknown membership is
+not treated as overlap. Private stock membership is not prefetched for ranking.
+This is a bounded diversity heuristic, not a quality score or proof that two
+complete categories are identical. The resulting order is held for the
+current browser session while the definition IDs remain unchanged.
+
+## Personalization contracts
+
+The existing browser playback map is session-local and is not durable user
+history. Existing saved compositions and virtual clips provide revision recall,
+not user activity timestamps or saved semantic queries. Existing PhotoKit
+metadata observations may contain a favorite flag, but do not establish a
+current authorized favorite membership query. Library index order is not an
+import timestamp. Evidence relationships are not curated collections.
+
+Before enabling the corresponding definitions, the authoritative persistence
+layer needs the following contracts (these are requirements, not existing APIs):
+
+* Playback: authenticated owner, exact asset/revision, position, duration,
+  last played timestamp, completion state and retention/deletion policy.
+  Deduplicate progress updates and reject stale revisions.
+* Favorites and collections: explicit owner-scoped membership, exact asset
+  identity, membership timestamp and stable order; support removal and access
+  revocation. PhotoKit albums additionally require authorized album IDs and
+  current membership from the native provider.
+* Saved topics: owner-scoped ID, title, query, search method, filters, query
+  version and updated time. Execute the saved query against the current
+  authorized catalog on each refresh; never store a shortlist as membership.
+* Import history: authoritative provider import/discovery event and time,
+  exact source identity and stable cursor. Indexing timestamps cannot substitute.
+* Rediscover and unexplored: coverage-aware review and playback events plus
+  trustworthy age. Missing events alone cannot prove unexplored status.
+
+No browser local storage is used as a substitute for authenticated durable
+personalization. These contracts require backend work outside this browser
+presentation scope; the definitions remain gated until that work is verified.
 
 ## Defined, currently gated
 

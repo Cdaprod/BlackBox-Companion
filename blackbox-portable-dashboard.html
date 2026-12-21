@@ -824,11 +824,10 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .mf-rail-heading .mf-link{font-size:11px;min-height:24px;padding:0 4px}
 #view-media-first .mf-asset-browser .mf-categories{overflow-x:auto;white-space:nowrap;gap:12px;scrollbar-width:none}
 #view-media-first .mf-asset-browser .mf-categories button{flex:none}
-#view-media-first .mf-rail-pages{display:flex;flex-direction:column;justify-content:center;gap:6px;flex:none;margin:0}
-#view-media-first .mf-rail-pages[hidden]{display:none!important}
-#view-media-first .mf-rail-pages button{min-width:44px;min-height:40px;padding:6px 12px}
-#view-media-first .mf-rail-scroll{display:flex;gap:8px;overflow-x:auto;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px 1px 4px}
-#view-media-first .mf-rail-scroll>.mf-tile{flex:0 0 clamp(150px,22%,270px)}
+#view-media-first .mf-rail-scroll{--rail-tile:clamp(150px,22%,270px);display:flex;gap:8px;overflow-x:auto;overflow-anchor:none;overscroll-behavior-x:contain;scrollbar-width:none;padding:2px 1px 4px}
+#view-media-first .mf-rail-scroll>.mf-tile{flex:0 0 var(--rail-tile)}
+#view-media-first .mf-rail-spacer{flex:0 0 0;pointer-events:none;transition:none!important}
+#view-media-first .mf-rail-spacer[hidden]{display:none!important}
 #view-media-first .mf-tile{gap:3px}
 #view-media-first .mf-tile .mf-card-host{width:100%;aspect-ratio:16/9;position:relative}
 #view-media-first .mf-tile .media-visual{aspect-ratio:16/9!important;border-radius:7px!important;max-height:none}
@@ -899,7 +898,7 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .mf-sequence-clip[aria-current=true]::after{content:'';position:absolute;top:0;bottom:0;left:var(--clip-progress,0%);width:2px;background:var(--mf-accent);pointer-events:none}
 #view-media-first .mf-asset-picker .mf-grid{grid-template-columns:repeat(auto-fill,minmax(120px,1fr))}
 @media(max-width:600px){
- #view-media-first .mf-rail-scroll>.mf-tile{flex-basis:calc((100% - 20px)/2.65)}
+ #view-media-first .mf-rail-scroll{--rail-tile:calc((100% - 20px)/2.65)}
  #view-media-first .mf-asset-rail{margin:10px 0 12px}
  #view-media-first .mf-tile-title{font-size:12px}
  #view-media-first .mf-asset-caption{font-size:10px}
@@ -5403,6 +5402,7 @@ const MediaFirst=(()=>{
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
  let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null;
  const assetPositions=new Map(),railWindows=new Map(),assetCache=new Map();
+ let railComposition=null;
  // History is observed playback in this page session, never inferred views.
  const recentAssets=new Map();
  // Declarative browser registry. Search concepts are retrieval inputs, never tags.
@@ -5460,7 +5460,45 @@ const MediaFirst=(()=>{
   if(strategy==='speech')return o.predicate==='spoken_text'&&o.value.trim().length>=40;
   if(!['visible_frame_description','sampled_video_description','sampled_interval_description',
        'visible_poster_description','sampled_frame_caption_summary','spoken_text'].includes(o.predicate))return false;
-  const text=o.value.toLowerCase();return concept.terms.some(t=>text.includes(t))
+  // A positive vector signal is retrieval evidence, not a classification or
+  // confidence score. Lexical-only fallback still needs a concept match.
+  const semantic=m.signals?.semantic;
+  if(Number.isFinite(semantic)&&semantic>0)return true;
+  const text=o.value.toLowerCase();return !!m.signals?.lexical&&concept.terms.some(t=>text.includes(t))
+ }
+ // Rank the current rail snapshot by priority and new source coverage. Compare
+ // source revisions so a compilation and its constituents do not inflate diversity.
+ async function composeRailOrder(definitions,groups,sessions,topics){
+  const signature=definitions.map(d=>d.kind).sort().join('|');
+  if(railComposition?.signature===signature)return railComposition.order;
+  const samples=new Map(),keys=rows=>new Set(rows.flatMap(a=>a.sources||[a]).map(exactSource).filter(Boolean));
+  const searches=definitions.filter(d=>d.concept);
+  for(let i=0;i<searches.length;i+=2){
+   await Promise.all(searches.slice(i,i+2).map(async d=>{
+    try{samples.set(d.kind,keys((await queryDefinedRail(d.id,0)).rows))}catch(e){}
+   }))
+  }
+  for(const d of definitions){
+   if(d.kind.startsWith('collection:')||d.kind.startsWith('session:')){
+    const id=d.kind.split(':')[1],g=[...groups,...sessions].find(g=>g.relationship_id===id);
+    if(g)samples.set(d.kind,keys(g.sources||[]))
+   }else if(d.kind.startsWith('suggested:')){
+    const topic=d.kind.slice(10);samples.set(d.kind,keys(topics.filter(c=>String(c.review_topic||'').toLowerCase()===topic)))
+   }
+  }
+  const pending=[...definitions],order=[],covered=new Set(),accepted=[];
+  while(pending.length){
+   const overlap=d=>{const s=samples.get(d.kind);return s?.size?[...s].filter(k=>covered.has(k)).length/s.size:0};
+   pending.sort((a,b)=>(a.priority+100*overlap(a))-(b.priority+100*overlap(b))||a.kind.localeCompare(b.kind));
+   const d=pending.shift(),s=samples.get(d.kind);
+   const redundant=s?.size>=2&&accepted.some(other=>{
+    const intersection=[...s].filter(k=>other.has(k)).length;
+    return intersection>=2&&intersection/(s.size+other.size-intersection)>=.8
+   });
+   if(redundant)continue;
+   order.push(d.kind);if(s?.size){accepted.push(s);for(const k of s)covered.add(k)}
+  }
+  railComposition={signature,order};return order
  }
  async function queryDefinedRail(id,index){
   const def=railDefinition(id),size=railDefaults.pageSize;
@@ -5485,12 +5523,13 @@ const MediaFirst=(()=>{
   const concept=railConcepts[def.concept];if(!concept)return {rows:[],more:false};
   const path='/api/media/search?media_type=video&limit=50&query='+encodeURIComponent(concept.query);
   const result=await assetCatalog(path,'search:'+path);
-  // RRF is a retrieval rank, not confidence. Require actual matching evidence.
+  // RRF is a retrieval rank, not confidence. Preserve the retrieval signal.
   const matches=(result.matches||[]).filter(m=>searchEvidence(m,concept,def.strategy))
    .sort((a,b)=>(Number(b.score)||0)-(Number(a.score)||0)||String(a.node_id||a.asset_id).localeCompare(String(b.node_id||b.asset_id)));
   const sources=uniqueRailRows(matches.map(m=>sourceObject({asset_id:m.asset_id,revision:m.revision,
    filename:m.filename,source:m.provider,media_type:'video',duration:m.duration,geometry:m.geometry,
-   observation:m.observation,context:{description:m.observation.value}})));
+   observation:m.observation,retrievalEvidence:Number.isFinite(m.signals?.semantic)&&m.signals.semantic>0?
+    'Semantic match':'Lexical match',context:{description:m.observation.value}})));
   // A compilation inherits relevance only from an exact constituent revision.
   const ranked=new Map(sources.map((a,i)=>[exactSource(a),i]));
   let comps=[];
@@ -6056,7 +6095,7 @@ const MediaFirst=(()=>{
   const clock=Number.isFinite(dur)&&dur>0?Math.floor(dur/60)+':'+String(Math.floor(dur%60)).padStart(2,'0'):'';
   const detail=production?(count?count+' clips':a.sources.length+' sources'):a.kind==='photo'?'Photo':a.kind==='moment'?'Indexed moment':a.kind==='kept'?'Kept interval':'';
   tile.append(el('small','mf-asset-caption',[detail,clock].filter(Boolean).join(' · ')));
-  if(a.railEvidence)tile.append(el('small','mf-asset-caption',a.railEvidence));
+  if(a.railEvidence||a.retrievalEvidence)tile.append(el('small','mf-asset-caption',a.railEvidence||a.retrievalEvidence));
   if(a.observation?.coverage&&a.kind!=='kept'){
    const evidence=a.observation.predicate==='spoken_text'?'Matched speech':{evidence_interval:'Indexed interval',continuous_interval:'Indexed interval',sampled_frames:'Sampled evidence',ordered_sampled_frames:'Ordered visual evidence'}[a.observation.coverage];
    if(evidence)tile.append(el('small','mf-asset-caption',evidence))
@@ -6129,7 +6168,7 @@ const MediaFirst=(()=>{
  function rememberAssetBrowse(){
   const key=assetPositionKey();assetPositions.set(key,window.scrollY);
   while(assetPositions.size>32)assetPositions.delete(assetPositions.keys().next().value);
-  content.querySelectorAll('.mf-rail-scroll').forEach(n=>railWindows.set(n.dataset.rail,{page:Number(n.dataset.page)||0,left:n.scrollLeft}))
+  content.querySelectorAll('.mf-rail-scroll').forEach(n=>railWindows.set(n.dataset.rail,{...railWindows.get(n.dataset.rail),left:n.scrollLeft}))
  }
  function changeAssets(fn){rememberAssetBrowse();closeAssetOverlay();fn();go('discover')}
  function launchAssets(){
@@ -6242,34 +6281,93 @@ const MediaFirst=(()=>{
       title:'Recording session · '+date.toLocaleDateString(),minimum:railDefaults.minimum})
     }
    }
+   const order=await composeRailOrder(definitions,groups,extra[2].status==='fulfilled'?extra[2].value.relationships||[]:[],clips);
+   if(!alive())return;
    const sections=[],empty=el('p','mf-muted','No eligible rails are available. Search or switch to grid browsing.');
    empty.hidden=true;
    const updateEmpty=()=>{empty.hidden=!sections.length||!sections.every(s=>s.hidden)};
    const observer=new IntersectionObserver(entries=>{
     for(const entry of entries)if(entry.isIntersecting){observer.unobserve(entry.target);entry.target.loadRail?.()}
    },{rootMargin:'80px 0px'});
-   for(const def of definitions.sort((a,b)=>a.priority-b.priority)){
+   for(const def of order.map(k=>definitions.find(d=>d.kind===k)).filter(Boolean)){
     const kind=def.kind,label=def.title,section=el('section','mf-asset-rail');section.dataset.kind=kind;section.dataset.loading='true';
-    const head=el('div','mf-rail-heading'),all=button('View all ›',()=>changeAssets(()=>{assetKind=kind;assetMode='grid';page=0}),'mf-link');
-    const nav=el('div','mf-rail-pages');head.append(el('h2','',label),all);section.append(head);browser.append(section);
+    const ranked=!!def.concept,head=el('div','mf-rail-heading'),all=button(ranked?'Browse ranked matches ›':'View all ›',()=>changeAssets(()=>{assetKind=kind;assetMode='grid';page=0}),'mf-link');
+    head.append(el('h2','',label),all);section.append(head);browser.append(section);
     const rail=el('div','mf-rail-scroll');rail.dataset.rail=kind;rail.tabIndex=0;rail.setAttribute('aria-label',label);section.append(rail);
-    let index=railWindows.get(kind)?.page||0,loading=false;
-    async function load(){
-     if(loading||!alive())return;loading=true;nav.replaceChildren();
+    // Keep at most three pages of tiles mounted. Spacers retain the exact
+    // geometry of evicted pages, so native scrolling never jumps on eviction.
+    const saved=railWindows.get(kind)||{},counts=[...(saved.counts||[])],pages=new Map();
+    let start=saved.start||0,end=start,loading=false,hasNext=true;
+    const before=el('div','mf-rail-spacer'),after=el('div','mf-rail-spacer');
+    before.setAttribute('aria-hidden','true');after.setAttribute('aria-hidden','true');rail.append(before,after);
+    const slots=(node,n,width)=>{node.hidden=!n;node.style.flexBasis=Math.max(0,n*(width+8)-8)+'px'};
+    function geometry(){
+     const width=rail.querySelector('.mf-tile')?.getBoundingClientRect().width||0;
+     slots(before,counts.slice(0,start).reduce((a,b)=>a+b,0),width);
+     slots(after,counts.slice(end+1).reduce((a,b)=>a+b,0),width);
+     rail.dataset.page=String(start)
+    }
+    function remember(){railWindows.set(kind,{start,end,counts:[...counts],left:rail.scrollLeft})}
+    function protectedPage(i){return (pages.get(i)||[]).some(n=>n.contains(document.activeElement)||n.dataset.preview==='true')}
+    function evict(i){for(const n of pages.get(i)||[]){
+     const key=n.dataset.assetKey,slot=cardSlots.get(key);if(slot&&n.contains(slot.host))cardSlots.delete(key);
+     discardAssets(n);n.remove()
+    }pages.delete(i)}
+    async function add(i,prepend=false){
+     const result=await assetPage(kind,i,railDefaults.pageSize,query,assetSearch);if(!alive())return false;
+     const rows=uniqueRailRows(result.rows),nodes=[];
+     counts[i]=rows.length;
+     const anchor=prepend?pages.get(start)?.[0]||after:after;
+     for(const a of rows){const n=mount(rail,a);rail.insertBefore(n,anchor);nodes.push(n)}
+     pages.set(i,nodes);if(prepend)start=i;else end=i;
+     if(!prepend)hasNext=result.more;
+     geometry();return rows.length>0
+    }
+    async function advance(){
+     if(loading||!alive())return;
+     const prefix=counts.slice(0,start).reduce((a,b)=>a+b,0);
+     const tileWidth=(rail.querySelector('.mf-tile')?.getBoundingClientRect().width||1)+8;
+     const mountedEnd=counts.slice(0,end+1).reduce((a,b)=>a+b,0)*tileWidth;
+     const nearEnd=mountedEnd-rail.clientWidth-rail.scrollLeft<rail.clientWidth*.55;
+     const nearStart=start>0&&rail.scrollLeft<(prefix*tileWidth+rail.clientWidth*.55);
+     if(!((nearEnd&&hasNext)||(nearStart&&start>0)))return;
+     const back=nearStart&&(!nearEnd||rail.scrollLeft<prefix*tileWidth);
+     const victim=back?end:start;
+     if(pages.size>=3&&protectedPage(victim))return;
+     loading=true;
      try{
-      const result=await assetPage(kind,index,railDefaults.pageSize,query,assetSearch);if(!alive())return;
-      const rows=uniqueRailRows(result.rows);
-      discardAssets(rail);rail.dataset.page=String(index);
-      for(const a of rows)mount(rail,a);
-      section.hidden=rows.length<(index===0?(def.minimum??railDefaults.minimum):1);
+      if(back){
+       // Jumping into a spacer can skip several pages with keyboard navigation.
+       let target=start-1,offset=prefix-(counts[target]||railDefaults.pageSize);
+       while(target>0&&rail.scrollLeft<(offset*tileWidth-rail.clientWidth*.25)){
+        target--;offset-=counts[target]||railDefaults.pageSize
+       }
+       if(target!==start-1){for(const i of [...pages.keys()])evict(i);start=target+1;end=target;hasNext=true}
+       await add(target,true);
+       if(pages.size>3){evict(end);end--;hasNext=true}
+      }else{
+       await add(end+1);
+       if(pages.size>3){evict(start);start++}
+      }
+      geometry();remember();
+     }catch(e){hasNext=false;for(const i of [...pages.keys()])evict(i);section.hidden=true}
+     finally{loading=false}
+    }
+    async function load(){
+     if(loading||!alive())return;loading=true;
+     try{
+      const ok=await add(start);if(!alive())return;
+      // Restore the whole mounted window before restoring its scroll offset.
+      // Otherwise the viewport can land on an empty spacer after navigation.
+      while(hasNext&&end<Math.min(saved.end??start,start+2)){await add(end+1);if(!alive())return}
+      section.hidden=!ok||(start===0&&counts[0]<(def.minimum??railDefaults.minimum));
       delete section.dataset.loading;
-      const prev=button('Previous',()=>{if(!loading){index--;void load()}}),next=button('More',()=>{if(!loading){index++;void load()}});
-      prev.setAttribute('aria-label','Previous '+label.toLowerCase());next.setAttribute('aria-label','More '+label.toLowerCase());
-      prev.disabled=index===0;next.disabled=!result.more;nav.append(prev,next);nav.hidden=prev.disabled&&next.disabled;rail.append(nav);
-      rail.scrollLeft=railWindows.get(kind)?.page===index?(railWindows.get(kind)?.left||0):0;
-      railWindows.set(kind,{page:index,left:rail.scrollLeft});
-      rail.onscroll=()=>railWindows.set(kind,{page:index,left:rail.scrollLeft})
-     }catch(e){if(alive()){discardAssets(rail);rail.replaceChildren();section.hidden=true}}
+      rail.scrollLeft=saved.left||0;remember();
+      rail.onscroll=()=>{remember();void advance()};
+      rail.addEventListener('click',()=>requestAnimationFrame(()=>void advance()));
+      const resize=new ResizeObserver(()=>{if(!rail.isConnected){resize.disconnect();return}geometry()});resize.observe(rail);
+      if(hasNext&&rail.scrollWidth<=rail.clientWidth+1)requestAnimationFrame(()=>void advance());
+     }catch(e){if(alive()){for(const i of [...pages.keys()])evict(i);section.hidden=true}}
      finally{loading=false;if(alive())updateEmpty()}
     }
     sections.push(section);section.loadRail=()=>void load();observer.observe(section)
@@ -6286,7 +6384,8 @@ const MediaFirst=(()=>{
     const results=contextual&&relatedRows?[{rows:relatedRows.slice(page*12,page*12+12).map(sourceObject),more:relatedRows.length>(page+1)*12}]:
      await Promise.all(selectedKinds.map(k=>assetPage(k,page,assetKind==='all'&&!contextual?(k==='recordings'?6:3):12,query,assetSearch)));
     if(!alive())return;
-    const rows=results.flatMap(r=>r.rows);info.textContent=contextual&&assetKind==='kept'?
+    const rows=results.flatMap(r=>r.rows);info.textContent=assetKind.startsWith('rail:')&&railDefinition(assetKind.slice(5))?.concept?
+     rows.length+' ranked matches on this page · search limited to 50 hits':contextual&&assetKind==='kept'?
      rows.length+' saved '+(rows.length===1?'interval':'intervals')+' on this page':rows.length+' assets on this page';
     for(const a of rows)mount(grid,a);
     if(!rows.length)status(grid,contextual?'No matching footage. Try another search or open the legacy library.':'No matching current assets in this context.');
