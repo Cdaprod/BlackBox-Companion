@@ -44,6 +44,7 @@ def package_demos(frames, out, head):
         'expansion': 'Shared element expansion', 'backdrop': 'Backdrop during expansion',
         'docking': 'Docking', 'restoration': 'Restoration', 'dismissal': 'Dismissal',
         'cross-source': 'Cross-source compilation', 'browsing-docked': 'Browse while docked',
+        'multidirectional': 'Independent discovery rails',
     }
     entries = []
     font = ImageFont.load_default(size=16)
@@ -98,7 +99,8 @@ def package_demos(frames, out, head):
         duration = max(r[3] for r in recordings.values())
         clock = max(2, int(duration * fps) + 1)
         # One palette lets GIF encoders store only changed regions between frames.
-        swatches = Image.new('RGB', (160 * 3, 120 * 6))
+        rows = (len(recordings) + 2) // 3
+        swatches = Image.new('RGB', (160 * 3, 120 * rows * 2))
         for i, (folder, samples, times, length, _, _) in enumerate(recordings.values()):
             for j, sample in enumerate((samples[0], samples[-1])):
                 im = Image.open(folder / sample['file']).convert('RGB')
@@ -108,7 +110,7 @@ def package_demos(frames, out, head):
         cache = {}
         for tick in range(clock):
             canvas = Image.new('RGB', (cell_w * 3 + gap * 4,
-                header + (cell_h + label_h) * 3 + gap * 4), '#202624')
+                header + (cell_h + label_h) * rows + gap * (rows + 1)), '#202624')
             draw = ImageDraw.Draw(canvas)
             draw.text((gap, 3), f'{device.title()} | {native[0]}x{native[1]} | {fps} fps',
                       font=font, fill='white')

@@ -133,3 +133,26 @@ tie-break before enabling the matching capability. Do not turn a flag on to
 substitute guessed data. A saved semantic search can become a dynamic channel
 only when its query and authorization are actually persisted; current saved
 review topics are populated from saved clips, not automatically re-run searches.
+
+### Issue #54: multidirectional browsing
+
+* `rail:workshop`, `rail:nature`, `rail:engineering` and
+  `rail:spoken_stories` execute separate ranked authenticated search queries.
+  Current revision and supported evidence remain required. They are shortlists,
+  not exhaustive membership.
+* `session:<relationship_id>` uses the existing recording-session candidate
+  endpoint; members require capture timestamps and are ordered by capture time.
+  It does not claim a global recently-recorded feed.
+* `rail:saved_productions` uses saved composition revisions. Playback and
+  constituent identity remain governed by the existing sequence contract.
+* `rail:played_session` uses actual browser playback events in this workspace
+  only, re-resolving current references. It is not durable playback history;
+  Continue watching remains gated.
+* Find related footage explicitly selects a revision-bound seed and reads the
+  existing seed-discovery endpoint. `related:<asset>:<revision>` displays
+  current authorized visual neighbors as candidates, not verified events.
+  Missing or stale evidence suppresses the rail. No acquisition is requested.
+* Each rail uses its own bounded window and scroll position. The first visible
+  rail anchors vertical restoration. The offline multidirectional review fixture
+  supplies distinct query results, capture timestamps and a saved production;
+  it is not evidence of production catalog coverage.

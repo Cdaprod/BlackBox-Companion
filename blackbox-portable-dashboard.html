@@ -5517,7 +5517,7 @@ const MediaFirst=(()=>{
  let handoffCard=null;
  let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null;
  const assetPositions=new Map(),assetAnchors=new Map(),railWindows=new Map(),assetCache=new Map();
- let railComposition=null;
+ let railComposition=null,relatedAssetSeed=null;
  // History is observed playback in this page session, never inferred views.
  const recentAssets=new Map();
  // Declarative browser registry. Search concepts are retrieval inputs, never tags.
@@ -5531,6 +5531,8 @@ const MediaFirst=(()=>{
  const railDefaults=Object.freeze({pageSize:8,minimum:2,hideEmpty:true,acquisitionAllowed:false,
   deduplicateBy:'asset_revision',tieBreak:'identity_asc'});
  const railRegistry=Object.freeze([
+  {id:'played_session',title:'Played this session',strategy:'activity',capability:'session_playback',priority:5,sort:'last_played_desc',min:1},
+  {id:'saved_productions',title:'Saved productions',strategy:'editorial',capability:'saved_productions',priority:15,sort:'saved_order',min:1},
   {id:'continue_watching',title:'Continue watching',strategy:'activity',capability:'durable_playback',priority:10,sort:'last_played_desc',predicate:'unfinished'},
   {id:'recently_added',title:'Recently added',strategy:'metadata',capability:'import_history',priority:20,sort:'imported_desc'},
   {id:'favorites',title:'Favorites',strategy:'collection',capability:'favorites',priority:30,sort:'membership_added_desc'},
@@ -5560,7 +5562,7 @@ const MediaFirst=(()=>{
  ]);
  // Capability support is separate from category definitions and current-user access.
  // Existing authenticated endpoints enforce access; failed reads never populate a rail.
- const railCapabilities=Object.freeze({ranked_search:true,private_stock_queue:true,
+ const railCapabilities=Object.freeze({ranked_search:true,private_stock_queue:true,session_playback:true,saved_productions:true,
   saved_review_topics:false,review_suggestions:true,evidence_collections:true,recording_sessions:true});
  function railDefinition(id){return railRegistry.find(r=>r.id===id)}
  function railSupported(r){return !!r&&railCapabilities[r.capability]===true}
@@ -5618,6 +5620,8 @@ const MediaFirst=(()=>{
  async function queryDefinedRail(id,index){
   const def=railDefinition(id),size=railDefaults.pageSize;
   if(!railSupported(def))return {rows:[],more:false};
+  if(id==='played_session')return assetPage('recent',index,railDefaults.pageSize);
+  if(id==='saved_productions')return assetPage('compilations',index,railDefaults.pageSize);
   if(def.strategy==='stock_review'){
    let offset=index===0?0:railOffsets.get(id+':'+index);
    if(offset==null)return {rows:[],more:false};
@@ -5662,6 +5666,13 @@ const MediaFirst=(()=>{
   const key=assetKey(a);recentAssets.delete(key);recentAssets.set(key,a);
   while(recentAssets.size>24)recentAssets.delete(recentAssets.keys().next().value)
  }
+ function launchRelatedAssets(a){
+  if(!assetId(a?.asset_id)||!assetHex(a.revision))return;
+  if(assetsActive&&assetSurface==='assets'&&stage==='discover')rememberAssetBrowse();
+  relatedAssetSeed={asset_id:a.asset_id,revision:a.revision,name:a.filename||'selected footage'};
+  assetsActive=true;assetSurface='assets';assetMode='spatial';assetKind='all';query='';page=0;
+  assetCache.clear();go('discover')
+ }
  const assetHex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
  const assetId=x=>typeof x==='string'&&/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(x);
  const timedCoverage=o=>['evidence_interval','sampled_frames','ordered_sampled_frames','continuous_interval','operator_attestation','recognized_words'].includes(o?.coverage)&&
@@ -5687,6 +5698,18 @@ const MediaFirst=(()=>{
  async function assetPage(kind,index,size,q='',method='hybrid'){
   const term=q.trim(),match=n=>!term||String(n||'').toLowerCase().includes(term.toLowerCase());
   if(kind.startsWith('rail:'))return queryDefinedRail(kind.slice(5),index);
+  if(kind.startsWith('related:')){
+   const seed=relatedAssetSeed;
+   if(!seed||kind!=='related:'+exactSource(seed))return {rows:[],more:false};
+   const path='/api/media/assets/'+encodeURIComponent(seed.asset_id)+'/seed-discovery?revision='+encodeURIComponent(seed.revision)+'&limit=6';
+   const result=await assetCatalog(path,'related:'+exactSource(seed));
+   if(result.seed_asset_id!==seed.asset_id||result.seed_revision!==seed.revision||!result.candidate_id)return {rows:[],more:false};
+   const all=(result.sources||[]).filter(s=>exactSource(s)&&exactSource(s)!==exactSource(seed));
+   const batch=all.slice(index*size,(index+1)*size),ids=[...new Set(batch.map(s=>s.asset_id))];
+   const ctx=ids.length?await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.join(','))):{assets:[]};
+   return {rows:batch.flatMap(s=>{const a=(ctx.assets||[]).find(a=>exactSource(a)===exactSource(s));
+    return a?[sourceObject({...a,railEvidence:'Visual neighbor · candidate'})]:[]}),more:all.length>(index+1)*size};
+  }
   if(kind.startsWith('session:')){
    const groups=await assetCatalog('/api/media/relationships/collections?kind=recording_session_candidate&limit=12','sessions');
    const group=(groups.relationships||[]).find(g=>g.relationship_id===kind.slice(8));
@@ -6151,6 +6174,8 @@ const MediaFirst=(()=>{
   menu.addEventListener('toggle',e=>actionsButton.setAttribute('aria-expanded',String(e.newState==='open')));
   for(const [label,fn] of actions)menu.append(button(label,()=>{if(label==='Review interval'||label==='Add to project'){handoffReview(a,card);return}closeAssetOverlay();fn()},'mf-button'));
   if(tile.closest('.mf-catalog-artwork')){
+   if(assetId(a.asset_id)&&assetHex(a.revision))
+    menu.append(button('Find related footage',()=>{closeAssetOverlay();launchRelatedAssets(a)},'mf-button'));
    menu.append(button('Inspect source evidence',()=>{
     menu.hidePopover();
     let inspector=card.querySelector('.mf-evidence-inspector');
@@ -6590,6 +6615,9 @@ const MediaFirst=(()=>{
    const definitions=railRegistry.filter(r=>!r.parameterized&&railSupported(r)&&!claimed.has(r.id)).map(r=>({
     ...r,kind:'rail:'+r.id,minimum:r.min??railDefaults.minimum
    }));
+   if(relatedAssetSeed)definitions.push({...railDefinition('related'),
+    kind:'related:'+exactSource(relatedAssetSeed),title:'Related to '+relatedAssetSeed.name,
+    minimum:railDefaults.minimum});
    if(railSupported(railDefinition('suggested_topic'))){
     definitions.push(...savedDefinitions,...topicDefinitions)
    }

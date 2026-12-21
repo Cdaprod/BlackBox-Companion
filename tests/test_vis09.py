@@ -101,6 +101,80 @@ def demo_frame(page, device, name):
                     animations='allow', caret='hide')
 
 
+def multidirectional_fixture(page):
+    """Offline evidence with distinct, paginated source identities per query."""
+    import base64
+    from urllib.parse import parse_qs, urlsplit
+    from test_media_first_browser import REV
+    names = ('coffee', 'chelsea', 'astronaut', 'rocket', 'camera')
+    assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'Study {i}.mov',
+                   source='apple_photos', media_type='video', duration=4)
+              for i in range(1, 65)]
+    photos = [base64.b64encode((PHOTOS / (name + '.jpg')).read_bytes()).decode() for name in names]
+    def thumbnail(route):
+        n = int(route.request.url.split('/assets/')[1].split('/')[0], 16)
+        route.fulfill(json={'state': 'ready', 'jpeg': photos[(n-1) % len(photos)], 'quality': 'full'})
+    def search(route):
+        q = parse_qs(urlsplit(route.request.url).query)['query'][0]
+        group = next((i for i, prefix in enumerate(
+            ('woodworking', 'natural landscapes', 'electronic', 'spoken explanation')) if q.startswith(prefix)), 0)
+        rows = assets[group*16:(group+1)*16]
+        route.fulfill(json={'matches': [dict(**a, provider='apple_photos', score=20-i,
+            node_id=a['asset_id'], signals={'semantic': .7},
+            observation=dict(predicate='spoken_text' if group == 3 else 'sampled_video_description',
+                             coverage='sampled_frames', value='Evidence for this fixture query.'))
+            for i, a in enumerate(rows)]})
+    page.route('**/api/assets/*/thumbnail?*', thumbnail)
+    page.route('**/api/media/search?*', search)
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
+    group = dict(relationship_id='d'*64, kind='recording_session_candidate', start_ms=1700000000000,
+                 sources=[dict(asset_id=a['asset_id'], revision=REV,
+                               capture_time_ms=1700000000000+i*1000)
+                          for i, a in enumerate(assets[48:56])])
+    page.route('**/api/media/relationships/collections?*', lambda r: r.fulfill(json={
+        'relationships': [group] if 'recording_session_candidate' in r.request.url else []}))
+    page.route('**/api/media/assets/*/seed-discovery?*', lambda r: r.fulfill(json={
+        'seed_asset_id': assets[0]['asset_id'], 'seed_revision': REV, 'candidate_id': 'e'*64,
+        'sources': [dict(asset_id=a['asset_id'], revision=REV) for a in assets[16:22]]}))
+
+
+def test_assets_distinct_spatial_rails(photo_playback):
+    page, errors = photo_playback
+    multidirectional_fixture(page)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    navigate(page, 'Assets')
+    workshop = page.locator('[data-rail="rail:workshop"]')
+    nature = page.locator('[data-rail="rail:nature"]')
+    expect(workshop.locator('.mf-tile')).to_have_count(8)
+    nature.scroll_into_view_if_needed()
+    expect(nature.locator('.mf-tile')).to_have_count(8)
+    assert workshop.locator('.mf-tile').first.get_attribute('data-asset-key') != nature.locator('.mf-tile').first.get_attribute('data-asset-key')
+    nature.evaluate('(n) => n.scrollLeft=n.scrollWidth')
+    expect(nature.locator('.mf-tile')).to_have_count(16)
+    assert nature.locator('.mf-tile').count() <= 24
+    production = page.locator('[data-rail="rail:saved_productions"]')
+    production.scroll_into_view_if_needed()
+    expect(production.locator('.mf-tile')).to_have_count(1)
+    first = workshop.locator('.mf-tile').first
+    first.locator('.media-visual').click()
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    page.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Find related footage').click()
+    related = page.locator('[data-rail^="related:"]')
+    related.scroll_into_view_if_needed()
+    expect(related.locator('.mf-tile')).to_have_count(6)
+    played = page.locator('[data-rail="rail:played_session"]')
+    played.scroll_into_view_if_needed()
+    expect(played.locator('.mf-tile')).to_have_count(1)
+    navigate(page, 'Home')
+    navigate(page, 'Assets')
+    expect(nature.locator('.mf-tile').first).to_be_attached()
+    page.wait_for_function("document.querySelector('[data-rail=\"rail:nature\"]').scrollLeft > 0")
+    assert not errors
+
+
 @pytest.mark.parametrize('device,size', [('mobile', (390, 844)), ('desktop', (1440, 900))])
 def test_vis09_interaction_evidence(photo_playback, device, size):
     page, errors = photo_playback
@@ -233,6 +307,22 @@ def test_vis10_dense_evidence(photo_playback, device, size):
     tile = page.locator('.mf-production-card').first
     record('cross-source', 'Projects / four-source composition playback',
            lambda: tile.locator('.media-visual').click(), 4500)
+    page.goto('https://companion.test/')
+    multidirectional_fixture(page)
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    navigate(page, 'Assets')
+    def browse_rails():
+        rail = page.locator('[data-rail="rail:workshop"]')
+        expect(rail.locator('.mf-tile')).to_have_count(8)
+        rail.evaluate("(n) => n.scrollTo({left:n.scrollWidth,behavior:'smooth'})")
+        page.wait_for_timeout(450)
+        page.locator('[data-rail="rail:nature"]').evaluate(
+            "(n) => n.closest('section').scrollIntoView({behavior:'smooth',block:'center'})")
+        page.wait_for_timeout(450)
+        page.locator('[data-rail="rail:engineering"]').evaluate(
+            "(n) => n.closest('section').scrollIntoView({behavior:'smooth',block:'center'})")
+    record('multidirectional', 'Assets / independent discovery rails', browse_rails, 1200)
     assert not errors
 
 
