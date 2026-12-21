@@ -116,8 +116,7 @@ def test_workspace_review_capture(photo_playback, device, size):
     page.route('**/api/earnings', lambda r: r.fulfill(json={
         'available': True, 'values': {'lifetime_usd': '125.00'}}))
     page.goto('https://companion.test/')
-    page.get_by_role('button', name='Open media library').click()
-    page.locator('[data-view="media-first"]').click()
+    expect(page.get_by_role('heading', name='What are we making?')).to_be_visible()
 
     def record(tab, scene, action):
         folder = Path(output) / device / tab / scene
@@ -186,11 +185,18 @@ def test_workspace_review_capture(photo_playback, device, size):
     record('projects', 'open-revision', lambda: open_timeline(page, 'Workshop cut'))
     def edit():
         panel = page.locator('#composition-builder')
+        ruler = panel.locator('.edit-ruler').bounding_box()
+        assert ruler
+        y = ruler['y'] + ruler['height']/2
+        page.mouse.move(ruler['x'] + ruler['width']*.15, y)
+        page.mouse.down()
+        page.mouse.move(ruler['x'] + ruler['width']*.55, y, steps=10)
+        page.mouse.up()
         panel.locator('.edit-clip').first.click(position={'x': 60, 'y': 25})
         page.get_by_role('button', name='Split', exact=True).click()
         panel.locator('.edit-clip').first.press('Alt+ArrowRight')
         page.get_by_role('button', name='Zoom in').click()
-    record('projects', 'split-reorder-zoom', edit)
+    record('projects', 'scrub-split-reorder-zoom', edit)
     def trim():
         page.get_by_role('button', name='Trim', exact=True).click()
         handle = page.locator('#composition-builder .edit-trim-overlay .edit-out')

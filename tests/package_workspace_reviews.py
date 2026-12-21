@@ -19,7 +19,7 @@ SCENES = {
     'home': ['creative-intent', 'library-entry', 'resume-project'],
     'assets': ['spatial-browse', 'rail-navigation', 'preview-and-dock', 'restore'],
     'library': ['curated-references', 'return-to-media', 'return-to-timeline'],
-    'projects': ['open-revision', 'split-reorder-zoom', 'trim-and-insert',
+    'projects': ['open-revision', 'scrub-split-reorder-zoom', 'trim-and-insert',
                  'switch-and-restore', 'prepare-delivery'],
     'portfolio': ['inventory-search', 'local-lifecycle', 'delivery-handoff'],
 }
