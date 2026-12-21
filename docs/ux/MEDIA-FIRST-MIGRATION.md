@@ -253,6 +253,18 @@ derive from kept review topics and saved contextual evidence groups. These group
 are not Photos albums: album membership is not exposed by the existing catalog
 contract. Existing organization and native review routes remain available.
 
+Thematic rails also include saved productions whose exact source revisions match
+the topic's reviewed footage. Single and multi-source tiles share the same
+geometry. Two sources use a split photograph; three or more use a hero with up
+to three supporting frames sampled in source order. Clip counts describe the
+timeline, and artwork loads through the existing bounded poster queue. Opening
+an asset opens a viewport constrained contextual preview outside the rail or
+grid. Resting tiles contain artwork, title and metadata; the artwork is the
+keyboard accessible interaction target. The browsing anchor remains a still
+image and updates when its posters finish loading. Closing stops playback and
+restores the original scroll and focus. The filmstrip and actions appear in
+the preview, never in the scrolling tile.
+
 Local interaction evidence can be regenerated with
 `tests/capture_media_first_visuals.py --assets-only --fixtures DIR --output DIR
 --chromium PATH`. The fixture directory must contain four matching JPEG/MP4
@@ -261,15 +273,17 @@ unrendered playback using local source videos and simulated API responses.
 The self-contained HTML gallery embeds H.264 recordings and needs no sign-in or
 network access. Keep private media and generated recordings out of Git.
 
-Dashboard SHA-256: `8079609a42019a6947e7f87c9a487f724f52831e21152761d6b41ced850b9116`.
-Local Chrome 159 gallery: `.runtime/media-assets-spatial-qualified/index.html`.
-At simulated catalog sizes 50, 500 and 5,000, desktop and mobile mounted 11
-tiles and zero videos before playback; expanded playback used one video.
-Chrome reported VideoToolbox platform decoding during playback. This does not
-measure concurrent hardware decoder allocation. Mounted poster RGBA estimates
-were 7.4–14.7 MB during sampled browsing and playback; these estimates exclude
-browser caches and actual GPU allocation. Spatial JS heap samples were
-5.3–7.1 MB. Request totals are cumulative across navigation. The gallery includes
-wheel and emulated touch recordings, screenshots and per-step measurements.
-The file preview was checked with zero external requests. Physical device,
-real catalog performance and production playback fidelity remain unverified.
+Dashboard SHA-256: `525ad8908306c854583b42e78596da3a318ae7bf85476badf0bfefe3a3a1c73b`.
+Local Chrome 159 gallery: `.runtime/media-assets-chrome-free-final/index.html`.
+The mobile and desktop captures include the resting catalog, contextual playback,
+cross-source seeking and collapse. The gallery embeds H.264 recordings for
+offline viewing. The browser suite passed 21 tests.
+
+At simulated catalog sizes 50, 500 and 5,000, the sampled spatial view mounted
+21–22 tiles and zero videos at rest; grid mounted 11 tiles. Playback uses a
+single shared video while active and releases it on closing. The sampled poster
+RGBA estimate was 14.7 MB, excluding browser caches and GPU allocations.
+Chrome reported VideoToolbox decoding; hardware decoder allocation and physical
+device behavior remain unverified. The fixture API and local videos do not
+establish production playback acceptance. Generated recordings and private
+media remain outside Git.

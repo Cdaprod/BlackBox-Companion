@@ -110,6 +110,30 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     rail.locator('.mf-tile').first.wait_for()
     page.locator('.mf-rail-scroll img:not([hidden])').first.wait_for()
     page.screenshot(path=str(folder / 'spatial.png'))
+    mixed = page.locator('[data-rail="topic:landscape"]')
+    mixed.evaluate('(n) => {n.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});n.scrollLeft=0}')
+    mixed.evaluate('(n) => {n.scrollTo({left:0,behavior:"instant"});n.parentElement.scrollIntoView({block:"start",behavior:"instant"})}')
+    page.wait_for_function("[...document.querySelectorAll('[data-rail=\"topic:landscape\"] img:not([hidden])')].some(i=>i.naturalWidth>0)")
+    page.wait_for_timeout(300)
+    page.screenshot(path=str(folder / 'mixed-artwork.png'))
+    mixed.get_by_role('button', name='Open Landscape study').click()
+    expanded = page.locator('.mf-inline-expansion')
+    expanded.evaluate('(n) => n.scrollIntoView({block:"start",behavior:"instant"})')
+    expanded.get_by_role('button', name='Play composition Landscape study').click()
+    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.currentTime > 0.2")
+    page.screenshot(path=str(folder / 'context-playback.png'))
+    expanded.get_by_role('button', name='Pause video').click()
+    expanded.get_by_role('button', name='Seek to clip 2').click()
+    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
+    bounds=expanded.evaluate("""n => {const r=document.querySelector('[data-rail="topic:landscape"]'),a=n.getBoundingClientRect();
+      return {insideRail:r.contains(n),left:a.left,right:a.right,viewport:innerWidth}}""")
+    assert not bounds['insideRail'] and bounds['left'] >= -2 and bounds['right'] <= bounds['viewport']+2, bounds
+    page.screenshot(path=str(folder / 'context-cross-source.png'))
+    expanded.get_by_role('button', name='Close preview').click()
+    assert page.locator('.mf-rail-scroll video').count() == 0
+    page.screenshot(path=str(folder / 'collapsed.png'))
+    mixed.locator('.mf-tile').first.evaluate('(n) => n.parentElement.scrollTo({left:0,behavior:"instant"})')
+    page.evaluate('window.scrollTo({top:0,behavior:"instant"})')
     cdp = page.context.new_cdp_session(page)
     cdp.send('Performance.enable')
     decoders = {}
@@ -177,29 +201,29 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     page.wait_for_timeout(600)
     measure('horizontal browse')
     rail.evaluate('(n) => n.scrollTo({left: 0, behavior: "instant"})')
-    rail.locator('.mf-asset-grow').first.click()
+    rail.locator('.media-visual[role=button]').first.click()
     page.get_by_role('button', name='Play video').click()
-    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
+    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
     page.wait_for_timeout(450)
-    page.locator('[role=dialog] video').evaluate('(v) => {window.fixtureAssetVideo = v}')
+    page.locator('.mf-inline-expansion video').evaluate('(v) => {window.fixtureAssetVideo = v}')
     page.screenshot(path=str(folder / 'expanded.png'))
-    page.get_by_role('button', name='‹ Back to browsing').click()
-    assert rail.locator('video').evaluate('(v) => v === window.fixtureAssetVideo')
+    page.locator('.mf-inline-expansion').get_by_role('button', name='Close preview').click()
+    assert rail.locator('video').count() == 0
     measure('restored playback')
-    page.locator('[data-rail=compilations]').get_by_role('button', name='Expand Landscape study').click()
-    page.get_by_role('button', name='Play composition Landscape study').click()
-    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
-    page.locator('[role=dialog] video').evaluate('(v) => {window.fixtureSequenceVideo = v}')
+    page.locator('[data-rail=compilations]').get_by_role('button', name='Open Landscape study').click()
+    page.locator('.mf-inline-expansion').get_by_role('button', name='Play composition Landscape study').click()
+    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
+    page.locator('.mf-inline-expansion video').evaluate('(v) => {window.fixtureSequenceVideo = v}')
     page.get_by_role('button', name='Pause video').click()
     page.get_by_role('button', name='Seek to clip 2').click()
-    page.wait_for_function("document.querySelector('[role=dialog] [aria-label=\"Seek to clip 2\"]')?.getAttribute('aria-current') === 'true'")
-    page.wait_for_function("document.querySelector('[role=dialog] video')?.readyState >= 2")
-    assert page.locator('[role=dialog] video').evaluate('(v) => v === window.fixtureSequenceVideo')
+    page.wait_for_function("document.querySelector('.mf-inline-expansion [aria-label=\"Seek to clip 2\"]')?.getAttribute('aria-current') === 'true'")
+    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.readyState >= 2")
+    assert page.locator('.mf-inline-expansion video').evaluate('(v) => v === window.fixtureSequenceVideo')
     page.get_by_role('button', name='Play video').click()
-    page.wait_for_function("document.querySelector('[role=dialog] video')?.currentTime > 0.2")
+    page.wait_for_function("document.querySelector('.mf-inline-expansion video')?.currentTime > 0.2")
     page.screenshot(path=str(folder / 'compilation.png'))
-    page.get_by_role('button', name='‹ Back to browsing').click()
-    assert page.locator('[data-rail=compilations] video').evaluate('(v) => v === window.fixtureSequenceVideo')
+    page.locator('.mf-inline-expansion').get_by_role('button', name='Close preview').click()
+    assert page.locator('[data-rail=compilations] video').count() == 0
     measure('unrendered compilation seek')
     page.get_by_role('button', name='Grid browsing').click()
     page.locator('.mf-grid .mf-tile').first.wait_for()
@@ -209,7 +233,8 @@ def demonstrate_assets(page, device, folder, catalog_size, requests):
     if page.get_by_role('button', name='Close playback').is_visible():
         page.get_by_role('button', name='Close playback').click()
     page.locator('#mf-content .mf-tile').first.wait_for()
-    page.locator('#mf-content .mf-tile-select').first.click()
+    page.locator('#mf-content .mf-tile .media-visual[role=button]').first.click()
+    page.locator('.mf-inline-expansion').get_by_role('button', name='Select for composition').click()
     page.get_by_role('button', name='Next', exact=True).click()
     page.locator('#mf-content .mf-tile').first.wait_for()
     assert page.get_by_text('1 selected').is_visible()
@@ -313,6 +338,13 @@ def main():
                     timeline_start=6000000, duration=6000000))
                 initial['content']['duration'] = 12000000
                 initial['source_names'][ids[1]] = assets[1]['filename']
+                for count, key in ((4, 'a'), (12, 'b')):
+                    timeline = [dict(source=dict(asset_id=ids[n % 4], revision=REV),
+                        source_interval=dict(start=0, end=6000000, rate=1000000),
+                        timeline_start=n*6000000, duration=6000000) for n in range(count)]
+                    saved.append(dict(name=f'{count} clip landscape', revision_id=key*64,
+                        source_stale=False, content=dict(initial['content'], timeline=timeline,
+                                                       duration=count*6000000)))
             catalog_size = [50]
             requests = []
             page.on('request', lambda r: requests.append((r.method, urlsplit(r.url).path)))
@@ -396,8 +428,9 @@ def main():
                         observation=dict(coverage='evidence_interval', start_seconds=1,
                                          end_seconds=3, value='Landscape study'))]))
                 if path == '/api/media/clips' and args.assets_only:
-                    return r.fulfill(json=dict(clips=[dict(clip_id='7'*64, asset_id=ids[0],
-                        revision=REV, start=1, end=3, name='Landscape interval')]))
+                    return r.fulfill(json=dict(clips=[dict(clip_id=str(n+1)*64, asset_id=ids[n],
+                        revision=REV, start=1, end=3, name='Landscape interval', stale=False,
+                        review_topic='Landscape') for n in range(2)]))
                 if path == '/api/media/card-context' and args.assets_only:
                     return r.fulfill(json=dict(assets=assets))
                 if args.assets_only and path == '/api/media/compositions/' + '9'*64 + '/renders':
@@ -458,10 +491,12 @@ def main():
             capture(0)
             page.get_by_role('button', name='Create a production').click()
             page.locator('.mf-grid img:not([hidden])').first.wait_for()
-            page.locator('.mf-tile-select').nth(1).click()
+            page.locator('.mf-tile .media-visual[role=button]').nth(1).click()
+            page.locator('.mf-inline-expansion').get_by_role('button', name='Select for composition').click()
             page.mouse.move(0, 0)
             capture(1)
-            page.get_by_role('button', name=photos[0].stem.title(), exact=True).click()
+            page.locator('.mf-tile .media-visual[role=button]').first.click()
+            page.locator('.mf-inline-expansion').get_by_role('button', name='Review interval').click()
             page.get_by_role('button', name='Play video').click()
             page.locator('.mf-review video:not([hidden])').wait_for()
             page.wait_for_function("document.querySelector('.mf-review video').readyState >= 2")
