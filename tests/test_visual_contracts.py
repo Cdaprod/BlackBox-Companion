@@ -5,6 +5,7 @@ Uses the same offline, synthetic media and authenticated route fixtures as brows
 """
 import json
 import os
+import base64
 from pathlib import Path
 import pytest
 
@@ -15,6 +16,137 @@ from test_media_first_browser import surface, media, navigate, ASSET, REV
 
 BASE = Path(__file__).resolve().parent / 'visual-baselines' / 'vis-01'
 CAPTURE = os.environ.get('VIS_BASELINE_CAPTURE', '')
+PHOTO_BASE = BASE.parent / 'vis-03'
+PHOTO_CAPTURE = os.environ.get('VIS_POPULATED_CAPTURE', '')
+PHOTOS = Path(__file__).resolve().parent / 'fixtures' / 'vis-photography'
+
+
+@pytest.fixture
+def photo_surface(surface, media):
+    page, _, errors = surface
+    names = ['coffee', 'chelsea', 'astronaut', 'rocket', 'camera']
+    assets = [dict(asset_id=f'{i + 1:064x}', revision=REV, filename=name + '.mov',
+                   source='apple_photos', media_type='video', duration=4,
+                   context={'description': name.title() + ' study'})
+              for i, name in enumerate(names)]
+    posters = {a['asset_id']: (PHOTOS / (name + '.jpg')).read_bytes()
+               for a, name in zip(assets, names)}
+    timeline = [dict(source=dict(asset_id=a['asset_id'], revision=REV),
+                     source_interval=dict(start=0, end=1000000),
+                     timeline_start=i * 1000000, duration=1000000)
+                for i, a in enumerate(assets[:4])]
+    productions = [dict(name='Studio study', revision_id='f' * 64,
+                        composition_id='e' * 64, source_stale=False,
+                        source_names={a['asset_id']: a['filename'] for a in assets},
+                        content=dict(duration=4000000, timeline=timeline, audio='preserve',
+                                     captions=[], output=dict(width=1920, height=1080,
+                                     container='mp4', fit='contain', crop_confirmed=False)))]
+    def catalog(r):
+        r.fulfill(json={'assets': assets, 'sources': []})
+    def thumb(r):
+        aid = r.request.url.split('/assets/')[1].split('/')[0]
+        data = posters.get(aid)
+        r.fulfill(json={'state': 'ready', 'jpeg': base64.b64encode(data).decode(),
+                        'quality': 'full'} if data else {'state': 'unavailable'})
+    def search(r):
+        r.fulfill(json={'matches': [dict(**a, provider='apple_photos', score=1-i/10,
+            node_id=a['asset_id'], signals={'semantic': .7},
+            observation=dict(predicate='sampled_video_description', coverage='sampled_frames',
+                             value=a['context']['description'])) for i, a in enumerate(assets)]})
+    page.route('**/api/assets', catalog)
+    page.route('**/api/assets?*', catalog)
+    page.route('**/api/assets/*/thumbnail?*', thumb)
+    page.route('**/api/media/search?*', search)
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
+    page.route('**/api/media/library/index?*', lambda r: r.fulfill(json={'items': assets, 'total': len(assets)}))
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': productions}))
+    page.route('**/api/media/browser-previews', lambda r: r.fulfill(json=dict(
+        **r.request.post_data_json, session_id='c'*48, source_duration=4, state='ready',
+        network_allowed=False, policy_managed=True, original_export=False,
+        url='/api/media/browser-previews/' + 'c'*48 + '/video')))
+    page.route('**/api/media/browser-previews/*/video', lambda r: r.fulfill(body=media[0], content_type='video/mp4'))
+    page.route('**/api/inventory?*', lambda r: r.fulfill(json={
+        'total': len(assets), 'sync_history': [{'observed_at': '2026-12-01'}],
+        'videos': [dict(filename='Coffee study', description='Studio fixture',
+                        observed_at='2026-12-01',
+                        thumbnail_url='data:image/jpeg;base64,' + base64.b64encode(
+                            posters[assets[0]['asset_id']]).decode())]}))
+    page.route('**/api/earnings', lambda r: r.fulfill(json={'available': False}))
+    return page, errors
+
+
+def photo_snapshot(page, device, name):
+    page.evaluate('document.fonts.ready')
+    page.wait_for_timeout(400)
+    data = page.screenshot(animations='disabled', caret='hide')
+    if output := os.environ.get('VIS_CAPTURE_OUTPUT'):
+        dest = Path(output) / 'populated' / device / (name + '.png')
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    base = PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04'
+    path = base / device / (name + '.png')
+    if PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return
+    expected = Image.open(path).convert('RGB')
+    actual = Image.open(BytesIO(data)).convert('RGB')
+    assert actual.size == expected.size
+    diff = ImageChops.difference(actual, expected)
+    changed = sum(1 for pixel in diff.getdata() if max(pixel) > 24)
+    assert changed / (actual.width * actual.height) < .005, f'{device}/{name}: {changed} changed pixels'
+
+
+def test_populated_surfaces(photo_surface):
+    page, errors = photo_surface
+    for device, size in [('mobile', (390, 844)), ('desktop', (1440, 900))]:
+        page.set_viewport_size(dict(width=size[0], height=size[1]))
+        page.goto('https://companion.test/')
+        page.get_by_role('button', name='Open media library').click()
+        page.locator('[data-view="media-first"]').click()
+        navigate(page, 'Home')
+        expect(page.get_by_text('Studio study', exact=True).first).to_be_visible()
+        photo_snapshot(page, device, 'home')
+        navigate(page, 'Assets')
+        expect(page.locator('.mf-catalog-artwork .mf-tile').first).to_be_visible()
+        page.wait_for_function("document.querySelector('.mf-catalog-artwork img[src]')?.naturalWidth > 0")
+        photo_snapshot(page, device, 'assets')
+        navigate(page, 'Library')
+        expect(page.get_by_role('button', name='Organize library')).to_be_visible()
+        page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
+        photo_snapshot(page, device, 'library')
+        navigate(page, 'Projects')
+        expect(page.get_by_role('button', name='Open Studio study')).to_be_visible()
+        photo_snapshot(page, device, 'projects')
+        page.locator('#view-media-first .mf-menu summary').click()
+        page.locator('#view-media-first [data-view="portfolio"]').click()
+        page.locator('#inventory-search').click()
+        expect(page.get_by_text('Coffee study', exact=True)).to_be_visible()
+        photo_snapshot(page, device, 'portfolio')
+        page.get_by_text('Coffee study', exact=True).scroll_into_view_if_needed()
+        photo_snapshot(page, device, 'portfolio-inventory')
+        page.locator('[data-view="media-first"]').click()
+        page.get_by_role('button', name='Create a production').click()
+        expect(page.get_by_role('heading', name='Discover footage')).to_be_visible()
+        photo_snapshot(page, device, 'discovery')
+        page.get_by_role('button', name='Open Coffee study').click()
+        page.get_by_role('button', name='Media actions').click()
+        page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
+        photo_snapshot(page, device, 'review')
+        page.get_by_role('button', name='Add to project').click()
+        page.locator('#composition-builder .edit-commit').click()
+        page.get_by_role('button', name='Add source').click()
+        page.locator('.edit-media-drawer .media-visual[role=button]').nth(1).click()
+        page.locator('#composition-builder .edit-commit').click()
+        photo_snapshot(page, device, 'composition')
+        navigate(page, 'Deliver')
+        page.locator('.mf-production-picker,.mf-delivery-main').first.wait_for()
+        if not page.get_by_role('heading', name='Studio study').is_visible():
+            page.locator('.mf-production-picker button').filter(has_text='Studio study').first.click()
+        expect(page.get_by_role('heading', name='Studio study')).to_be_visible()
+        expect(page.locator('.mf-delivery-main')).not_to_contain_text('Cannot read properties')
+        photo_snapshot(page, device, 'delivery')
+    assert not errors
 
 
 def snapshot(page, device, name):
