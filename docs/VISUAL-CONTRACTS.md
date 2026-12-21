@@ -165,6 +165,13 @@ backdrop and expansion views intentionally share the same interaction capture.
 Contact sheets use a shared palette and changed-region encoding to reduce
 mobile transfer size while retaining the sampled clock.
 
+### Issue-driven qualification
+
+Issue #53: Home's Explore library opens the curated Library projection.
+Continue working opens the exact saved revision in the Projects editor;
+delivery requires a separate action. Navigation performs no editorial writes.
+Owner and physical-device acceptance remain open.
+
 VIS-09 regression: a detached dock tile previously retained its catalog title
 at the session plane's zero-size origin, leaking text over Library. Hide
 catalog-only descendants and origin artwork on the detached plane; the

@@ -165,6 +165,37 @@ def test_populated_surfaces(photo_surface):
     assert not errors
 
 
+def test_home_library_and_exact_project_resume(photo_surface):
+    page, errors = photo_surface
+    revision = 'f' * 64
+    timeline = [dict(selection_id=str(i + 1) * 64,
+                     source=dict(asset_id=asset * 64, revision=REV),
+                     source_interval=dict(start=0, end=1000000, rate=1000000),
+                     timeline_start=i * 1000000, duration=1000000,
+                     clip_start=0, clip_end=1)
+                for i, asset in enumerate('ac')]
+    production = dict(name='Studio study', revision_id=revision, composition_id='e'*64,
+        source_stale=False, source_names={a * 64: a + '.mov' for a in 'ac'},
+        content=dict(duration=2000000, timeline=timeline, audio='preserve', captions=[],
+                     output=dict(width=1920, height=1080, container='mp4', fit='contain',
+                                 crop_confirmed=False)))
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [production]}))
+    writes = []
+    page.on('request', lambda r: writes.append(r.url) if r.method == 'POST' else None)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    page.get_by_role('button', name='Explore library').click()
+    expect(page.get_by_role('heading', name='Library')).to_be_visible()
+    navigate(page, 'Home')
+    page.locator('.mf-rail-scroll .mf-production-card .media-visual').first.click()
+    expect(page.get_by_role('heading', name='Saved production')).to_be_visible()
+    expect(page.locator('.mf-project-detail [data-revision-id="' + revision + '"]')).to_be_visible()
+    expect(page.get_by_role('button', name='Prepare delivery')).to_be_visible()
+    assert not writes
+    assert not errors
+
+
 def snapshot(page, device, name):
     path = (BASE.parent / 'vis-04' if name == 'assets' else BASE) / device / (name + '.png')
     page.evaluate('document.fonts.ready')

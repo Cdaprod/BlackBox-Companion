@@ -5827,7 +5827,7 @@ const MediaFirst=(()=>{
   for(const [key,value] of Object.entries({d:paths[name],fill:'none',stroke:'currentColor','stroke-width':'1.7','stroke-linecap':'round','stroke-linejoin':'round'}))path.setAttribute(key,value);
   svg.append(path);return svg
  }
- const titles={portfolio:'Portfolio',home:'Home',discover:'Discover footage',review:'Review footage',compose:'Production',deliver:'Prepare delivery',keeps:'Kept intervals'};
+ const titles={portfolio:'Portfolio',home:'Home',discover:'Discover footage',review:'Review footage',compose:'Production',project:'Saved production',deliver:'Prepare delivery',keeps:'Kept intervals'};
  function chrome(next){
   root.dataset.stage=next;
   root.querySelector('.mf-brand').hidden=next!=='home';
@@ -6462,7 +6462,7 @@ const MediaFirst=(()=>{
   disposeDraft();clearGrid();stage=next;epoch++;content.replaceChildren();
   chrome(next);root.querySelector('.mf-menu').open=false;
   if(next==='home')home();else if(next==='discover')void discover();
-  else if(next==='portfolio')portfolio();else if(next==='review')review();else if(next==='compose')compose();else if(next==='deliver')void deliver();else if(next==='keeps')void keeps();
+  else if(next==='portfolio')portfolio();else if(next==='review')review();else if(next==='compose')compose();else if(next==='project')project();else if(next==='deliver')void deliver();else if(next==='keeps')void keeps();
   window.scrollTo({top:0,behavior:'instant'})
  }
  function assetPositionKey(){return [assetSurface,assetMode,assetKind,query,assetSearch,page].join('|')}
@@ -6723,7 +6723,7 @@ const MediaFirst=(()=>{
   const action=(title,desc,mark,fn,primary=false)=>{const b=button('',fn,'mf-action'+(primary?' mf-action-primary':'')),i=el('span','mf-action-icon');i.append(icon(mark));b.append(i,el('strong','',title),el('small','',desc));return b};
   actions.append(action('Create a production','Find recordings and build a video.','production',()=>{destination='personal_story';category='all';query='';page=0;relatedRows=null;go('discover')},true),
    action('Monetize footage','Prepare stock clips','stock',()=>{destination='blackbox_stock';category='all';query='';page=0;relatedRows=null;go('discover')}),
-   action('Explore library','Rediscover media','library',launchAssets));
+   action('Explore library','Rediscover media','library',launchLibrary));
   const section=el('div','mf-section-heading');section.append(el('h2','','Continue working'),button('All projects',launchProjects,'mf-link'));
   content.append(actions,section);
   const list=el('div','mf-recent');content.append(list);status(list,'Loading saved productions…');const g=epoch;
@@ -6733,9 +6733,17 @@ const MediaFirst=(()=>{
    list.className='mf-rail-scroll';list.setAttribute('aria-label','Recent productions');
    for(const c of r.compositions.slice(0,8)){
     if(!assetHex(c.revision_id))continue;
-    const {tile}=assetTile(productionObject(c),{onOpen:a=>{savedRevision=a.revision_id;go('deliver')}});list.append(tile)
+    const {tile}=assetTile(productionObject(c),{onOpen:a=>openProject(a.revision_id)});list.append(tile)
    }
   }catch(e){if(g===epoch){list.replaceChildren();status(list,e.message)}}
+ }
+ function openProject(revision){
+  if(!assetHex(revision))return;
+  savedRevision=revision;go('project')
+ }
+ function project(){
+  const host=el('section','mf-project-detail');content.append(host);
+  void openDraft(savedRevision,epoch,host)
  }
  async function keeps(){
   heading('Workspace / Home','Kept intervals','Saved source selections remain linked to their exact revisions.');
@@ -6919,16 +6927,25 @@ const MediaFirst=(()=>{
    void openDraft(selectedProduction.revision_id,g)
   }catch(e){if(g===epoch)status(host,e.message)}
  }
- async function openDraft(revision,g){
+ async function openDraft(revision,g,host=null){
   disposeDraft();content.querySelector('.mf-draft')?.remove();
   const attempt=++draftEpoch;
-  const box=el('div','mf-draft');content.querySelector('.mf-delivery').append(box);status(box,'Loading saved production…');
+  const box=el('div','mf-draft');(host||content.querySelector('.mf-delivery')).append(box);status(box,'Loading saved production…');
   try{
    await loadCompositionDrafts();if(g!==epoch||attempt!==draftEpoch)return;
    const panel=[...$('assets-compositions').querySelectorAll(':scope > details')].find(p=>p.dataset.revisionId===revision);
    if(!panel)throw Error('Saved production unavailable');
    draftHome=document.createComment('Saved production return');panel.before(draftHome);draftPanel=panel;
-   box.replaceChildren(panel);panel.classList.add('mf-production-panel');panel.open=true;
+   box.replaceChildren(panel);panel.open=true;
+   if(host){
+    // Reuse the saved revision editor; delivery remains an explicit next step.
+    const render=[...panel.querySelectorAll(':scope > details')].find(d=>d.firstElementChild?.textContent==='Render & deliver');
+    if(render)render.hidden=true;
+    const next=button('Prepare delivery',()=>{savedRevision=revision;go('deliver')},'mf-button mf-primary');
+    box.append(next);draftRestore=()=>{if(render)render.hidden=false};
+    return
+   }
+   panel.classList.add('mf-production-panel');
    const review=panel.querySelector(':scope > .composition-review');
    const reviewTitle=review?.querySelector('summary')?.textContent,reviewHome=review?document.createComment('Native review return'):null;
    if(review)review.before(reviewHome);
