@@ -92,6 +92,32 @@ def test_dock_navigation_and_editorial_handoff(photo_playback):
     assert not errors
 
 
+def test_explicit_new_preview_replaces_docked_session(photo_playback):
+    page, errors = photo_playback
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    navigate(page, 'Assets')
+    visuals = page.locator('.mf-catalog-artwork .mf-tile .media-visual')
+    visuals.first.click()
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    page.evaluate("window.previousVideo=document.querySelector('.mf-tile[data-preview=true] video')")
+    page.get_by_role('button', name='Expand video').click()
+    page.get_by_role('button', name='Minimize player').click()
+    key = page.locator('.mf-tile[data-preview=true]').get_attribute('data-asset-key')
+    target = page.locator('.mf-catalog-artwork .mf-tile').filter(has=page.locator('.media-visual[role=button]'))
+    other = next(t for t in target.all() if t.get_attribute('data-asset-key') != key
+                 and not t.get_attribute('data-asset-key').startswith(('compilation:', 'rendered:')))
+    other.locator('.media-visual').click()
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    assert page.evaluate("""() => {
+      const current=document.querySelector('.mf-tile[data-preview=true] video');
+      return current!==window.previousVideo && window.previousVideo.paused &&
+        document.querySelectorAll('.mf-spatial-player:popover-open').length===0;
+    }""")
+    assert not errors
+
+
 def demo_frame(page, device, name):
     if not (root := os.getenv('VIS09_DEMO_DIR')):
         return
