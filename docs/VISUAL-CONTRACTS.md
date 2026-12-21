@@ -203,3 +203,28 @@ Navigation performs no save. An explicit save uses the composition ID and
 expected revision, retaining output and audio settings; authored captions
 require timing confirmation. Close revision discards local edits only after
 confirmation. Delivery remains a separate action.
+
+## Issue #57: Portfolio lifecycle
+
+The Portfolio workspace retains submitted and workspace inventory. Its optional
+local lifecycle view reads saved drafts, destination receipts and provider
+connection state. A local validation or response is not proof of publication.
+Opening a draft or preparing delivery is explicit; browsing performs no writes.
+
+## Issue #58: Shared playback arbitration
+
+The docked player keeps its element across primary navigation. Review and
+Composition take ownership only through explicit actions. A new preview
+replaces the previous docked session; navigation alone does not select or
+save editorial material. The detached session plane must hide catalog text.
+Browser checks cover same-element transfer, replacement and spatial geometry.
+
+## Issue #59: Qualification boundaries
+
+Run the browser, protected visual and VIS interaction suites together, then
+package the clean revision with `--demos`. Review the manifest, populated
+captures and synchronized contacts. Include the distinct multidirectional
+Assets demonstration. Do not rewrite protected baselines to pass a check.
+Browser emulation and local photographic fixtures do not establish physical
+Mac/iPhone acceptance or production media availability. Keep the draft open
+until the owner completes those checks.

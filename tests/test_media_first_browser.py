@@ -995,6 +995,8 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     page.get_by_role('button', name='Create a production').click()
     navigate(page, 'Home')
     page.get_by_role('button', name='Open Saved workshop', exact=True).click()
+    expect(page.get_by_role('heading', name='Saved production')).to_be_visible()
+    page.get_by_role('button', name='Prepare delivery').click()
     preview = page.locator('.mf-delivery-preview video')
     expect(preview).to_be_visible()
     expect(page.get_by_text('Validated render preview')).to_be_visible()
@@ -1006,15 +1008,12 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     expect(page.get_by_role('button', name='Check native sequence preparation')).to_be_visible()
     assert not page.get_by_label('Saved production').count()
     assert not any(method == 'POST' and '/renders' in p for method, p in requests)
-    page.locator('.mf-production-panel').evaluate('(p) => {window.savedPanel = p}')
     page.get_by_role('button', name='Go back').click()
     assert not preview.count()
-    assert page.evaluate("""() => {
-      const panel = window.savedPanel;
-      return !panel.classList.contains('mf-production-panel') &&
-        [...panel.querySelectorAll(':scope > details > summary')].some(s => s.textContent === 'Render & deliver' && !s.hidden) &&
-        panel.querySelector('video')?.controls === true;
-    }""")
+    expect(page.get_by_role('heading', name='What are we making?')).to_be_visible()
+    page.get_by_role('button', name='Open Saved workshop', exact=True).click()
+    expect(page.get_by_role('heading', name='Saved production')).to_be_visible()
+    assert not any(method == 'POST' and '/renders' in p for method, p in requests)
     assert not errors
 
 

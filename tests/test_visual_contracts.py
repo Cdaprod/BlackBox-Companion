@@ -346,6 +346,13 @@ def test_spatial_dock_orientation(surface):
     for width, height in [(844, 390), (390, 844)]:
         page.set_viewport_size({'width': width, 'height': height})
         player = page.locator('.mf-spatial-player.mf-docked')
+        # Resize events update the dock's navigation inset on the next frame.
+        page.wait_for_function("""() => {
+          const p=document.querySelector('.mf-spatial-player.mf-docked').getBoundingClientRect();
+          const nav=document.querySelector('.mf-app-nav');
+          const bottom=getComputedStyle(nav).position==='fixed'?nav.getBoundingClientRect().top:innerHeight;
+          return p.top>=0 && p.bottom<=bottom;
+        }""")
         player.evaluate('(n) => Promise.all(n.getAnimations().map(a => a.finished.catch(() => {})))')
         bounds = player.bounding_box()
         assert 0 <= bounds['x'] and bounds['x'] + bounds['width'] <= width
