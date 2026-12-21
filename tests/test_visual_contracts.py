@@ -132,6 +132,8 @@ def test_populated_surfaces(photo_surface):
         page.get_by_role('button', name='Open Coffee study').click()
         page.get_by_role('button', name='Media actions').click()
         page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
+        # This protected capture represents the resting review, not a playing handoff.
+        page.locator('.mf-review-media article').evaluate('(card) => card.stopImmersive?.()')
         photo_snapshot(page, device, 'review')
         page.get_by_role('button', name='Add to project').click()
         page.locator('#composition-builder .edit-commit').click()
@@ -206,6 +208,8 @@ def test_protected_surfaces(surface):
         snapshot(page, device, 'inline-preview')
         page.get_by_role('button', name='Media actions').click()
         page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
+        # Protected baseline depicts the resting review state.
+        page.locator('.mf-review-media article').evaluate('(card) => card.stopImmersive?.()')
         snapshot(page, device, 'review')
         page.get_by_role('button', name='Add to project').click()
         expect(page.locator('#view-media-first #composition-builder')).to_be_visible()

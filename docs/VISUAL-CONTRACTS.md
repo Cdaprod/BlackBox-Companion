@@ -103,3 +103,47 @@ Run `python -m pytest tests/test_visual_contracts.py tests/test_media_first_brow
 to compare protected surfaces and exercise playback. `VIS_CAPTURE_OUTPUT` also
 exports populated captures; `VIS_RECORD_DIR` records spatial interactions as
 described above. Captures do not grant physical device or owner acceptance.
+
+## VIS-09 / VIS-10 — continuity and future presentation migration
+
+The primary navigation is Home, Assets, Library, Projects and Portfolio.
+Discovery, Review, Composition and Delivery are contextual workflows. Navigation
+alone must not select a source, change a composition, or start an acquisition.
+
+A docked player is application owned. It may move between routes while retaining
+the same media element, authorization and logical playback session. Restoring
+returns to the originating asset when present; otherwise the player remains
+docked until it can be restored or expanded. Only an explicit Review interval
+or Add to project action transfers a source session into the corresponding
+workflow. Composition still requires the existing explicit sequence actions.
+Signing out or losing the operator session closes playback.
+
+**VIS-10, identified migration work:** Portfolio currently opens the legacy
+navy shell and its existing portfolio operations. This is an intentional
+compatibility route, not a regression in the Assets presentation. Migrate its
+presentation only under a separate visual contract, preserving commercial
+submission and earnings responsibilities. Do not infer that Portfolio is
+already on the shared media workspace.
+
+The Assets photographic surface is the intended shared presentation language
+for future Home, Library, Projects and Discovery refinement. Adoption requires
+separately authorized, scoped visual changes. Preserve their existing positions,
+sizes, grid density, navigation and functional responsibilities until then.
+
+### Current review evidence
+
+Generate a new current-state package from a clean committed checkout with
+`python tests/package_visual_review.py --output /absolute/local/review-directory`.
+The manifest records the full commit, HTML blob, fixture, route, state, viewport
+and image hashes. Native viewport images and labeled PNG sheets contain current
+populated offline captures only. Protected baselines remain in
+`tests/visual-baselines`; they are never substituted for current screenshots.
+The fixture uses local photographs and mocked authenticated API responses, not
+production media. Portfolio captures show the legacy shell. Delivery shows
+source artwork, not a validated rendered output.
+
+Use `--demos` to add separately labeled mobile and desktop GIFs, chronological
+PNG storyboards and native screenshot frames for the nine VIS-09 interactions.
+The playback fixtures are locally generated from the repository photographs;
+the deterministic test-pattern fixture remains separate. GIF timing is sampled
+for review and does not establish physical device or production acceptance.
