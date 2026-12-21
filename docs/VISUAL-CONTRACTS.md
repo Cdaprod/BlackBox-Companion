@@ -176,3 +176,10 @@ VIS-09 regression: a detached dock tile previously retained its catalog title
 at the session plane's zero-size origin, leaking text over Library. Hide
 catalog-only descendants and origin artwork on the detached plane; the
 popover player remains visible and owns the same video element.
+# Issue #54: Assets browsing restoration
+
+Spatial browsing remembers the first visible rail by stable identity and viewport
+offset as well as its independently bounded horizontal window. On return, the
+target rail is loaded before restoring its position; if unavailable, the
+workspace falls back to the saved document offset. This does not change catalog
+geometry, retrieval eligibility or playback ownership.

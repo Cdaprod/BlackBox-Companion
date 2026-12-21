@@ -532,6 +532,40 @@ def test_rail_automatically_windows_and_restores(surface):
     assert not errors
 
 
+def test_assets_restore_vertical_rail_anchor_after_navigation(surface):
+    page, _, errors = surface
+
+    def search(route):
+        from urllib.parse import parse_qs
+        query = parse_qs(urlsplit(route.request.url).query)['query'][0]
+        category = next((i for i, term in enumerate(
+            ('woodworking', 'natural landscapes', 'electronic', 'spoken explanation'), 1)
+            if query.startswith(term)), 0)
+        route.fulfill(json={'matches': [
+            dict(asset_id=f'{category * 100 + n:064x}', revision=REV,
+                 filename=f'Category {category} clip {n}', provider='apple_photos',
+                 duration=4, score=20-n, signals={'semantic': .5},
+                 observation=dict(predicate='spoken_text' if category == 4 else
+                                  'sampled_video_description', coverage='sampled_frames',
+                                  value='A detailed explanation of the process in the workshop.'))
+            for n in range(8)]})
+
+    page.route('**/api/media/search?**', search)
+    navigate(page, 'Assets')
+    rail = page.locator('[data-kind="rail:engineering"]')
+    rail.scroll_into_view_if_needed()
+    expect(rail.locator('.mf-tile')).to_have_count(8)
+    rail.evaluate('(n) => window.scrollBy(0, n.getBoundingClientRect().top - 120)')
+    top = rail.evaluate('(n) => n.getBoundingClientRect().top')
+    navigate(page, 'Home')
+    navigate(page, 'Assets')
+    expect(rail.locator('.mf-tile')).to_have_count(8)
+    page.wait_for_function(
+        'top => Math.abs(document.querySelector(\'[data-kind="rail:engineering"]\').getBoundingClientRect().top-top)<4',
+        arg=top)
+    assert not errors
+
+
 def test_mixed_artwork_geometry_is_invariant_during_preview(surface, media):
     page, _, errors = surface
     ids = [f'{i + 1:064x}' for i in range(256)]

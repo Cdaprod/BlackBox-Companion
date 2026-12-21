@@ -5516,7 +5516,7 @@ const MediaFirst=(()=>{
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
  let handoffCard=null;
  let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null;
- const assetPositions=new Map(),railWindows=new Map(),assetCache=new Map();
+ const assetPositions=new Map(),assetAnchors=new Map(),railWindows=new Map(),assetCache=new Map();
  let railComposition=null;
  // History is observed playback in this page session, never inferred views.
  const recentAssets=new Map();
@@ -6468,7 +6468,12 @@ const MediaFirst=(()=>{
  function assetPositionKey(){return [assetSurface,assetMode,assetKind,query,assetSearch,page].join('|')}
  function rememberAssetBrowse(){
   const key=assetPositionKey();assetPositions.set(key,window.scrollY);
-  while(assetPositions.size>32)assetPositions.delete(assetPositions.keys().next().value);
+  if(assetMode==='spatial'){
+   const anchor=[...content.querySelectorAll('.mf-asset-rail:not([hidden])')]
+    .find(n=>!n.dataset.loading&&n.getBoundingClientRect().bottom>0&&n.getBoundingClientRect().top<innerHeight);
+   if(anchor)assetAnchors.set(key,{kind:anchor.dataset.kind,top:anchor.getBoundingClientRect().top});
+  }
+  while(assetPositions.size>32){const oldest=assetPositions.keys().next().value;assetPositions.delete(oldest);assetAnchors.delete(oldest)}
   content.querySelectorAll('.mf-rail-scroll').forEach(n=>railWindows.set(n.dataset.rail,{...railWindows.get(n.dataset.rail),left:n.scrollLeft}))
  }
  function changeAssets(fn){rememberAssetBrowse();closeAssetOverlay();fn();go('discover')}
@@ -6547,7 +6552,15 @@ const MediaFirst=(()=>{
   }
   function restore(){
    if(!alive())return;paintPicks();
-   requestAnimationFrame(()=>{if(alive())window.scrollTo({top:assetPositions.get(key)||0,behavior:'instant'})})
+   const anchor=spatial?assetAnchors.get(key):null;
+   const section=anchor&&[...browser.querySelectorAll('.mf-asset-rail')].find(n=>n.dataset.kind===anchor.kind);
+   if(section){
+    Promise.resolve(section.loadRail?.()).then(()=>requestAnimationFrame(()=>{
+     if(!alive())return;
+     const top=section.hidden?assetPositions.get(key)||0:window.scrollY+section.getBoundingClientRect().top-anchor.top;
+     window.scrollTo({top,behavior:'instant'})
+    }));
+   }else requestAnimationFrame(()=>{if(alive())window.scrollTo({top:assetPositions.get(key)||0,behavior:'instant'})})
   }
   const spatial=assetMode==='spatial'&&assetKind==='all'&&!query;
   if(spatial){
@@ -6682,7 +6695,8 @@ const MediaFirst=(()=>{
      }catch(e){if(alive()){for(const i of [...pages.keys()])evict(i);section.hidden=true}}
      finally{loading=false;if(alive())updateEmpty()}
     }
-    sections.push(section);section.loadRail=()=>void load();observer.observe(section)
+    let initialLoad=null;
+    sections.push(section);section.loadRail=()=>initialLoad??=load();observer.observe(section)
    }
    browser.append(empty);
    // Disconnect observers when this browser is replaced.
