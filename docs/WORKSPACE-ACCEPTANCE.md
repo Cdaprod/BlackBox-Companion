@@ -49,3 +49,19 @@ handoff, Portfolio search and lifecycle, and Assets rail browsing and docking.
 Fixtures are offline and do not establish production media availability. The
 browser suite checks the new failure and race paths alongside existing visual
 gates; device and owner acceptance remain outstanding.
+
+## Reload and grid qualification · bf96e3e
+
+[Review manifest](reviews/workspaces/bf96e3e/manifest.json) records the exact
+capture revision, offline fixture, viewport and scene. Affected journeys:
+
+| Journey | Mobile | Desktop |
+| --- | --- | --- |
+| Assets progressive grid | [Animated](reviews/workspaces/bf96e3e/assets/mobile-animated.gif) | [Animated](reviews/workspaces/bf96e3e/assets/desktop-animated.gif) |
+| Projects reload recovery | [Animated](reviews/workspaces/bf96e3e/projects/mobile-animated.gif) | [Animated](reviews/workspaces/bf96e3e/projects/desktop-animated.gif) |
+
+Chromium regression: 53 passed, 4 skipped (capture-only cases); protected visual
+gates passed without baseline changes. The separate capture run passed for both
+viewports. Recovery revalidates references on request; it does not restore undo
+history or make a server save. Browser emulation and offline fixtures do not
+establish physical-device performance or owner acceptance.
