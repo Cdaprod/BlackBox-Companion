@@ -68,6 +68,35 @@ def open_timeline(page, name):
     expect(page.locator('#composition-builder')).to_be_visible()
 
 
+def test_portfolio_progressive_exhibition_restores(photo_playback):
+    page, errors = photo_playback
+    requests = []
+    def inventory(route):
+        from urllib.parse import parse_qs, urlparse
+        offset = int(parse_qs(urlparse(route.request.url).query)['offset'][0])
+        requests.append(offset)
+        rows = [dict(filename=f'Exhibit {i}', status='Captured') for i in range(offset, min(offset+20, 65))]
+        route.fulfill(json=dict(total=65, videos=rows, sync_history=[]))
+    page.route('**/api/inventory?*', inventory)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Portfolio')
+    expect(page.get_by_text('Exhibit 0', exact=True).first).to_be_visible()
+    expect(page.locator('#inventory-prev')).to_be_hidden()
+    expect(page.locator('#inventory-next')).to_be_hidden()
+    for offset in (20, 40, 60):
+        page.locator('.mf-workspace-sentinel').scroll_into_view_if_needed()
+        page.wait_for_function('(n) => document.querySelector("#inventory-results").textContent.includes("Exhibit "+n)', arg=offset)
+    assert set(requests) >= {0, 20, 40, 60}
+    page.wait_for_timeout(200)
+    top = page.evaluate('scrollY')
+    primary(page, 'Home')
+    primary(page, 'Portfolio')
+    page.wait_for_function('(y) => Math.abs(scrollY-y)<20', arg=top)
+    assert not errors
+
+
 def test_independent_project_timeline_restoration(photo_playback):
     page, errors = photo_playback
     project_fixture(page)
@@ -183,18 +212,18 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.wait_for_timeout(320), page.get_by_role('button', name='Close preview').click()))
     def library_views():
         primary(page, 'Library')
-        page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
-        page.get_by_role('button', name='Organize library').click()
+        page.get_by_role('button', name='Kept intervals').click()
+        page.get_by_role('button', name='Collection shelf').click()
     primary(page, 'Library')
-    page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
-    record('library', 'library-overview', lambda: expect(page.get_by_role('button', name='Organize library')).to_be_visible())
+    page.wait_for_function("document.querySelector('#mf-content .mf-cover-layer img[src]')?.naturalWidth > 0")
+    record('library', 'library-overview', lambda: expect(page.get_by_role('button', name='Kept intervals')).to_be_visible())
     record('library', 'curated-references', library_views)
     record('library', 'return-to-media', lambda: page.keyboard.press('Escape'))
     record('library', 'return-to-timeline', lambda: (primary(page, 'Projects'),
         page.get_by_role('button', name='Resume timeline · My composition').count() and
         page.get_by_role('button', name='Resume timeline · My composition').click()
         if page.get_by_role('button', name='Resume timeline · My composition').count() else
-        page.locator('.mf-project-workspaces button').filter(has_text='Resume timeline').first.click()))
+        page.locator('.mf-studio-sessions button').filter(has_text='Resume timeline').first.click()))
     primary(page, 'Projects')
     page.get_by_role('button', name='Open Workshop cut').first.wait_for()
     page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")

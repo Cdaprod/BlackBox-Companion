@@ -18,6 +18,8 @@ BASE = Path(__file__).resolve().parent / 'visual-baselines' / 'vis-01'
 CAPTURE = os.environ.get('VIS_BASELINE_CAPTURE', '')
 PHOTO_BASE = BASE.parent / 'vis-03'
 PHOTO_CAPTURE = os.environ.get('VIS_POPULATED_CAPTURE', '')
+WORKSPACE_CAPTURE = os.environ.get('VIS_WORKSPACE_CAPTURE', '')
+WORKSPACE_NAMES = {'home', 'library', 'projects', 'portfolio', 'portfolio-inventory'}
 PHOTOS = Path(__file__).resolve().parent / 'fixtures' / 'vis-photography'
 PORTFOLIO_SIGNATURES = Path(__file__).resolve().parent / 'portfolio-visual-signatures.json'
 
@@ -78,10 +80,10 @@ def photo_surface(surface, media):
     page.route('**/api/media/browser-previews/*/video', lambda r: r.fulfill(body=media[0], content_type='video/mp4'))
     page.route('**/api/inventory?*', lambda r: r.fulfill(json={
         'total': len(assets), 'sync_history': [{'observed_at': '2026-12-01'}],
-        'videos': [dict(filename='Coffee study', description='Studio fixture',
+        'videos': [dict(filename=name.title()+' study', description='Studio fixture',
                         observed_at='2026-12-01',
                         thumbnail_url='data:image/jpeg;base64,' + base64.b64encode(
-                            posters[assets[0]['asset_id']]).decode())]}))
+                            posters[a['asset_id']]).decode()) for a, name in zip(assets, names)]}))
     page.route('**/api/earnings', lambda r: r.fulfill(json={'available': False}))
     return page, errors
 
@@ -94,12 +96,13 @@ def photo_snapshot(page, device, name):
         dest = Path(output) / 'populated' / device / (name + '.png')
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    if name in ('portfolio', 'portfolio-inventory'):
+    if name in ('portfolio', 'portfolio-inventory') and name not in WORKSPACE_NAMES:
         portfolio_signature(data, f'{device}/{name}')
         return
-    base = PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04'
+    base = (PHOTO_BASE.parent / 'vis-11-photo' if name in WORKSPACE_NAMES else
+            PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04')
     path = base / device / (('assets-photo' if name == 'assets' and base.name == 'vis-04' else name) + '.png')
-    if PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
+    if (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES) or PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return
@@ -125,15 +128,18 @@ def test_populated_surfaces(photo_surface):
         expect(page.locator('.mf-catalog-artwork .mf-tile').first).to_be_visible()
         page.wait_for_function("document.querySelector('.mf-catalog-artwork img[src]')?.naturalWidth > 0")
         photo_snapshot(page, device, 'assets')
+        page.route('**/api/media/clips', lambda r: r.fallback() if r.request.method != 'GET' else r.fulfill(json={'clips': [
+            dict(clip_id=f'{i+20:064x}', asset_id=f'{i+1:064x}', revision=REV,
+                 name=name+' interval', start=0, end=3)
+            for i, name in enumerate(('Coffee', 'Chelsea', 'Astronaut'))]}))
         navigate(page, 'Library')
-        expect(page.get_by_role('button', name='Organize library')).to_be_visible()
-        page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
+        expect(page.get_by_role('button', name='Kept intervals')).to_be_visible()
+        page.wait_for_function("document.querySelector('#mf-content .mf-cover-layer img[src]')?.naturalWidth > 0")
         photo_snapshot(page, device, 'library')
         navigate(page, 'Projects')
         expect(page.get_by_role('button', name='Open Studio study')).to_be_visible()
         photo_snapshot(page, device, 'projects')
-        page.locator('#view-media-first .mf-menu summary').click()
-        page.locator('#view-media-first [data-view="portfolio"]').click()
+        page.locator('.mf-app-nav [data-primary=portfolio]').click()
         page.locator('#inventory-search').click()
         expect(page.get_by_text('Coffee study', exact=True).first).to_be_visible()
         photo_snapshot(page, device, 'portfolio')
@@ -188,7 +194,7 @@ def test_home_library_and_exact_project_resume(photo_surface):
     page.get_by_role('button', name='Explore library').click()
     expect(page.get_by_role('heading', name='Library')).to_be_visible()
     navigate(page, 'Home')
-    page.locator('.mf-rail-scroll .mf-production-card .media-visual').first.click()
+    page.locator('.mf-home-feature .mf-production-card .media-visual').first.click()
     page.get_by_role('button', name='Media actions').click()
     expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production')).to_be_visible()
     expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare delivery')).to_be_visible()
@@ -198,6 +204,8 @@ def test_home_library_and_exact_project_resume(photo_surface):
 
 def snapshot(page, device, name):
     path = (BASE.parent / 'vis-04' if name == 'assets' else BASE) / device / (name + '.png')
+    if name in WORKSPACE_NAMES:
+        path = BASE.parent / 'vis-11' / device / (name + '.png')
     page.evaluate('document.fonts.ready')
     page.evaluate("""async () => {
       for (const v of document.querySelectorAll('video')) {
@@ -216,10 +224,10 @@ def snapshot(page, device, name):
         capture = Path(output) / device / (name + '.png')
         capture.parent.mkdir(parents=True, exist_ok=True)
         capture.write_bytes(data)
-    if name == 'portfolio':
+    if name == 'portfolio' and name not in WORKSPACE_NAMES:
         portfolio_signature(data, f'protected/{device}/{name}')
         return
-    if CAPTURE == '1' or CAPTURE == name:
+    if (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES) or CAPTURE == '1' or CAPTURE == name:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return
@@ -243,8 +251,7 @@ def test_protected_surfaces(surface):
             navigate(page, name)
             expect(page.get_by_role('heading', name=name, exact=True)).to_be_visible()
             snapshot(page, device, name.lower())
-        page.locator('#view-media-first .mf-menu summary').click()
-        page.locator('#view-media-first [data-view="portfolio"]').click()
+        page.locator('.mf-app-nav [data-primary=portfolio]').click()
         expect(page.locator('#view-portfolio')).to_be_visible()
         snapshot(page, device, 'portfolio')
         navigate(page, 'Home')

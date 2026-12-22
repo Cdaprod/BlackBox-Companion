@@ -116,8 +116,26 @@ def package(out, head, capture_root=None):
                 scenes=[dict(name=n, duration_seconds=d, captured_frames=len(s),
                              screenshot=f'{tab}/{device}-{n}.png') for n, _, s, _, d in recordings],
                 static=str(static.relative_to(out)), animated=str(animated.relative_to(out)))
+    manifest['comparisons'] = {}
+    for device, size in SIZES.items():
+        width = 240 if device == 'mobile' else 480
+        height = round(width * size[1] / size[0])
+        gap, header, label, cols = 10, 52, 24, 3
+        canvas = Image.new('RGB', (cols*(width+gap)+gap, header+2*(height+label+gap)+gap), '#202624')
+        draw = ImageDraw.Draw(canvas)
+        draw.text((gap, 4), f'Five workspaces | {device} {size[0]}x{size[1]}', font=font, fill='white')
+        draw.text((gap, 26), head, font=small, fill='#c9d6d0')
+        for i, tab in enumerate(SCENES):
+            x, y = gap+(i%cols)*(width+gap), header+(i//cols)*(height+label+gap)
+            draw.text((x+3, y+3), tab.title(), font=small, fill='white')
+            with Image.open(out/tab/f'{device}-overview.png') as image:
+                canvas.paste(image.convert('RGB').resize((width, height), Image.Resampling.LANCZOS), (x, y+label))
+        path = out/f'{device}-five-workspaces.png'
+        canvas.save(path)
+        manifest['comparisons'][device] = str(path.relative_to(out))
     manifest['files'] = {str(p.relative_to(out)): digest(p)
-                         for tab in SCENES for p in sorted((out/tab).iterdir()) if p.is_file()}
+                         for p in sorted(out.rglob('*')) if p.is_file() and p.suffix in ('.png', '.gif')
+                         and 'capture' not in p.relative_to(out).parts}
     (out/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
 
 

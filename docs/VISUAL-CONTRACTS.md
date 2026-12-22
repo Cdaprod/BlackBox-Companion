@@ -284,3 +284,21 @@ Use the existing media playback owner and preserve catalog geometry.
 The legacy interfaces remain available for compatibility. A scoped migration
 must qualify the actual path and its intermediate frames on mobile and desktop;
 protected visual baselines must not be regenerated to hide unrelated changes.
+
+## Workspace information architecture (issues 52–57)
+
+The shared tokens, navigation and media player do not define page composition.
+Each workspace has its own hierarchy:
+
+| Workspace | Hierarchy and visual grammar | Objects and interactions |
+| --- | --- | --- |
+| Home | Asymmetric editorial launchpad; featured resume beside creative entry points | Resume an existing production or explicitly start a workflow |
+| Assets | Compact independent photographic discovery rails | Query, browse, preview and inspect authoritative media |
+| Library | Collection shelf with layered photographic covers; collection detail inside the workspace | Open curated references and kept intervals; organize through existing library tools |
+| Projects | Production rows with a cover, ordered storyboard and revision context | Resume independent editorial sessions or open an exact revision; edit on the timeline |
+| Portfolio | Exhibition with a featured work and subordinate finished-work gallery | Inspect destination status, receipts and explicit delivery handoffs |
+
+Collection membership and commercial status require authoritative evidence.
+Project and portfolio browsing advances automatically in bounded windows; the
+retrieval mechanism must not imply publication or alter editorial selection.
+The CAS and revision contract remains [the composition specification](CONTENT-ADDRESSED-COMPOSITIONS.md).
