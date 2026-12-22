@@ -20,6 +20,8 @@ PHOTO_BASE = BASE.parent / 'vis-03'
 PHOTO_CAPTURE = os.environ.get('VIS_POPULATED_CAPTURE', '')
 WORKSPACE_CAPTURE = os.environ.get('VIS_WORKSPACE_CAPTURE', '')
 WORKSPACE_NAMES = {'home', 'library', 'projects', 'portfolio', 'portfolio-inventory'}
+RESPONSIVE_NAMES = WORKSPACE_NAMES | {'assets'}
+RESPONSIVE_CAPTURE = os.environ.get('VIS_RESPONSIVE_CAPTURE') == '1'
 PHOTOS = Path(__file__).resolve().parent / 'fixtures' / 'vis-photography'
 PORTFOLIO_SIGNATURES = Path(__file__).resolve().parent / 'portfolio-visual-signatures.json'
 
@@ -123,6 +125,12 @@ def photo_snapshot(page, device, name):
             PHOTO_BASE.parent / 'vis-12-photo' if name in WORKSPACE_NAMES else
             PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04')
     path = base / device / (('assets-photo' if name == 'assets' and base.name == 'vis-04' else name) + '.png')
+    if name in RESPONSIVE_NAMES:
+        path = PHOTO_BASE.parent / 'vis-14-photo' / device / (name + '.png')
+        if RESPONSIVE_CAPTURE:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return
     if (name == 'home' and os.environ.get('VIS_HOME_BASELINE_CAPTURE') == '1') or (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES and name != 'home') or PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
@@ -231,6 +239,8 @@ def snapshot(page, device, name):
     path = (BASE.parent / 'vis-04' if name == 'assets' else BASE) / device / (name + '.png')
     if name in WORKSPACE_NAMES:
         path = BASE.parent / ('vis-13' if name == 'home' else 'vis-12') / device / (name + '.png')
+    if name in RESPONSIVE_NAMES:
+        path = BASE.parent / 'vis-14' / device / (name + '.png')
     page.evaluate('document.fonts.ready')
     page.evaluate("""async () => {
       for (const v of document.querySelectorAll('video')) {
@@ -245,6 +255,10 @@ def snapshot(page, device, name):
     }""")
     page.wait_for_timeout(150)
     data = page.screenshot(animations='disabled', caret='hide')
+    if RESPONSIVE_CAPTURE and name in RESPONSIVE_NAMES:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return
     if output := os.environ.get('VIS_CAPTURE_OUTPUT'):
         capture = Path(output) / device / (name + '.png')
         capture.parent.mkdir(parents=True, exist_ok=True)

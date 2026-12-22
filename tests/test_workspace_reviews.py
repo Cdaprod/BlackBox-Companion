@@ -19,6 +19,46 @@ def test_review_animation_clock():
     assert review_source_time(6, 1.2) == pytest.approx(1.2)
 
 
+def test_feature_artwork_has_visible_geometry(photo_playback):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    for width, height in ((320, 568), (390, 844), (844, 390), (768, 1024),
+                          (1440, 900), (1920, 1080)):
+        page.set_viewport_size(dict(width=width, height=height))
+        page.evaluate('() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))')
+        visual = page.locator('.mf-home-feature .media-visual').first
+        expect(visual).to_be_visible()
+        box = visual.bounding_box()
+        assert box['height'] >= (40 if height < 600 and width > height else 60), (width, height, box)
+    assert not errors
+
+
+@pytest.mark.parametrize('size', [(320, 568), (390, 844), (844, 390),
+                                  (768, 1024), (1440, 900), (1920, 1080)])
+def test_responsive_workspace_matrix(photo_playback, size):
+    page, errors = photo_playback
+    multidirectional_fixture(page)
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    for name in ('Home', 'Assets', 'Library', 'Projects', 'Portfolio'):
+        primary(page, name)
+        shell = page.locator('#view-media-first')
+        expect(shell).to_be_visible()
+        assert shell.evaluate('(n) => n.scrollWidth <= n.clientWidth + 1')
+        assert page.locator('.mf-app-nav').evaluate('(n) => n.getBoundingClientRect().bottom <= innerHeight + 1')
+        if output := os.getenv('VIS_MATRIX_OUTPUT'):
+            page.wait_for_timeout(700)
+            folder = Path(output) / f'{size[0]}x{size[1]}'
+            folder.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(folder / (name.lower()+'.png')), animations='disabled')
+    assert not errors
+
+
 def project_fixture(page, review=False):
     names = ('Coffee extraction', 'Cat portrait', 'Astronaut portrait', 'Rocket launch', 'Camera study')
     assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'{name}.mov',
@@ -90,7 +130,7 @@ def project_fixture(page, review=False):
 
 def primary(page, name):
     nav = page.locator('.mf-app-nav')
-    if not nav.is_visible() and not page.get_by_label('Open workspace menu').is_visible():
+    if not nav.is_visible() and page.get_by_role('button', name='Go back').is_visible():
         page.get_by_role('button', name='Go back').click()
     if not nav.is_visible():
         page.get_by_label('Open workspace menu').click()
@@ -111,7 +151,7 @@ def test_workspace_objects_and_contextual_inspection(photo_playback):
     project_fixture(page, review=True)
     writes = []
     page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' and
-            '/browser-previews' not in r.url else None)
+            '/browser-previews' not in r.url and '/library/atlas' not in r.url else None)
     page.goto('https://companion.test/')
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
@@ -322,8 +362,9 @@ def test_assets_grid_loads_progressively_and_restores(photo_playback):
     def catalog(route):
         offset = int(parse_qs(urlsplit(route.request.url).query).get('offset', ['0'])[0])
         offsets.append(offset)
-        route.fulfill(json={'assets': assets[offset:offset+50]})
-    page.route('**/api/assets?**', catalog)
+        limit = int(parse_qs(urlsplit(route.request.url).query).get('limit', ['12'])[0])
+        route.fulfill(json={'items': assets[offset:offset+limit], 'total': len(assets)})
+    page.route('**/api/media/library/index?**', catalog)
     page.goto('https://companion.test/')
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
@@ -353,7 +394,7 @@ def test_workspace_review_capture(photo_playback, device, size):
     page, errors = photo_playback
     page.set_viewport_size(dict(width=size[0], height=size[1]))
     page.emulate_media(reduced_motion='no-preference')
-    project_fixture(page, review=True)
+    projects = project_fixture(page, review=True)
     # Account totals are synthetic, explicitly scoped to this offline review.
     page.route('**/auth/status', lambda r: r.fulfill(json={
         'state': 'authenticated', 'enabled': True, 'last_success': '2026-12-01T12:00:00Z',
@@ -361,6 +402,12 @@ def test_workspace_review_capture(photo_playback, device, size):
     page.route('**/api/earnings', lambda r: r.fulfill(json={
         'available': True, 'values': {'lifetime_usd': '125.00'}}))
     page.goto('https://companion.test/')
+    # The fixture owner explicitly features this revision; Home must not
+    # promote the first saved production on its own.
+    page.evaluate('(revision) => localStorage.setItem("companion-featured-production", revision)',
+                  projects[0]['revision_id'])
+    primary(page, 'Portfolio')
+    primary(page, 'Home')
     expect(page.get_by_role('heading', name='What are we making?')).to_be_visible()
 
     def record(tab, scene, action):
@@ -434,13 +481,15 @@ def test_workspace_review_capture(photo_playback, device, size):
                         source='apple_photos', media_type='video', duration=4,
                         context={'description': f'{photos[i%5].title()} study {i//5+1}'}) for i in range(60)]
     def grid_catalog(route):
-        offset = int(parse_qs(urlsplit(route.request.url).query).get('offset', ['0'])[0])
-        route.fulfill(json={'assets': grid_assets[offset:offset+50]})
+        params = parse_qs(urlsplit(route.request.url).query)
+        offset = int(params.get('offset', ['0'])[0])
+        limit = int(params.get('limit', ['24'])[0])
+        route.fulfill(json={'items': grid_assets[offset:offset+limit], 'total': len(grid_assets)})
     def grid_thumb(route):
         index = int(route.request.url.split('/assets/')[1].split('/')[0], 16)-1
         route.fulfill(json={'state': 'ready', 'quality': 'full', 'jpeg': base64.b64encode(
             (PHOTOS / (photos[index%5]+'.jpg')).read_bytes()).decode()})
-    page.route('**/api/assets?*', grid_catalog)
+    page.route('**/api/media/library/index?*', grid_catalog)
     page.route('**/api/assets/*/thumbnail?*', grid_thumb)
     def grid_browse():
         page.get_by_role('button', name='Grid browsing').click()
@@ -448,7 +497,7 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.locator('.mf-assets-grid-pages .mf-workspace-sentinel').scroll_into_view_if_needed()
         page.locator('.mf-assets-grid-pages .mf-workspace-page[data-page-index="1"]').wait_for()
     record('assets', 'grid-progressive-browse', grid_browse)
-    page.unroute('**/api/assets?*', grid_catalog)
+    page.unroute('**/api/media/library/index?*', grid_catalog)
     page.unroute('**/api/assets/*/thumbnail?*', grid_thumb)
     def library_views():
         primary(page, 'Library')
@@ -576,4 +625,63 @@ def test_revision_lineage_and_explicit_branch(photo_playback):
     assert writes[0]['name'] == 'Independent cut'
     assert 'composition_id' not in writes[0] and 'expected_revision' not in writes[0]
     assert len(writes[0]['selection_ids']) == 3
+    assert not errors
+
+
+def test_initial_rails_do_not_wait_for_secondary_discovery(photo_playback):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    pending = []
+    page.route('**/api/media/interval-suggestions', lambda route: pending.append(route))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Assets')
+    expect(page.locator('[data-rail="rail:saved_productions"] .mf-tile').first).to_be_visible()
+    assert pending, 'secondary discovery should be in flight'
+    primary(page, 'Projects')
+    for route in pending:
+        route.fulfill(json={'suggestions': []})
+    expect(page.get_by_role('heading', name='Saved productions')).to_be_visible()
+    assert not errors
+
+
+def test_workspace_reads_reused_on_warm_navigation(photo_playback):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    reads = []
+    page.on('request', lambda r: reads.append(r.url) if r.method == 'GET' and
+            '/api/media/compositions' in r.url else None)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Projects')
+    expect(page.get_by_role('button', name='Edit sequence for Studio studies')).to_be_visible()
+    count = len(reads)
+    primary(page, 'Library')
+    primary(page, 'Projects')
+    expect(page.get_by_role('button', name='Edit sequence for Studio studies')).to_be_visible()
+    assert len(reads) == count
+    assert not errors
+
+
+@pytest.mark.parametrize('size', [(320, 568), (390, 844), (844, 390), (768, 1024), (1440, 900), (1920, 1080)])
+def test_responsive_workspaces_keep_chrome_and_horizontal_bounds(photo_playback, size):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    for name in ('Home', 'Assets', 'Library', 'Projects', 'Portfolio'):
+        primary(page, name)
+        shell = page.locator('.mf-workspace-scroll')
+        expect(shell).to_be_visible()
+        page.wait_for_timeout(100)
+        before = page.locator('.mf-app-nav').bounding_box()
+        shell.evaluate('(n) => n.scrollTop = n.scrollHeight')
+        after = page.locator('.mf-app-nav').bounding_box()
+        assert abs(before['y'] - after['y']) < 2
+        assert shell.evaluate('(n) => getComputedStyle(n).overflowY === "auto"')
+        assert shell.evaluate('(n) => n.scrollWidth <= n.clientWidth + 1')
     assert not errors

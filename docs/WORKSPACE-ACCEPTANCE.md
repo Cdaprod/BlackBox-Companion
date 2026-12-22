@@ -153,3 +153,47 @@ The protected Assets screenshot comparisons also fail on the unchanged
 24,303 photographic pixels on mobile). These references were not regenerated.
 They require separate visual reconciliation; a passing Home capture does not
 establish acceptance of the protected surfaces.
+
+## Responsive composition and hydration · 2026-12-22
+
+Home now allocates a desktop feature and adjacent actions in a two-column grid;
+mobile uses fluid cover height, compact actions and a horizontal recent strip.
+Short landscape viewports use a smaller cover. Assets retains its independent
+rails and scroll owner, Library uses collection covers, Projects uses sequence
+rows, and Portfolio uses an exhibition grid. The shared menu and browse mode
+symbols use accessible SVGs. The new scoped primary-workspace references live in
+`tests/visual-baselines/vis-14*`; earlier and contextual references remain intact.
+
+Workspace reads share URL-keyed, bounded in-flight requests and a session cache.
+Card context is fetched in batches of at most 16 without blocking source rows;
+only matching revisions receive the optional descriptions. Independent rail and
+collection failures do not block other content. Recent stale reads are
+revalidated on foreground/reconnect without replacing the editor or player.
+The cache is cleared on logout and after saves. Artwork continues to use the
+existing authenticated atlas and poster resolver; no original acquisition is
+requested. Cached results are rechecked on later activation, not pushed into an
+already mounted workspace. Retry remains available for failed queries.
+
+Live qualification used an isolated browser and a loopback allowlist proxy to
+the running authenticated bridge, with read-only GET and bounded atlas requests.
+The local shell simulated operator entry; this does not qualify device login.
+At 390×844 and 1440×900, initial Home artwork appeared at approximately 5.2s
+and 4.9s respectively. Cold workspace text appeared in 63–374ms in this run;
+warm activation was 42–205ms. Assets showed four to six populated rails during
+the observation windows. The full navigation runs made 82 and 76 requests,
+including 38 and 36 repeated URLs respectively. Repeats include artwork and
+legacy initialization; these are not all duplicate in-flight requests. No page
+errors were observed. A proxy-blocked legacy narratives request returned 403;
+this was not a bridge authorization result. No private artwork is included here.
+Physical Safari, touch performance and owner acceptance remain pending.
+
+The protected contextual snapshot gate still fails for Discovery on both the
+unchanged `9eee7c6` checkout and this candidate. A separate comparison also
+found existing Review, Composition and Delivery baseline mismatches on that
+starting revision. These old baselines were not rewritten. The primary workspace
+references are a scoped visual change; contextual baselines require independent
+reconciliation before the full visual gate can be considered green.
+Comparing fresh captures of `9eee7c6` and this candidate after scoping the
+toolbar showed zero changed pixels for Review, Composition and Delivery at
+both sizes with both fixtures; Discovery differed by at most 0.04% of pixels
+at a per-channel threshold of 24. This does not replace the protected gates.
