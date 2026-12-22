@@ -7315,7 +7315,7 @@ const MediaFirst=(()=>{
     const results=await Promise.all(kinds.map(k=>assetPage(k,i,assetKind==='all'?(k==='recordings'?6:3):12,query,assetSearch)));
     const rows=results.flatMap(r=>r.rows);
     if(!i&&alive())info.textContent=!rows.length?'No matching current assets in this context.':
-     assetKind.startsWith('rail:')&&railDefinition(assetKind.slice(5))?.concept?'Ranked matches · search limited to 50 hits':'Assets';
+     assetKind.startsWith('rail:')&&railDefinition(assetKind.slice(5))?.concept?rows.length+' ranked matches on this page · search limited to 50 hits':'Assets';
     return {rows,more:results.some(r=>r.more)}
    },rows=>{const grid=el('div','mf-grid');for(const a of rows)mount(grid,a);return [grid]},{estimate:650})
   }

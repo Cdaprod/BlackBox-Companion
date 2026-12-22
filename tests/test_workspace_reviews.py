@@ -495,8 +495,10 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.get_by_role('button', name='Resume timeline · Studio studies').click()))
     def reload_recovery():
         page.reload()
-        page.get_by_role('button', name='Open media library').click()
-        page.locator('[data-view="media-first"]').click()
+        page.locator('.mf-app-nav:visible, #open-media-library:visible').first.wait_for()
+        if not page.locator('.mf-app-nav').is_visible():
+            page.get_by_role('button', name='Open media library').click()
+            page.locator('[data-view="media-first"]').click()
         primary(page, 'Projects')
         page.get_by_role('button', name='Recover · Studio studies').click()
         expect(page.locator('#composition-builder')).to_be_visible()

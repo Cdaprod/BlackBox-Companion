@@ -168,6 +168,8 @@ def test_populated_surfaces(photo_surface):
         expect(page.get_by_role('heading', name='Studio study')).to_be_visible()
         expect(page.locator('.mf-delivery-main')).not_to_contain_text('Cannot read properties')
         photo_snapshot(page, device, 'delivery')
+        # Each viewport is an independent visual baseline, not a resumed editing session.
+        page.evaluate("editorRecoveryEnabled=false; sessionStorage.removeItem('companion.editor-recovery.v1')")
     assert not errors
 
 

@@ -204,11 +204,11 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
     expect(page.get_by_text('1 selected')).to_be_visible()
     expect(page.locator('#mf-content video')).to_have_count(0)
     page.get_by_role('button', name='Recordings', exact=True).click()
-    page.get_by_role('button', name='Next', exact=True).click()
+    page.locator('.mf-assets-grid-pages .mf-workspace-sentinel').scroll_into_view_if_needed()
     expect(page.get_by_role('button', name='Open Clip 12')).to_be_visible()
     select_asset(page, 'Clip 12')
     expect(page.get_by_text('2 selected')).to_be_visible()
-    assert page.locator('#mf-content .mf-tile').count() <= 24
+    assert page.locator('#mf-content .mf-tile').count() <= 36
     assert any(method == 'POST' and path == '/api/media/browser-previews' for method, path in requests)
     assert not any('allow-network' in path for _, path in requests)
     assert not any(method == 'POST' and 'render' in path for method, path in requests)
