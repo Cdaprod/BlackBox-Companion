@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 from playwright.sync_api import expect
-from test_media_first_browser import surface, media, navigate, preview_production
+from test_media_first_browser import surface, media, navigate
 from test_visual_contracts import photo_surface, PHOTOS
 
 
@@ -249,7 +249,9 @@ def test_vis09_interaction_evidence(photo_playback, device, size):
     # Projects uses the same compilation surface and existing sequence player.
     navigate(page, 'Projects')
     tile = page.locator('.mf-production-card').first
-    preview_production(page, 'Saved study 1')
+    preview = tile.locator('..').locator('.mf-object-preview')
+    preview.focus()
+    preview.click()
     page.wait_for_function("document.querySelector('.mf-production-card video')?.readyState >= 2")
     demo_frame(page, device, 'cross-source')
     # The sequence reuses the video element as its authorized source changes.
@@ -339,8 +341,9 @@ def test_vis10_dense_evidence(photo_playback, device, size):
     record('dismissal', 'Projects / close preview',
            lambda: page.get_by_role('button', name='Close preview').click(), 350)
     tile = page.locator('.mf-production-card').first
+    preview = tile.locator('..').locator('.mf-object-preview')
     record('cross-source', 'Projects / four-source composition playback',
-           lambda: preview_production(page, 'Saved study 1'), 4500)
+           lambda: (preview.focus(), preview.click()), 4500)
     page.goto('https://companion.test/')
     multidirectional_fixture(page)
     page.get_by_role('button', name='Open media library').click()
