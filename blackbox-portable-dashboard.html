@@ -1098,6 +1098,40 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
  #view-media-first[data-stage=portfolio] #inventory-results .mf-workspace-page{grid-template-columns:repeat(4,minmax(0,1fr))}
  #view-media-first[data-stage=portfolio] #inventory-results .mf-workspace-page:first-child .media-card:first-child{grid-column:span 2;grid-row:span 2}
 }
+/* Shared viewport and scroll ownership for every media workspace. */
+html:has(#view-media-first:not(.hidden):not([hidden])),
+body:has(#view-media-first:not(.hidden):not([hidden])){overflow:hidden;overscroll-behavior:none}
+.shell:has(#view-media-first:not(.hidden):not([hidden])){
+ height:100vh;height:100dvh;min-height:0;overflow:hidden;
+ padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)
+}
+.shell:has(#view-media-first:not(.hidden):not([hidden]))>.main{height:100%;min-height:0;min-width:0;padding:0;overflow:hidden}
+#view-media-first:not(.hidden):not([hidden]){
+ position:relative;inset:auto;width:100%;height:100%;min-height:0;max-width:1440px;margin:0 auto;
+ display:grid;grid-template-rows:auto minmax(0,1fr) auto;overflow:hidden;padding:0;background:#141817
+}
+#view-media-first.mf-has-nav:not(.hidden):not([hidden]){padding:0}
+#view-media-first>.mf-header{grid-row:1;margin:0;padding:10px clamp(12px,3vw,40px);min-width:0}
+#view-media-first>.mf-workspace{grid-row:2;display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0;min-width:0;overflow:hidden}
+#view-media-first .mf-workspace-toolbar{grid-row:1;min-width:0;padding:6px clamp(12px,3vw,40px);background:#141817}
+#view-media-first .mf-workspace-toolbar[hidden]{display:none!important}
+#view-media-first .mf-workspace-scroll{
+ grid-row:2;min-height:0;min-width:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior-y:contain;
+ -webkit-overflow-scrolling:touch;padding:8px clamp(12px,3vw,40px) 18px;scrollbar-gutter:stable
+}
+#view-media-first #mf-content{min-width:0;min-height:100%}
+#view-media-first>.mf-app-nav:not([hidden]){
+ grid-row:3;position:static;inset:auto;display:flex;justify-content:center;gap:8px;
+ margin:0;padding:5px clamp(12px,3vw,40px);border-top:1px solid var(--mf-line);background:#141817
+}
+#view-media-first>.mf-app-nav[hidden]{display:none!important}
+#view-media-first .mf-workspace-toolbar .mf-search{margin:0 0 4px}
+#view-media-first .mf-workspace-toolbar .mf-categories{margin:0}
+@media(max-width:600px),(max-width:900px) and (pointer:coarse){
+ #view-media-first>.mf-app-nav:not([hidden]){display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;padding:4px}
+ #view-media-first>.mf-app-nav button{flex-direction:column;gap:2px;padding:4px 0;font-size:.7rem;min-width:0}
+ #view-media-first .mf-workspace-scroll{scrollbar-gutter:auto}
+}
 </style>
 </head>
 <body>
@@ -1153,7 +1187,12 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
  <button type="button" data-primary="library">Library</button><button type="button" data-primary="projects">Projects</button>
  <button type="button" data-primary="portfolio">Portfolio</button>
 </nav>
-<div id="mf-content" aria-live="off"></div></section>
+<div class="mf-workspace">
+ <div id="mf-workspace-toolbar" class="mf-workspace-toolbar" hidden></div>
+ <div class="mf-workspace-scroll" tabindex="0" role="region" aria-label="Workspace content">
+  <div id="mf-content" aria-live="off"></div>
+ </div>
+</div></section>
 <section id="view-assets" class="hidden"><div class="hero"><div><div class="eyebrow">Intelligence workspace</div><h1>Assets</h1><p>Discover moments. Connect scenes. Shape a story.</p></div></div><div class="asset-search-panel"><div class="portfolio-search"><input class="input" id="assets-query" placeholder="Search what happens in your footage" aria-label="Search assets"><select id="assets-orientation" aria-label="Search orientation"><option value="">All orientations</option><option value="landscape">Landscape</option><option value="portrait">Portrait</option><option value="square">Square</option></select><select id="assets-search-mode" aria-label="Search method"><option value="semantic">Descriptions</option><option value="visual">Visual frames — experimental</option><option value="sequence">Video sequences — experimental</option></select><button class="btn primary" id="assets-search">Search</button></div><details><summary>Link existing footage</summary><p>Select a configured source and enter a path relative to it. No file is uploaded.</p><select id="assets-source" aria-label="Source"></select><input class="input" id="assets-locator" placeholder="Folder/clip.mov" aria-label="Source path"><button class="btn" id="assets-add">Link footage</button></details><p id="assets-coverage" class="muted"></p></div><nav class="asset-nav" aria-label="Media collections"><a href="#asset-discoveries">Discoveries</a><a href="#asset-library" onclick="event.preventDefault();document.getElementById('asset-library').scrollIntoView({block:'start'})">Find footage</a><a href="#asset-intervals" onclick="event.preventDefault();document.getElementById('asset-intervals').scrollIntoView({block:'start'})">Suggested intervals</a><a href="#asset-related-section" onclick="event.preventDefault();document.getElementById('asset-related-section').scrollIntoView({block:'start'})">Related</a><a href="#asset-narrative-section" onclick="event.preventDefault();document.getElementById('asset-narrative-section').scrollIntoView({block:'start'})">Narratives</a><a href="#asset-workbench" onclick="event.preventDefault();document.getElementById('asset-workbench').scrollIntoView({block:'start'})">Projects</a></nav><section id="asset-discoveries" class="discovery-overview" aria-labelledby="discovery-heading"><div class="eyebrow">Your footage, understood</div><h2 id="discovery-heading">Discoveries</h2><p>Evidence-backed moments, related recordings and production drafts — not a mirror of your Photos library.</p><div class="discovery-summary"><button class="discovery-stat" data-discovery-target="asset-intervals"><strong id="discovery-moments">—</strong><span>Suggested moments</span></button><button class="discovery-stat" data-discovery-target="asset-related-section"><strong id="discovery-related">—</strong><span>Related groups</span></button><button class="discovery-stat" data-discovery-target="asset-narrative-section"><strong id="discovery-narratives">—</strong><span>Speech-backed stories</span></button><button class="discovery-stat" data-discovery-target="asset-workbench"><strong id="discovery-stock">—</strong><span>Stock drafts</span></button></div><div id="discovery-topics" class="discovery-topics" aria-label="Discovered themes"></div><div class="discovery-controls"><button id="discovery-refresh" class="btn primary" type="button">Refresh discoveries</button><small id="discovery-status" role="status">Loading saved evidence. No new analysis is requested.</small></div></section><button class="btn" id="asset-compare" type="button">Compare selected (0)</button><section class="asset-section" id="asset-library"><header><h2>Find footage</h2><p>Search video intelligence or look up a source when needed.</p></header><p id="assets-status" role="status"></p><video hidden id="assets-player" controls preload="none" playsinline style="max-width:100%;width:100%"></video><div id="assets-results" class="asset-shelf"></div><button id="assets-more" class="btn" hidden>Show more footage</button><pre id="assets-analysis" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></section><section class="asset-section" id="asset-intervals"><header><div class="eyebrow">01 / Moments worth reviewing</div><h2>Suggested intervals</h2><p>Source-bound selections based on sampled evidence. Continuity, quality and licensing are not yet cleared.</p><button class="btn" id="discovery-interval-filter" hidden type="button"></button></header><div id="assets-suggestions" class="asset-shelf"></div></section><section class="asset-section" id="asset-related-section"><header><div class="eyebrow">02 / Connections</div><h2>Related recordings</h2><p>Explore shared visual concepts and compare source intervals before drafting a composition.</p></header><div id="assets-related" class="asset-shelf opportunity-collection"></div></section><section class="asset-section" id="asset-narrative-section"><header><div class="eyebrow">03 / Stories</div><h2>Narrative recordings</h2><p>Speech-backed excerpts that may support a standalone story or captioned composition.</p></header><div id="assets-narratives" class="asset-shelf media-grid"></div></section><section class="asset-section" id="asset-workbench"><header><div class="eyebrow">04 / Make something</div><h2>Guided compilation &amp; preparation</h2><p>Continue saved edit plans and review separately scoped commercial opportunities.</p></header><div class="notice"><strong>Saved narrative discoveries</strong><p class="muted">Evidence-backed draft sequences; chronology and creative continuity require review.</p><button class="btn" id="discovery-save-plans" type="button">Discover &amp; save new sequences</button><div id="discovery-plans" class="asset-shelf" role="status"></div></div><div id="assets-compositions"></div><details id="assets-stock"><summary>Stock preparation — separate licensing scope</summary><p>Only explicitly designated commercial candidates appear here. Technical and rights approval remain separate.</p><div id="assets-stock-items"></div></details><details><summary>Library indexing</summary><p>Hydrate eligible video references in a bounded local queue. Previously computed evidence is retained; screen recordings remain subject to the indexing policy. Pausing stops new jobs; active jobs may finish.</p><label><input type="checkbox" id="assets-enrichment"> Hydrate eligible videos with descriptions and keywords</label><button class="btn" id="assets-index-start">Start progressive indexing</button><button class="btn" id="assets-index-pause">Pause indexing</button><p id="assets-index-state" role="status"></p></details><details><summary>Saved selections &amp; plans</summary><button class="btn" id="assets-saved-load">Load saved selections</button><div id="assets-saved"></div></details></section></section>
 <section id="view-library" class="hidden"><div class="hero"><div><div class="eyebrow">Federated source browser</div><h1>Media Library</h1><p>Browse registered photos and videos at their original sources. Use Assets for video intelligence and guided production.</p></div></div><div id="library-grid-host"></div><div id="library-grid-status" role="status"></div></section>
 <section id="view-portfolio" class="hidden"><div class="hero"><div><div class="eyebrow">Your footage library</div><h1>My Portfolio</h1><p id="portfolio-updated">Your submitted footage, together in one place.</p></div></div><div id="portfolio-banner" class="notice session-banner hidden"></div><div class="stats" style="grid-template-columns:repeat(2,minmax(0,1fr))"><div class="stat"><div class="label">Submitted videos</div><div class="value" id="portfolio-total">—</div></div><div class="stat"><div class="label">Lifetime earnings</div><div class="value" id="portfolio-earnings">—</div></div></div><section class="panel"><div class="panelhead"><h2>Submitted content</h2></div><div class="panelbody">
@@ -1580,30 +1619,98 @@ function photoPosterStatus(result){
   default:return 'PhotoKit poster status unverified';
  }
 }
+let artworkEpoch=0;
 async function photoPoster(assetId,revision){
- const key=String(assetId)+':'+String(revision);
+ const epoch=artworkEpoch,key=String(assetId)+':'+String(revision);
  const cached=photoPosterCache.get(key);
  if(cached&&Date.now()-cached.at<(cached.quality==='limited'?45000:12*60*1000))return {state:'ready',jpeg:cached.jpeg,width:cached.width,height:cached.height,quality:cached.quality};
- if(photoPosterInflight.has(key))return photoPosterInflight.get(key);
+ if(photoPosterInflight.has(epoch+':'+key))return photoPosterInflight.get(epoch+':'+key);
  const task=(async()=>{
   const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),10000);let response;
   try{
    const path=/^[a-f0-9]{32}$/.test(assetId)?'/api/media/library/thumbnail/':'/api/assets/';
    const suffix=path==='/api/assets/'?'/thumbnail':'';
    const r=await fetch(bridgeConfig().url+path+encodeURIComponent(assetId)+suffix+'?revision='+encodeURIComponent(revision),{credentials:'same-origin',signal:controller.signal});
-   if(r.status!==200)return {state:r.headers.get('X-Thumbnail-State')||'unavailable'};
-   const blob=await r.blob();if(!blob.type.startsWith('image/'))return {state:'unavailable'};
-   const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob)});
-   response={state:'ready',jpeg:String(data).split(',')[1],quality:'library'}
+   if(r.status!==200)return {state:r.status===401||r.status===403?'unauthorized':r.status===409?'source_changed':r.status===429?'capacity':r.headers.get('X-Thumbnail-State')||'unavailable'};
+   if((r.headers.get('Content-Type')||'').includes('application/json')){
+    response=await r.json()
+   }else{
+    const blob=await r.blob();if(!blob.type.startsWith('image/'))return {state:'unavailable'};
+    const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob)});
+    response={state:'ready',jpeg:String(data).split(',')[1],quality:'library'}
+   }
   }finally{clearTimeout(timeout)}
+  if(epoch!==artworkEpoch)return {state:'unauthorized'};
   if(response.state==='ready'&&typeof response.jpeg==='string'){
    photoPosterCache.delete(key);photoPosterCache.set(key,{jpeg:response.jpeg,width:response.width,height:response.height,quality:response.quality,at:Date.now()});
    while(photoPosterCache.size>64)photoPosterCache.delete(photoPosterCache.keys().next().value)
   }
   return response
  })();
- photoPosterInflight.set(key,task);
- try{return await task}finally{photoPosterInflight.delete(key)}
+ photoPosterInflight.set(epoch+':'+key,task);
+ try{return await task}finally{photoPosterInflight.delete(epoch+':'+key)}
+}
+// Coalesce catalog artwork through the existing authenticated atlas endpoint.
+const catalogPosterPending=new Map(),catalogPosterQueue=[],directPosterQueue=[];
+let catalogBatches=0,directPosters=0;
+function directCatalogPoster(id,rev,epoch=artworkEpoch){
+ return new Promise(resolve=>{directPosterQueue.push({id,rev,resolve,epoch});pumpDirectPosters()})
+}
+function pumpDirectPosters(){
+ while(directPosters<3&&directPosterQueue.length){
+  const {id,rev,resolve,epoch}=directPosterQueue.shift();directPosters++;
+  if(epoch!==artworkEpoch){directPosters--;resolve({state:'unauthorized'});continue}
+  void photoPoster(id,rev).then(resolve,()=>resolve({state:'failed'})).finally(()=>{directPosters--;pumpDirectPosters()})
+ }
+}
+function catalogPoster(id,rev){
+ if(!/^[a-f0-9]{64}$/.test(id))return directCatalogPoster(id,rev);
+ const key=id+':'+rev+':atlas128',cached=photoPosterCache.get(key);
+ const epoch=artworkEpoch,pendingKey=epoch+':'+key;
+ if(cached&&Date.now()-cached.at<12*60*1000)return Promise.resolve({...cached,state:'ready'});
+ if(catalogPosterPending.has(pendingKey))return catalogPosterPending.get(pendingKey);
+ const promise=new Promise(resolve=>catalogPosterQueue.push({id,rev,key,resolve,epoch,pendingKey}));
+ catalogPosterPending.set(pendingKey,promise);setTimeout(pumpCatalogPosters,0);return promise
+}
+function settleCatalogPoster(item,result){
+ catalogPosterPending.delete(item.pendingKey);item.resolve(item.epoch===artworkEpoch?result:{state:'unauthorized'})
+}
+function pumpCatalogPosters(){
+ while(catalogBatches<2&&catalogPosterQueue.length){
+  const batch=catalogPosterQueue.splice(0,32);catalogBatches++;
+  void loadCatalogPosters(batch).catch(()=>Promise.all(batch.map(async item=>
+   settleCatalogPoster(item,await directCatalogPoster(item.id,item.rev,item.epoch)))))
+   .finally(()=>{catalogBatches--;pumpCatalogPosters()})
+ }
+}
+async function loadCatalogPosters(batch){
+ if(batch[0].epoch!==artworkEpoch){batch.forEach(item=>settleCatalogPoster(item,{state:'unauthorized'}));return}
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),15000);
+ try{
+  const r=await fetch(bridgeConfig().url+'/api/media/library/atlas',{method:'POST',credentials:'same-origin',
+   headers:{'Content-Type':'application/json'},body:JSON.stringify({size:128,items:batch.map(({id,rev})=>({asset_id:id,revision:rev}))}),signal:controller.signal});
+  if(!r.ok){batch.forEach(item=>settleCatalogPoster(item,{state:r.status===401||r.status===403?'unauthorized':'failed'}));return}
+  const mask=r.headers.get('X-Atlas-Ready')||'';
+  if(mask.length!==batch.length)throw Error('Invalid artwork atlas');
+  const blob=await r.blob();let bitmap,url;
+  try{
+   if(typeof createImageBitmap==='function')bitmap=await createImageBitmap(blob);
+   else{url=URL.createObjectURL(blob);bitmap=new Image();bitmap.src=url;await bitmap.decode()}
+   if(batch[0].epoch!==artworkEpoch){batch.forEach(item=>settleCatalogPoster(item,{state:'unauthorized'}));return}
+   const canvas=document.createElement('canvas');canvas.width=canvas.height=128;
+   const ctx=canvas.getContext('2d'),fallback=[];
+   for(let i=0;i<batch.length;i++){
+    const item=batch[i];if(mask[i]!=='1'){fallback.push(item);continue}
+    ctx.clearRect(0,0,128,128);
+    ctx.drawImage(bitmap,(i%8)*128,Math.floor(i/8)*128,128,128,0,0,128,128);
+    const result={state:'ready',jpeg:canvas.toDataURL('image/jpeg',.9).split(',')[1],quality:'atlas',at:Date.now()};
+    photoPosterCache.set(item.key,result);
+    while(photoPosterCache.size>64)photoPosterCache.delete(photoPosterCache.keys().next().value);
+    settleCatalogPoster(item,result)
+   }
+   await Promise.all(fallback.map(async item=>settleCatalogPoster(item,await directCatalogPoster(item.id,item.rev,item.epoch))))
+  }finally{bitmap?.close?.();if(url)URL.revokeObjectURL(url)}
+ }finally{clearTimeout(timer)}
 }
 async function previewPixelArea(jpeg){
  if(typeof jpeg!=='string'||!jpeg)return 0;
@@ -4374,17 +4481,23 @@ function mediaAssetCard(asset,selection=null,presentation='browse'){
   card.clearMedia=()=>{card.clearImmersive?.();image.removeAttribute('src');image.hidden=true;state.hidden=false;card.mediaLoaded=false;card.dataset.frameState=card.sourceStale?'stale':'pending'};
   card.loadMedia=async()=>{
    if(card.sourceStale)return;
-   if(asset.source!=='apple_photos'&&!/^[a-f0-9]{32}$/.test(asset.asset_id)){state.textContent='Source preview unavailable';card.mediaLoaded=true;return}
-   state.textContent=interval?'Looking for sampled frames inside selected interval…':'Requesting PhotoKit poster…';state.hidden=false;retryMedia.hidden=true;
+   if(!/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(asset.asset_id)){state.textContent='Source preview unavailable';card.mediaLoaded=true;return}
+   state.textContent=interval?'Looking for sampled frames inside selected interval…':'Resolving source artwork…';state.hidden=false;retryMedia.hidden=true;
    try{
     if(interval){
      const frames=selectedFrames(await existingSampledPoster(asset.asset_id,asset.revision));
      if(!card.isConnected)return;
      if(frames.length){card.setPreviewFrames(frames);image.hidden=false;state.hidden=true;card.dataset.frameState='ready'}
-     else{state.textContent='No sampled frame inside selected interval yet';card.dataset.frameState='pending';pollPhotoPoster(card,12)}
+      else{
+       const poster=await catalogPoster(asset.asset_id,asset.revision);if(!card.isConnected)return;
+       if(poster.state==='ready'&&poster.jpeg){
+        image.src='data:image/jpeg;base64,'+poster.jpeg;image.alt='Source artwork; no sampled frame in selected interval';
+        image.hidden=false;state.textContent='Source artwork · interval frame unavailable';card.dataset.frameState='source_only'
+       }else{state.textContent='No sampled frame or source artwork available';card.dataset.frameState=poster.state||'unavailable'}
+      }
      card.mediaLoaded=true;return;
     }
-    const result=await photoPoster(asset.asset_id,asset.revision);
+    const result=await catalogPoster(asset.asset_id,asset.revision);
     if(!card.isConnected)return;
     if(result.state==='ready'&&result.jpeg){
      let frames=[{seconds:0,jpeg:result.jpeg}];
@@ -5765,9 +5878,10 @@ function companionMediaSurface(surface,{video=null,bounds=()=>null,start=null,se
 }
 const MediaFirst=(()=>{
  const root=$('view-media-first'),content=$('mf-content'),nav=$('mf-nav');
- const workspaceScroller=()=>matchMedia('(max-width: 600px), (max-width: 900px) and (pointer: coarse)').matches?root:window;
- const workspaceScrollTop=()=>workspaceScroller()===root?root.scrollTop:window.scrollY;
- const scrollWorkspaceTo=options=>workspaceScroller().scrollTo(options);
+ const workspaceScroll=content.parentElement,workspaceToolbar=$('mf-workspace-toolbar');
+ const workspaceScroller=()=>workspaceScroll;
+ const workspaceScrollTop=()=>workspaceScroll.scrollTop;
+ const scrollWorkspaceTo=options=>workspaceScroll.scrollTo(options);
  const picks=new Map(),reviewRanges=new Map();let reviewQueue=[],queueIndex=0,cardSlots=new Map(),relatedRows=null,pendingReview=false,category='all';
  let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,pendingRevision=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
@@ -5828,7 +5942,8 @@ const MediaFirst=(()=>{
  function railDefinition(id){return railRegistry.find(r=>r.id===id)}
  function railSupported(r){return !!r&&railCapabilities[r.capability]===true}
  const railOffsets=new Map();
- const exactSource=a=>assetId(a?.asset_id)&&assetHex(a?.revision)?a.asset_id+':'+a.revision:null;
+ const railSamples=new Map();
+ const exactSource=a=>assetId(a?.asset_id)&&assetRevision(a?.revision)?a.asset_id+':'+a.revision:null;
  function uniqueRailRows(rows){
   const seen=new Set();return rows.filter(a=>{const key=a.revision_id?'production:'+a.revision_id:exactSource(a);
    if(!key||seen.has(key))return false;seen.add(key);return true})
@@ -5849,13 +5964,7 @@ const MediaFirst=(()=>{
  async function composeRailOrder(definitions,groups,sessions,topics){
   const signature=definitions.map(d=>d.kind).sort().join('|');
   if(railComposition?.signature===signature)return railComposition.order;
-  const samples=new Map(),keys=rows=>new Set(rows.flatMap(a=>a.sources||[a]).map(exactSource).filter(Boolean));
-  const searches=definitions.filter(d=>d.concept);
-  for(let i=0;i<searches.length;i+=2){
-   await Promise.all(searches.slice(i,i+2).map(async d=>{
-    try{samples.set(d.kind,keys((await queryDefinedRail(d.id,0)).rows))}catch(e){}
-   }))
-  }
+  const samples=new Map(railSamples),keys=rows=>new Set(rows.flatMap(a=>a.sources||[a]).map(exactSource).filter(Boolean));
   for(const d of definitions){
    if(d.kind.startsWith('collection:')||d.kind.startsWith('session:')){
     const id=d.kind.split(':')[1],g=[...groups,...sessions].find(g=>g.relationship_id===id);
@@ -5921,7 +6030,9 @@ const MediaFirst=(()=>{
   }
   const all=uniqueRailRows([...sources.map((a,i)=>({a,rank:i})),...comps.map(x=>({a:productionObject(x.c),rank:x.rank}))]
    .sort((a,b)=>a.rank-b.rank||Number(!!a.a.revision_id)-Number(!!b.a.revision_id)).map(x=>x.a));
-  return {rows:all.slice(index*size,(index+1)*size),more:all.length>(index+1)*size}
+  const rows=all.slice(index*size,(index+1)*size);
+  if(!index){railSamples.set('rail:'+id,new Set(rows.flatMap(a=>a.sources||[a]).map(exactSource).filter(Boolean)));railComposition=null}
+  return {rows,more:all.length>(index+1)*size}
  }
  function recordPlayed(a){
   const key=assetKey(a);recentAssets.delete(key);recentAssets.set(key,a);
@@ -5932,7 +6043,7 @@ const MediaFirst=(()=>{
   if(assetsActive&&assetSurface==='assets'&&stage==='discover')rememberAssetBrowse();
   relatedAssetSeed={asset_id:a.asset_id,revision:a.revision,name:a.filename||'selected footage'};
   assetsActive=true;assetSurface='assets';assetMode='spatial';assetKind='all';query='';page=0;
-  assetCache.clear();go('discover')
+  go('discover')
  }
  const assetHex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
  const assetRevision=x=>typeof x==='string'&&x.trim().length>0&&x.length<=200;
@@ -5948,11 +6059,18 @@ const MediaFirst=(()=>{
   durationUs:c.content?.duration,timeline:c.content?.timeline,audio:c.content?.audio,captions:c.content?.captions,
   source_stale:!!c.source_stale,sources:[...new Map((c.content?.timeline||[]).map(s=>[s.source?.asset_id,s.source])).values()].filter(s=>assetId(s?.asset_id)&&assetRevision(s.revision)),job});
  async function assetCatalog(path,key){
-  if(!assetCache.has(key)){
-   if(assetCache.size>=12)assetCache.delete(assetCache.keys().next().value);
-   assetCache.set(key,requestBridge(path).catch(e=>{assetCache.delete(key);throw e}));
+  let entry=assetCache.get(key),now=Date.now();
+  if(!entry){entry={at:0};assetCache.set(key,entry)}
+  if(entry.value&&now-entry.at<30000)return entry.value;
+  if(!entry.promise){
+   entry.promise=requestBridge(path).then(value=>{
+    if(assetCache.get(key)===entry){entry.value=value;entry.at=Date.now()}return value
+   }).catch(e=>{if(!entry.value||/401|403|unauthorized|forbidden/i.test(String(e)))assetCache.delete(key);throw e})
+    .finally(()=>{entry.promise=null});
+   while(assetCache.size>24)assetCache.delete(assetCache.keys().next().value)
   }
-  return assetCache.get(key)
+  if(entry.value&&now-entry.at<300000){void entry.promise.catch(()=>{});return entry.value}
+  return entry.promise
  }
  function verifiedAssetJob(j,revision){
   return j?.revision===revision&&/^[a-f0-9]{32}$/.test(j.job_id||'')&&j.state==='completed'&&j.artifact_present===true&&
@@ -6293,12 +6411,13 @@ const MediaFirst=(()=>{
  const pickKey=a=>[a.asset_id,a.revision,a.observation?.start_seconds??'',a.observation?.end_seconds??''].join(':');
  const posterQueue=[];let posterWorkers=0;
  function drainAssetPosters(){
-  while(posterWorkers<3&&posterQueue.length){
+  while(posterWorkers<32&&posterQueue.length){
    const {card,img,a,attempt=0}=posterQueue.shift();if(!card.isConnected)continue;
-   posterWorkers++;void photoPoster(a.asset_id,a.revision).then(p=>{
+   posterWorkers++;void catalogPoster(a.asset_id,a.revision).then(p=>{
     if(!card.isConnected)return;
+    card.dataset.artworkState=p.state||'unavailable';
     if(p.state==='ready'&&p.jpeg){img.src='data:image/jpeg;base64,'+p.jpeg;img.hidden=false}
-    else if(['queued','claimed','capacity','pending'].includes(p.state)&&attempt<4){
+    else if(['queued','claimed','capacity','pending','agent_offline','failed'].includes(p.state)&&attempt<4){
      setTimeout(()=>{
       if(!card.isConnected||!img.hidden)return;
       const r=card.getBoundingClientRect();
@@ -6882,7 +7001,7 @@ const MediaFirst=(()=>{
     moveMedia(parking,handoffCard);origin?.remove();origin=null;reviewCard=null
    }else{reviewCard?.stopImmersive?.();returnCard()}
   }
-  disposeDraft();clearGrid();stage=next;epoch++;content.replaceChildren();
+  disposeDraft();clearGrid();stage=next;epoch++;content.replaceChildren();workspaceToolbar.replaceChildren();workspaceToolbar.hidden=true;
   chrome(next);root.querySelector('.mf-menu').open=false;
   if(next==='home')home();else if(next==='discover')void discover();
   else if(next==='portfolio')portfolio();else if(next==='review')review();else if(next==='compose')compose();else if(next==='project')project();else if(next==='deliver')void deliver();else if(next==='keeps')void keeps();
@@ -6906,20 +7025,20 @@ const MediaFirst=(()=>{
   if(assetsActive&&assetSurface==='assets'&&stage==='discover')return;
   const state=assetSession||{mode:'spatial',kind:'all',query:'',search:'hybrid',page:0};
   assetsActive=true;assetSurface='assets';assetMode=state.mode;assetKind=state.kind;query=state.query;assetSearch=state.search;page=state.page;
-  relatedRows=null;assetCache.clear();go('discover')
+  relatedRows=null;go('discover')
  }
  function launchProjects(){
   if(assetsActive&&assetSurface==='assets'&&stage==='discover'){
    rememberAssetBrowse();assetSession={mode:assetMode,kind:assetKind,query,search:assetSearch,page}
   }
-  assetsActive=true;assetSurface='projects';assetMode='grid';assetKind='compilations';query='';page=0;relatedRows=null;assetCache.clear();go('discover')
+  assetsActive=true;assetSurface='projects';assetMode='grid';assetKind='compilations';query='';page=0;relatedRows=null;go('discover')
  }
  function launchLibrary(){
   if(assetsActive&&assetSurface==='assets'&&stage==='discover'){
    rememberAssetBrowse();assetSession={mode:assetMode,kind:assetKind,query,search:assetSearch,page}
   }
   const state=librarySession||{kind:'library',query:'',page:0};
-  assetsActive=true;assetSurface='library';assetMode='grid';assetKind=state.kind;query=state.query;page=state.page;relatedRows=null;assetCache.clear();go('discover')
+  assetsActive=true;assetSurface='library';assetMode='grid';assetKind=state.kind;query=state.query;page=state.page;relatedRows=null;go('discover')
  }
  // Page shells retain their measured height when their contents leave the
  // working window. Fetch only near the viewport; preserve focus during eviction.
@@ -6938,12 +7057,13 @@ const MediaFirst=(()=>{
     else if(entry.isIntersecting&&entry.target.dataset.pageIndex!==undefined)
      void hydrate(Number(entry.target.dataset.pageIndex))
    }
-  },{rootMargin:'600px 0px'});
+  },{root:workspaceScroll,rootMargin:'600px 0px'});
   function trim(center){
    for(const [i,node] of live){
     if(Math.abs(i-center)<=1||node.contains(document.activeElement))continue;
     const box=node.getBoundingClientRect();
-    if(box.bottom>=-600&&box.top<=innerHeight+600)continue;
+    const viewport=workspaceScroll.getBoundingClientRect();
+    if(box.bottom>=viewport.top-600&&box.top<=viewport.bottom+600)continue;
     for(const [key,slot] of cardSlots)if(node.contains(slot.host))cardSlots.delete(key);
     discardAssets(node);
     node.style.height=box.height+'px';node.replaceChildren();live.delete(i)
@@ -6967,16 +7087,16 @@ const MediaFirst=(()=>{
     pages.push(node);live.set(i,node);observer.observe(node);
     more=!!result.more;saved.pages=pages.length;trim(i);
     sentinel.textContent='';if(!more)observer.unobserve(sentinel)
-    else requestAnimationFrame(()=>{if(!disposed&&sentinel.getBoundingClientRect().top<innerHeight+600)void append()})
+    else requestAnimationFrame(()=>{if(!disposed&&sentinel.getBoundingClientRect().top<workspaceScroll.getBoundingClientRect().bottom+600)void append()})
    }catch(e){sentinel.textContent='Unable to load · '+e.message;more=false}
    finally{busy=false}
   }
   observer.observe(sentinel);
-  const onScroll=()=>{saved.top=workspaceScrollTop()};root.addEventListener('scroll',onScroll,{passive:true});window.addEventListener('scroll',onScroll,{passive:true});
+  const onScroll=()=>{saved.top=workspaceScrollTop()};workspaceScroll.addEventListener('scroll',onScroll,{passive:true});
   const cleanup=new MutationObserver(()=>{
    if(host.isConnected&&host.closest('#view-media-first'))return;dispose()
   });
-  function dispose(){disposed=true;observer.disconnect();cleanup.disconnect();root.removeEventListener('scroll',onScroll);window.removeEventListener('scroll',onScroll)}
+  function dispose(){disposed=true;observer.disconnect();cleanup.disconnect();workspaceScroll.removeEventListener('scroll',onScroll)}
   host._disposeWorkspace=dispose;cleanup.observe(content,{childList:true});
   const restoreTop=saved.top,target=saved.pages;
   void (async()=>{for(let i=0;i<target&&more&&!disposed;i++){await append();if(!pages.length)break}
@@ -7066,13 +7186,17 @@ const MediaFirst=(()=>{
    shelf.querySelectorAll('[data-evidence-collection]').forEach(n=>n.remove());
    try{
    const r=await assetCatalog('/api/media/relationships/collections?kind=contextual_collection_candidate&limit=12','collections');
-   for(const group of (r.relationships||[]).filter(g=>assetHex(g.relationship_id)&&g.sources?.length).slice(0,6)){
+   const groups=(r.relationships||[]).filter(g=>assetHex(g.relationship_id)&&g.sources?.length).slice(0,6);
+   const ids=[...new Set(groups.flatMap(g=>g.sources.slice(0,3).map(s=>s.asset_id)).filter(assetId))];
+   const ctx=ids.length?await assetCatalog('/api/media/card-context?asset_ids='+encodeURIComponent(ids.join(',')),'context:'+ids.join(',')):{assets:[]};
+   for(const group of groups){
     if(!section.isConnected)return;
-    const refs=group.sources.slice(0,3),ids=refs.map(s=>s.asset_id).filter(assetId);
-    const ctx=ids.length?await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.join(','))):{assets:[]};
-    if(!section.isConnected)return;
+    const refs=group.sources.slice(0,3);
     const artwork=refs.flatMap(s=>(ctx.assets||[]).filter(a=>exactSource(a)===exactSource(s)));
-    cover('collection:'+group.relationship_id,group.title||group.query||'Related scenes','Evidence collection',artwork)
+    const title=group.title||group.query||'Related scenes';
+    const same=groups.filter(g=>(g.title||g.query||'Related scenes')===title).sort((a,b)=>a.relationship_id.localeCompare(b.relationship_id));
+    const label=same.length>1?title+' · set '+(same.indexOf(group)+1):title;
+    cover('collection:'+group.relationship_id,label,'Evidence collection',artwork)
    }
    }catch(e){if(!section.isConnected)return;collectionStatus.hidden=false;
     collectionStatus.append(el('span','','Collections unavailable · '+e.message+' '),button('Retry collections',()=>void loadCollections(),'mf-link'))}
@@ -7097,7 +7221,7 @@ const MediaFirst=(()=>{
   browser.classList.toggle('mf-catalog-artwork',assetSurface==='assets');content.append(browser);
   const form=el('form','mf-search'),input=el('input');input.type='search';input.value=query;
   input.placeholder=contextual?'Search footage':'Search footage and productions';input.setAttribute('aria-label',contextual?'Search footage':'Search assets');
-  const submit=el('button','mf-button');submit.type='submit';submit.setAttribute('aria-label','Search');submit.append(icon('search'));form.append(input,submit);browser.append(form);
+  const submit=el('button','mf-button');submit.type='submit';submit.setAttribute('aria-label','Search');submit.append(icon('search'));form.append(input,submit);workspaceToolbar.hidden=false;workspaceToolbar.append(form);
   const modes=el('div','mf-asset-modes');modes.setAttribute('aria-label','Asset presentation');
   for(const [mode,label,glyph] of [['spatial','Spatial browsing','▤'],['grid','Grid browsing','▦']]){
    const b=button(glyph,()=>changeAssets(()=>{assetMode=mode;assetKind='all';page=0}),'');
@@ -7110,7 +7234,7 @@ const MediaFirst=(()=>{
    const b=button(label,()=>changeAssets(()=>{assetKind=kind;if(contextual){category=kind;relatedRows=null}assetMode='grid';page=0}),'');
    b.setAttribute('aria-pressed',String(kind===assetKind));filters.append(b)
   }
-  if(assetSurface==='assets'||contextual)browser.append(filters);
+  if(assetSurface==='assets'||contextual)workspaceToolbar.append(filters);
   const resumable=[...editorWorkspaces].filter(([,panel])=>panel.hasWorkspaceContent?.());
   if(assetSurface==='projects'&&resumable.length){
    const sessions=el('section','mf-project-workspaces');
@@ -7152,7 +7276,7 @@ const MediaFirst=(()=>{
    for(const [v,l] of [['hybrid','Semantic and speech'],['visual','Visual evidence']]){
     const o=el('option','',l);o.value=v;method.append(o)
    }
-   method.value=assetSearch;method.onchange=()=>changeAssets(()=>{assetSearch=method.value;page=0});browser.append(method)
+   method.value=assetSearch;method.onchange=()=>changeAssets(()=>{assetSearch=method.value;page=0});workspaceToolbar.append(method)
   }
   const alive=()=>g===epoch&&browser.isConnected;
   function mount(parent,a){
@@ -7234,7 +7358,7 @@ const MediaFirst=(()=>{
    const updateEmpty=()=>{empty.hidden=!sections.length||!sections.every(s=>s.hidden)};
    const observer=new IntersectionObserver(entries=>{
     for(const entry of entries)if(entry.isIntersecting){observer.unobserve(entry.target);entry.target.loadRail?.()}
-   },{rootMargin:'80px 0px'});
+   },{root:workspaceScroll,rootMargin:'80px 0px'});
    for(const def of order.map(k=>definitions.find(d=>d.kind===k)).filter(Boolean)){
     const kind=def.kind,label=def.title,section=el('section','mf-asset-rail');section.dataset.kind=kind;section.dataset.loading='true';
     const ranked=!!def.concept,head=el('div','mf-rail-heading'),all=button(ranked?'Browse ranked matches ›':'View all ›',()=>changeAssets(()=>{assetKind=kind;assetMode='grid';page=0}),'mf-link');
@@ -7296,13 +7420,25 @@ const MediaFirst=(()=>{
        if(pages.size>3){evict(start);start++}
       }
       geometry();remember();
-     }catch(e){hasNext=false;for(const i of [...pages.keys()])evict(i);section.hidden=true}
+      }catch(e){if(e.status===401||e.status===403){for(const i of [...pages.keys()])evict(i);section.hidden=true;return}hasNext=true;
+       const error=el('div','mf-muted','More results could not load ');
+       error.append(button('Retry',()=>{error.remove();void advance()},'mf-link'));rail.append(error)
+      }
      finally{loading=false}
     }
     async function load(){
      if(loading||!alive())return;loading=true;
      try{
       const ok=await add(start);if(!alive())return;
+      // Suppress duplicate discovery rails as their results become available.
+      const sample=railSamples.get(kind);
+      if(sample?.size>=2&&sections.slice(0,sections.indexOf(section)).some(other=>{
+       const prior=railSamples.get(other.dataset.kind);if(other.hidden||other.dataset.loading||!prior?.size)return false;
+       const intersection=[...sample].filter(k=>prior.has(k)).length;
+       return intersection>=2&&intersection/(sample.size+prior.size-intersection)>=.8
+      })){
+       for(const i of [...pages.keys()])evict(i);section.hidden=true;delete section.dataset.loading;return
+      }
       // Restore the whole mounted window before restoring its scroll offset.
       // Otherwise the viewport can land on an empty spacer after navigation.
       while(hasNext&&end<Math.min(saved.end??start,start+2)){await add(end+1);if(!alive())return}
@@ -7313,7 +7449,14 @@ const MediaFirst=(()=>{
       rail.addEventListener('click',()=>requestAnimationFrame(()=>void advance()));
       const resize=new ResizeObserver(()=>{if(!rail.isConnected){resize.disconnect();return}geometry()});resize.observe(rail);
       if(hasNext&&rail.scrollWidth<=rail.clientWidth+1)requestAnimationFrame(()=>void advance());
-     }catch(e){if(alive()){for(const i of [...pages.keys()])evict(i);section.hidden=true}}
+     }catch(e){if(alive()){
+      for(const i of [...pages.keys()])evict(i);
+      delete section.dataset.loading;if(e.status===401||e.status===403){section.hidden=true;return}
+      const error=el('div','mf-muted','Rail could not load · '+(e.message||'request failed')+' ');
+      error.setAttribute('role','status');
+      error.append(button('Retry',()=>{error.remove();initialLoad=null;void section.loadRail()},'mf-link'));
+      rail.append(error);section.hidden=false
+     }}
      finally{loading=false;if(alive())updateEmpty()}
     }
     let initialLoad=null;
@@ -7738,7 +7881,7 @@ const MediaFirst=(()=>{
  document.addEventListener('click',e=>{if(menu.open&&!menu.contains(e.target))menu.open=false});
  menu.addEventListener('keydown',e=>{if(e.key==='Escape'){menu.open=false;menu.querySelector('summary').focus()}});
  window.openMediaPortfolio=()=>{if(!active)switchView('media-first');go('portfolio')};
- window.endMediaFirstSession=()=>{closeAssetOverlay();reviewCard?.stopImmersive?.();composePanel?.querySelector('.edit-viewer-card')?.stopImmersive?.()};
+ window.endMediaFirstSession=()=>{artworkEpoch++;assetCache.clear();railSamples.clear();railComposition=null;photoPosterCache.clear();closeAssetOverlay();reviewCard?.stopImmersive?.();composePanel?.querySelector('.edit-viewer-card')?.stopImmersive?.()};
  return {show,hide,go,assetPage,assetTile,saved:r=>{
   if(!r?.revision_id)return;savedRevision=r.revision_id;
   if(stage==='compose'){

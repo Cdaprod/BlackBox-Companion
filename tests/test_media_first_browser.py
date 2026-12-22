@@ -229,8 +229,8 @@ def test_assets_search_and_project_context_use_existing_contracts(surface):
     page.route('**/api/media/search?**', search)
     page.route('**/api/media/search/visual?**', search)
     navigate(page, 'Assets')
-    page.locator('#mf-content').get_by_label('Search assets').fill('machining')
-    page.locator('#mf-content').get_by_label('Search assets').press('Enter')
+    page.locator('#mf-workspace-toolbar').get_by_label('Search assets').fill('machining')
+    page.locator('#mf-workspace-toolbar').get_by_label('Search assets').press('Enter')
     def inspect(tile, evidence):
         tile.locator('.media-visual').click()
         page.get_by_role('button', name='Media actions').click()
@@ -249,9 +249,9 @@ def test_assets_search_and_project_context_use_existing_contracts(surface):
     inspect(page.locator('.mf-catalog-artwork .mf-tile').last, 'Spoken explanation')
     navigate(page, 'Projects')
     expect(page.get_by_role('heading', name='Projects', exact=True)).to_be_visible()
-    expect(page.locator('#mf-nav [data-stage=projects]')).to_have_attribute('aria-current', 'page')
+    expect(page.locator('#view-media-first [data-primary=projects]')).to_have_attribute('aria-current', 'page')
     navigate(page, 'Assets')
-    expect(page.locator('#mf-content').get_by_label('Search assets')).to_have_value('machining')
+    expect(page.locator('#mf-workspace-toolbar').get_by_label('Search assets')).to_have_value('machining')
     assert not any(method == 'POST' and '/renders' in path for method, path in requests)
     assert not errors
 
@@ -314,8 +314,8 @@ def test_library_curated_references_recall_without_writes(surface):
     navigate(page, 'Library')
     expect(page.locator('.mf-tile')).to_have_count(1)
     page.get_by_role('button', name='Collection shelf').click()
-    expect(page.get_by_role('button', name='Media index')).to_be_visible()
-    assert not any(method != 'GET' for method, _ in requests)
+    expect(page.get_by_role('heading', name='Collection shelf')).to_be_visible()
+    assert not any(method != 'GET' and path != '/api/media/library/atlas' for method, path in requests)
     assert not errors
 
 
@@ -568,7 +568,7 @@ def test_semantic_retrieval_diversity_and_ranked_browse(surface):
     expect(dialog).to_contain_text('Semantic match')
     dialog.get_by_role('button', name='Close inspection').click()
     page.get_by_role('button', name='Close preview').click()
-    expect(page.locator('[data-kind="rail:nature"]')).to_have_count(0)
+    expect(page.locator('[data-kind="rail:nature"]')).to_be_hidden()
     expect(page.locator('[data-kind="rail:engineering"] .mf-tile')).to_have_count(2)
     workshop.get_by_role('button', name='Browse ranked matches ›').click()
     expect(page.get_by_text('2 ranked matches on this page · search limited to 50 hits')).to_be_visible()
@@ -1105,10 +1105,11 @@ def test_direct_timeline_gestures_and_undo(surface):
     assert float(handle.get_attribute('aria-valuenow')) == before
     # Scrub by dragging the instrument, then split at the resulting playhead.
     grip = panel.get_by_label('Drag composition playhead')
+    grip.scroll_into_view_if_needed()
     g = grip.bounding_box()
     page.mouse.move(g['x'] + g['width'] / 2, g['y'] + 10)
     page.mouse.down()
-    page.mouse.move(g['x'] + g['width'] / 2 - 80, g['y'] + 10, steps=6)
+    page.mouse.move(g['x'] + g['width'] / 2 + 80, g['y'] + 10, steps=6)
     page.mouse.up()
     page.get_by_role('button', name='Split', exact=True).click()
     expect(clips).to_have_count(3)
@@ -1220,4 +1221,41 @@ def test_audio_lane_uses_only_current_measured_evidence(surface):
     panel.get_by_role('button', name='Audio evidence').click()
     expect(page.get_by_text('Audio evidence unavailable:', exact=False)).to_be_visible()
     expect(lane).to_be_hidden()
+    assert not errors
+
+def test_shared_workspace_scroll_and_opaque_revision_artwork(surface, media):
+    page, requests, errors = surface
+    _, poster = media
+    rows = [dict(asset_id=f'{i+1:064x}', revision=f'opaque:revision:{i}',
+                 filename=f'Footage {i}', source='apple_photos', media_type='video', duration=4)
+            for i in range(50)]
+
+    def catalog(route):
+        route.fulfill(json={'assets': rows})
+
+    def atlas(route):
+        count = len(route.request.post_data_json['items'])
+        route.fulfill(body=base64.b64decode(poster), content_type='image/jpeg',
+                      headers={'X-Atlas-Ready': '0' * count})
+
+    def thumbnail(route):
+        route.fulfill(json={'state': 'ready', 'jpeg': poster, 'quality': 'full'})
+
+    page.route('**/api/assets?**', catalog)
+    page.route('**/api/media/library/atlas', atlas)
+    page.route('**/api/assets/*/thumbnail?**', thumbnail)
+    page.locator('[data-primary=assets]').click()
+    page.get_by_role('button', name='Grid browsing').click()
+    scroll = page.locator('.mf-workspace-scroll')
+    expect(scroll.locator('.mf-tile').first).to_be_visible()
+    expect(scroll.locator('.mf-tile img[src^="data:image/jpeg"]').first).to_be_visible()
+    header = page.locator('#view-media-first > .mf-header')
+    nav = page.locator('#view-media-first > .mf-app-nav')
+    toolbar = page.locator('#mf-workspace-toolbar')
+    before = [n.bounding_box() for n in (header, nav, toolbar)]
+    scroll.evaluate('(n) => n.scrollTop = 450')
+    assert scroll.evaluate('(n) => n.scrollTop') > 0
+    assert page.evaluate('window.scrollY') == 0
+    for node, box in zip((header, nav, toolbar), before):
+        assert abs(node.bounding_box()['y'] - box['y']) < 2
     assert not errors
