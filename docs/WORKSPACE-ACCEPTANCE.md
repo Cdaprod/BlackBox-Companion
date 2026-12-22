@@ -65,3 +65,91 @@ gates passed without baseline changes. The separate capture run passed for both
 viewports. Recovery revalidates references on request; it does not restore undo
 history or make a server save. Browser emulation and offline fixtures do not
 establish physical-device performance or owner acceptance.
+
+## Physical Safari hydration investigation · 2026-12-22
+
+The nine supplied frames show selective failures, not a blank application:
+1–2 show the failed inventory request; 3–5 show missing recording,
+compilation and interval artwork; 6 shows duplicate navigation; 7–8 show
+working legacy discovery and source browsing; 9 shows a stalled return to
+Assets. These observations are from the owner's recording. Private frames
+are not redistributed in the repository.
+
+The running dashboard and bridge both identify as
+`c079d36379c2dea9540fcd9432eb90dd3283683a`, not the previous PR
+head `f7d0539563c3a4c0eeb3ea38ab73e99c6910cd8e`. The dashboard file
+SHA-256 is `03d08c19093a5a69f45b766a877da5a6e006a254c62088ba248c6ad5f6c29fdd`;
+the served grid script matches the bridge file
+`dbc1a672c410c3fe4ae38686119be835f5c8ce8eedeba8fef3c7bdb8ff21584e`.
+These are runtime observations, not a deployment of this correction.
+
+Authenticated read-only probes against the running bridge reproduced
+`GET /api/inventory?collection=` returning 422 (literal validation).
+The library index returned 17,146 references at inspection time. The same
+six source revisions returned five ready posters and one blocked response
+through both the legacy and asset thumbnail paths. A 24-ID card-context
+request returned 422; the contract permits 16 IDs. The new workspace had
+sent larger pages as one request. The bridge health response does not
+report a Git revision; image labels and file digests supplied provenance.
+
+The workspace now batches context requests at 16, browses the existing
+library index for unfiltered recordings, omits invalid inventory collection
+values, and restores the previous primary workspace after visiting a legacy
+manager. The settings menu retains explicitly labeled legacy management
+routes. Artwork decoding falls back to an image element when bitmap decoding
+fails. Home features a production only after an explicit local choice.
+The three saved revisions have no creator provenance in the composition
+response; their authorship remains unverified. They were not deleted.
+
+An isolated Chromium session served the candidate HTML against the authenticated
+running bridge through a loopback proxy. Only GET and the bounded poster atlas
+request were allowed. No originals, renders or publication were requested.
+After a 3.5 second observation window, Home, Assets, Library, Projects and
+Portfolio contained respectively 5, 17, 8, 10 and 20 visible image elements
+(counts include shared player artwork, not unique source coverage).
+Assets returned populated rails; Library showed three collection covers.
+The first navigation run exposed a scroll offset change; after the restoration
+correction, a separate run returned to 600 px at 1, 5 and 15 seconds after
+visiting legacy tools. The latter run made 72 API requests with no 422s.
+The earlier full navigation run recorded 58 requests, 26 repeated URLs,
+no 422s or server errors, and approximately 13 MiB of Chromium JS heap.
+These are browser observations, not a physical Safari benchmark; not every
+poster is available and repeated requests remain.
+
+Bridge diagnostics gap for the service owner: authenticated
+`GET /api/health` currently returns `ok`, `ftp_configured`,
+`ai_configured`, `provider` and `max_upload_bytes`, with no build
+revision. Expose the immutable image revision through the existing health
+contract in a separately qualified backend release. The browser diagnostics
+currently reports this absence rather than guessing a revision.
+
+### Device acceptance
+
+After a qualified release, open Workspace diagnostics from the gear and
+compare the served HTML and grid hashes with the release files. Check image
+revision labels separately on the host; the bridge does not yet expose them
+in health. On Safari, compare the same source in Source library manager
+and Assets, then check compilation covers, kept intervals, Projects
+storyboards, cold and warm navigation, and return to the same scroll position.
+Confirm header and navigation stay stationary while workspace content scrolls.
+No original acquisition or publication is required. Owner and physical
+device acceptance remain pending.
+
+### Home viewport contract
+
+Home reserves the available workspace height between the application header and
+navigation. One page title precedes the featured cover, compact creative actions,
+secondary links and a horizontal Recent footage strip. The cover uses the explicitly
+featured production or an available source recording; no production is promoted
+implicitly. Kept intervals and All projects use smaller labels than the action
+cards. Short viewports reduce secondary text and cover size. Other workspaces
+retain their own scroll behavior. The new
+Home-only visual references are in `tests/visual-baselines/vis-13*`; existing
+protected references are unchanged. Browser viewport checks cover portrait,
+landscape and desktop. Physical Safari and owner acceptance remain pending.
+
+The protected Assets screenshot comparisons also fail on the unchanged
+`f7d0539` source with the current browser fixtures (19,723 synthetic and
+24,303 photographic pixels on mobile). These references were not regenerated.
+They require separate visual reconciliation; a passing Home capture does not
+establish acceptance of the protected surfaces.

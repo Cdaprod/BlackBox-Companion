@@ -18,13 +18,17 @@ SESSION = 'c' * 48
 
 
 def navigate(page, stage):
+    if stage.lower() in ('home', 'assets', 'library', 'projects', 'portfolio'):
+        if not page.locator('.mf-app-nav').is_visible():
+            page.get_by_role('button', name='Go back').click()
+        page.locator('.mf-app-nav').get_by_role('button', name=stage, exact=True).click()
+        return
     menu = page.get_by_label('Open workspace menu')
     if not menu.is_visible():
         if stage == 'Compose' and page.locator('#view-media-first[data-stage=compose]').is_visible():
             return
         page.get_by_role('button', name='Go back').click()
-    menu.click()
-    page.locator('#mf-nav').get_by_role('button', name=stage, exact=True).click()
+    page.locator('#mf-nav button').filter(has_text=stage).evaluate('(button) => button.click()')
 
 
 def preview_action(page, name):
@@ -36,6 +40,14 @@ def preview_production(page, name):
     target = page.get_by_role('button', name='Preview '+name, exact=True)
     target.focus()
     target.click()
+
+
+def feature_production(page, name):
+    navigate(page, 'Projects')
+    preview_production(page, name)
+    page.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Feature on Home').click()
+    navigate(page, 'Home')
 
 
 def review_asset(page, title):
@@ -87,6 +99,10 @@ def surface(media, request):
                 return r.fulfill(body='', content_type='application/javascript')
             if path == '/api/assets':
                 return r.fulfill(json={'assets': [asset], 'sources': []})
+            if path == '/api/media/library/index':
+                return r.fulfill(json={'items': [asset], 'total': 1})
+            if path == '/api/media/card-context':
+                return r.fulfill(json={'assets': [asset]})
             if path == '/api/media/search':
                 from urllib.parse import parse_qs
                 term = parse_qs(urlsplit(r.request.url).query).get('query', [''])[0]
@@ -159,12 +175,13 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
                      source='apple_photos', media_type='video', duration=4,
                      context={'description': 'Workshop footage' if i == 0 else f'Clip {i}'})
                 for i in range(offset, min(offset + 50, 5000))]
-        route.fulfill(json={'assets': rows})
+        route.fulfill(json={'assets': rows, 'items': rows[:int(parse_qs(urlsplit(route.request.url).query).get('limit', ['50'])[0])], 'total': 5000})
 
     composition = dict(name='Workshop sequence', revision_id='f' * 64, source_stale=False,
         content=dict(duration=4000000, timeline=[
             dict(source=dict(asset_id=letter * 64, revision=REV)) for letter in 'ac']))
     page.route('**/api/assets?**', catalog)
+    page.route('**/api/media/library/index?**', catalog)
     def ranked(route):
         matches = [dict(asset_id=ASSET if i == 0 else f'{i:064x}', revision=REV,
             filename=f'Clip {i}.mov', provider='apple_photos', duration=4, score=50-i,
@@ -283,7 +300,7 @@ def test_saved_project_explicit_timeline_handoff(surface):
     page.route('**/api/media/compositions/'+revision, lambda r: r.fulfill(json=project))
     page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}))
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
-    navigate(page, 'Home')
+    feature_production(page, 'Saved edit')
     preview_production(page, 'Saved edit')
     page.get_by_role('button', name='Media actions').click()
     page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production').click()
@@ -640,6 +657,32 @@ def test_assets_restore_vertical_rail_anchor_after_navigation(surface):
     assert not errors
 
 
+def test_assets_restore_scroll_after_legacy_manager(surface):
+    page, _, errors = surface
+    def search(route):
+        from urllib.parse import parse_qs
+        query = parse_qs(urlsplit(route.request.url).query)['query'][0]
+        group = sum(map(ord, query))
+        route.fulfill(json={'matches': [
+            dict(asset_id=f'{group*100+n:064x}', revision=REV, filename=f'Clip {n}',
+                 provider='apple_photos', duration=4, score=20-n, signals={'semantic': .5},
+                 observation=dict(predicate='sampled_video_description', coverage='sampled_frames',
+                                  value='A detailed description of the process.'))
+            for n in range(8)]})
+    page.route('**/api/media/search?**', search)
+    navigate(page, 'Assets')
+    scroll = page.locator('.mf-workspace-scroll')
+    expect(page.locator('.mf-asset-rail:not([hidden]) .mf-tile').first).to_be_visible()
+    scroll.evaluate('(n) => {n.scrollTop = 400}')
+    before = scroll.evaluate('(n) => n.scrollTop')
+    assert before > 0
+    page.get_by_label('Open workspace menu').click()
+    page.get_by_role('button', name='Legacy asset tools').click()
+    page.locator('[data-view="media-first"]').evaluate('(b) => b.click()')
+    page.wait_for_function('top => Math.abs(document.querySelector(".mf-workspace-scroll").scrollTop-top)<3', arg=before)
+    assert not errors
+
+
 def test_mixed_artwork_geometry_is_invariant_during_preview(surface, media):
     page, _, errors = surface
     ids = [f'{i + 1:064x}' for i in range(256)]
@@ -811,9 +854,10 @@ def test_selection_survives_paging_and_review(surface):
     def catalog(route):
         from urllib.parse import parse_qs
         offset = int(parse_qs(urlsplit(route.request.url).query).get('offset', ['0'])[0])
-        route.fulfill(json={'assets': assets[offset:offset + 50], 'sources': []})
+        route.fulfill(json={'assets': assets[offset:offset + 50], 'items': assets[offset:offset + 12], 'total': len(assets), 'sources': []})
 
     page.route('**/api/assets?**', catalog)
+    page.route('**/api/media/library/index?**', catalog)
     page.get_by_role('button', name='Create a production').click()
     select_asset(page, 'Clip 0')
     page.locator('.mf-discovery-pages .mf-workspace-sentinel').scroll_into_view_if_needed()
@@ -885,6 +929,8 @@ def test_compose_two_sources_and_save_exact_revisions(surface):
             route.fulfill(json={'compositions': []})
 
     page.route('**/api/assets?**', lambda r: r.fulfill(json={'assets': assets, 'sources': []}))
+    page.route('**/api/media/library/index?**', lambda r: r.fulfill(json={'items': assets, 'total': len(assets)}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
     page.route('**/api/media/clips', clips)
     page.route('**/api/media/compositions', compositions)
     page.get_by_role('button', name='Create a production').click()
@@ -1004,7 +1050,7 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     page.route('**/api/media/renders/' + job_id, lambda r: r.fulfill(json=job))
     page.route('**' + path + '*', lambda r: r.fulfill(body=video, content_type='video/mp4'))
     page.get_by_role('button', name='Create a production').click()
-    navigate(page, 'Home')
+    feature_production(page, 'Saved workshop')
     preview_production(page, 'Saved workshop')
     page.get_by_role('button', name='Media actions').click()
     page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare delivery').click()
@@ -1060,6 +1106,8 @@ def build_editable_sequence(page):
                    context={'description': name})
               for c, name in [('a', 'Forest'), ('c', 'Horizon')]]
     page.route('**/api/assets?**', lambda r: r.fulfill(json={'assets': assets, 'sources': []}))
+    page.route('**/api/media/library/index?**', lambda r: r.fulfill(json={'items': assets, 'total': len(assets)}))
+    page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
     page.route('**/api/media/clips', lambda r: r.fulfill(json={
         'clip_id': ('d' if r.request.post_data_json['asset_id'] == ASSET else 'e') * 64}))
     page.get_by_role('button', name='Create a production').click()
@@ -1223,6 +1271,70 @@ def test_audio_lane_uses_only_current_measured_evidence(surface):
     expect(lane).to_be_hidden()
     assert not errors
 
+def test_library_context_batches_and_inventory_contract(surface):
+    page, requests, errors = surface
+    from urllib.parse import parse_qs
+    rows = [dict(asset_id=f'{i+1:064x}', revision=REV, filename=f'Clip {i}',
+                 source='apple_photos', media_type='video', duration=4) for i in range(24)]
+    batches = []
+    page.route('**/api/media/library/index?**',
+               lambda r: r.fulfill(json={'items': rows, 'total': len(rows)}))
+
+    def context(route):
+        ids = parse_qs(urlsplit(route.request.url).query)['asset_ids'][0].split(',')
+        batches.append(len(ids))
+        if len(ids) > 16:
+            return route.fulfill(status=422, json={'detail': 'Invalid bounded asset list'})
+        route.fulfill(json={'assets': [a for a in rows if a['asset_id'] in ids]})
+
+    page.route('**/api/media/card-context?*', context)
+    navigate(page, 'Assets')
+    page.get_by_role('button', name='Grid browsing').click()
+    batches.clear()
+    page.get_by_role('button', name='Recordings', exact=True).click()
+    expect(page.locator('.mf-grid .mf-tile')).to_have_count(24)
+    assert sorted(batches[-2:]) == [8, 16] and max(batches) <= 16
+    collections = []
+    def inventory(route):
+        collections.append(parse_qs(urlsplit(route.request.url).query, keep_blank_values=True).get('collection'))
+        route.fulfill(json={'total': 0, 'videos': [], 'sync_history': []})
+    page.route('**/api/inventory?*', inventory)
+    navigate(page, 'Portfolio')
+    expect(page.locator('#inventory-status')).to_have_text('No matching records')
+    assert collections and all(c in (None, ['submitted'], ['workspace']) for c in collections)
+    assert not errors
+
+
+@pytest.mark.parametrize('size', [(320, 568), (390, 844), (844, 390), (1440, 900)])
+def test_home_fits_viewport_with_horizontal_hero(surface, size):
+    page, _, errors = surface
+    page.set_viewport_size({'width': size[0], 'height': size[1]})
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [
+        dict(name=f'Production {i}', revision_id=f'{i+1:064x}',
+             content=dict(duration=4000000, timeline=[])) for i in range(8)]}))
+    navigate(page, 'Home')
+    hero = page.locator('.mf-home-hero')
+    expect(hero.locator('.mf-tile').first).to_be_visible()
+    assert hero.locator('.mf-tile').count() >= 8
+    scroll = page.locator('.mf-workspace-scroll')
+    assert scroll.evaluate('(n) => n.scrollHeight <= n.clientHeight + 1')
+    assert hero.evaluate('(n) => n.scrollHeight <= n.clientHeight + 1'), hero.evaluate('n => ({h:n.clientHeight,sh:n.scrollHeight,children:[...n.children].map(c=>[c.className,c.getBoundingClientRect().toJSON()])})')
+    assert hero.evaluate("n => getComputedStyle(n).overflowX === 'auto'")
+    if hero.evaluate('(n) => n.scrollWidth > n.clientWidth'):
+        hero.evaluate('(n) => {n.scrollLeft = n.scrollWidth}')
+        assert hero.evaluate('(n) => n.scrollLeft') > 0
+    else:
+        assert size[0] >= 800  # All items can fit in a wide viewport.
+    links = page.locator('.mf-home-links')
+    kept = links.get_by_role('button', name='Kept intervals')
+    expect(kept).to_be_visible()
+    assert links.evaluate("n => getComputedStyle(n).overflowX === 'auto'")
+    assert kept.bounding_box()['height'] < page.get_by_role('button', name='Create a production', exact=False).bounding_box()['height']
+    for label in ('Create a production', 'Monetize footage', 'Explore library'):
+        expect(page.get_by_role('button', name=label, exact=False)).to_be_visible()
+    assert not errors
+
+
 def test_shared_workspace_scroll_and_opaque_revision_artwork(surface, media):
     page, requests, errors = surface
     _, poster = media
@@ -1231,7 +1343,7 @@ def test_shared_workspace_scroll_and_opaque_revision_artwork(surface, media):
             for i in range(50)]
 
     def catalog(route):
-        route.fulfill(json={'assets': rows})
+        route.fulfill(json={'assets': rows, 'items': rows[:24], 'total': len(rows) + 1})
 
     def atlas(route):
         count = len(route.request.post_data_json['items'])
@@ -1242,6 +1354,7 @@ def test_shared_workspace_scroll_and_opaque_revision_artwork(surface, media):
         route.fulfill(json={'state': 'ready', 'jpeg': poster, 'quality': 'full'})
 
     page.route('**/api/assets?**', catalog)
+    page.route('**/api/media/library/index?**', catalog)
     page.route('**/api/media/library/atlas', atlas)
     page.route('**/api/assets/*/thumbnail?**', thumbnail)
     page.locator('[data-primary=assets]').click()

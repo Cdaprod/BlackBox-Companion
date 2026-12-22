@@ -37,6 +37,8 @@ def portfolio_signature(data, key):
 @pytest.fixture
 def photo_surface(surface, media):
     page, _, errors = surface
+    # The protected Home capture depicts an explicitly featured production.
+    page.add_init_script("localStorage.setItem('companion-featured-production', '" + 'f' * 64 + "')")
     names = ['coffee', 'chelsea', 'astronaut', 'rocket', 'camera']
     assets = [dict(asset_id=f'{i + 1:064x}', revision=REV, filename=name + '.mov',
                    source='apple_photos', media_type='video', duration=4,
@@ -69,6 +71,24 @@ def photo_surface(surface, media):
     page.route('**/api/assets', catalog)
     page.route('**/api/assets?*', catalog)
     page.route('**/api/assets/*/thumbnail?*', thumb)
+    def atlas(route):
+        body = route.request.post_data_json
+        size = body['size']
+        sheet = Image.new('RGB', (size * 8, size * 8), (32, 37, 44))
+        ready = []
+        for i, ref in enumerate(body['items']):
+            data = posters.get(ref['asset_id'])
+            ready.append('1' if data else '0')
+            if data:
+                image = Image.open(BytesIO(data)).convert('RGB')
+                image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                sheet.paste(image, ((i % 8) * size + (size-image.width)//2,
+                                    (i // 8) * size + (size-image.height)//2))
+        stream = BytesIO()
+        sheet.save(stream, format='JPEG', quality=90)
+        route.fulfill(body=stream.getvalue(), content_type='image/jpeg',
+                      headers={'X-Atlas-Ready': ''.join(ready)})
+    page.route('**/api/media/library/atlas', atlas)
     page.route('**/api/media/search?*', search)
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
     page.route('**/api/media/library/index?*', lambda r: r.fulfill(json={'items': assets, 'total': len(assets)}))
@@ -99,10 +119,11 @@ def photo_snapshot(page, device, name):
     if name in ('portfolio', 'portfolio-inventory') and name not in WORKSPACE_NAMES:
         portfolio_signature(data, f'{device}/{name}')
         return
-    base = (PHOTO_BASE.parent / 'vis-12-photo' if name in WORKSPACE_NAMES else
+    base = (PHOTO_BASE.parent / 'vis-13-photo' if name == 'home' else
+            PHOTO_BASE.parent / 'vis-12-photo' if name in WORKSPACE_NAMES else
             PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04')
     path = base / device / (('assets-photo' if name == 'assets' and base.name == 'vis-04' else name) + '.png')
-    if (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES) or PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
+    if (name == 'home' and os.environ.get('VIS_HOME_BASELINE_CAPTURE') == '1') or (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES and name != 'home') or PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return
@@ -125,6 +146,7 @@ def test_populated_surfaces(photo_surface):
         page.locator('[data-view="media-first"]').click()
         navigate(page, 'Home')
         expect(page.get_by_text('Studio study', exact=True).first).to_be_visible()
+        page.wait_for_function("document.querySelector('.mf-home-feature img[src]')?.naturalWidth > 0")
         photo_snapshot(page, device, 'home')
         navigate(page, 'Assets')
         expect(page.locator('.mf-catalog-artwork .mf-tile').first).to_be_visible()
@@ -189,7 +211,8 @@ def test_home_library_and_exact_project_resume(photo_surface):
                                  crop_confirmed=False)))
     page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [production]}))
     writes = []
-    page.on('request', lambda r: writes.append(r.url) if r.method == 'POST' else None)
+    page.on('request', lambda r: writes.append(r.url)
+            if r.method == 'POST' and not r.url.endswith('/api/media/library/atlas') else None)
     page.goto('https://companion.test/')
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
@@ -207,7 +230,7 @@ def test_home_library_and_exact_project_resume(photo_surface):
 def snapshot(page, device, name):
     path = (BASE.parent / 'vis-04' if name == 'assets' else BASE) / device / (name + '.png')
     if name in WORKSPACE_NAMES:
-        path = BASE.parent / 'vis-12' / device / (name + '.png')
+        path = BASE.parent / ('vis-13' if name == 'home' else 'vis-12') / device / (name + '.png')
     page.evaluate('document.fonts.ready')
     page.evaluate("""async () => {
       for (const v of document.querySelectorAll('video')) {
@@ -229,7 +252,7 @@ def snapshot(page, device, name):
     if name == 'portfolio' and name not in WORKSPACE_NAMES:
         portfolio_signature(data, f'protected/{device}/{name}')
         return
-    if (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES) or CAPTURE == '1' or CAPTURE == name:
+    if (name == 'home' and os.environ.get('VIS_HOME_BASELINE_CAPTURE') == '1') or (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES and name != 'home') or CAPTURE == '1' or CAPTURE == name:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return
@@ -241,6 +264,43 @@ def snapshot(page, device, name):
     changed = sum(1 for pixel in diff.getdata() if max(pixel) > 24)
     assert changed / (actual.width * actual.height) < .005, (
         f'{device}/{name}: {changed} pixels changed; review the visual delta')
+
+
+def test_home_visual_baseline(surface):
+    page, _, errors = surface
+    for device, size in [('mobile', (390, 844)), ('desktop', (1440, 900))]:
+        page.set_viewport_size(dict(width=size[0], height=size[1]))
+        navigate(page, 'Home')
+        snapshot(page, device, 'home')
+    assert not errors
+
+
+def test_home_photo_visual_baseline(photo_surface):
+    page, errors = photo_surface
+    for device, size in [('mobile', (390, 844)), ('desktop', (1440, 900))]:
+        page.set_viewport_size(dict(width=size[0], height=size[1]))
+        page.goto('https://companion.test/')
+        page.get_by_role('button', name='Open media library').click()
+        page.locator('[data-view="media-first"]').click()
+        navigate(page, 'Home')
+        page.wait_for_function("document.querySelector('.mf-home-feature img[src]')?.naturalWidth > 0")
+        photo_snapshot(page, device, 'home')
+    assert not errors
+
+
+@pytest.mark.parametrize('size', [(320, 568), (390, 844), (844, 390), (1440, 900)])
+def test_featured_home_fits_with_recent_footage(photo_surface, size):
+    page, errors = photo_surface
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    navigate(page, 'Home')
+    expect(page.locator('.mf-home-feature')).to_be_visible()
+    expect(page.locator('.mf-home-hero .mf-tile').first).to_be_visible()
+    assert page.locator('.mf-workspace-scroll').evaluate('(n) => n.scrollHeight <= n.clientHeight + 1')
+    assert page.locator('.mf-home-hero').evaluate('(n) => n.scrollHeight <= n.clientHeight + 1')
+    assert not errors
 
 
 def test_protected_surfaces(surface):
@@ -296,7 +356,7 @@ def test_spatial_player_geometry_and_ownership(surface, size):
           const section=r.closest('.mf-asset-rail');
           return {tiles:[...r.querySelectorAll('.mf-tile')].map(rect),rail:rect(r),
             next:section.nextElementSibling?rect(section.nextElementSibling):null,
-            scroll:[scrollX,scrollY,r.scrollLeft]};
+            scroll:[scrollX,scrollY,r.scrollLeft,document.querySelector('.mf-workspace-scroll').scrollTop]};
         }""")
 
     original = geometry()
@@ -305,16 +365,21 @@ def test_spatial_player_geometry_and_ownership(surface, size):
     tile.locator('video').evaluate('(v) => {window.visVideo=v;v.pause();v.currentTime=.5}')
     assert geometry() == original
     review_pause()
-    page.get_by_role('button', name='Expand video').click()
+    # Locator.click scrolls its target into view even when already on screen.
+    # Use the visible control's coordinates to measure the actual gesture.
+    expand = page.get_by_role('button', name='Expand video').bounding_box()
+    assert expand
+    page.mouse.click(expand['x'] + expand['width']/2, expand['y'] + expand['height']/2)
     expect(page.locator('.mf-spatial-player:popover-open')).to_have_count(1)
     # Sample while the shared element is moving, then after each state change.
     samples = page.evaluate("""async () => {
       const r=document.querySelector('[data-rail="rail:workshop"]'), out=[];
       for(let i=0;i<5;i++){await new Promise(requestAnimationFrame);
-        const b=r.getBoundingClientRect();out.push([b.x,b.y,b.width,b.height,scrollX,scrollY,r.scrollLeft])}
+        const b=r.getBoundingClientRect();out.push([b.x,b.y,b.width,b.height,scrollX,scrollY,r.scrollLeft,
+          document.querySelector('.mf-workspace-scroll').scrollTop])}
       return out
     }""")
-    assert all(s == [*original['rail'], *original['scroll']] for s in samples)
+    assert all(s == [*original['rail'], *original['scroll']] for s in samples), (original, samples)
     assert geometry() == original
     review_pause()
     page.get_by_role('button', name='Minimize player').click()
