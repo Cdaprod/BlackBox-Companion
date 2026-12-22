@@ -114,7 +114,28 @@ def photo_surface(surface, media):
     return page, errors
 
 
+def wait_for_asset_presentation(page):
+    """Wait for the visible rail order and artwork to settle before comparison."""
+    page.evaluate("""async () => {
+      let last='', stable=0;
+      for(let i=0;i<40;i++){
+        const viewport=document.querySelector('.mf-workspace-scroll')?.getBoundingClientRect();
+        const visible=n=>{const r=n.getBoundingClientRect();return viewport && r.width>0 &&
+          r.bottom>viewport.top && r.top<viewport.bottom && r.right>viewport.left && r.left<viewport.right};
+        const rails=[...document.querySelectorAll('.mf-asset-rail')].filter(visible);
+        const signature=JSON.stringify(rails.map(r=>[r.dataset.kind,
+          [...r.querySelectorAll('.mf-tile')].filter(visible).map(t=>[
+            t.dataset.assetKey,[...t.querySelectorAll('img[src]')].map(im=>[im.src,im.complete,im.naturalWidth])])]));
+        if(rails.length && signature===last)stable++;else stable=0;
+        if(stable>=5)return;
+        last=signature;await new Promise(resolve=>setTimeout(resolve,150));
+      }
+      throw Error('Visible asset artwork did not settle');
+    }""")
+
 def photo_snapshot(page, device, name):
+    if name == 'assets':
+        wait_for_asset_presentation(page)
     page.evaluate('document.fonts.ready')
     page.wait_for_timeout(400)
     data = page.screenshot(animations='disabled', caret='hide')
@@ -247,6 +268,8 @@ def test_home_library_and_exact_project_resume(photo_surface):
 
 
 def snapshot(page, device, name):
+    if name == 'assets':
+        wait_for_asset_presentation(page)
     path = (BASE.parent / 'vis-04' if name == 'assets' else BASE) / device / (name + '.png')
     if name in WORKSPACE_NAMES:
         path = BASE.parent / ('vis-13' if name == 'home' else 'vis-12') / device / (name + '.png')
