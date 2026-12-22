@@ -254,6 +254,7 @@ def open_project_delivery(page, name):
 
 def test_revision_lineage_and_explicit_branch(photo_playback):
     page, errors = photo_playback
+    page.set_viewport_size({'width': 390, 'height': 844})
     projects = project_fixture(page)
     current = projects[0]
     parent = {**current, 'revision_id': f'{900:064x}', 'parent_revision': None}
@@ -278,6 +279,7 @@ def test_revision_lineage_and_explicit_branch(photo_playback):
     primary(page, 'Projects')
     open_timeline(page, current['name'])
     expect(page.get_by_label('Open workspace menu')).to_be_hidden()
+    assert page.get_by_label('Production name', exact=True).bounding_box()['width'] >= 190
     page.get_by_text('Revision options', exact=True).click()
     earlier = page.get_by_role('button', name='Earlier revision · ' + parent['revision_id'][:10])
     expect(earlier).to_be_visible()

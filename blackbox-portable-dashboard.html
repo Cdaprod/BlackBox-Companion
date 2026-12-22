@@ -730,6 +730,14 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .edit-revision-menu summary{cursor:pointer;color:var(--mf-accent);padding:8px;white-space:nowrap}
 #view-media-first .edit-revision-body{position:absolute;right:0;top:100%;z-index:25;width:min(280px,75vw);max-height:50dvh;overflow:auto;background:#202824;border:1px solid var(--mf-line);border-radius:10px;padding:10px;display:grid;gap:8px}
 #view-media-first .edit-revision-list{display:grid;gap:4px}
+@media(max-width:600px){
+ #view-media-first[data-stage=compose] .edit-heading{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 8px;align-items:center}
+ #view-media-first[data-stage=compose] .edit-heading>div:first-child{min-width:0}
+ #view-media-first[data-stage=compose] .edit-project-name{min-width:0;max-width:100%;box-sizing:border-box}
+ #view-media-first[data-stage=compose] .edit-total{grid-column:1;grid-row:2;white-space:nowrap}
+ #view-media-first[data-stage=compose] .edit-revision-menu{grid-column:2;grid-row:1}
+}
+
 #view-media-first .edit-revision-body button,#view-media-first .edit-fork-name{min-height:36px;width:100%;color:inherit;background:#29342e;border:1px solid var(--mf-line);border-radius:6px;padding:6px;text-align:left}
 #view-media-first[data-stage=compose] .edit-close-revision{border:0;background:transparent;color:var(--mf-muted);font-size:12px;padding:6px;min-height:32px;white-space:nowrap}
 #view-media-first[data-stage=compose] .mf-composer .edit-workspace{display:grid!important;grid-template-rows:minmax(0,1fr);min-height:0;position:relative;align-items:stretch}
@@ -4014,6 +4022,7 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
   fork.onclick=()=>void saveComposition(forkName.value);
   const delivery=el('button','');delivery.type='button';delivery.textContent='Prepare saved delivery';
   delivery.onclick=()=>{if(loadedRevision)panel.dispatchEvent(new CustomEvent('composition:prepare-delivery',{detail:loadedRevision.revision_id}))};
+  if(panel.closest('#view-media-first'))historyBody.append(closeRevision);
   historyBody.append(historyList,forkName,fork,delivery);historyMenu.append(historySummary,historyBody);
   $e('.edit-heading').append(historyMenu);historyMenu.hidden=true;
   let historyTicket=0;
