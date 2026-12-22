@@ -213,7 +213,7 @@ def test_workspace_review_capture(photo_playback, device, size):
     page, errors = photo_playback
     page.set_viewport_size(dict(width=size[0], height=size[1]))
     page.emulate_media(reduced_motion='no-preference')
-    project_fixture(page)
+    project_fixture(page, review=True)
     # Account totals are synthetic, explicitly scoped to this offline review.
     page.route('**/auth/status', lambda r: r.fulfill(json={
         'state': 'authenticated', 'enabled': True, 'last_success': '2026-12-01T12:00:00Z',
@@ -265,7 +265,7 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.locator('[data-rail="rail:nature"]').scroll_into_view_if_needed()
     record('assets', 'rail-navigation', move_rails)
     # Use a playable source from the photographic fixture for the transport demo.
-    project_fixture(page)
+    project_fixture(page, review=True)
     page.locator('[data-rail="rail:workshop"]').evaluate("(el) => el.scrollTo({left:0,behavior:'instant'})")
     page.locator('[data-rail="rail:workshop"]').scroll_into_view_if_needed()
     record('assets', 'preview-and-dock', lambda: (
@@ -288,10 +288,7 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.locator('.mf-collection-members .media-visual[role=button]').first.click(),
         page.get_by_role('button', name='Close preview').click()))
     record('library', 'return-to-timeline', lambda: (primary(page, 'Projects'),
-        page.get_by_role('button', name='Resume timeline · My composition').count() and
-        page.get_by_role('button', name='Resume timeline · My composition').click()
-        if page.get_by_role('button', name='Resume timeline · My composition').count() else
-        page.locator('.mf-studio-sessions button').first.click()))
+        page.get_by_role('button', name='Resume timeline · Coffee studio cut').click()))
     primary(page, 'Projects')
     page.get_by_role('button', name='Edit Coffee studio cut').wait_for()
     page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
@@ -335,7 +332,7 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.locator('#inventory-query').fill('coffee')
         page.locator('#inventory-query').press('Enter')
     primary(page, 'Portfolio')
-    page.get_by_text('Coffee study', exact=True).first.wait_for()
+    page.get_by_text('Coffee extraction', exact=True).first.wait_for()
     record('portfolio', 'portfolio-overview', lambda: expect(page.locator('#view-portfolio')).to_be_visible())
     record('portfolio', 'inventory-search', portfolio)
     record('portfolio', 'local-lifecycle', lambda: page.get_by_text('Publication & destination activity').click())
