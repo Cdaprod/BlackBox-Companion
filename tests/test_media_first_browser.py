@@ -18,7 +18,12 @@ SESSION = 'c' * 48
 
 
 def navigate(page, stage):
-    page.get_by_label('Open workspace menu').click()
+    menu = page.get_by_label('Open workspace menu')
+    if not menu.is_visible():
+        if stage == 'Compose' and page.locator('#view-media-first[data-stage=compose]').is_visible():
+            return
+        page.get_by_role('button', name='Go back').click()
+    menu.click()
     page.locator('#mf-nav').get_by_role('button', name=stage, exact=True).click()
 
 
@@ -274,7 +279,8 @@ def test_saved_project_explicit_timeline_handoff(surface):
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
     navigate(page, 'Home')
     page.locator('.mf-rail-scroll .mf-production-card .media-visual').first.click()
-    page.get_by_role('button', name='Edit in timeline').click()
+    page.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production').click()
     expect(page.locator('#composition-builder .edit-track .edit-clip')).to_have_count(2)
     assert not writes
     page.locator('#composition-builder .edit-save').click()
@@ -995,8 +1001,8 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     page.get_by_role('button', name='Create a production').click()
     navigate(page, 'Home')
     page.get_by_role('button', name='Open Saved workshop', exact=True).click()
-    expect(page.get_by_role('heading', name='Saved production')).to_be_visible()
-    page.get_by_role('button', name='Prepare delivery').click()
+    page.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare delivery').click()
     preview = page.locator('.mf-delivery-preview video')
     expect(preview).to_be_visible()
     expect(page.get_by_text('Validated render preview')).to_be_visible()
@@ -1012,7 +1018,7 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     assert not preview.count()
     expect(page.get_by_role('heading', name='What are we making?')).to_be_visible()
     page.get_by_role('button', name='Open Saved workshop', exact=True).click()
-    expect(page.get_by_role('heading', name='Saved production')).to_be_visible()
+    expect(page.get_by_role('button', name='Media actions')).to_be_visible()
     assert not any(method == 'POST' and '/renders' in p for method, p in requests)
     assert not errors
 

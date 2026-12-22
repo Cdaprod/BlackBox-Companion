@@ -50,6 +50,8 @@ def project_fixture(page):
 
 def primary(page, name):
     nav = page.locator('.mf-app-nav')
+    if not nav.is_visible() and page.locator('#view-media-first[data-stage=compose]').is_visible():
+        page.get_by_role('button', name='Go back').click()
     if not nav.is_visible():
         page.get_by_label('Open workspace menu').click()
         page.locator('#mf-nav').get_by_role('button', name='Home' if name == 'Portfolio' else name, exact=True).click()
@@ -60,10 +62,9 @@ def primary(page, name):
 
 def open_timeline(page, name):
     page.get_by_role('button', name='Open '+name, exact=True).first.click()
-    if not page.get_by_role('button', name='Edit in timeline').is_visible():
+    if not page.locator('#composition-builder').is_visible():
         page.get_by_role('button', name='Media actions').click()
         page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production').click()
-    page.get_by_role('button', name='Edit in timeline').click()
     expect(page.locator('#composition-builder')).to_be_visible()
 
 
@@ -156,8 +157,7 @@ def test_workspace_review_capture(photo_playback, device, size):
     record('home', 'creative-intent', lambda: page.get_by_role('button', name='Create a production').click())
     record('home', 'library-entry', lambda: (primary(page, 'Home'), page.get_by_role('button', name='Explore library').click()))
     record('home', 'resume-project', lambda: (primary(page, 'Home'),
-           page.get_by_role('button', name='Open Workshop cut').first.click(),
-           page.get_by_role('button', name='Edit in timeline').click()))
+           open_timeline(page, 'Workshop cut')))
     multidirectional_fixture(page)
     def browse_assets():
         primary(page, 'Assets')
@@ -248,7 +248,49 @@ def test_workspace_review_capture(photo_playback, device, size):
 
 def open_project_delivery(page, name):
     page.get_by_role('button', name='Open '+name, exact=True).first.click()
-    if not page.get_by_role('button', name='Prepare delivery').is_visible():
-        page.get_by_role('button', name='Media actions').click()
-        page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production').click()
-    page.get_by_role('button', name='Prepare delivery').click()
+    page.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare delivery').click()
+
+
+def test_revision_lineage_and_explicit_branch(photo_playback):
+    page, errors = photo_playback
+    projects = project_fixture(page)
+    current = projects[0]
+    parent = {**current, 'revision_id': f'{900:064x}', 'parent_revision': None}
+    current['parent_revision'] = parent['revision_id']
+    writes = []
+
+    def revisions(route):
+        if route.request.method == 'POST':
+            body = route.request.post_data_json
+            writes.append(body)
+            route.fulfill(json={**current, 'name': body['name'],
+                                'composition_id': f'{901:064x}', 'revision_id': f'{902:064x}',
+                                'parent_revision': None})
+        else:
+            route.fulfill(json={'compositions': projects})
+
+    page.route('**/api/media/compositions', revisions)
+    page.route('**/api/media/compositions/' + parent['revision_id'], lambda r: r.fulfill(json=parent))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Projects')
+    open_timeline(page, current['name'])
+    expect(page.get_by_label('Open workspace menu')).to_be_hidden()
+    page.get_by_text('Revision options', exact=True).click()
+    earlier = page.get_by_role('button', name='Earlier revision · ' + parent['revision_id'][:10])
+    expect(earlier).to_be_visible()
+    assert not writes
+    earlier.click()
+    expect(page.locator('#composition-builder .edit-status')).to_contain_text('Saved revision opened')
+    page.get_by_text('Revision options', exact=True).click()
+    expect(page.get_by_role('button', name='Current workspace · ' + parent['revision_id'][:10])).to_be_visible()
+    page.get_by_label('New production name').fill('Independent cut')
+    page.get_by_role('button', name='Save as new production').click()
+    expect(page.locator('#composition-builder .edit-status')).to_contain_text('Draft saved')
+    assert len(writes) == 1
+    assert writes[0]['name'] == 'Independent cut'
+    assert 'composition_id' not in writes[0] and 'expected_revision' not in writes[0]
+    assert len(writes[0]['selection_ids']) == 3
+    assert not errors

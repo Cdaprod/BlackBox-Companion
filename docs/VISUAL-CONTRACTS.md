@@ -242,8 +242,11 @@ undo state. Opening another production creates an independent workspace using
 the existing source and revision references. Navigation does not save or
 select material. Explicit saves use the existing composition contract and
 optimistic revision check. Unsaved sessions are not durable across page reloads;
-save explicitly to recover a revision later. A different open revision must be
-resolved in Projects before opening another revision of the same production.
+save explicitly to recover a revision later. Revisions of the same production
+can be opened independently. History follows exact parent references on demand;
+saving an earlier revision as an update is subject to the current-head check.
+Save as new uses a distinct name and the existing source references. See
+[the composition contract](CONTENT-ADDRESSED-COMPOSITIONS.md).
 
 ### Individual issue review packages
 
@@ -260,3 +263,24 @@ recorded motion and a one second final hold. The capture directory retains
 the original recordings. These are
 browser-emulated reviews, not physical-device or production acceptance.
 Embed review images at about 300px or 48% width, linking to the full file.
+
+
+## Contextual interaction and progressive disclosure
+
+The media, timeline, collection and production are the interaction surfaces.
+Use direct manipulation where it conveys the operation: scrub the viewer,
+trim clip edges, reorder clips, and inspect or act on the selected object.
+Keep precise keyboard and numeric alternatives available on demand. Place
+secondary actions beside their subject; avoid detached administrative forms,
+redundant navigation and global menus in focused editing workflows.
+
+Each workspace retains its purpose: Home starts or resumes intent, Assets
+discovers and plays, Library curates references, Projects edits and manages
+revisions, and Portfolio tracks commercial lifecycle. Reuse interaction
+primitives without copying page layouts. Navigation does not select, save,
+render or publish. Explicit save and delivery handoff bind exact revisions.
+Use the existing media playback owner and preserve catalog geometry.
+
+The legacy interfaces remain available for compatibility. A scoped migration
+must qualify the actual path and its intermediate frames on mobile and desktop;
+protected visual baselines must not be regenerated to hide unrelated changes.

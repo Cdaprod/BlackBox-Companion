@@ -189,9 +189,9 @@ def test_home_library_and_exact_project_resume(photo_surface):
     expect(page.get_by_role('heading', name='Library')).to_be_visible()
     navigate(page, 'Home')
     page.locator('.mf-rail-scroll .mf-production-card .media-visual').first.click()
-    expect(page.get_by_role('heading', name='Saved production')).to_be_visible()
-    expect(page.locator('.mf-project-detail [data-revision-id="' + revision + '"]')).to_be_visible()
-    expect(page.get_by_role('button', name='Prepare delivery')).to_be_visible()
+    page.get_by_role('button', name='Media actions').click()
+    expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production')).to_be_visible()
+    expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare delivery')).to_be_visible()
     assert not writes
     assert not errors
 

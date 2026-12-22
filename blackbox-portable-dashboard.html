@@ -530,6 +530,7 @@ body:has(#view-media-first:not(.hidden):not([hidden])){background:#141817}
 #view-media-first .mf-header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px 0;border-bottom:1px solid var(--mf-line);margin-bottom:16px}
 #view-media-first .mf-brand{display:flex;align-items:center;gap:10px;font-size:1.05rem;font-weight:650;letter-spacing:-.025em}
 #view-media-first .mf-logo{display:grid;place-items:center;width:40px;height:40px;border-radius:11px;background:#304b4d;color:#e1eee7;font-size:1.3rem}
+#view-media-first .mf-menu[hidden]{display:none!important}
 #view-media-first .mf-menu{position:relative}
 #view-media-first .mf-menu summary{cursor:pointer;list-style:none;display:grid;place-items:center;min-width:44px;min-height:44px;border-radius:10px;color:var(--mf-accent);font-size:1.3rem}
 #view-media-first .mf-menu summary::-webkit-details-marker{display:none}
@@ -723,7 +724,13 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first[data-stage=compose] .mf-composer{min-height:0;height:100%}
 #view-media-first[data-stage=compose] .mf-composer .composition-editor{display:grid;grid-template-rows:auto minmax(0,1fr) minmax(130px,18dvh) auto auto auto;gap:8px;height:100%;min-height:0;position:relative}
 #view-media-first[data-stage=compose] .composition-editor:has(.edit-audio-lane:not([hidden])){grid-template-rows:auto minmax(0,1fr) minmax(165px,22dvh) auto auto auto}
-#view-media-first[data-stage=compose] .edit-heading{min-height:0}
+#view-media-first[data-stage=compose] .edit-heading{min-height:0;position:relative}
+#view-media-first[data-stage=compose] .edit-revision-menu{position:relative;font-size:12px}
+#view-media-first .edit-revision-menu[hidden]{display:none!important}
+#view-media-first .edit-revision-menu summary{cursor:pointer;color:var(--mf-accent);padding:8px;white-space:nowrap}
+#view-media-first .edit-revision-body{position:absolute;right:0;top:100%;z-index:25;width:min(280px,75vw);max-height:50dvh;overflow:auto;background:#202824;border:1px solid var(--mf-line);border-radius:10px;padding:10px;display:grid;gap:8px}
+#view-media-first .edit-revision-list{display:grid;gap:4px}
+#view-media-first .edit-revision-body button,#view-media-first .edit-fork-name{min-height:36px;width:100%;color:inherit;background:#29342e;border:1px solid var(--mf-line);border-radius:6px;padding:6px;text-align:left}
 #view-media-first[data-stage=compose] .edit-close-revision{border:0;background:transparent;color:var(--mf-muted);font-size:12px;padding:6px;min-height:32px;white-space:nowrap}
 #view-media-first[data-stage=compose] .mf-composer .edit-workspace{display:grid!important;grid-template-rows:minmax(0,1fr);min-height:0;position:relative;align-items:stretch}
 #view-media-first[data-stage=compose] .edit-viewer{display:grid;grid-template-rows:minmax(0,1fr) auto;min-height:0;min-width:0}
@@ -3496,7 +3503,7 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
   closeRevision.className='edit-close-revision';
   closeRevision.onclick=()=>{
    if(busy||!loadedRevision||!confirm('Close this timeline and discard its unsaved changes?'))return;
-   loadedRevision=null;captionReview.hidden=true;closeRevision.hidden=true;captionConfirm.checked=false;
+   loadedRevision=null;resetHistory();historyMenu.open=false;captionReview.hidden=true;closeRevision.hidden=true;captionConfirm.checked=false;
    panel.workspaceKey='local:'+crypto.randomUUID();panel.workspaceRevision=null;
    compositionTray.splice(0);undoStack.length=0;pending=null;current=null;++epoch;
    viewer?.clearImmersive?.();viewer=null;surface.replaceChildren();frames=[];controls();paintTrack();status('Revision closed')
@@ -3973,26 +3980,65 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
    }catch(error){status('Source could not be added: '+error.message)}
    finally{busy=false;controls()}
   };
-  $e('.edit-save').onclick=async()=>{
+  async function saveComposition(newName=null){
    if(busy||pending||compositionTray.length<2)return;
    if(loadedRevision?.content?.captions?.length&&!captionConfirm.checked){status('Review and confirm caption timing before saving');captionConfirm.focus();return}
-   const name=$e('.edit-project-name').value.trim();if(!name){status('Enter a production name before saving');return}
+   const name=(newName??$e('.edit-project-name').value).trim();if(!name){status('Enter a production name before saving');return}
+   if(newName!==null&&(!loadedRevision||name===loadedRevision.name)){status('Choose a different name for the new production');return}
    busy=true;controls();
    try{
     const source_trims=compositionTray.map(x=>x.start===x.baseStart&&x.end===x.baseEnd?null:{start:Math.round(x.start*1e6),end:Math.round(x.end*1e6)});
-    const settings=loadedRevision?{composition_id:loadedRevision.composition_id,expected_revision:loadedRevision.revision_id,
+    const settings=loadedRevision?{
+     ...(newName===null?{composition_id:loadedRevision.composition_id,expected_revision:loadedRevision.revision_id}:{}),
      output:loadedRevision.content.output,remove_audio:loadedRevision.content.audio==='remove',
      ...(loadedRevision.content.captions?.length?{captions:loadedRevision.content.captions,confirm_caption_timing:captionConfirm.checked}:{})}:{};
     const saved=await requestBridge('/api/media/compositions',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,selection_ids:compositionTray.map(x=>x.id),source_trims,...settings})});if(panel.closest('#view-media-first'))MediaFirst.saved(saved);
     if(saved.composition_id&&saved.revision_id&&saved.content){
-     loadedRevision=saved;panel.workspaceKey='composition:'+saved.composition_id;
+     loadedRevision=saved;panel.workspaceKey='revision:'+saved.revision_id;
+     $e('.edit-project-name').value=saved.name;resetHistory();historyMenu.open=false;
      panel.workspaceRevision=saved.revision_id;closeRevision.hidden=false;
      captionReview.hidden=!saved.content.captions?.length;captionConfirm.checked=false
     }
     undoStack.length=0;status('Draft saved');paintTrack();await loadCompositionDrafts()
    }catch(error){status('Draft could not be saved: '+error.message)}
    finally{busy=false;controls()}
-  };
+  }
+  $e('.edit-save').onclick=()=>void saveComposition();
+  // Revision lineage is read on demand. Opening history never changes the head.
+  const historyMenu=el('details','edit-revision-menu'),historySummary=el('summary','');
+  historySummary.textContent='Revision options';
+  const historyBody=el('div','edit-revision-body'),historyList=el('div','edit-revision-list');
+  const forkName=el('input','edit-fork-name');forkName.maxLength=120;
+  forkName.setAttribute('aria-label','New production name');forkName.placeholder='New production name';
+  const fork=el('button','');fork.type='button';fork.textContent='Save as new production';
+  fork.onclick=()=>void saveComposition(forkName.value);
+  const delivery=el('button','');delivery.type='button';delivery.textContent='Prepare saved delivery';
+  delivery.onclick=()=>{if(loadedRevision)panel.dispatchEvent(new CustomEvent('composition:prepare-delivery',{detail:loadedRevision.revision_id}))};
+  historyBody.append(historyList,forkName,fork,delivery);historyMenu.append(historySummary,historyBody);
+  $e('.edit-heading').append(historyMenu);historyMenu.hidden=true;
+  let historyTicket=0;
+  function resetHistory(){historyTicket++;historyList.replaceChildren();historyMenu.hidden=!loadedRevision||!panel.closest('#view-media-first');forkName.value=''}
+  historyMenu.addEventListener('toggle',async()=>{
+   const ticket=++historyTicket;if(!historyMenu.open||!loadedRevision)return;
+   historyList.textContent='Loading revision lineage…';
+   try{
+    let rev=loadedRevision;const seen=new Set();historyList.replaceChildren();
+    for(let i=0;rev&&i<20;i++){
+     if(ticket!==historyTicket||!panel.isConnected)return;
+     if(seen.has(rev.revision_id))throw Error('Revision lineage contains a cycle');
+     seen.add(rev.revision_id);
+     const item=el('button','');item.type='button';item.textContent=(i?'Earlier revision · ':'Current workspace · ')+rev.revision_id.slice(0,10);
+     item.disabled=i===0;const id=rev.revision_id;
+     item.onclick=()=>panel.dispatchEvent(new CustomEvent('composition:open-revision',{detail:id}));
+     historyList.append(item);
+     const parent=rev.parent_revision;if(!parent)break;
+     if(!/^[a-f0-9]{64}$/.test(parent))throw Error('Invalid revision reference');
+     if(i===19){historyList.append(document.createTextNode('Earlier history continues beyond this view.'));break}
+     rev=await requestBridge('/api/media/compositions/'+parent);
+     if(rev.composition_id!==loadedRevision.composition_id||rev.revision_id!==parent)throw Error('Revision identity changed');
+    }
+   }catch(e){if(ticket===historyTicket)historyList.append(document.createTextNode(' History unavailable: '+e.message))}
+  });
   for(const [button,change] of [[ $e('[aria-label="Zoom out"]'),-.5],[$e('[aria-label="Zoom in"]'),.5]]){
    button.onclick=()=>{const x=chosen(),r=pageRange(),t=r.span;
     const center=x&&!pending&&t?(offset(x)+clamp(position-x.start,0,x.end-x.start)-r.start)/t:(scroll.scrollLeft+scroll.clientWidth/2)/Math.max(1,inner.clientWidth);
@@ -4021,7 +4067,7 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
      throw Error('A saved source interval is unavailable or stale');
     return {id,asset:a,name:clip.name||a.filename,start,end,baseStart:clip.start,baseEnd:clip.end,poster:null}
    });
-   loadedRevision=revision;compositionTray.push(...restored);
+   loadedRevision=revision;resetHistory();compositionTray.push(...restored);
    $e('.edit-project-name').value=revision.name;
    captionReview.hidden=!c.captions?.length;closeRevision.hidden=false;captionConfirm.checked=false;
    select(restored[0]);paintTrack();status('Saved revision opened · changes remain local until saved')
@@ -5584,7 +5630,7 @@ const MediaFirst=(()=>{
  // Session-local editing workspaces retain independent editor state and CAS references.
  // Only explicit saves write a composition revision to the existing service.
  const editorWorkspaces=new Map();
- let activeWorkspaceKey=null,resumeWorkspaceKey=null,newWorkspaceRequested=false;
+ let activeWorkspaceKey=null,resumeWorkspaceKey=null,newWorkspaceRequested=false,composeOrigin='projects';
  let assetsActive=false,assetSurface='assets',assetMode='spatial',assetKind='all',assetSearch='hybrid',assetOverlay=null,assetSession=null,librarySession=null;
  const assetPositions=new Map(),assetAnchors=new Map(),railWindows=new Map(),assetCache=new Map();
  let railComposition=null,relatedAssetSeed=null;
@@ -5923,6 +5969,9 @@ const MediaFirst=(()=>{
  const titles={portfolio:'Portfolio',home:'Home',discover:'Discover footage',review:'Review footage',compose:'Production',project:'Saved production',deliver:'Prepare delivery',keeps:'Kept intervals'};
  function chrome(next){
   root.dataset.stage=next;
+  const menu=root.querySelector('.mf-menu');
+  menu.hidden=['compose','review','project','deliver'].includes(next);
+  if(menu.hidden)menu.open=false;
   root.querySelector('.mf-brand').hidden=next!=='home';
   const title=root.querySelector('.mf-context-title');title.hidden=next==='home';title.querySelector('h1').textContent=next==='discover'&&assetsActive?({projects:'Projects',library:'Library'}[assetSurface]||'Assets'):titles[next]||'';
   nav.querySelectorAll('button').forEach(b=>b.setAttribute('aria-current',b.dataset.stage===(next==='keeps'?'home':next==='discover'&&assetsActive?assetSurface:next)?'page':'false'));
@@ -6055,11 +6104,15 @@ const MediaFirst=(()=>{
    else if(e.key==='Escape'&&panel.dataset.tool==='trim'){panel.dataset.tool='';update()}
    else if((e.metaKey||e.ctrlKey)&&e.key.toLowerCase()==='z'&&!e.target.closest('input,textarea,[contenteditable]')){e.preventDefault();panel.undoEdit?.()}
   };
+  const openRevision=e=>{if(assetHex(e.detail))openProject(e.detail)};
+  const prepareDelivery=e=>{if(assetHex(e.detail)){savedRevision=e.detail;go('deliver')}};
+  panel.addEventListener('composition:prepare-delivery',prepareDelivery);
+  panel.addEventListener('composition:open-revision',openRevision);
   panel.addEventListener('composition:history',update);panel.addEventListener('composition:audio',update);panel.addEventListener('keydown',keys);update();
   panel.mfInstruments=true;
   panel.disposeInstruments=()=>{
    panel.clearAudioEvidence?.();
-   ticket++;panel.removeEventListener('composition:history',update);panel.removeEventListener('composition:audio',update);panel.removeEventListener('keydown',keys);
+   ticket++;panel.removeEventListener('composition:prepare-delivery',prepareDelivery);panel.removeEventListener('composition:open-revision',openRevision);panel.removeEventListener('composition:history',update);panel.removeEventListener('composition:audio',update);panel.removeEventListener('keydown',keys);
    add.onclick=oldAdd;add.removeAttribute('aria-expanded');toolbar.replaceChildren(...original);
    restore.forEach(fn=>fn());discardAssets(grid);drawer.remove();delete panel.dataset.tool;delete panel.mfInstruments
   }
@@ -6462,6 +6515,7 @@ const MediaFirst=(()=>{
   const toggle=()=>{const key=assetKey(a);if(picks.has(key))picks.delete(key);else picks.set(key,a);paintPicks()};
   const grow=()=>growAsset(card,a,visual,production?
    [['Open production',()=>openProject(a.revision_id)],
+    ['Prepare delivery',()=>{savedRevision=a.revision_id;go('deliver')}],
     [picks.has(assetKey(a))?'Deselect for composition':'Select for composition',toggle]]:
    a.kind==='photo'?[[picks.has(assetKey(a))?'Deselect for composition':'Select for composition',toggle]]:
    [['Review interval',()=>openReview(a,card,host)],['Add to project',()=>openReview(a,card,host)],
@@ -6581,6 +6635,7 @@ const MediaFirst=(()=>{
   }
  }
  function go(next){
+  if(next==='compose'&&stage!=='compose')composeOrigin=stage==='review'||stage==='discover'?'assets':'projects';
   if(composePanel?.workspaceBusy?.()){return}
   restorePortfolio();
   if(assetOverlay&&!retainDockedSession())closeAssetOverlay();
@@ -6920,7 +6975,7 @@ const MediaFirst=(()=>{
    list.className='mf-rail-scroll';list.setAttribute('aria-label','Recent productions');
    for(const c of r.compositions.slice(0,8)){
     if(!assetHex(c.revision_id))continue;
-    const {tile}=assetTile(productionObject(c),{onOpen:a=>openProject(a.revision_id)});list.append(tile)
+    const {tile}=assetTile(productionObject(c));list.append(tile)
    }
   }catch(e){if(g===epoch){list.replaceChildren();status(list,e.message)}}
  }
@@ -6929,8 +6984,12 @@ const MediaFirst=(()=>{
   savedRevision=revision;go('project')
  }
  function project(){
+  // Opening a production is an explicit editorial action. Hydrate its exact
+  // revision directly; the legacy render/form panel belongs to delivery only.
   const host=el('section','mf-project-detail');content.append(host);
-  void openDraft(savedRevision,epoch,host)
+  const message=status(host,'Opening saved timeline…');
+  if(!assetHex(savedRevision)){message.textContent='Saved production unavailable';return}
+  void editProject(savedRevision,message)
  }
  async function editProject(revision,message){
   const g=epoch;message.textContent='Checking saved source references…';
@@ -6939,7 +6998,7 @@ const MediaFirst=(()=>{
     requestBridge('/api/media/compositions/'+revision),requestBridge('/api/media/clips')]);
    if(c.revision_id!==revision||c.source_stale||!Array.isArray(c.content?.timeline))
     throw Error('Saved revision is stale or unavailable');
-   const key='composition:'+c.composition_id,parked=editorWorkspaces.get(key);
+   const key='revision:'+revision,parked=editorWorkspaces.get(key);
    if(parked){
     if(parked.workspaceRevision!==revision)throw Error('A different revision has an open timeline. Resume it in Projects first.');
     if(g!==epoch)return;resumeWorkspaceKey=key;go('compose');return
@@ -7081,7 +7140,7 @@ const MediaFirst=(()=>{
   if(pendingRevision){
    const {c,clips,assets}=pendingRevision;pendingRevision=null;
    openCompositionSource(null,null,null,host);composePanel=$('composition-builder');
-   activeWorkspaceKey='composition:'+c.composition_id;composePanel.workspaceKey=activeWorkspaceKey;composePanel.workspaceRevision=c.revision_id;
+   activeWorkspaceKey='revision:'+c.revision_id;composePanel.workspaceKey=activeWorkspaceKey;composePanel.workspaceRevision=c.revision_id;
    try{composePanel.loadRevision(c,clips,assets)}catch(e){status(host,e.message)}
   }else if(pendingSaved){
    const clip=pendingSaved;pendingSaved=null;openCompositionSource(null,null,null,host);composePanel=$('composition-builder');composePanel.addSaved(clip)
@@ -7241,7 +7300,8 @@ const MediaFirst=(()=>{
  const menu=root.querySelector('.mf-menu');
  root.querySelector('.mf-back').onclick=()=>{
   if(stage==='review'){backToDiscovery();return}
-  if(stage==='compose'&&selected){go('discover');return}
+  if(stage==='compose'){if(composeOrigin==='assets')launchAssets();else launchProjects();return}
+  if(stage==='project'){launchProjects();return}
   go('home')
  };
  document.addEventListener('click',e=>{if(menu.open&&!menu.contains(e.target))menu.open=false});
