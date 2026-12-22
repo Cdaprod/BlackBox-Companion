@@ -27,8 +27,8 @@ def project_fixture(page, review=False):
     clips = [dict(clip_id=f'{i+20:064x}', asset_id=a['asset_id'], revision=REV,
                   name=a['filename'], start=0, end=4) for i, a in enumerate(assets)]
     projects = []
-    for i, name in enumerate(('Coffee studio cut', 'Launch sequence') if review else ('Workshop cut', 'Landscape cut')):
-        indexes = (0, 1, 2) if i == 0 else (2, 3, 4)
+    for i, name in enumerate(('Studio studies', 'Launch sequence') if review else ('Workshop cut', 'Landscape cut')):
+        indexes = (0, 1, 4) if i == 0 else (2, 3, 4)
         timeline = [dict(selection_id=clips[j]['clip_id'],
                          source=dict(asset_id=assets[j]['asset_id'], revision=REV),
                          source_interval=dict(start=0, end=3000000, rate=1000000),
@@ -115,7 +115,7 @@ def test_workspace_objects_and_contextual_inspection(photo_playback):
     expect(page.locator('.mf-collection-members .mf-tile')).to_have_count(3)
     page.get_by_role('button', name='Collection shelf').click()
     primary(page, 'Projects')
-    page.get_by_role('button', name='Edit sequence for Coffee studio cut').click()
+    page.get_by_role('button', name='Edit sequence for Studio studies').click()
     expect(page.locator('#composition-builder .edit-clip')).to_have_count(3)
     primary(page, 'Portfolio')
     inspect = page.get_by_role('button', name='Inspect Coffee extraction')
@@ -170,7 +170,7 @@ def test_independent_project_timeline_restoration(photo_playback):
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
     primary(page, 'Projects')
-    open_timeline(page, 'Coffee studio cut')
+    open_timeline(page, 'Studio studies')
     panel = page.locator('#composition-builder')
     expect(panel.locator('.edit-clip')).to_have_count(3)
     panel.locator('.edit-clip').first.click(position={'x': 60, 'y': 25})
@@ -184,7 +184,7 @@ def test_independent_project_timeline_restoration(photo_playback):
         primary(page, tab)
         if tab != 'Projects':
             primary(page, 'Projects')
-        page.get_by_role('button', name='Resume timeline · Coffee studio cut').click()
+        page.get_by_role('button', name='Resume timeline · Studio studies').click()
     expect(panel.locator('.edit-clip')).to_have_count(4)
     assert panel.locator('.edit-time').inner_text() == before
     assert panel.locator('.edit-clip').evaluate_all('(ns) => ns.map(n => n.getAttribute("aria-label"))') == labels
@@ -194,7 +194,7 @@ def test_independent_project_timeline_restoration(photo_playback):
     expect(panel.locator('.edit-clip')).to_have_count(3)
     page.get_by_role('button', name='Zoom in').click()
     primary(page, 'Projects')
-    page.get_by_role('button', name='Resume timeline · Coffee studio cut').click()
+    page.get_by_role('button', name='Resume timeline · Studio studies').click()
     expect(panel.locator('.edit-clip')).to_have_count(4)
     page.get_by_role('button', name='Undo edit').click()
     assert not writes
@@ -246,12 +246,12 @@ def test_workspace_review_capture(photo_playback, device, size):
         save(page.screenshot(animations='allow', caret='hide'), 'png', time.monotonic()-start)
         (folder / 'frames.json').write_text(json.dumps(dict(duration=time.monotonic()-start, frames=frames)))
 
-    expect(page.get_by_role('button', name='Resume production · Coffee studio cut')).to_be_visible()
+    expect(page.get_by_role('button', name='Resume production · Studio studies')).to_be_visible()
     record('home', 'home-overview', lambda: expect(page.get_by_role('heading', name='What are we making?')).to_be_visible())
     record('home', 'creative-intent', lambda: page.get_by_role('button', name='Create a production').click())
     record('home', 'library-entry', lambda: (primary(page, 'Home'), page.get_by_role('button', name='Explore library').click()))
     record('home', 'resume-project', lambda: (primary(page, 'Home'),
-           page.get_by_role('button', name='Resume production · Coffee studio cut').click()))
+           page.get_by_role('button', name='Resume production · Studio studies').click()))
     multidirectional_fixture(page)
     def browse_assets():
         primary(page, 'Assets')
@@ -288,12 +288,12 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.locator('.mf-collection-members .media-visual[role=button]').first.click(),
         page.get_by_role('button', name='Close preview').click()))
     record('library', 'return-to-timeline', lambda: (primary(page, 'Projects'),
-        page.get_by_role('button', name='Resume timeline · Coffee studio cut').click()))
+        page.get_by_role('button', name='Resume timeline · Studio studies').click()))
     primary(page, 'Projects')
-    page.get_by_role('button', name='Edit Coffee studio cut').wait_for()
+    page.get_by_role('button', name='Edit Studio studies').wait_for()
     page.wait_for_function("document.querySelector('#mf-content .media-visual img[src]')?.naturalWidth > 0")
-    record('projects', 'projects-overview', lambda: expect(page.get_by_role('button', name='Edit Coffee studio cut')).to_be_visible())
-    record('projects', 'open-revision', lambda: page.get_by_role('button', name='Edit sequence for Coffee studio cut').click())
+    record('projects', 'projects-overview', lambda: expect(page.get_by_role('button', name='Edit Studio studies')).to_be_visible())
+    record('projects', 'open-revision', lambda: page.get_by_role('button', name='Edit sequence for Studio studies').click())
     def edit():
         panel = page.locator('#composition-builder')
         ruler = panel.locator('.edit-ruler').bounding_box()
@@ -322,10 +322,10 @@ def test_workspace_review_capture(photo_playback, device, size):
     record('projects', 'trim-and-insert', trim)
     record('projects', 'switch-and-restore', lambda: (primary(page, 'Projects'),
         page.get_by_role('button', name='Edit sequence for Launch sequence').click(), primary(page, 'Projects'),
-        page.get_by_role('button', name='Resume timeline · Coffee studio cut').click()))
+        page.get_by_role('button', name='Resume timeline · Studio studies').click()))
     record('projects', 'prepare-delivery', lambda: (primary(page, 'Projects'),
-        page.get_by_role('button', name='Resume timeline · Coffee studio cut').wait_for(),
-        open_project_delivery(page, 'Coffee studio cut')))
+        page.get_by_role('button', name='Resume timeline · Studio studies').wait_for(),
+        open_project_delivery(page, 'Studio studies')))
     def portfolio():
         primary(page, 'Portfolio')
         page.get_by_role('button', name='Workspace', exact=True).click()
