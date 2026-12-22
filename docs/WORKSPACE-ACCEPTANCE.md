@@ -23,3 +23,24 @@ Home journey; editing and delivery controls belong in their workflow, not on
 resting catalog tiles. Test real pointer/keyboard paths and asynchronous failure
 states separately from screenshot comparisons. Native touch, safe areas,
 performance on physical devices and owner judgment remain open for all five.
+
+## Scoped corrections
+
+- Home now exposes open local sessions beside Continue working and resumes the
+  same editor state. Recent production artwork opens the exact revision.
+- Contextual Discovery uses viewport-driven, bounded result windows instead of
+  Previous/Next. Ranked search remains capped by its existing contract. The
+  Assets grid still offers explicit pagination; spatial rails are unchanged.
+- Library reports failed collection queries and allows retry. The legacy source
+  organizer remains available through its explicit management link.
+- Portfolio ignores stale search responses when updating result status.
+- Projects retains its qualified storyboard and editing layout. Save, precise
+  timing and delivery are explicit actions; local sessions require a save to
+  survive a reload. Publication status still depends on authoritative receipts.
+
+The workspace capture includes a Home edit/navigation/resume journey, Library
+collection and playback transitions, Projects edit/switch/restore and delivery
+handoff, Portfolio search and lifecycle, and Assets rail browsing and docking.
+Fixtures are offline and do not establish production media availability. The
+browser suite checks the new failure and race paths alongside existing visual
+gates; device and owner acceptance remain outstanding.

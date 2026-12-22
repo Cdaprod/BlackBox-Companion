@@ -132,14 +132,22 @@ def multidirectional_fixture(page):
     import base64
     from urllib.parse import parse_qs, urlsplit
     from test_media_first_browser import REV
-    names = ('coffee', 'chelsea', 'astronaut', 'rocket', 'camera')
-    assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'Study {i}.mov',
+    # Distinct offline scenes per query; thumbnails follow the scene description.
+    scenes = (
+        (('coffee', 'Espresso preparation'), ('camera', 'Photographer operating a studio camera')),
+        (('rocket', 'Launch site beneath an open sky'), ('chelsea', 'Wildlife portrait of a cat')),
+        (('rocket', 'Rocket launch equipment'), ('camera', 'Camera equipment inspection')),
+        (('astronaut', 'Astronaut interview portrait'), ('camera', 'Photographer explaining camera setup')),
+    )
+    entries = [scenes[group][i % 2] for group in range(4) for i in range(16)]
+    assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'{title} {i:02}.mov',
                    source='apple_photos', media_type='video', duration=4)
-              for i in range(1, 65)]
-    photos = [base64.b64encode((PHOTOS / (name + '.jpg')).read_bytes()).decode() for name in names]
+              for i, (_, title) in enumerate(entries, 1)]
+    photos = {name: base64.b64encode((PHOTOS / (name + '.jpg')).read_bytes()).decode()
+              for name, _ in entries}
     def thumbnail(route):
         n = int(route.request.url.split('/assets/')[1].split('/')[0], 16)
-        route.fulfill(json={'state': 'ready', 'jpeg': photos[(n-1) % len(photos)], 'quality': 'full'})
+        route.fulfill(json={'state': 'ready', 'jpeg': photos[entries[(n-1) % len(entries)][0]], 'quality': 'full'})
     def search(route):
         q = parse_qs(urlsplit(route.request.url).query)['query'][0]
         group = next((i for i, prefix in enumerate(
@@ -148,18 +156,18 @@ def multidirectional_fixture(page):
         route.fulfill(json={'matches': [dict(**a, provider='apple_photos', score=20-i,
             node_id=a['asset_id'], signals={'semantic': .7},
             observation=dict(predicate='spoken_text' if group == 3 else 'sampled_video_description',
-                             coverage='sampled_frames', value='Evidence for this fixture query.'))
+                             coverage='sampled_frames', value=entries[group*16+i][1]))
             for i, a in enumerate(rows)]})
     page.route('**/api/assets/*/thumbnail?*', thumbnail)
     page.route('**/api/media/search?*', search)
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
-    productions = [dict(name=f'Saved study {i}', revision_id=f'{i+100:064x}',
+    productions = [dict(name=title, revision_id=f'{i+100:064x}',
                         content=dict(duration=4000000, timeline=[
                             dict(source=dict(asset_id=a['asset_id'], revision=REV),
                                  source_interval=dict(start=0, end=1000000),
                                  timeline_start=j*1000000, duration=1000000)
                             for j, a in enumerate(assets[i:i+4])]))
-                   for i in (1, 5)]
+                   for i, title in ((1, 'Studio process sequence'), (5, 'Launch systems sequence'))]
     page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': productions}))
     group = dict(relationship_id='d'*64, kind='recording_session_candidate', start_ms=1700000000000,
                  sources=[dict(asset_id=a['asset_id'], revision=REV,

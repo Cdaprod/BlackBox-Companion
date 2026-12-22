@@ -6669,7 +6669,9 @@ const MediaFirst=(()=>{
  }
  const portfolioView=$('view-portfolio'),portfolioHome=document.createComment('Portfolio route host');
  portfolioView.after(portfolioHome);
+ let portfolioQueryGeneration=0;
  function restorePortfolio(){
+  portfolioQueryGeneration++;
   if(portfolioView.parentNode!==portfolioHome.parentNode){portfolioView.classList.add('hidden');portfolioHome.before(portfolioView)}
  }
  function portfolio(){
@@ -6691,6 +6693,7 @@ const MediaFirst=(()=>{
    input.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();clearTimeout(debounce);$('inventory-search').click()}});
   }
   portfolioWorkspaceLoader=()=>{
+   const generation=++portfolioQueryGeneration;
    const collection=$('inventory-collection').value,term=$('inventory-query').value;
    const host=$('inventory-results'),info=$('inventory-status');
    host.replaceChildren();info.textContent='Loading exhibition…';
@@ -6698,7 +6701,7 @@ const MediaFirst=(()=>{
    progressiveWorkspace(host,key,async i=>{
     const q=new URLSearchParams({collection,query:term,offset:i*20,limit:20});
     const r=await requestBridge('/api/inventory?'+q);
-    if(!i)info.textContent=r.total?r.total+' '+(collection==='workspace'?'workspace records':'submitted records'):'No matching records';
+    if(!i&&generation===portfolioQueryGeneration)info.textContent=r.total?r.total+' '+(collection==='workspace'?'workspace records':'submitted records'):'No matching records';
     return {rows:r.videos||[],more:(i+1)*20<r.total}
    },rows=>rows.map(video=>{
     const card=portfolioMediaCard(video),visual=card.querySelector('.media-visual');
@@ -6846,6 +6849,8 @@ const MediaFirst=(()=>{
     if(Math.abs(i-center)<=1||node.contains(document.activeElement))continue;
     const box=node.getBoundingClientRect();
     if(box.bottom>=-600&&box.top<=innerHeight+600)continue;
+    for(const [key,slot] of cardSlots)if(node.contains(slot.host))cardSlots.delete(key);
+    discardAssets(node);
     node.style.height=box.height+'px';node.replaceChildren();live.delete(i)
    }
   }
@@ -6867,7 +6872,7 @@ const MediaFirst=(()=>{
     pages.push(node);live.set(i,node);observer.observe(node);
     more=!!result.more;saved.pages=pages.length;trim(i);
     sentinel.textContent='';if(!more)observer.unobserve(sentinel)
-    else requestAnimationFrame(()=>{if(!disposed&&sentinel.getBoundingClientRect().top<innerHeight+300)void append()})
+    else requestAnimationFrame(()=>{if(!disposed&&sentinel.getBoundingClientRect().top<innerHeight+600)void append()})
    }catch(e){sentinel.textContent='Unable to load · '+e.message;more=false}
    finally{busy=false}
   }
@@ -6927,9 +6932,10 @@ const MediaFirst=(()=>{
   const section=el('section','mf-collections');content.append(section);
   section.append(el('p','mf-kicker','Curated references'),el('h2','','Collection shelf'));
   const shelf=el('div','mf-collection-shelf');section.append(shelf);
+  const collectionStatus=el('div','mf-muted');collectionStatus.setAttribute('role','status');collectionStatus.hidden=true;section.append(collectionStatus);
   const open=(kind,title)=>{libraryDetail=true;libraryCollection={kind,title};assetKind=kind;query='';page=0;assetMode='grid';librarySession={kind,query,page};go('discover')};
   function cover(kind,title,desc,artwork){
-   const card=button('',()=>open(kind,title),'mf-collection-cover'),stack=el('div','mf-cover-stack');
+   const card=button('',()=>open(kind,title),'mf-collection-cover'),stack=el('div','mf-cover-stack');card.dataset.evidenceCollection='true';
    card.append(stack,el('strong','',title),el('small','mf-muted',desc));shelf.append(card);
    for(const a of artwork.slice(0,3)){
     const art=el('div','mf-cover-layer'),img=el('img');img.alt='';img.hidden=true;art.append(img);
@@ -6949,7 +6955,11 @@ const MediaFirst=(()=>{
     }
    }).catch(()=>card.remove())
   }
-  void assetCatalog('/api/media/relationships/collections?kind=contextual_collection_candidate&limit=12','collections').then(async r=>{
+  async function loadCollections(){
+   collectionStatus.hidden=true;collectionStatus.replaceChildren();
+   shelf.querySelectorAll('[data-evidence-collection]').forEach(n=>n.remove());
+   try{
+   const r=await assetCatalog('/api/media/relationships/collections?kind=contextual_collection_candidate&limit=12','collections');
    for(const group of (r.relationships||[]).filter(g=>assetHex(g.relationship_id)&&g.sources?.length).slice(0,6)){
     if(!section.isConnected)return;
     const refs=group.sources.slice(0,3),ids=refs.map(s=>s.asset_id).filter(assetId);
@@ -6958,7 +6968,10 @@ const MediaFirst=(()=>{
     const artwork=refs.flatMap(s=>(ctx.assets||[]).filter(a=>exactSource(a)===exactSource(s)));
     cover('collection:'+group.relationship_id,group.title||group.query||'Related scenes','Evidence collection',artwork)
    }
-  }).catch(()=>{});
+   }catch(e){if(!section.isConnected)return;collectionStatus.hidden=false;
+    collectionStatus.append(el('span','','Collections unavailable · '+e.message+' '),button('Retry collections',()=>void loadCollections(),'mf-link'))}
+  }
+  void loadCollections();
   section.append(button('Manage source library',()=>switchView('library'),'mf-link'))
  }
  let libraryDetail=false,libraryCollection={kind:'kept',title:'Kept intervals'};
@@ -7205,6 +7218,19 @@ const MediaFirst=(()=>{
    const cleanup=new MutationObserver(()=>{if(!browser.isConnected){observer.disconnect();cleanup.disconnect()}});
    cleanup.observe(content,{childList:true});
 
+  }else if(contextual){
+   const info=status(browser,'Loading footage…'),host=el('div','mf-discovery-pages');browser.append(host);
+   const kind=assetKind==='all'?'recordings':assetKind,related=relatedRows;
+   progressiveWorkspace(host,JSON.stringify(['discovery',kind,query,assetSearch,orientation,
+    related?.map(a=>[a.asset_id,a.revision])||null]),async i=>{
+    const result=related?{rows:related.slice(i*12,(i+1)*12).map(sourceObject),more:related.length>(i+1)*12}:
+     await assetPage(kind,i,12,query,assetSearch);
+    if(!i&&alive())info.textContent=!result.rows.length?'No matching footage. Try another search.':
+     kind==='kept'?result.rows.length+' saved '+(result.rows.length===1?'interval':'intervals')+' on this page':'Footage results';
+    return result
+   },rows=>{
+    const grid=el('div','mf-grid');for(const a of rows)mount(grid,a);return [grid]
+   },{estimate:700});
   }else{
    const grid=el('div','mf-grid'),info=status(browser,'Loading assets…');browser.append(grid);
    try{
@@ -7243,6 +7269,16 @@ const MediaFirst=(()=>{
   const section=el('div','mf-section-heading');section.append(el('h2','','Continue working'),button('All projects',launchProjects,'mf-link'));
   const feature=el('section','mf-home-feature mf-catalog-artwork');feature.hidden=true;
   content.append(feature,actions,section);
+  const local=[...editorWorkspaces].filter(([,panel])=>panel.hasWorkspaceContent?.());
+  if(local.length){
+   const sessions=el('div','mf-studio-sessions');sessions.setAttribute('aria-label','Open editing sessions');
+   for(const [key,panel] of local){
+    const name=panel.querySelector('.edit-project-name')?.value||'Untitled timeline';
+    const session=button('',()=>{resumeWorkspaceKey=key;go('compose')},'mf-session-object');
+    session.setAttribute('aria-label','Resume local session · '+name);
+    session.append(el('strong','',name),el('small','mf-muted','Open editing session'));sessions.append(session)
+   }content.append(sessions)
+  }
   const list=el('div','mf-recent');content.append(list);status(list,'Loading saved productions…');const g=epoch;
   content.append(button('Kept intervals',()=>go('keeps'),'mf-link'));
   try{const r=await requestBridge('/api/media/compositions');if(g!==epoch)return;list.replaceChildren();
@@ -7264,7 +7300,7 @@ const MediaFirst=(()=>{
    list.className='mf-rail-scroll';list.setAttribute('aria-label','Recent productions');
    for(const c of r.compositions.filter(c=>c!==first).slice(0,8)){
     if(!assetHex(c.revision_id))continue;
-    const {tile}=assetTile(productionObject(c));list.append(tile)
+    const {tile}=assetTile(productionObject(c),{onOpen:()=>openProject(c.revision_id)});list.append(tile)
    }
   }catch(e){if(g===epoch){list.replaceChildren();status(list,e.message)}}
  }

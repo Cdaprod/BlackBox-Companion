@@ -131,6 +131,77 @@ def test_workspace_objects_and_contextual_inspection(photo_playback):
     assert not errors
 
 
+def test_home_resumes_unsaved_session(photo_playback):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Projects')
+    open_timeline(page, 'Studio studies')
+    panel = page.locator('#composition-builder')
+    panel.locator('.edit-clip').first.click(position={'x': 60, 'y': 25})
+    page.get_by_role('button', name='Split', exact=True).click()
+    expect(panel.locator('.edit-clip')).to_have_count(4)
+    position = panel.locator('.edit-time').inner_text()
+    primary(page, 'Home')
+    page.get_by_role('button', name='Resume local session · Studio studies').click()
+    expect(panel.locator('.edit-clip')).to_have_count(4)
+    assert panel.locator('.edit-time').inner_text() == position
+    assert not errors
+
+
+def test_library_collection_failure_can_retry(photo_playback):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    attempts = []
+    def fail_once(route):
+        attempts.append(route.request.url)
+        if len(attempts) == 1:
+            route.fulfill(status=503, json={'error': 'Collection service unavailable'})
+        else:
+            route.fallback()
+    page.route('**/api/media/relationships/collections?*', fail_once)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Library')
+    page.get_by_role('button', name='Retry collections').click()
+    expect(page.get_by_role('button', name='Space studies')).to_be_visible()
+    assert len(attempts) == 2
+    assert not errors
+
+
+def test_portfolio_ignores_late_search_status(photo_playback):
+    from urllib.parse import parse_qs, urlsplit
+    page, errors = photo_playback
+    held = []
+    def inventory(route):
+        term = parse_qs(urlsplit(route.request.url).query).get('query', [''])[0]
+        if term == 'slow':
+            held.append(route)
+        else:
+            route.fulfill(json=dict(total=1, videos=[dict(filename='Current work', status='Submitted')], sync_history=[]))
+    page.route('**/api/inventory?*', inventory)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Portfolio')
+    expect(page.get_by_text('Current work', exact=True).first).to_be_visible()
+    search = page.locator('#inventory-query')
+    search.fill('slow')
+    search.press('Enter')
+    page.wait_for_timeout(350)
+    assert held
+    search.fill('fast')
+    search.press('Enter')
+    expect(page.locator('#inventory-status')).to_have_text('1 submitted records')
+    held[0].fulfill(json=dict(total=2, videos=[], sync_history=[]))
+    page.wait_for_timeout(200)
+    expect(page.locator('#inventory-status')).to_have_text('1 submitted records')
+    assert not errors
+
+
 def test_portfolio_progressive_exhibition_restores(photo_playback):
     page, errors = photo_playback
     requests = []
@@ -250,8 +321,19 @@ def test_workspace_review_capture(photo_playback, device, size):
     record('home', 'home-overview', lambda: expect(page.get_by_role('heading', name='What are we making?')).to_be_visible())
     record('home', 'creative-intent', lambda: page.get_by_role('button', name='Create a production').click())
     record('home', 'library-entry', lambda: (primary(page, 'Home'), page.get_by_role('button', name='Explore library').click()))
-    record('home', 'resume-project', lambda: (primary(page, 'Home'),
-           page.get_by_role('button', name='Resume production · Studio studies').click()))
+    def home_resume():
+        primary(page, 'Home')
+        page.get_by_role('button', name='Resume production · Studio studies').click()
+        panel = page.locator('#composition-builder')
+        panel.locator('.edit-clip').first.wait_for()
+        panel.locator('.edit-clip').first.click(position={'x': 60, 'y': 25})
+        page.get_by_role('button', name='Split', exact=True).click()
+        expect(panel.locator('.edit-clip')).to_have_count(4)
+        primary(page, 'Home')
+        page.get_by_role('button', name='Resume local session · Studio studies').click()
+        expect(panel.locator('.edit-clip')).to_have_count(4)
+        page.get_by_role('button', name='Undo edit').click()
+    record('home', 'resume-project', home_resume)
     multidirectional_fixture(page)
     def browse_assets():
         primary(page, 'Assets')
@@ -286,6 +368,7 @@ def test_workspace_review_capture(photo_playback, device, size):
     record('library', 'curated-references', library_views)
     record('library', 'return-to-media', lambda: (
         page.locator('.mf-collection-members .media-visual[role=button]').first.click(),
+        page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState>=2"),
         page.get_by_role('button', name='Close preview').click()))
     record('library', 'return-to-timeline', lambda: (primary(page, 'Projects'),
         page.get_by_role('button', name='Resume timeline · Studio studies').click()))
