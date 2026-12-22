@@ -731,8 +731,8 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .edit-revision-body{position:absolute;right:0;top:100%;z-index:25;width:min(280px,75vw);max-height:50dvh;overflow:auto;background:#202824;border:1px solid var(--mf-line);border-radius:10px;padding:10px;display:grid;gap:8px}
 #view-media-first .edit-revision-list{display:grid;gap:4px}
 @media(max-width:600px){
- #view-media-first[data-stage=compose] .edit-heading{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 8px;align-items:center}
- #view-media-first[data-stage=compose] .edit-heading>div:first-child{min-width:0}
+ #view-media-first[data-stage=compose] .edit-heading:has(.edit-revision-menu:not([hidden])){display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 8px;align-items:center}
+ #view-media-first[data-stage=compose] .edit-heading:has(.edit-revision-menu:not([hidden]))>div:first-child{min-width:0}
  #view-media-first[data-stage=compose] .edit-project-name{min-width:0;max-width:100%;box-sizing:border-box}
  #view-media-first[data-stage=compose] .edit-total{grid-column:1;grid-row:2;white-space:nowrap}
  #view-media-first[data-stage=compose] .edit-revision-menu{grid-column:2;grid-row:1}
