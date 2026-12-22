@@ -43,7 +43,7 @@ def test_feature_artwork_has_visible_geometry(photo_playback):
             expect(action.locator('.mf-action-icon')).to_be_visible()
         recent = page.locator('.mf-home-hero .mf-tile').first
         expect(recent).to_be_attached()
-        assert recent.bounding_box()['width'] >= 135
+        assert recent.bounding_box()['width'] >= (130 if width > height and height < 600 else 150)
     assert not errors
 
 

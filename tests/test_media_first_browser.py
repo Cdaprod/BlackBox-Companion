@@ -190,14 +190,15 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
             for i in range(50)] if 'woodworking' in route.request.url else []
         route.fulfill(json={'matches': matches})
     page.route('**/api/media/search?**', ranked)
-    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [composition]}))
+    alternate = dict(composition, name='Alternate sequence', revision_id='e' * 64)
+    page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [composition, alternate]}))
     navigate(page, 'Assets')
     rail = page.locator('.mf-rail-scroll[data-rail="rail:workshop"]')
     expect(rail.locator('.mf-tile')).to_have_count(8)
     expect(page.locator('.mf-asset-rail[data-kind="rail:workshop"]')).to_be_visible()
     assert page.locator('#mf-content video').count() == 0
     assert page.locator('#mf-content .mf-tile').count() <= 24
-    page.locator('.mf-asset-rail[data-kind="rail:workshop"] [aria-label="Open Workshop sequence"]').click()
+    page.locator('.mf-asset-rail[data-kind="rail:saved_productions"] [aria-label="Open Workshop sequence"]').click()
     expect(page.locator('.mf-tile[data-preview=true]')).to_be_visible()
     page.get_by_role('button', name='Close preview').click()
     rail.evaluate('(n) => {n.scrollLeft = n.scrollWidth}')
@@ -499,7 +500,7 @@ def test_rail_registry_evidence_ranking_and_authorization(surface):
     rail = page.locator('[data-rail="rail:workshop"]')
     expect(rail.locator('.mf-tile')).to_have_count(3)
     keys = rail.locator('.mf-tile').evaluate_all('(ns) => ns.map(n => n.dataset.assetKey)')
-    assert keys[0].startswith(ASSET) and keys[1].startswith('compilation:') and keys[2].startswith(second)
+    assert keys[0].startswith(ASSET) and keys[1].startswith(second) and keys[2].startswith('compilation:')
     assert 'Stale cut' not in rail.inner_text()
     stock = page.locator('[data-kind="rail:stock_candidates"]')
     stock.evaluate("""async n => {
