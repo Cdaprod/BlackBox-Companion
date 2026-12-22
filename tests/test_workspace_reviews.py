@@ -272,6 +272,69 @@ def test_independent_project_timeline_restoration(photo_playback):
     assert not errors
 
 
+def test_project_reload_recovery_is_explicit_and_revision_bound(photo_playback):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    writes = []
+    page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' and
+            ('/api/media/compositions' in r.url or '/api/media/clips' in r.url) else None)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Projects')
+    open_timeline(page, 'Studio studies')
+    panel = page.locator('#composition-builder')
+    panel.locator('.edit-clip').first.click(position={'x': 60, 'y': 25})
+    page.get_by_role('button', name='Split', exact=True).click()
+    page.get_by_role('button', name='Zoom in').click()
+    panel.locator('.edit-project-name').fill('Local studio edit')
+    labels = panel.locator('.edit-clip').evaluate_all('(ns) => ns.map(n => n.getAttribute("aria-label"))')
+    selected = panel.locator('.edit-clip[aria-pressed=true]').get_attribute('aria-label')
+    position = panel.locator('.edit-time').inner_text()
+    page.reload()
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Projects')
+    expect(panel).to_have_count(0)
+    page.get_by_role('button', name='Recover · Local studio edit').click()
+    expect(panel).to_be_visible()
+    expect(panel.locator('.edit-project-name')).to_have_value('Local studio edit')
+    assert panel.locator('.edit-clip').evaluate_all('(ns) => ns.map(n => n.getAttribute("aria-label"))') == labels
+    assert panel.locator('.edit-clip[aria-pressed=true]').get_attribute('aria-label') == selected
+    assert panel.locator('.edit-time').inner_text() == position
+    assert not writes
+    assert not errors
+
+
+def test_assets_grid_loads_progressively_and_restores(photo_playback):
+    from urllib.parse import parse_qs, urlsplit
+    page, errors = photo_playback
+    assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'Study {i}.mov',
+                   source='apple_photos', media_type='video', duration=4,
+                   context={'description': f'Study {i}'}) for i in range(1, 61)]
+    offsets = []
+    def catalog(route):
+        offset = int(parse_qs(urlsplit(route.request.url).query).get('offset', ['0'])[0])
+        offsets.append(offset)
+        route.fulfill(json={'assets': assets[offset:offset+50]})
+    page.route('**/api/assets?**', catalog)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Assets')
+    page.get_by_role('button', name='Grid browsing').click()
+    page.get_by_role('button', name='Recordings', exact=True).click()
+    page.locator('.mf-assets-grid-pages .mf-workspace-sentinel').scroll_into_view_if_needed()
+    expect(page.get_by_role('button', name='Open Study 13', exact=True)).to_be_visible()
+    assert 12 in offsets
+    page.get_by_role('button', name='Open Study 13', exact=True).scroll_into_view_if_needed()
+    primary(page, 'Home')
+    primary(page, 'Assets')
+    expect(page.get_by_role('button', name='Open Study 13', exact=True)).to_be_visible()
+    assert page.locator('.mf-assets-grid-pages .mf-tile').count() <= 48
+    assert not errors
+
+
 @pytest.mark.parametrize('device,size', [('mobile', (390, 844)), ('desktop', (1440, 900))])
 def test_workspace_review_capture(photo_playback, device, size):
     """Record real browser interactions for each workspace, using offline fixtures."""
@@ -357,6 +420,30 @@ def test_workspace_review_capture(photo_playback, device, size):
         page.wait_for_timeout(320), page.get_by_role('button', name='Minimize player').click()))
     record('assets', 'restore', lambda: (page.get_by_role('button', name='Restore player').click(),
         page.wait_for_timeout(320), page.get_by_role('button', name='Close preview').click()))
+    # A separate paged offline catalog exercises the actual grid retrieval path.
+    from urllib.parse import parse_qs, urlsplit
+    from test_visual_contracts import PHOTOS
+    photos = ('coffee', 'chelsea', 'astronaut', 'rocket', 'camera')
+    grid_assets = [dict(asset_id=f'{i+1:064x}', revision=REV, filename=f'{photos[i%5].title()} study {i//5+1}.mov',
+                        source='apple_photos', media_type='video', duration=4,
+                        context={'description': f'{photos[i%5].title()} study {i//5+1}'}) for i in range(60)]
+    def grid_catalog(route):
+        offset = int(parse_qs(urlsplit(route.request.url).query).get('offset', ['0'])[0])
+        route.fulfill(json={'assets': grid_assets[offset:offset+50]})
+    def grid_thumb(route):
+        index = int(route.request.url.split('/assets/')[1].split('/')[0], 16)-1
+        route.fulfill(json={'state': 'ready', 'quality': 'full', 'jpeg': base64.b64encode(
+            (PHOTOS / (photos[index%5]+'.jpg')).read_bytes()).decode()})
+    page.route('**/api/assets?*', grid_catalog)
+    page.route('**/api/assets/*/thumbnail?*', grid_thumb)
+    def grid_browse():
+        page.get_by_role('button', name='Grid browsing').click()
+        page.get_by_role('button', name='Recordings', exact=True).click()
+        page.locator('.mf-assets-grid-pages .mf-workspace-sentinel').scroll_into_view_if_needed()
+        page.locator('.mf-assets-grid-pages .mf-workspace-page[data-page-index="1"]').wait_for()
+    record('assets', 'grid-progressive-browse', grid_browse)
+    page.unroute('**/api/assets?*', grid_catalog)
+    page.unroute('**/api/assets/*/thumbnail?*', grid_thumb)
     def library_views():
         primary(page, 'Library')
         page.get_by_role('button', name='Kept intervals').click()
@@ -406,6 +493,14 @@ def test_workspace_review_capture(photo_playback, device, size):
     record('projects', 'switch-and-restore', lambda: (primary(page, 'Projects'),
         page.get_by_role('button', name='Edit sequence for Launch sequence').click(), primary(page, 'Projects'),
         page.get_by_role('button', name='Resume timeline · Studio studies').click()))
+    def reload_recovery():
+        page.reload()
+        page.get_by_role('button', name='Open media library').click()
+        page.locator('[data-view="media-first"]').click()
+        primary(page, 'Projects')
+        page.get_by_role('button', name='Recover · Studio studies').click()
+        expect(page.locator('#composition-builder')).to_be_visible()
+    record('projects', 'reload-recovery', reload_recovery)
     record('projects', 'prepare-delivery', lambda: (primary(page, 'Projects'),
         page.get_by_role('button', name='Resume timeline · Studio studies').wait_for(),
         open_project_delivery(page, 'Studio studies')))

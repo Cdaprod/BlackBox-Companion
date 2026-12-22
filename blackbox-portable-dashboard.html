@@ -3517,6 +3517,17 @@ function moveCompanionMedia(parent,node,before=null){
  const video=node.querySelector('video:not([hidden])'),wasPlaying=video&&!video.paused;
  parent.insertBefore(node,before);if(wasPlaying)void video.play().catch(()=>{})
 }
+// Same-tab recovery contains references and edit metadata only. Saving remains explicit.
+const editorRecoveryKey='companion.editor-recovery.v1';
+let editorRecoveryEnabled=true;
+function readEditorRecovery(){try{const a=JSON.parse(sessionStorage.getItem(editorRecoveryKey)||'[]');return Array.isArray(a)?a:[]}catch{return []}}
+function writeEditorRecovery(id,value){
+ if(!editorRecoveryEnabled)return;
+ try{const entries=readEditorRecovery().filter(x=>x.id!==id);if(value)entries.push(value);
+  if(entries.length)sessionStorage.setItem(editorRecoveryKey,JSON.stringify(entries));else sessionStorage.removeItem(editorRecoveryKey)
+ }catch{/* Storage can be unavailable or full; explicit saving remains available. */}
+}
+function clearEditorRecovery(){editorRecoveryEnabled=false;try{sessionStorage.removeItem(editorRecoveryKey)}catch{}}
 function openCompositionSource(asset,interval,poster=null,host=null,existing=null){
  const workbench=$('asset-workbench');if(!workbench)return;
  let panel=$('composition-builder');
@@ -3570,6 +3581,42 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
   let current=null,pending=null,viewer=null,frames=[],position=0,epoch=0,zoom=1,busy=false,drag=null,activeTrim=false,selectionPage=0,loadedRevision=null;
   panel.workspaceBusy=()=>busy;
   panel.hasWorkspaceContent=()=>!!loadedRevision||compositionTray.length>0;
+  panel.recoveryId=crypto.randomUUID();
+  const reference=x=>({id:x.id||null,asset_id:x.asset.asset_id,revision:x.asset.revision,
+   start:x.start,end:x.end,baseStart:x.baseStart,baseEnd:x.baseEnd});
+  panel.checkpointRecovery=()=>{
+   if(busy)return;
+   if(!loadedRevision&&!compositionTray.length&&!pending){writeEditorRecovery(panel.recoveryId,null);return}
+   writeEditorRecovery(panel.recoveryId,{id:panel.recoveryId,name:$e('.edit-project-name').value,
+    revision:loadedRevision?.revision_id||null,clips:compositionTray.map(reference),pending:pending?reference(pending):null,
+    selected:compositionTray.indexOf(current),position,zoom,left:scroll.scrollLeft});
+  };
+  let recoveryTimer=0;
+  const scheduleRecovery=()=>{clearTimeout(recoveryTimer);recoveryTimer=setTimeout(()=>panel.checkpointRecovery(),400)};
+  $e('.edit-project-name').addEventListener('input',scheduleRecovery);
+  scroll.addEventListener('scroll',scheduleRecovery,{passive:true});
+  panel.restoreRecovery=(entry,revision,clips,assets)=>{
+   if(!panel.canLoadRevision())throw Error('Close the active timeline before recovering another');
+   if(entry.revision&&(!revision||revision.revision_id!==entry.revision||revision.source_stale))throw Error('Saved revision is unavailable or stale');
+   const clipMap=new Map(clips.filter(c=>!c.stale).map(c=>[c.clip_id,c]));
+   const assetMap=new Map(assets.map(a=>[a.asset_id+':'+a.revision,a]));
+   const resolve=(s,isPending=false)=>{
+    const a=assetMap.get(s.asset_id+':'+s.revision),c=clipMap.get(s.id);
+    if(!a||a.media_type!=='video'||!Number.isFinite(a.duration)||!Number.isFinite(s.start)||!Number.isFinite(s.end)||
+     s.start<0||s.end<=s.start||s.end>a.duration||(!isPending&&(!c||c.asset_id!==s.asset_id||c.revision!==s.revision||
+      s.baseStart!==c.start||s.baseEnd!==c.end||s.start<c.start||s.end>c.end)))throw Error('A recovered source interval is unavailable or stale');
+    return {id:s.id,asset:a,name:c?.name||a.filename,start:s.start,end:s.end,baseStart:c?.start??s.start,baseEnd:c?.end??s.end,poster:null}
+   };
+   const restored=entry.clips.map(s=>resolve(s)),draft=entry.pending?resolve(entry.pending,true):null;
+   if(!restored.length&&!draft&&!revision)throw Error('Recovery is empty');
+   panel.recoveryId=entry.id;loadedRevision=revision||null;resetHistory();compositionTray.push(...restored);
+   $e('.edit-project-name').value=String(entry.name||'My composition').slice(0,120);
+   captionReview.hidden=!revision?.content?.captions?.length;closeRevision.hidden=!revision;captionConfirm.checked=false;
+   zoom=clamp(Number(entry.zoom)||1,1,8);
+   if(draft)select(draft,true);else if(restored.length)select(restored[clamp(Number(entry.selected)||0,0,restored.length-1)]);
+   if(chosen()){position=clamp(Number(entry.position)||chosen().start,chosen().start,chosen().end);showPosition()}
+   paintTrack();scroll.scrollLeft=Math.max(0,Number(entry.left)||0);status('Local edits recovered · save explicitly to create a revision');
+  };
   const captionReview=el('label','edit-caption-review');captionReview.hidden=true;
   const captionConfirm=document.createElement('input');captionConfirm.type='checkbox';
   captionReview.append(captionConfirm,document.createTextNode(' I reviewed caption timing for this revision'));
@@ -3720,6 +3767,7 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
    $e('.edit-time').textContent=pending?'Source '+fmt(position):fmt(range.start+p)+' / '+fmt(total());
   }
   function paintTrack(){
+   scheduleRecovery();
    track.replaceChildren();ruler.replaceChildren();
    selectionPage=clamp(selectionPage,0,Math.max(0,Math.ceil(compositionTray.length/pageSize)-1));
    const range=pageRange(),t=range.span;
@@ -5464,7 +5512,7 @@ async function establishOperatorSession(path,body){
   companionAuthorized=false;showStage('signin');
   throw Error(e.status===401?'Your password was accepted, but the session cookie was not retained. Allow cookies for this HTTPS site, then try again.':'Your password was accepted, but session verification failed. Check the connection and try again.')
  }
- companionAuthorized=true;initialLanding=true;
+ editorRecoveryEnabled=true;companionAuthorized=true;initialLanding=true;
  const result=await refreshPortal();
  if(!result)throw Error('Sign-in could not finish. Verify cookies and the server connection, then try again.');
  return result
@@ -5474,7 +5522,7 @@ $('open-media-library').onclick=()=>{settingsMode=true;showApp();switchView('ass
 $('sync-browse-cached').onclick=()=>{settingsMode=true;showApp();switchView('portfolio')};
 $('operator-form').onsubmit=async e=>{e.preventDefault();if(authSubmitting)return;clearError();const b=$('operator-login');b.disabled=true;authSubmitting=true;try{await establishOperatorSession('/auth/operator/login',{password:$('operator-password').value});$('operator-password').value=''}catch(e){showError(e.message)}finally{b.disabled=false;authSubmitting=false}};
 $('enroll-form').onsubmit=async e=>{e.preventDefault();clearError();if($('enroll-password').value!==$('enroll-confirm').value){showError('The passwords do not match.');return}try{await establishOperatorSession('/auth/operator/enroll',{token:setupToken,password:$('enroll-password').value});setupToken='';$('enroll-password').value='';$('enroll-confirm').value=''}catch(e){showError(e.message)}};
-$('operator-logout').onclick=async()=>{authSubmitting=true;try{if(polling)await polling;await requestBridge('/auth/operator/logout',{method:'POST'})}finally{authSubmitting=false;companionAuthorized=false;initialLanding=true;settingsMode=false;$('inventory-results').textContent='';clearError();showStage('signin')}};
+$('operator-logout').onclick=async()=>{authSubmitting=true;try{if(polling)await polling;await requestBridge('/auth/operator/logout',{method:'POST'})}finally{clearEditorRecovery();authSubmitting=false;companionAuthorized=false;initialLanding=true;settingsMode=false;$('inventory-results').textContent='';clearError();showStage('signin')}};
 $('portal-login').onclick=openLogin;$('settings-reconnect').onclick=openLogin;
 $('portal-sync').onclick=()=>portalAction('/api/portal/sync');$('retry-sync').onclick=()=>portalAction('/api/portal/sync');
 $('onboarding-settings').onclick=()=>{settingsMode=true;showApp();switchView('account')};
@@ -6086,6 +6134,7 @@ const MediaFirst=(()=>{
  }
  function parkComposer(){
   if(composePanel&&composePanel.parentElement!==$('asset-workbench')){
+   composePanel.checkpointRecovery?.();
    const key=composePanel.workspaceKey||activeWorkspaceKey||'local:'+crypto.randomUUID();
    composePanel.workspaceKey=key;
    composePanel.disposeInstruments?.();composePanel.disposeSpatialLayout?.();composePanel.mediaSurfaceObserver?.disconnect();composePanel.querySelector('.edit-viewer-card')?.companionTransport?.dispose();
@@ -6093,6 +6142,23 @@ const MediaFirst=(()=>{
    composePanel.remove();editorWorkspaces.set(key,composePanel);composePanel=null;
    activeWorkspaceKey=key
   }
+ }
+ window.addEventListener('pagehide',()=>{
+  composePanel?.checkpointRecovery?.();for(const panel of editorWorkspaces.values())panel.checkpointRecovery?.()
+ });
+ let pendingRecovery=null;
+ async function recoverWorkspace(entry,message){
+  const g=epoch;message.textContent='Checking recovery references…';
+  try{
+   const refs=[...(entry.clips||[]),...(entry.pending?[entry.pending]:[])];
+   const ids=[...new Set(refs.map(s=>s.asset_id))];
+   if(!ids.every(assetId)||!refs.every(s=>assetHex(s.revision))||entry.revision&&!assetHex(entry.revision))throw Error('Invalid recovery references');
+   const [clips,revision]=await Promise.all([requestBridge('/api/media/clips'),entry.revision?requestBridge('/api/media/compositions/'+entry.revision):null]);
+   const assets=[];
+   for(let i=0;i<ids.length;i+=16){const r=await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.slice(i,i+16).join(',')));assets.push(...(r.assets||[]))}
+   if(g!==epoch)return;
+   pendingRecovery={entry,revision,clips:clips.clips||[],assets};go('compose')
+  }catch(e){if(g===epoch)message.textContent='Recovery unavailable · '+e.message}
  }
  function resumeWorkspace(host,key=activeWorkspaceKey){
   const panel=editorWorkspaces.get(key);if(!panel)return false;
@@ -6902,6 +6968,17 @@ const MediaFirst=(()=>{
     session.append(el('strong','',name),el('small','mf-muted','Open editing session'));resume.append(session)
    }section.append(resume)
   }
+  const recoveredIds=new Set([...editorWorkspaces.values()].map(p=>p.recoveryId));
+  const recovery=readEditorRecovery().filter(e=>e.id&&!recoveredIds.has(e.id)&&Array.isArray(e.clips));
+  if(recovery.length){
+   const sectionRecovery=el('div','mf-studio-sessions');sectionRecovery.append(el('h2','','Recover local edits'));
+   for(const entry of recovery){
+    const row=el('div','mf-session-object'),message=el('small','mf-muted');message.setAttribute('role','status');
+    row.append(button('Recover · '+(entry.name||'Untitled timeline'),()=>void recoverWorkspace(entry,message),'mf-link'),
+     button('Discard recovery',()=>{if(confirm('Discard this local recovery?')){writeEditorRecovery(entry.id,null);row.remove()}},'mf-link'),message);
+    sectionRecovery.append(row)
+   }section.append(sectionRecovery)
+  }
   section.append(el('h2','','Saved productions'));
   const host=el('div','mf-studio-list');section.append(host);
   progressiveWorkspace(host,'projects',i=>assetPage('compilations',i,8),rows=>rows.map(a=>{
@@ -7232,20 +7309,15 @@ const MediaFirst=(()=>{
     const grid=el('div','mf-grid');for(const a of rows)mount(grid,a);return [grid]
    },{estimate:700});
   }else{
-   const grid=el('div','mf-grid'),info=status(browser,'Loading assets…');browser.append(grid);
-   try{
-    const selectedKinds=contextual?[assetKind==='all'?'recordings':assetKind]:assetKind==='all'?['recordings','compilations','kept']:[assetKind];
-    const results=contextual&&relatedRows?[{rows:relatedRows.slice(page*12,page*12+12).map(sourceObject),more:relatedRows.length>(page+1)*12}]:
-     await Promise.all(selectedKinds.map(k=>assetPage(k,page,assetKind==='all'&&!contextual?(k==='recordings'?6:3):12,query,assetSearch)));
-    if(!alive())return;
-    const rows=results.flatMap(r=>r.rows);info.textContent=assetKind.startsWith('rail:')&&railDefinition(assetKind.slice(5))?.concept?
-     rows.length+' ranked matches on this page · search limited to 50 hits':contextual&&assetKind==='kept'?
-     rows.length+' saved '+(rows.length===1?'interval':'intervals')+' on this page':rows.length+' assets on this page';
-    for(const a of rows)mount(grid,a);
-    if(!rows.length)status(grid,contextual?'No matching footage. Try another search or open the legacy library.':'No matching current assets in this context.');
-    const nav=el('div','mf-pager'),prev=button('Previous',()=>changeAssets(()=>page--)),next=button('Next',()=>changeAssets(()=>page++));
-    prev.disabled=page===0;next.disabled=!results.some(r=>r.more);nav.append(prev,el('span','',String(page+1)),next);browser.append(nav)
-   }catch(e){if(alive())info.textContent='Assets unavailable · '+e.message}
+   const info=status(browser,'Loading assets…'),host=el('div','mf-assets-grid-pages');browser.append(host);
+   const kinds=assetKind==='all'?['recordings','compilations','kept']:[assetKind];
+   progressiveWorkspace(host,JSON.stringify(['assets-grid',assetKind,query,assetSearch,orientation]),async i=>{
+    const results=await Promise.all(kinds.map(k=>assetPage(k,i,assetKind==='all'?(k==='recordings'?6:3):12,query,assetSearch)));
+    const rows=results.flatMap(r=>r.rows);
+    if(!i&&alive())info.textContent=!rows.length?'No matching current assets in this context.':
+     assetKind.startsWith('rail:')&&railDefinition(assetKind.slice(5))?.concept?'Ranked matches · search limited to 50 hits':'Assets';
+    return {rows,more:results.some(r=>r.more)}
+   },rows=>{const grid=el('div','mf-grid');for(const a of rows)mount(grid,a);return [grid]},{estimate:650})
   }
   if(!alive())return;
   const bar=el('div','mf-pager mf-pick-bar');bar.hidden=!picks.size;
@@ -7461,8 +7533,13 @@ const MediaFirst=(()=>{
   const explicit=resumeWorkspaceKey;resumeWorkspaceKey=null;
   if(newWorkspaceRequested){newWorkspaceRequested=false;activeWorkspaceKey=null;openCompositionSource(null,null,null,host);composePanel=$('composition-builder')}
   else if(explicit){if(!resumeWorkspace(host,explicit))status(host,'Timeline no longer available')}
-  else if(!pendingRevision)resumeWorkspace(host);
-  if(pendingRevision){
+  else if(!pendingRevision&&!pendingRecovery)resumeWorkspace(host);
+  if(pendingRecovery){
+   const {entry,revision,clips,assets}=pendingRecovery;pendingRecovery=null;
+   openCompositionSource(null,null,null,host);composePanel=$('composition-builder');
+   activeWorkspaceKey='recovery:'+entry.id;composePanel.workspaceKey=activeWorkspaceKey;composePanel.workspaceRevision=entry.revision;
+   try{composePanel.restoreRecovery(entry,revision,clips,assets)}catch(e){status(host,'Recovery unavailable · '+e.message)}
+  }else if(pendingRevision){
    const {c,clips,assets}=pendingRevision;pendingRevision=null;
    openCompositionSource(null,null,null,host);composePanel=$('composition-builder');
    activeWorkspaceKey='revision:'+c.revision_id;composePanel.workspaceKey=activeWorkspaceKey;composePanel.workspaceRevision=c.revision_id;

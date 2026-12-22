@@ -16,10 +16,10 @@ from package_visual_review import ROOT, git, digest, REVIEW_FPS, REVIEW_SECONDS,
 
 SCENES = {
     'home': ['home-overview', 'creative-intent', 'library-entry', 'resume-project'],
-    'assets': ['spatial-browse', 'rail-navigation', 'preview-and-dock', 'restore'],
+    'assets': ['spatial-browse', 'rail-navigation', 'preview-and-dock', 'restore', 'grid-progressive-browse'],
     'library': ['library-overview', 'curated-references', 'return-to-media', 'return-to-timeline'],
     'projects': ['projects-overview', 'open-revision', 'scrub-split-reorder-zoom', 'trim-and-insert',
-                 'switch-and-restore', 'prepare-delivery'],
+                 'switch-and-restore', 'reload-recovery', 'prepare-delivery'],
     'portfolio': ['portfolio-overview', 'inventory-search', 'local-lifecycle', 'delivery-handoff'],
 }
 SIZES = {'mobile': (390, 844), 'desktop': (1440, 900)}
