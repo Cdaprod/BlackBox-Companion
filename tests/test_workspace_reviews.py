@@ -50,7 +50,7 @@ def project_fixture(page):
 
 def primary(page, name):
     nav = page.locator('.mf-app-nav')
-    if not nav.is_visible() and page.locator('#view-media-first[data-stage=compose]').is_visible():
+    if not nav.is_visible() and not page.get_by_label('Open workspace menu').is_visible():
         page.get_by_role('button', name='Go back').click()
     if not nav.is_visible():
         page.get_by_label('Open workspace menu').click()
