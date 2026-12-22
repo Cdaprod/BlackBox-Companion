@@ -832,6 +832,21 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
  #view-media-first .mf-app-nav{position:fixed;z-index:35;inset:auto 0 0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;background:#141817;border:0;border-top:1px solid var(--mf-line);margin:0;padding:5px 4px max(5px,env(safe-area-inset-bottom))}
  #view-media-first .mf-app-nav button{flex-direction:column;gap:2px;padding:4px 0;font-size:.7rem;min-width:0}
 }
+/* Mobile workspace owns the viewport; only its content scrolls. */
+@media (max-width:600px), (max-width:900px) and (pointer:coarse){
+ html:has(#view-media-first:not(.hidden):not([hidden])),
+ body:has(#view-media-first:not(.hidden):not([hidden])){overflow:hidden;overscroll-behavior:none}
+ #view-media-first:not(.hidden):not([hidden]){
+  position:fixed;inset:0;width:100%;height:100vh;height:100dvh;max-width:none;margin:0;
+  box-sizing:border-box;overflow-x:hidden;overflow-y:auto;overscroll-behavior-y:contain;
+  -webkit-overflow-scrolling:touch;scrollbar-width:none;background:#141817;
+  padding:env(safe-area-inset-top) max(12px,env(safe-area-inset-right)) max(12px,env(safe-area-inset-bottom)) max(12px,env(safe-area-inset-left))
+ }
+ #view-media-first.mf-has-nav:not(.hidden):not([hidden]){padding-bottom:calc(64px + env(safe-area-inset-bottom));scroll-padding-bottom:calc(64px + env(safe-area-inset-bottom))}
+ #view-media-first .mf-app-nav{position:fixed;z-index:35;inset:auto 0 0;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:0;background:#141817;border:0;border-top:1px solid var(--mf-line);margin:0;padding:5px max(4px,env(safe-area-inset-right)) max(5px,env(safe-area-inset-bottom)) max(4px,env(safe-area-inset-left))}
+ #view-media-first .mf-app-nav[hidden]{display:none!important}
+ #view-media-first .mf-app-nav button{flex-direction:column;gap:2px;padding:4px 0;font-size:.7rem;min-width:0}
+}
 /* Dense catalog: preview state never participates in layout. */
 #view-media-first .mf-asset-rail{margin:12px 0 14px;min-width:0}
 #view-media-first .mf-asset-rail[data-loading=true]{visibility:hidden;min-height:clamp(130px,17vw,210px)}
@@ -1573,12 +1588,13 @@ async function photoPoster(assetId,revision){
  const task=(async()=>{
   const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),10000);let response;
   try{
-   if(/^[a-f0-9]{32}$/.test(assetId)){
-    const r=await fetch(bridgeConfig().url+'/api/media/library/thumbnail/'+assetId+'?revision='+encodeURIComponent(revision),{credentials:'same-origin',signal:controller.signal});
-    if(r.status!==200)return {state:r.headers.get('X-Thumbnail-State')||'unavailable'};
-    const blob=await r.blob(),data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob)});
-    response={state:'ready',jpeg:String(data).split(',')[1],quality:'library'}
-   }else response=await requestBridge('/api/assets/'+assetId+'/thumbnail?revision='+encodeURIComponent(revision),{signal:controller.signal})
+   const path=/^[a-f0-9]{32}$/.test(assetId)?'/api/media/library/thumbnail/':'/api/assets/';
+   const suffix=path==='/api/assets/'?'/thumbnail':'';
+   const r=await fetch(bridgeConfig().url+path+encodeURIComponent(assetId)+suffix+'?revision='+encodeURIComponent(revision),{credentials:'same-origin',signal:controller.signal});
+   if(r.status!==200)return {state:r.headers.get('X-Thumbnail-State')||'unavailable'};
+   const blob=await r.blob();if(!blob.type.startsWith('image/'))return {state:'unavailable'};
+   const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob)});
+   response={state:'ready',jpeg:String(data).split(',')[1],quality:'library'}
   }finally{clearTimeout(timeout)}
   if(response.state==='ready'&&typeof response.jpeg==='string'){
    photoPosterCache.delete(key);photoPosterCache.set(key,{jpeg:response.jpeg,width:response.width,height:response.height,quality:response.quality,at:Date.now()});
@@ -5749,6 +5765,9 @@ function companionMediaSurface(surface,{video=null,bounds=()=>null,start=null,se
 }
 const MediaFirst=(()=>{
  const root=$('view-media-first'),content=$('mf-content'),nav=$('mf-nav');
+ const workspaceScroller=()=>matchMedia('(max-width: 600px), (max-width: 900px) and (pointer: coarse)').matches?root:window;
+ const workspaceScrollTop=()=>workspaceScroller()===root?root.scrollTop:window.scrollY;
+ const scrollWorkspaceTo=options=>workspaceScroller().scrollTo(options);
  const picks=new Map(),reviewRanges=new Map();let reviewQueue=[],queueIndex=0,cardSlots=new Map(),relatedRows=null,pendingReview=false,category='all';
  let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,pendingRevision=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
@@ -5909,13 +5928,14 @@ const MediaFirst=(()=>{
   while(recentAssets.size>24)recentAssets.delete(recentAssets.keys().next().value)
  }
  function launchRelatedAssets(a){
-  if(!assetId(a?.asset_id)||!assetHex(a.revision))return;
+  if(!assetId(a?.asset_id)||!assetRevision(a.revision))return;
   if(assetsActive&&assetSurface==='assets'&&stage==='discover')rememberAssetBrowse();
   relatedAssetSeed={asset_id:a.asset_id,revision:a.revision,name:a.filename||'selected footage'};
   assetsActive=true;assetSurface='assets';assetMode='spatial';assetKind='all';query='';page=0;
   assetCache.clear();go('discover')
  }
  const assetHex=x=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
+ const assetRevision=x=>typeof x==='string'&&x.trim().length>0&&x.length<=200;
  const assetId=x=>typeof x==='string'&&/^(?:[a-f0-9]{32}|[a-f0-9]{64})$/.test(x);
  const timedCoverage=o=>['evidence_interval','sampled_frames','ordered_sampled_frames','continuous_interval','operator_attestation','recognized_words'].includes(o?.coverage)&&
   Number.isFinite(o.start_seconds)&&Number.isFinite(o.end_seconds)&&o.start_seconds>=0&&o.end_seconds>o.start_seconds;
@@ -5926,7 +5946,7 @@ const MediaFirst=(()=>{
   name:c.name||'Saved production',parent_revision:c.parent_revision,draft_id:c.draft_id,
   duration:(c.content?.duration||0)/1e6,
   durationUs:c.content?.duration,timeline:c.content?.timeline,audio:c.content?.audio,captions:c.content?.captions,
-  source_stale:!!c.source_stale,sources:[...new Map((c.content?.timeline||[]).map(s=>[s.source?.asset_id,s.source])).values()].filter(s=>assetId(s?.asset_id)&&assetHex(s.revision)),job});
+  source_stale:!!c.source_stale,sources:[...new Map((c.content?.timeline||[]).map(s=>[s.source?.asset_id,s.source])).values()].filter(s=>assetId(s?.asset_id)&&assetRevision(s.revision)),job});
  async function assetCatalog(path,key){
   if(!assetCache.has(key)){
    if(assetCache.size>=12)assetCache.delete(assetCache.keys().next().value);
@@ -5988,10 +6008,10 @@ const MediaFirst=(()=>{
   if(kind==='library'){
    if(term){
     const r=await requestBridge('/api/assets?media_type=all&query='+encodeURIComponent(term)+'&offset='+index*size);
-    return {rows:(r.assets||[]).slice(0,size).filter(a=>assetId(a.asset_id)&&assetHex(a.revision)).map(sourceObject),more:(r.assets||[]).length>size}
+    return {rows:(r.assets||[]).slice(0,size).filter(a=>assetId(a.asset_id)&&assetRevision(a.revision)).map(sourceObject),more:(r.assets||[]).length>size}
    }
    const r=await requestBridge('/api/media/library/index?offset='+index*size+'&limit='+size+'&media_type=all');
-   const refs=(r.items||[]).filter(a=>assetId(a.asset_id)&&assetHex(a.revision)),ids=refs.map(a=>a.asset_id);
+   const refs=(r.items||[]).filter(a=>assetId(a.asset_id)&&assetRevision(a.revision)),ids=refs.map(a=>a.asset_id);
    const ctx=ids.length?await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.join(','))):{assets:[]};
    return {rows:refs.flatMap(a=>{const current=(ctx.assets||[]).find(c=>c.asset_id===a.asset_id&&c.revision===a.revision);
     return current?[sourceObject(current)]:[]}),more:(index+1)*size<r.total}
@@ -6012,7 +6032,7 @@ const MediaFirst=(()=>{
     const r=await requestBridge('/api/assets?media_type=video&query=&offset='+index*size);
     rows=(r.assets||[]).slice(0,size).map(sourceObject);more=(r.assets||[]).length>size
    }
-   return {rows:rows.filter(a=>assetId(a.asset_id)&&assetHex(a.revision)),more}
+   return {rows:rows.filter(a=>assetId(a.asset_id)&&assetRevision(a.revision)),more}
   }
   if(kind.startsWith('topic:')||kind.startsWith('suggested:')){
    const suggested=kind.startsWith('suggested:'),topic=kind.slice(suggested?10:6);
@@ -6020,7 +6040,7 @@ const MediaFirst=(()=>{
     assetCatalog('/api/media/clips','clips'),
     assetCatalog('/api/media/compositions','compositions')]);
    const clips=(suggested?saved.suggestions||[]:saved.clips||[]).filter(c=>c.stale===false&&String(c.review_topic||'').trim().toLowerCase()===topic&&
-    assetId(c.asset_id)&&assetHex(c.revision)&&Number.isFinite(c.start)&&c.end>c.start);
+    assetId(c.asset_id)&&assetRevision(c.revision)&&Number.isFinite(c.start)&&c.end>c.start);
    const refs=[...new Map(clips.map(c=>[c.asset_id+':'+c.revision,c])).values()]
     .sort((a,b)=>(a.asset_id+':'+a.revision).localeCompare(b.asset_id+':'+b.revision));
    const keys=new Set(refs.map(c=>c.asset_id+':'+c.revision));
@@ -6152,7 +6172,7 @@ const MediaFirst=(()=>{
   try{
    const refs=[...(entry.clips||[]),...(entry.pending?[entry.pending]:[])];
    const ids=[...new Set(refs.map(s=>s.asset_id))];
-   if(!ids.every(assetId)||!refs.every(s=>assetHex(s.revision))||entry.revision&&!assetHex(entry.revision))throw Error('Invalid recovery references');
+   if(!ids.every(assetId)||!refs.every(s=>assetRevision(s.revision))||entry.revision&&!assetHex(entry.revision))throw Error('Invalid recovery references');
    const [clips,revision]=await Promise.all([requestBridge('/api/media/clips'),entry.revision?requestBridge('/api/media/compositions/'+entry.revision):null]);
    const assets=[];
    for(let i=0;i<ids.length;i+=16){const r=await requestBridge('/api/media/card-context?asset_ids='+encodeURIComponent(ids.slice(i,i+16).join(',')));assets.push(...(r.assets||[]))}
@@ -6268,15 +6288,24 @@ const MediaFirst=(()=>{
   const temporary=card?.closest('[data-queue-temp]');if(temporary){resetMediaCollection(temporary);temporary.remove()}
   for(const [node,wasHidden] of discoveryNodes)node.hidden=wasHidden;
   stage='discover';epoch++;chrome(stage);
-  window.scrollTo({top:discoveryScroll,behavior:'instant'});card?.closest('.mf-tile')?.querySelector('.media-visual[role=button]')?.focus({preventScroll:true})
+  scrollWorkspaceTo({top:discoveryScroll,behavior:'instant'});card?.closest('.mf-tile')?.querySelector('.media-visual[role=button]')?.focus({preventScroll:true})
  }
  const pickKey=a=>[a.asset_id,a.revision,a.observation?.start_seconds??'',a.observation?.end_seconds??''].join(':');
  const posterQueue=[];let posterWorkers=0;
  function drainAssetPosters(){
   while(posterWorkers<3&&posterQueue.length){
-   const {card,img,a}=posterQueue.shift();if(!card.isConnected)continue;
+   const {card,img,a,attempt=0}=posterQueue.shift();if(!card.isConnected)continue;
    posterWorkers++;void photoPoster(a.asset_id,a.revision).then(p=>{
-    if(card.isConnected&&p.state==='ready'&&p.jpeg){img.src='data:image/jpeg;base64,'+p.jpeg;img.hidden=false}
+    if(!card.isConnected)return;
+    if(p.state==='ready'&&p.jpeg){img.src='data:image/jpeg;base64,'+p.jpeg;img.hidden=false}
+    else if(['queued','claimed','capacity','pending'].includes(p.state)&&attempt<4){
+     setTimeout(()=>{
+      if(!card.isConnected||!img.hidden)return;
+      const r=card.getBoundingClientRect();
+      if(r.bottom<0||r.top>innerHeight||r.right<0||r.left>innerWidth){assetPosterObserver.observe(card);return}
+      posterQueue.push({card,img,a,attempt:attempt+1});drainAssetPosters()
+     },[2000,5000,12000,25000][attempt])
+    }
    }).catch(()=>{}).finally(()=>{posterWorkers--;drainAssetPosters()})
   }
  }
@@ -6451,7 +6480,7 @@ const MediaFirst=(()=>{
   menu.addEventListener('toggle',e=>actionsButton.setAttribute('aria-expanded',String(e.newState==='open')));
   for(const [label,fn] of actions)menu.append(button(label,()=>{if(label==='Review interval'||label==='Add to project'){handoffReview(a,card);return}closeAssetOverlay();fn()},'mf-button'));
   if(tile.closest('.mf-catalog-artwork')){
-   if(assetId(a.asset_id)&&assetHex(a.revision))
+   if(assetId(a.asset_id)&&assetRevision(a.revision))
     menu.append(button('Find related footage',()=>{closeAssetOverlay();launchRelatedAssets(a)},'mf-button'));
    menu.append(button('Inspect source evidence',()=>{
     menu.hidePopover();
@@ -6857,11 +6886,11 @@ const MediaFirst=(()=>{
   chrome(next);root.querySelector('.mf-menu').open=false;
   if(next==='home')home();else if(next==='discover')void discover();
   else if(next==='portfolio')portfolio();else if(next==='review')review();else if(next==='compose')compose();else if(next==='project')project();else if(next==='deliver')void deliver();else if(next==='keeps')void keeps();
-  window.scrollTo({top:0,behavior:'instant'})
+  scrollWorkspaceTo({top:0,behavior:'instant'})
  }
  function assetPositionKey(){return [assetSurface,assetMode,assetKind,query,assetSearch,page].join('|')}
  function rememberAssetBrowse(){
-  const key=assetPositionKey();assetPositions.set(key,window.scrollY);
+  const key=assetPositionKey();assetPositions.set(key,workspaceScrollTop());
   if(assetMode==='spatial'){
    const anchor=[...content.querySelectorAll('.mf-asset-rail:not([hidden])')]
     .find(n=>!n.dataset.loading&&n.getBoundingClientRect().bottom>0&&n.getBoundingClientRect().top<innerHeight);
@@ -6943,15 +6972,15 @@ const MediaFirst=(()=>{
    finally{busy=false}
   }
   observer.observe(sentinel);
-  const onScroll=()=>{saved.top=window.scrollY};window.addEventListener('scroll',onScroll,{passive:true});
+  const onScroll=()=>{saved.top=workspaceScrollTop()};root.addEventListener('scroll',onScroll,{passive:true});window.addEventListener('scroll',onScroll,{passive:true});
   const cleanup=new MutationObserver(()=>{
    if(host.isConnected&&host.closest('#view-media-first'))return;dispose()
   });
-  function dispose(){disposed=true;observer.disconnect();cleanup.disconnect();window.removeEventListener('scroll',onScroll)}
+  function dispose(){disposed=true;observer.disconnect();cleanup.disconnect();root.removeEventListener('scroll',onScroll);window.removeEventListener('scroll',onScroll)}
   host._disposeWorkspace=dispose;cleanup.observe(content,{childList:true});
   const restoreTop=saved.top,target=saved.pages;
   void (async()=>{for(let i=0;i<target&&more&&!disposed;i++){await append();if(!pages.length)break}
-   if(!disposed&&restoreTop)requestAnimationFrame(()=>window.scrollTo({top:restoreTop,behavior:'instant'}))
+   if(!disposed&&restoreTop)requestAnimationFrame(()=>scrollWorkspaceTo({top:restoreTop,behavior:'instant'}))
   })()
  }
  function projectWorkspace(){
@@ -6995,7 +7024,7 @@ const MediaFirst=(()=>{
    const strip=button('',open,'mf-studio-strip');strip.setAttribute('aria-label','Edit sequence for '+a.name);
    for(const segment of (a.timeline||[]).slice(0,12)){
     const n=el('span','mf-studio-frame');n.title=segment.source?.filename||segment.source?.asset_id||'Clip';
-    if(assetId(segment.source?.asset_id)&&assetHex(segment.source?.revision)){
+    if(assetId(segment.source?.asset_id)&&assetRevision(segment.source?.revision)){
      const img=el('img');img.alt='';img.hidden=true;n.append(img);
      n.assetPoster={img,a:segment.source};assetPosterObserver.observe(n)
     }
@@ -7146,10 +7175,10 @@ const MediaFirst=(()=>{
    if(section){
     Promise.resolve(section.loadRail?.()).then(()=>requestAnimationFrame(()=>{
      if(!alive())return;
-     const top=section.hidden?assetPositions.get(key)||0:window.scrollY+section.getBoundingClientRect().top-anchor.top;
-     window.scrollTo({top,behavior:'instant'})
+     const top=section.hidden?assetPositions.get(key)||0:workspaceScrollTop()+section.getBoundingClientRect().top-anchor.top;
+     scrollWorkspaceTo({top,behavior:'instant'})
     }));
-   }else requestAnimationFrame(()=>{if(alive())window.scrollTo({top:assetPositions.get(key)||0,behavior:'instant'})})
+   }else requestAnimationFrame(()=>{if(alive())scrollWorkspaceTo({top:assetPositions.get(key)||0,behavior:'instant'})})
   }
   const spatial=assetMode==='spatial'&&assetKind==='all'&&!query;
   if(spatial){
@@ -7428,7 +7457,7 @@ const MediaFirst=(()=>{
  async function discover(){await renderAssets()}
  function openReview(a,card,host,queued=false){
   if(!queued){reviewQueue=[a];queueIndex=0}
-  discoveryScroll=window.scrollY;selected=a;reviewCard=card;selectedPoster=card.querySelector('.media-visual img')?.getAttribute('src')||null;origin=document.createComment('Return to discovery slot');card.before(origin);
+  discoveryScroll=workspaceScrollTop();selected=a;reviewCard=card;selectedPoster=card.querySelector('.media-visual img')?.getAttribute('src')||null;origin=document.createComment('Return to discovery slot');card.before(origin);
   const o=a.observation,total=Number(a.duration);
   const temporal=timedCoverage(o)&&o.end_seconds<=total;
   selection={...(reviewRanges.get(pickKey(a))||{start:temporal?o.start_seconds:0,end:temporal?o.end_seconds:Math.min(total||0,30)})};
