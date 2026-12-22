@@ -1,0 +1,30 @@
+# Production overlay for compose.yaml. No credentials belong in this file.
+services:
+  caddy:
+    image: ${COMPANION_DASHBOARD_IMAGE:?set a revision-bound dashboard image}
+    pull_policy: never
+  blackbox-bridge:
+    image: ${COMPANION_BRIDGE_IMAGE:?set a revision-bound bridge image}
+    pull_policy: never
+    environment:
+      COMPANION_RENDER_OUTPUT_ROOT: /dev/shm/companion-render-outputs
+      COMPANION_RENDER_SOURCE_ROOT: /dev/shm/companion-render-sources
+      MEDIA_ADAPTIVE_ADMISSION: "1"
+      MEDIA_ANALYSIS_CONCURRENCY: "2"
+      MEDIA_HISTORICAL_SHORT_SEMANTICS: "1"
+      MEDIA_INDEPENDENT_SEMANTICS: "1"
+      MEDIA_INTELLIGENCE_MANIFEST: "1"
+      MEDIA_MANIFEST_SEMANTIC_PRIORITY: "1"
+      MEDIA_MOTION_PROBES: "1"
+      MEDIA_PREPARED_BUDGET_BYTES: "2684354560"
+      MEDIA_PREPARED_CAPTION_INFERENCE: "1"
+      MEDIA_QUERY_CACHE: "1"
+      MEDIA_SAMPLED_EVENTS: "1"
+      MEDIA_SERIAL_BACKGROUND_MODELS: "1"
+      MEDIA_SHARED_SHORT_SEMANTICS: "1"
+      MEDIA_STRICT_FRAME_EVIDENCE: "1"
+      MEDIA_VECTOR_GAP_PRIORITY: "1"
+      MEDIA_VIDEO_SEQUENCES: "1"
+      MEDIA_VISION_KEEP_ALIVE: 30s
+      MEDIA_VISUAL_MICROBATCH: "1"
+      NATIVE_INTELLIGENCE_INSPECTION: "1"

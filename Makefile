@@ -20,3 +20,20 @@ desktop-host:
 # Validation only; apply via existing guarded controller deployment.
 remote-config:
 	@host="$$( $(MAKE) --no-print-directory -s desktop-host )"; COMPANION_DESKTOP_HOST="$$host" $(COMPOSE) -f bridge/compose.yaml -f bridge/compose.remote-inference.yaml config --quiet
+
+# Explicit release operations; none run as part of the default target.
+RELEASE_REF ?= origin/frontend/media-first-product-migration
+ROLLBACK_RECEIPT ?=
+.PHONY: release-build release-audit release-archive release-snapshot deploy rollback
+release-build:
+	$(PYTHON) bridge/deploy.py build --ref "$(RELEASE_REF)"
+release-audit:
+	$(PYTHON) bridge/deploy.py audit
+release-archive:
+	$(PYTHON) bridge/deploy.py archive
+release-snapshot:
+	$(PYTHON) bridge/deploy.py snapshot
+deploy:
+	$(PYTHON) bridge/deploy.py deploy --ref "$(RELEASE_REF)"
+rollback:
+	$(PYTHON) bridge/deploy.py rollback --receipt "$(ROLLBACK_RECEIPT)"
