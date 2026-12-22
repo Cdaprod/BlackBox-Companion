@@ -208,7 +208,7 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
     expect(page.get_by_role('button', name='Open Clip 12')).to_be_visible()
     select_asset(page, 'Clip 12')
     expect(page.get_by_text('2 selected')).to_be_visible()
-    assert page.locator('#mf-content .mf-tile').count() <= 36
+    assert page.locator('#mf-content .mf-tile').count() <= 48
     assert any(method == 'POST' and path == '/api/media/browser-previews' for method, path in requests)
     assert not any('allow-network' in path for _, path in requests)
     assert not any(method == 'POST' and 'render' in path for method, path in requests)

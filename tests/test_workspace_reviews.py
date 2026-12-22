@@ -42,8 +42,14 @@ def project_fixture(page, review=False):
     page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': projects}))
     by_revision = {c['revision_id']: c for c in projects}
     page.route('**/api/media/compositions/*', lambda r: r.fulfill(json=by_revision[r.request.url.rsplit('/', 1)[-1]]))
-    page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}) if r.request.method=='GET'
-               else r.fulfill(json={'clip_id': f'{99:064x}'}))
+    def clip_route(route):
+        if route.request.method == 'GET':
+            route.fulfill(json={'clips': clips})
+        else:
+            clip = dict(**route.request.post_data_json, clip_id=f'{99+len(clips):064x}')
+            clips.append(clip)
+            route.fulfill(json=clip)
+    page.route('**/api/media/clips', clip_route)
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
     if review:
         from urllib.parse import parse_qs, urlsplit
@@ -502,6 +508,7 @@ def test_workspace_review_capture(photo_playback, device, size):
         primary(page, 'Projects')
         page.get_by_role('button', name='Recover · Studio studies').click()
         expect(page.locator('#composition-builder')).to_be_visible()
+        expect(page.locator('#composition-builder .edit-status')).to_contain_text('Local edits recovered')
     record('projects', 'reload-recovery', reload_recovery)
     record('projects', 'prepare-delivery', lambda: (primary(page, 'Projects'),
         page.get_by_role('button', name='Resume timeline · Studio studies').wait_for(),

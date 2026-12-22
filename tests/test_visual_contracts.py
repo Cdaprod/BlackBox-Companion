@@ -116,6 +116,8 @@ def photo_snapshot(page, device, name):
 
 def test_populated_surfaces(photo_surface):
     page, errors = photo_surface
+    # Each viewport is an independent visual baseline, not a resumed editing session.
+    page.add_init_script("sessionStorage.removeItem('companion.editor-recovery.v1')")
     for device, size in [('mobile', (390, 844)), ('desktop', (1440, 900))]:
         page.set_viewport_size(dict(width=size[0], height=size[1]))
         page.goto('https://companion.test/')
@@ -168,8 +170,6 @@ def test_populated_surfaces(photo_surface):
         expect(page.get_by_role('heading', name='Studio study')).to_be_visible()
         expect(page.locator('.mf-delivery-main')).not_to_contain_text('Cannot read properties')
         photo_snapshot(page, device, 'delivery')
-        # Each viewport is an independent visual baseline, not a resumed editing session.
-        page.evaluate("editorRecoveryEnabled=false; sessionStorage.removeItem('companion.editor-recovery.v1')")
     assert not errors
 
 
