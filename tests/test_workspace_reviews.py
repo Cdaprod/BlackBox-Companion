@@ -32,7 +32,18 @@ def test_feature_artwork_has_visible_geometry(photo_playback):
         visual = page.locator('.mf-home-feature .media-visual').first
         expect(visual).to_be_visible()
         box = visual.bounding_box()
-        assert box['height'] >= (40 if height < 600 and width > height else 60), (width, height, box)
+        assert box['width'] >= 200, (width, height, box)
+        assert box['height'] >= 110, (width, height, box)
+        expected = 4 / 3 if (width < 600 and height >= 700 or 600 <= width < 900 and height >= 900) and height > width else 16 / 9
+        assert abs(box['width'] / box['height'] - expected) < .035, (width, height, box)
+        actions = page.locator('.mf-home-actions .mf-action')
+        assert actions.count() == 3
+        for action in actions.all():
+            assert action.bounding_box()['height'] >= 44
+            expect(action.locator('.mf-action-icon')).to_be_visible()
+        recent = page.locator('.mf-home-hero .mf-tile').first
+        expect(recent).to_be_attached()
+        assert recent.bounding_box()['width'] >= 135
     assert not errors
 
 
@@ -51,6 +62,31 @@ def test_responsive_workspace_matrix(photo_playback, size):
         expect(shell).to_be_visible()
         assert shell.evaluate('(n) => n.scrollWidth <= n.clientWidth + 1')
         assert page.locator('.mf-app-nav').evaluate('(n) => n.getBoundingClientRect().bottom <= innerHeight + 1')
+        # Check intrinsic media proportions, not just shell overflow.
+        selectors = {
+            'Home': '.mf-home-feature .media-visual',
+            'Assets': '.mf-asset-rail .mf-tile .media-visual',
+            'Library': '.mf-cover-stack',
+            'Projects': '.mf-studio-row .media-visual',
+            'Portfolio': '#inventory-results .media-visual',
+        }
+        visual = page.locator(selectors[name]).first
+        expect(visual).to_be_attached()
+        box = visual.bounding_box()
+        assert box and box['width'] >= 90 and box['height'] >= 50, (name, size, box)
+        ratio = box['width'] / box['height']
+        expected = (1.55 if name == 'Library' else 2 if name == 'Portfolio' else
+                    4 / 3 if name == 'Home' and (size[0] < 600 and size[1] >= 700 or 600 <= size[0] < 900 and size[1] >= 900) and size[1] > size[0] else 16 / 9)
+        assert abs(ratio - expected) < .08, (name, size, ratio)
+        if name == 'Home':
+            occupied = page.locator('.mf-home-hero').evaluate('''n => {
+                const viewport = n.closest('.mf-workspace-scroll').getBoundingClientRect();
+                return (n.getBoundingClientRect().bottom - viewport.top) / viewport.height;
+            }''')
+            if size == (390, 844):
+                assert occupied >= .78, (size, occupied)
+            assert page.locator('.mf-home-actions strong').first.evaluate(
+                "(n) => parseFloat(getComputedStyle(n).fontSize) >= 14")
         if output := os.getenv('VIS_MATRIX_OUTPUT'):
             page.wait_for_timeout(700)
             folder = Path(output) / f'{size[0]}x{size[1]}'

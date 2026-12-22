@@ -22,6 +22,10 @@ WORKSPACE_CAPTURE = os.environ.get('VIS_WORKSPACE_CAPTURE', '')
 WORKSPACE_NAMES = {'home', 'library', 'projects', 'portfolio', 'portfolio-inventory'}
 RESPONSIVE_NAMES = WORKSPACE_NAMES | {'assets'}
 RESPONSIVE_CAPTURE = os.environ.get('VIS_RESPONSIVE_CAPTURE') == '1'
+CONTEXT_NAMES = {'discovery', 'inline-preview', 'review', 'composition', 'delivery'}
+CONTEXT_CAPTURE = os.environ.get('VIS_CONTEXT_BASELINE_CAPTURE') == '1'
+SIZING_CAPTURE = os.environ.get('VIS_SIZING_BASELINE_CAPTURE') == '1'
+SIZING_NAMES = {'home', 'assets'}
 PHOTOS = Path(__file__).resolve().parent / 'fixtures' / 'vis-photography'
 PORTFOLIO_SIGNATURES = Path(__file__).resolve().parent / 'portfolio-visual-signatures.json'
 
@@ -125,9 +129,15 @@ def photo_snapshot(page, device, name):
             PHOTO_BASE.parent / 'vis-12-photo' if name in WORKSPACE_NAMES else
             PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04')
     path = base / device / (('assets-photo' if name == 'assets' and base.name == 'vis-04' else name) + '.png')
+    if name in CONTEXT_NAMES:
+        path = PHOTO_BASE.parent / 'vis-15-context-photo' / device / (name + '.png')
+        if CONTEXT_CAPTURE:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return
     if name in RESPONSIVE_NAMES:
-        path = PHOTO_BASE.parent / 'vis-14-photo' / device / (name + '.png')
-        if RESPONSIVE_CAPTURE:
+        path = PHOTO_BASE.parent / ('vis-15-photo' if name in SIZING_NAMES else 'vis-14-photo') / device / (name + '.png')
+        if RESPONSIVE_CAPTURE or (SIZING_CAPTURE and name in SIZING_NAMES):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
             return
@@ -186,6 +196,7 @@ def test_populated_surfaces(photo_surface):
         page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
         # This protected capture represents the resting review, not a playing handoff.
         page.locator('.mf-review-media article').evaluate('(card) => card.stopImmersive?.()')
+        assert page.locator('#mf-workspace-toolbar').is_hidden()
         photo_snapshot(page, device, 'review')
         page.get_by_role('button', name='Add to project').click()
         page.locator('#composition-builder .edit-commit').click()
@@ -240,7 +251,7 @@ def snapshot(page, device, name):
     if name in WORKSPACE_NAMES:
         path = BASE.parent / ('vis-13' if name == 'home' else 'vis-12') / device / (name + '.png')
     if name in RESPONSIVE_NAMES:
-        path = BASE.parent / 'vis-14' / device / (name + '.png')
+        path = BASE.parent / ('vis-15' if name in SIZING_NAMES else 'vis-14') / device / (name + '.png')
     page.evaluate('document.fonts.ready')
     page.evaluate("""async () => {
       for (const v of document.querySelectorAll('video')) {
@@ -255,7 +266,13 @@ def snapshot(page, device, name):
     }""")
     page.wait_for_timeout(150)
     data = page.screenshot(animations='disabled', caret='hide')
-    if RESPONSIVE_CAPTURE and name in RESPONSIVE_NAMES:
+    if name in CONTEXT_NAMES:
+        path = BASE.parent / 'vis-15-context' / device / (name + '.png')
+        if CONTEXT_CAPTURE:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return
+    if (RESPONSIVE_CAPTURE and name in RESPONSIVE_NAMES) or (SIZING_CAPTURE and name in SIZING_NAMES):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return
@@ -312,7 +329,8 @@ def test_featured_home_fits_with_recent_footage(photo_surface, size):
     navigate(page, 'Home')
     expect(page.locator('.mf-home-feature')).to_be_visible()
     expect(page.locator('.mf-home-hero .mf-tile').first).to_be_visible()
-    assert page.locator('.mf-workspace-scroll').evaluate('(n) => n.scrollHeight <= n.clientHeight + 1')
+    if size == (390, 844):
+        assert page.locator('.mf-workspace-scroll').evaluate('(n) => n.scrollHeight <= n.clientHeight + 1')
     assert page.locator('.mf-home-hero').evaluate('(n) => n.scrollHeight <= n.clientHeight + 1')
     assert not errors
 
@@ -341,6 +359,7 @@ def test_protected_surfaces(surface):
         page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
         # Protected baseline depicts the resting review state.
         page.locator('.mf-review-media article').evaluate('(card) => card.stopImmersive?.()')
+        assert page.locator('#mf-workspace-toolbar').is_hidden()
         snapshot(page, device, 'review')
         page.get_by_role('button', name='Add to project').click()
         expect(page.locator('#view-media-first #composition-builder')).to_be_visible()

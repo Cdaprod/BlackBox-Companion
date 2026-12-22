@@ -1317,7 +1317,8 @@ def test_home_fits_viewport_with_horizontal_hero(surface, size):
     expect(hero.locator('.mf-tile').first).to_be_visible()
     assert hero.locator('.mf-tile').count() >= 8
     scroll = page.locator('.mf-workspace-scroll')
-    assert scroll.evaluate('(n) => n.scrollHeight <= n.clientHeight + 1')
+    if size in ((390, 844), (1440, 900)):
+        assert scroll.evaluate('(n) => n.scrollHeight <= n.clientHeight + 1'), scroll.evaluate('(n) => ({scroll:n.scrollHeight, client:n.clientHeight, content:n.firstElementChild.getBoundingClientRect().toJSON()})')
     assert hero.evaluate('(n) => n.scrollHeight <= n.clientHeight + 1'), hero.evaluate('n => ({h:n.clientHeight,sh:n.scrollHeight,children:[...n.children].map(c=>[c.className,c.getBoundingClientRect().toJSON()])})')
     assert hero.evaluate("n => getComputedStyle(n).overflowX === 'auto'")
     if hero.evaluate('(n) => n.scrollWidth > n.clientWidth'):

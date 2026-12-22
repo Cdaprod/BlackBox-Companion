@@ -319,3 +319,43 @@ The CAS and revision contract remains [the composition specification](CONTENT-AD
 The workspace review fixtures use distinct collection membership, production
 revisions and commercial records. They are offline examples, not evidence of
 production availability or owner acceptance.
+
+## VIS-15: intrinsic sizing and responsive composition
+
+Home preserves a 16:9 feature surface, using a 4:3 editorial crop on tall phones and portrait tablets. At 900px of workspace width, the
+feature and creative action tiles share a row; below that they stack. Short landscape screens place actions and recent footage beside the feature. Action
+tiles retain icons and at least 76px height (52px in the side column). Recent
+posters use a 150px minimum, 44cqw preferred and 300px maximum; wider layouts
+use 180px / 20cqw / 340px. Home may scroll vertically when the available height
+cannot accommodate these dimensions. Landscape never compresses the image to
+fit the shell. The horizontal recent rail remains independently scrollable.
+
+Assets rails use 160px / 25vw / 320px poster widths and 16:9 artwork.
+Library covers use 142px / 23vw / 290px tracks and a 1.55 cover ratio.
+Projects use a 100px / 28% / 340px cover column, 16:9 artwork and a
+36px / 6dvh / 80px sequence strip. Portfolio tracks use 160px / 23vw /
+310px, with a featured span on wider screens. These are minimum / preferred /
+maximum values; narrow containers may use their full available width.
+
+The browser matrix checks actual media bounds, aspect ratios, action target
+sizes and visible icon geometry at six viewport sizes. Native scrolling is
+the fallback for short viewports. The VIS-15 Home and Assets references
+record the authorized sizing delta; earlier references remain in place.
+Review now hides the Discovery toolbar while retaining it for restoration. Contextual references are separately versioned in vis-15-context and
+vis-15-context-photo to reconcile the previously failing contextual captures.
+Capture flags are restricted to these named surfaces; normal runs never write
+references. Review the contextual deltas before accepting a future change.
+
+### Live retrieval audit
+
+Read-only authenticated bridge search, four configured queries, 50 raw hits
+each: workshop 30 unique source revisions (20 repeats), nature 39 (11),
+engineering 36 (14), speech 34 (16). The existing rail normalization keeps
+one result per exact source revision. Semantic rails now defer repeated cover
+sources behind distinct covers, retaining all eligible compilations and their
+revision identities. A bounded sample of eight distinct
+sources per query returned eight available thumbnails and zero byte-identical
+artwork pairs in each sample. This does not rule out visually similar scenes
+or duplicates outside that sample. The offline multidirectional fixture had
+reused two photos repeatedly; it now uses five before repeating. No originals
+were acquired and no backend ranking contract changed.

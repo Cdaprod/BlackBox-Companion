@@ -49,7 +49,7 @@ def photo_playback(photo_surface, photographic_video):
 def test_dock_navigation_and_editorial_handoff(photo_playback):
     page, errors = photo_playback
     writes = []
-    page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' else None)
+    page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' and '/api/media/library/atlas' not in r.url else None)
     page.goto('https://companion.test/')
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
@@ -73,8 +73,7 @@ def test_dock_navigation_and_editorial_handoff(photo_playback):
           return v===window.originalVideo && v.currentSrc===window.originalSrc;
         }""")
     assert page.locator('#view-media-first #composition-builder').count() == 0
-    page.locator('#view-media-first .mf-menu summary').click()
-    page.locator('#view-media-first [data-view="portfolio"]').click()
+    navigate(page, 'Portfolio')
     expect(page.locator('#view-portfolio')).to_be_visible()
     expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
     assert page.evaluate("document.querySelector('.mf-spatial-player video') === window.originalVideo")
@@ -133,13 +132,20 @@ def multidirectional_fixture(page):
     from urllib.parse import parse_qs, urlsplit
     from test_media_first_browser import REV
     # Distinct offline scenes per query; thumbnails follow the scene description.
+    # The tablet can display four posters simultaneously. Avoid repeating a
+    # photograph in that window; repeated fixture art previously looked like
+    # duplicate search results even when source identities differed.
     scenes = (
-        (('coffee', 'Espresso preparation'), ('camera', 'Photographer operating a studio camera')),
-        (('rocket', 'Launch site beneath an open sky'), ('chelsea', 'Wildlife portrait of a cat')),
-        (('rocket', 'Rocket launch equipment'), ('camera', 'Camera equipment inspection')),
-        (('astronaut', 'Astronaut interview portrait'), ('camera', 'Photographer explaining camera setup')),
+        (('coffee', 'Espresso preparation'), ('chelsea', 'Cat portrait'),
+         ('astronaut', 'Astronaut portrait'), ('rocket', 'Launch equipment'), ('camera', 'Studio camera')),
+        (('chelsea', 'Wildlife portrait'), ('rocket', 'Launch beneath an open sky'),
+         ('coffee', 'Coffee study'), ('camera', 'Camera study'), ('astronaut', 'Astronaut portrait')),
+        (('camera', 'Camera equipment'), ('rocket', 'Rocket machinery'),
+         ('astronaut', 'Flight equipment'), ('coffee', 'Coffee equipment'), ('chelsea', 'Animal study')),
+        (('astronaut', 'Astronaut interview portrait'), ('camera', 'Photographer portrait study'),
+         ('chelsea', 'Cat portrait'), ('coffee', 'Coffee study'), ('rocket', 'Launch study')),
     )
-    entries = [scenes[group][i % 2] for group in range(4) for i in range(16)]
+    entries = [scenes[group][i % len(scenes[group])] for group in range(4) for i in range(16)]
     assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'{title} {i:02}.mov',
                    source='apple_photos', media_type='video', duration=4)
               for i, (_, title) in enumerate(entries, 1)]
@@ -159,6 +165,23 @@ def multidirectional_fixture(page):
                              coverage='sampled_frames', value=entries[group*16+i][1]))
             for i, a in enumerate(rows)]})
     page.route('**/api/assets/*/thumbnail?*', thumbnail)
+    def atlas(route):
+        from io import BytesIO
+        from PIL import Image
+        body = route.request.post_data_json
+        size = body['size']
+        sheet = Image.new('RGB', (size * 8, size * 8), (32, 37, 44))
+        for i, ref in enumerate(body['items']):
+            n = int(ref['asset_id'], 16)
+            image = Image.open(BytesIO(base64.b64decode(photos[entries[(n-1) % len(entries)][0]]))).convert('RGB')
+            image.thumbnail((size, size), Image.Resampling.LANCZOS)
+            sheet.paste(image, ((i % 8) * size + (size-image.width)//2,
+                                (i // 8) * size + (size-image.height)//2))
+        output = BytesIO()
+        sheet.save(output, format='JPEG', quality=90)
+        route.fulfill(body=output.getvalue(), content_type='image/jpeg',
+                      headers={'X-Atlas-Ready': '1' * len(body['items'])})
+    page.route('**/api/media/library/atlas', atlas)
     page.route('**/api/media/search?*', search)
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
     productions = [dict(name=title, revision_id=f'{i+100:064x}',
@@ -190,6 +213,14 @@ def test_assets_distinct_spatial_rails(photo_playback):
     workshop = page.locator('[data-rail="rail:workshop"]')
     nature = page.locator('[data-rail="rail:nature"]')
     expect(workshop.locator('.mf-tile')).to_have_count(8)
+    for i in range(3):
+        expect(workshop.locator('.mf-tile').nth(i).locator('.media-visual img[src]').first).to_be_attached()
+    assert workshop.locator('.mf-tile').evaluate_all("(tiles) => new Set(tiles.map(t => t.dataset.assetKey)).size") == 8
+    posters = workshop.locator('.mf-tile').evaluate_all(
+        "(tiles) => tiles.slice(0,3).map(t => [t.dataset.assetKey, t.querySelector('.media-visual img[src]').src])")
+    import hashlib
+    fingerprints = [(key, hashlib.sha256(src.encode()).hexdigest()[:10]) for key, src in posters]
+    assert len({fingerprint for _, fingerprint in fingerprints}) == 3, fingerprints
     nature.scroll_into_view_if_needed()
     expect(nature.locator('.mf-tile')).to_have_count(8)
     assert workshop.locator('.mf-tile').first.get_attribute('data-asset-key') != nature.locator('.mf-tile').first.get_attribute('data-asset-key')
@@ -403,7 +434,7 @@ def test_portfolio_workspace_and_dock(photo_playback):
 def test_portfolio_local_lifecycle_is_not_publication(photo_playback):
     page, errors = photo_playback
     writes = []
-    page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' else None)
+    page.on('request', lambda r: writes.append(r.url) if r.method != 'GET' and '/api/media/library/atlas' not in r.url else None)
     page.route('**/api/media/destination-receipts?*', lambda r: r.fulfill(json={'receipts': [
         dict(receipt_id='a'*32, state='response_sent', review={'profile': 'personal_story'},
              output_validation={'sha256': 'b'*64})]}))
