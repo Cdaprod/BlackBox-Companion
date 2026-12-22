@@ -302,3 +302,20 @@ Collection membership and commercial status require authoritative evidence.
 Project and portfolio browsing advances automatically in bounded windows; the
 retrieval mechanism must not imply publication or alter editorial selection.
 The CAS and revision contract remains [the composition specification](CONTENT-ADDRESSED-COMPOSITIONS.md).
+
+### Direct workspace interactions
+
+- Home: select the featured artwork or title to resume its exact production;
+  preview is contextual and does not select an editorial revision.
+- Library: select a layered collection cover to browse its members in the
+  collection workspace; return to the shelf to choose another collection.
+- Projects: select the production cover, title or storyboard to open its exact
+  revision. Show revision lineage and sequence duration beside the storyboard.
+  Open editing sessions remain independently resumable.
+- Portfolio: search inline and choose a named scope. Inspect a work in context
+  for its record details; publication receipts and destination tools remain in
+  the publication lifecycle disclosure. Inspection never publishes.
+
+The workspace review fixtures use distinct collection membership, production
+revisions and commercial records. They are offline examples, not evidence of
+production availability or owner acceptance.

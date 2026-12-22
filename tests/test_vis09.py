@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 from playwright.sync_api import expect
-from test_media_first_browser import surface, media, navigate
+from test_media_first_browser import surface, media, navigate, preview_production
 from test_visual_contracts import photo_surface, PHOTOS
 
 
@@ -249,7 +249,7 @@ def test_vis09_interaction_evidence(photo_playback, device, size):
     # Projects uses the same compilation surface and existing sequence player.
     navigate(page, 'Projects')
     tile = page.locator('.mf-production-card').first
-    tile.locator('.media-visual').click()
+    preview_production(page, 'Saved study 1')
     page.wait_for_function("document.querySelector('.mf-production-card video')?.readyState >= 2")
     demo_frame(page, device, 'cross-source')
     # The sequence reuses the video element as its authorized source changes.
@@ -340,7 +340,7 @@ def test_vis10_dense_evidence(photo_playback, device, size):
            lambda: page.get_by_role('button', name='Close preview').click(), 350)
     tile = page.locator('.mf-production-card').first
     record('cross-source', 'Projects / four-source composition playback',
-           lambda: tile.locator('.media-visual').click(), 4500)
+           lambda: preview_production(page, 'Saved study 1'), 4500)
     page.goto('https://companion.test/')
     multidirectional_fixture(page)
     page.get_by_role('button', name='Open media library').click()
@@ -378,9 +378,9 @@ def test_portfolio_workspace_and_dock(photo_playback):
     expect(page.locator('#view-media-first[data-stage=portfolio] #view-portfolio')).to_be_visible()
     expect(page.locator('.mf-app-nav button')).to_have_count(5)
     expect(page.locator('.mf-spatial-player.mf-docked:popover-open')).to_have_count(1)
-    page.locator('#inventory-collection').select_option('workspace')
+    page.get_by_role('button', name='Workspace', exact=True).click()
     page.locator('#inventory-query').fill('coffee')
-    page.locator('#inventory-search').click()
+    page.locator('#inventory-query').press('Enter')
     expect(page.locator('#inventory-results .portfolio-art-label').first).to_be_visible()
     assert any('/api/inventory?' in url and 'collection=workspace' in url and 'query=coffee' in url
                for url in requests)
@@ -402,10 +402,10 @@ def test_portfolio_local_lifecycle_is_not_publication(photo_playback):
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
     page.locator('.mf-app-nav').get_by_role('button', name='Portfolio').click()
-    page.get_by_text('Local productions and receipts').click()
+    page.get_by_text('Publication & destination activity').click()
     expect(page.get_by_text('personal_story · response sent', exact=False)).to_be_visible()
     expect(page.get_by_text('YouTube: not_connected', exact=False)).to_be_visible()
-    page.locator('#inventory-collection').select_option('workspace')
+    page.get_by_role('button', name='Workspace', exact=True).click()
     expect(page.locator('#inventory-collection')).to_have_value('workspace')
     expect(page.locator('#inventory-results .portfolio-art-label').first).to_be_visible()
     assert not writes

@@ -12,7 +12,7 @@ import pytest
 from PIL import Image, ImageChops
 from io import BytesIO
 from playwright.sync_api import expect
-from test_media_first_browser import surface, media, navigate, ASSET, REV
+from test_media_first_browser import surface, media, navigate, ASSET, REV, preview_production, preview_action
 
 BASE = Path(__file__).resolve().parent / 'visual-baselines' / 'vis-01'
 CAPTURE = os.environ.get('VIS_BASELINE_CAPTURE', '')
@@ -99,7 +99,7 @@ def photo_snapshot(page, device, name):
     if name in ('portfolio', 'portfolio-inventory') and name not in WORKSPACE_NAMES:
         portfolio_signature(data, f'{device}/{name}')
         return
-    base = (PHOTO_BASE.parent / 'vis-11-photo' if name in WORKSPACE_NAMES else
+    base = (PHOTO_BASE.parent / 'vis-12-photo' if name in WORKSPACE_NAMES else
             PHOTO_BASE if PHOTO_CAPTURE == '1' or name != 'assets' else PHOTO_BASE.parent / 'vis-04')
     path = base / device / (('assets-photo' if name == 'assets' and base.name == 'vis-04' else name) + '.png')
     if (WORKSPACE_CAPTURE == '1' and name in WORKSPACE_NAMES) or PHOTO_CAPTURE == '1' or PHOTO_CAPTURE == name:
@@ -140,7 +140,7 @@ def test_populated_surfaces(photo_surface):
         expect(page.get_by_role('button', name='Open Studio study')).to_be_visible()
         photo_snapshot(page, device, 'projects')
         page.locator('.mf-app-nav [data-primary=portfolio]').click()
-        page.locator('#inventory-search').click()
+        page.locator('#inventory-query').press('Enter')
         expect(page.get_by_text('Coffee study', exact=True).first).to_be_visible()
         photo_snapshot(page, device, 'portfolio')
         page.get_by_text('Coffee study', exact=True).first.scroll_into_view_if_needed()
@@ -194,7 +194,7 @@ def test_home_library_and_exact_project_resume(photo_surface):
     page.get_by_role('button', name='Explore library').click()
     expect(page.get_by_role('heading', name='Library')).to_be_visible()
     navigate(page, 'Home')
-    page.locator('.mf-home-feature .mf-production-card .media-visual').first.click()
+    preview_production(page, 'Studio study')
     page.get_by_role('button', name='Media actions').click()
     expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production')).to_be_visible()
     expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare delivery')).to_be_visible()
@@ -205,7 +205,7 @@ def test_home_library_and_exact_project_resume(photo_surface):
 def snapshot(page, device, name):
     path = (BASE.parent / 'vis-04' if name == 'assets' else BASE) / device / (name + '.png')
     if name in WORKSPACE_NAMES:
-        path = BASE.parent / 'vis-11' / device / (name + '.png')
+        path = BASE.parent / 'vis-12' / device / (name + '.png')
     page.evaluate('document.fonts.ready')
     page.evaluate("""async () => {
       for (const v of document.querySelectorAll('video')) {

@@ -32,6 +32,12 @@ def preview_action(page, name):
     page.locator('.mf-preview-menu:popover-open').get_by_role('button', name=name, exact=True).click()
 
 
+def preview_production(page, name):
+    target = page.get_by_role('button', name='Preview '+name, exact=True)
+    target.focus()
+    target.click()
+
+
 def review_asset(page, title):
     page.get_by_role('button', name='Open ' + title, exact=True).click()
     preview_action(page, 'Review interval')
@@ -278,7 +284,7 @@ def test_saved_project_explicit_timeline_handoff(surface):
     page.route('**/api/media/clips', lambda r: r.fulfill(json={'clips': clips}))
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': assets}))
     navigate(page, 'Home')
-    page.locator('.mf-home-feature .mf-production-card .media-visual').first.click()
+    preview_production(page, 'Saved edit')
     page.get_by_role('button', name='Media actions').click()
     page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Open production').click()
     expect(page.locator('#composition-builder .edit-track .edit-clip')).to_have_count(2)
@@ -343,7 +349,7 @@ def test_library_and_validated_compilation_share_asset_surfaces(surface, media):
     page.wait_for_function("document.querySelector('#mf-content [data-asset-key^=\"cccc\"] .media-visual img')?.naturalWidth > 0")
     expect(page.get_by_role('button', name='Collection shelf')).to_be_visible()
     navigate(page, 'Projects')
-    page.get_by_role('button', name='Open Workshop sequence').click()
+    preview_production(page, 'Workshop sequence')
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
     page.locator('.mf-tile[data-preview=true] video').evaluate('(v) => {window.sequenceVideo = v}')
     page.get_by_role('button', name='Close preview').click()
@@ -372,7 +378,7 @@ def test_unrendered_compilation_uses_one_video_and_composition_time(surface, med
         page.route('**/api/assets/'+i+'/playback', (lambda data: lambda r: r.fulfill(json=data))(response))
         page.route('**/api/assets/'+i+'/stream?*', lambda r: r.fulfill(body=video, content_type='video/mp4'))
     navigate(page, 'Projects')
-    page.get_by_role('button', name='Open Two clips').click()
+    preview_production(page, 'Two clips')
     dialog = page.locator('.mf-tile[data-preview=true]')
     page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
     dialog.locator('video').evaluate('(v) => {window.sequenceElement=v}')
@@ -411,7 +417,7 @@ def test_compilation_does_not_approve_cloud_retrieval(surface):
                             network_allowed=False, original_export=False, policy_managed=True))
     page.route('**/api/media/browser-previews', cloud)
     navigate(page, 'Projects')
-    page.get_by_role('button', name='Open Cloud cut').click()
+    preview_production(page, 'Cloud cut')
     expect(page.get_by_text('Clip 1 unavailable · iCloud retrieval not approved')).to_be_visible()
     assert not any('/allow-network' in path or '/renders' in path for _, path in requests)
     assert not errors
@@ -998,7 +1004,7 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     page.route('**' + path + '*', lambda r: r.fulfill(body=video, content_type='video/mp4'))
     page.get_by_role('button', name='Create a production').click()
     navigate(page, 'Home')
-    page.get_by_role('button', name='Open Saved workshop', exact=True).click()
+    preview_production(page, 'Saved workshop')
     page.get_by_role('button', name='Media actions').click()
     page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare delivery').click()
     preview = page.locator('.mf-delivery-preview video')
@@ -1015,7 +1021,7 @@ def test_selected_production_opens_validated_preview_without_reselection(surface
     page.get_by_role('button', name='Go back').click()
     assert not preview.count()
     expect(page.get_by_role('heading', name='What are we making?')).to_be_visible()
-    page.get_by_role('button', name='Open Saved workshop', exact=True).click()
+    preview_production(page, 'Saved workshop')
     expect(page.get_by_role('button', name='Media actions')).to_be_visible()
     assert not any(method == 'POST' and '/renders' in p for method, p in requests)
     assert not errors
