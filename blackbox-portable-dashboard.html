@@ -1411,7 +1411,8 @@ const withTimeout=(promise,ms)=>Promise.race([promise,new Promise((_,reject)=>se
 try{await withTimeout(new Promise((resolve,reject)=>{v.onloadedmetadata=resolve;v.onerror=()=>reject(Error('Browser cannot decode this video format'));if(v.readyState>=1)resolve()}),16000);if(!v.videoWidth||!v.videoHeight)throw Error('Video has no accessible frame');const duration=Number.isFinite(v.duration)?v.duration:0;const frames=[];for(const f of fractions){const sec=duration>0?Math.min(Math.max(0,duration*f),Math.max(0,duration-0.025)):0;if(Math.abs(v.currentTime-sec)>.02){await withTimeout(new Promise((resolve,reject)=>{v.onseeked=resolve;v.onerror=()=>reject(Error('Video seek failed'));v.currentTime=sec}),16000);}const scale=Math.min(1,(previewOnly?500:640)/Math.max(v.videoWidth,v.videoHeight));const canvas=document.createElement('canvas');canvas.width=Math.max(1,Math.round(v.videoWidth*scale));canvas.height=Math.max(1,Math.round(v.videoHeight*scale));const ctx=canvas.getContext('2d');ctx.drawImage(v,0,0,canvas.width,canvas.height);frames.push(canvas.toDataURL('image/jpeg',.70));}return{frames,width:v.videoWidth,height:v.videoHeight,duration};}
 finally{v.pause();v.removeAttribute('src');v.load();v.remove();URL.revokeObjectURL(url)}}
 function bridgeConfig(){if(!/^https?:$/.test(location.protocol))throw Error('Open your hosted Companion to connect your account.');return{url:location.origin}}
-async function requestBridge(path,opts={}){const c=bridgeConfig();const result=await fetch(c.url+path,{credentials:'same-origin',...opts,headers:{...opts.headers}});const payload=await result.json().catch(()=>({detail:'The server returned an unexpected response'}));if(!result.ok){const e=Error(typeof payload.detail==='string'?payload.detail:'The request could not be completed.');e.status=result.status;throw e}return payload}
+const mfRuntimeTelemetry={apiRequests:0,apiFailures:0,apiDurationMs:0,posterCacheHits:0,workspaceActivation:null,workspaceObserver:null};
+async function requestBridge(path,opts={}){const started=performance.now();mfRuntimeTelemetry.apiRequests++;try{const c=bridgeConfig();const result=await fetch(c.url+path,{credentials:'same-origin',...opts,headers:{...opts.headers}});mfRuntimeTelemetry.apiDurationMs+=performance.now()-started;const payload=await result.json().catch(()=>({detail:'The server returned an unexpected response'}));if(!result.ok){mfRuntimeTelemetry.apiFailures++;const e=Error(typeof payload.detail==='string'?payload.detail:'The request could not be completed.');e.status=result.status;throw e}return payload}catch(error){if(!error.status){mfRuntimeTelemetry.apiFailures++;mfRuntimeTelemetry.apiDurationMs+=performance.now()-started}throw error}}
 async function testBridge(){try{const status=await requestBridge('/api/health');bridgeOk=true;$('sidebar-state').textContent=status.ftp_configured?'Bridge online':'Bridge: FTP not configured';$('sidebar-dot').classList.add('good');$('bridge-badge').textContent='Connected';$('bridge-badge').classList.add('good');$('connection-info').textContent='Bridge reachable. FTPS: '+(status.ftp_configured?'configured':'not configured')+' · Vision AI: '+(status.ai_configured?'configured':'not configured')+' · Maximum file: '+formatSize(status.max_upload_bytes)}catch(e){bridgeOk=false;$('sidebar-state').textContent='Bridge offline';$('sidebar-dot').classList.remove('good');$('bridge-badge').textContent='Not connected';$('bridge-badge').classList.remove('good');$('connection-info').textContent=e.message;toast(e.message,true)}}
 
 async function connectAccount(){
@@ -1757,6 +1758,7 @@ let artworkEpoch=0;
 async function photoPoster(assetId,revision){
  const epoch=artworkEpoch,key=String(assetId)+':'+String(revision);
  const cached=photoPosterCache.get(key);
+ if(cached)mfRuntimeTelemetry.posterCacheHits++;
  if(cached&&Date.now()-cached.at<(cached.quality==='limited'?45000:12*60*1000))return {state:'ready',jpeg:cached.jpeg,width:cached.width,height:cached.height,quality:cached.quality};
  if(photoPosterInflight.has(epoch+':'+key))return photoPosterInflight.get(epoch+':'+key);
  const task=(async()=>{
@@ -7238,6 +7240,17 @@ const MediaFirst=(()=>{
   }
  }
  function go(next){
+  mfRuntimeTelemetry.workspaceObserver?.disconnect();
+  const activation={stage:next,started:performance.now(),firstContentMs:null};
+  mfRuntimeTelemetry.workspaceActivation=activation;
+  mfRuntimeTelemetry.workspaceObserver=new MutationObserver(()=>{
+   if(mfRuntimeTelemetry.workspaceActivation!==activation||activation.firstContentMs!==null)return;
+   if(content.querySelector('img,video,canvas')||content.textContent.trim()){
+    activation.firstContentMs=Math.round(performance.now()-activation.started);
+    mfRuntimeTelemetry.workspaceObserver?.disconnect();
+   }
+  });
+  mfRuntimeTelemetry.workspaceObserver.observe(content,{childList:true,subtree:true,characterData:true});
   if(next==='compose'&&stage!=='compose')composeOrigin=stage==='review'||stage==='discover'?'assets':'projects';
   if(composePanel?.workspaceBusy?.()){return}
   restorePortfolio();
@@ -8233,8 +8246,14 @@ const MediaFirst=(()=>{
    requestBridge('/api/health')]);
   const value=i=>results[i].status==='fulfilled'?results[i].value:'Unavailable';
   const health=value(2);
+  const images=[...root.querySelectorAll('img')],loaded=images.filter(image=>image.complete&&image.naturalWidth>0).length;
+  const activation=mfRuntimeTelemetry.workspaceActivation,heap=performance.memory?.usedJSHeapSize;
   output.textContent='Served HTML SHA-256: '+value(0)+'\nLibrary grid SHA-256: '+value(1)+
-   '\nBridge revision: '+(health?.revision||health?.git_revision||'Not reported by bridge')
+   '\nBridge revision: '+(health?.revision||health?.git_revision||'Not reported by bridge')+
+   '\nWorkspace first content: '+(activation?.firstContentMs===null?'pending':activation?.firstContentMs+' ms')+' ('+(activation?.stage||'unknown')+')'+
+   '\nBridge requests: '+mfRuntimeTelemetry.apiRequests+' · failures: '+mfRuntimeTelemetry.apiFailures+' · mean response: '+(mfRuntimeTelemetry.apiRequests?Math.round(mfRuntimeTelemetry.apiDurationMs/mfRuntimeTelemetry.apiRequests):0)+' ms'+
+   '\nLoaded artwork: '+loaded+'/'+images.length+' · poster cache entries: '+photoPosterCache.size+' · cache hits: '+mfRuntimeTelemetry.posterCacheHits+' · in flight: '+photoPosterInflight.size+
+   '\nMounted media: '+root.querySelectorAll('video,audio').length+' · JS heap: '+(Number.isFinite(heap)?Math.round(heap/1048576)+' MiB':'not exposed by browser')
  }
  root.querySelector('.mf-back').onclick=()=>{
   if(stage==='review'){backToDiscovery();return}

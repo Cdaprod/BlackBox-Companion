@@ -197,3 +197,57 @@ Comparing fresh captures of `9eee7c6` and this candidate after scoping the
 toolbar showed zero changed pixels for Review, Composition and Delivery at
 both sizes with both fixtures; Discovery differed by at most 0.04% of pixels
 at a per-channel threshold of 24. This does not replace the protected gates.
+
+## Commissioning candidate · 2026-12-23
+
+Candidate `6c609bb090c3d87c2d338f39c2075d27b66edee3` matches PR #51 and
+`origin/frontend/media-first-product-migration`. The workspace interaction
+package was captured from `b6c5d11764d286c6f450e80c48bdff1397550f6a`; the
+intervening `6c609bb` commit changes regression assertions only. The aggregate
+diagnostics below are the only browser-source change since that package, and
+they do not render until the operator opens Workspace diagnostics.
+
+The existing release worktree built both immutable candidate images from
+`6c609bb`: dashboard
+`blackbox-companion-dashboard:git-6c609bb090c3d87c2d338f39c2075d27b66edee3`
+(`sha256:6f81d620e92ac1cd494bb022b3ed4f5e2d440f31f01b3aa5b0a57e258d5d8f2c`)
+and bridge
+`blackbox-companion-bridge:git-6c609bb090c3d87c2d338f39c2075d27b66edee3-deps-b1e81d40701b`
+(`sha256:20e3a669bb9269d7e5d6271e713c7e9e35ba935dbc5d347aa8bb33d541490190`).
+Build receipt: `.runtime/deployment/build-6c609bb090c3d87c2d338f39c2075d27b66edee3-b1e81d40701b.json`.
+The effective configuration and authenticated health audit passed. A rollback
+receipt for the current deployment was prepared without restarting services:
+`.runtime/deployment/rollback-b436e49fd16fa528.json`.
+
+At this checkpoint Caddy and the bridge are still running their healthy
+`c079d36379c2dea9540fcd9432eb90dd3283683a` images. Persistent mounts were
+verified by the release audit and recorded in the rollback receipt. The
+candidate bridge was built but not activated. Live authenticated read-only
+workspace checks and the old-bridge compatibility findings above remain the
+available integration evidence; the actual physical Safari session has not
+been repeated against this candidate.
+
+The browser, VIS-09, workspace-review and visual-contract suites passed:
+81 passed, 4 capture-only cases skipped (172.64 seconds). No baseline files
+were regenerated. The suite's skip means it does not clear the separately
+documented contextual screenshot mismatch; those protected references remain
+unchanged pending a scoped baseline comparison. Workspace diagnostics now
+reports served HTML/grid hashes, first workspace-content timing, aggregate
+bridge request count/failures/mean latency, loaded artwork count, poster cache
+entries/hits/in-flight requests, mounted media count and browser heap when
+available. It does not expose paths, media identities or payloads. The bridge
+health response still omits its build revision.
+
+Prepared commands (not executed):
+
+```sh
+RELEASE_REF=6c609bb090c3d87c2d338f39c2075d27b66edee3 make -C .runtime/compose-consolidation deploy
+ROLLBACK_RECEIPT=.runtime/deployment/rollback-b436e49fd16fa528.json make -C .runtime/compose-consolidation rollback
+```
+
+The deployment command remains gated on owner authorization. Device acceptance
+must verify Safari cold and warm loading on all five tabs, same-source artwork
+parity between the legacy source library and Assets, orientation and safe-area
+layout, fixed shell/independent scroll, media continuity, composition save and
+revision restore. The owner has approved the contact-sheet direction; physical
+device and final PR acceptance remain pending.
