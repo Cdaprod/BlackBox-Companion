@@ -241,6 +241,12 @@ available. It does not expose paths, media identities or payloads. The bridge
 health response still omits its build revision.
 
 The PR commissioning comment records the exact final release SHA and commands.
+The new five-workspace comparison, individual static sheets and six-second
+animated sheets were captured from `7ce587eeb723ca65e0bc17a6ace859b4b2267bae`
+and are stored in `docs/reviews/workspaces/7ce587e/`. The following evidence
+commit contains only these artifacts and this review record; the browser source
+is identical to the captured revision. The manifest records fixture and viewport
+provenance and file hashes.
 The deployment command remains gated on owner authorization. Device acceptance
 must verify Safari cold and warm loading on all five tabs, same-source artwork
 parity between the legacy source library and Assets, orientation and safe-area
