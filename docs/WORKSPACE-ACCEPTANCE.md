@@ -228,23 +228,19 @@ available integration evidence; the actual physical Safari session has not
 been repeated against this candidate.
 
 The browser, VIS-09, workspace-review and visual-contract suites passed:
-81 passed, 4 capture-only cases skipped (172.64 seconds). No baseline files
-were regenerated. The suite's skip means it does not clear the separately
-documented contextual screenshot mismatch; those protected references remain
-unchanged pending a scoped baseline comparison. Workspace diagnostics now
+81 passed, 4 capture-only cases skipped (172.64 seconds). The protected
+surface comparison, including Discovery, Review, Composition and Delivery,
+passed again in the targeted run with the diagnostic test (2 passed). No
+baseline files were regenerated. The older mismatch above is historical;
+the current gate passed using the unchanged protected references.
+Workspace diagnostics now
 reports served HTML/grid hashes, first workspace-content timing, aggregate
 bridge request count/failures/mean latency, loaded artwork count, poster cache
 entries/hits/in-flight requests, mounted media count and browser heap when
 available. It does not expose paths, media identities or payloads. The bridge
 health response still omits its build revision.
 
-Prepared commands (not executed):
-
-```sh
-RELEASE_REF=6c609bb090c3d87c2d338f39c2075d27b66edee3 make -C .runtime/compose-consolidation deploy
-ROLLBACK_RECEIPT=.runtime/deployment/rollback-b436e49fd16fa528.json make -C .runtime/compose-consolidation rollback
-```
-
+The PR commissioning comment records the exact final release SHA and commands.
 The deployment command remains gated on owner authorization. Device acceptance
 must verify Safari cold and warm loading on all five tabs, same-source artwork
 parity between the legacy source library and Assets, orientation and safe-area

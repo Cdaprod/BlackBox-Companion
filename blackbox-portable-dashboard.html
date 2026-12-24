@@ -7240,17 +7240,6 @@ const MediaFirst=(()=>{
   }
  }
  function go(next){
-  mfRuntimeTelemetry.workspaceObserver?.disconnect();
-  const activation={stage:next,started:performance.now(),firstContentMs:null};
-  mfRuntimeTelemetry.workspaceActivation=activation;
-  mfRuntimeTelemetry.workspaceObserver=new MutationObserver(()=>{
-   if(mfRuntimeTelemetry.workspaceActivation!==activation||activation.firstContentMs!==null)return;
-   if(content.querySelector('img,video,canvas')||content.textContent.trim()){
-    activation.firstContentMs=Math.round(performance.now()-activation.started);
-    mfRuntimeTelemetry.workspaceObserver?.disconnect();
-   }
-  });
-  mfRuntimeTelemetry.workspaceObserver.observe(content,{childList:true,subtree:true,characterData:true});
   if(next==='compose'&&stage!=='compose')composeOrigin=stage==='review'||stage==='discover'?'assets':'projects';
   if(composePanel?.workspaceBusy?.()){return}
   restorePortfolio();
@@ -7275,6 +7264,17 @@ const MediaFirst=(()=>{
     moveMedia(parking,handoffCard);origin?.remove();origin=null;reviewCard=null
    }else{reviewCard?.stopImmersive?.();returnCard()}
   }
+  mfRuntimeTelemetry.workspaceObserver?.disconnect();
+  const activation={stage:next,started:performance.now(),firstContentMs:null};
+  mfRuntimeTelemetry.workspaceActivation=activation;
+  mfRuntimeTelemetry.workspaceObserver=new MutationObserver(()=>{
+   if(mfRuntimeTelemetry.workspaceActivation!==activation||activation.firstContentMs!==null)return;
+   if(content.querySelector('img,video,canvas')||content.textContent.trim()){
+    activation.firstContentMs=Math.round(performance.now()-activation.started);
+    mfRuntimeTelemetry.workspaceObserver?.disconnect();
+   }
+  });
+  mfRuntimeTelemetry.workspaceObserver.observe(content,{childList:true,subtree:true,characterData:true});
   disposeDraft();clearGrid();stage=next;epoch++;content.replaceChildren();workspaceToolbar.replaceChildren();workspaceToolbar.hidden=true;
   chrome(next);root.querySelector('.mf-menu').open=false;
   if(next==='home')home();else if(next==='discover')void discover();

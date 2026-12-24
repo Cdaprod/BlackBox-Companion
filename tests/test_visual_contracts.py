@@ -393,6 +393,19 @@ def test_protected_surfaces(surface):
     assert not errors
 
 
+def test_workspace_diagnostics_reports_aggregate_metrics(surface):
+    page, _, errors = surface
+    navigate(page, 'Home')
+    page.locator('.mf-menu summary').click()
+    page.locator('#mf-diagnostics-open').click()
+    output = page.get_by_role('dialog', name='Workspace diagnostics').locator('pre')
+    expect(output).to_contain_text('Workspace first content:')
+    expect(output).to_contain_text('Bridge requests:')
+    expect(output).to_contain_text('Loaded artwork:')
+    expect(output).to_contain_text('Mounted media:')
+    assert not errors
+
+
 @pytest.mark.parametrize('size', [(390, 844), (1440, 900)])
 def test_spatial_player_geometry_and_ownership(surface, size):
     page, _, errors = surface
