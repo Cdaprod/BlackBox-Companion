@@ -1,0 +1,335 @@
+{
+  "commit": "b6c5d11764d286c6f450e80c48bdff1397550f6a",
+  "captures": [
+    {
+      "route": "assets",
+      "viewport": [
+        1440,
+        900
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1440x900/assets.png",
+      "sha256": "9092f55fbaf9df1ff5ae2e35dfac0d43f8e2348745410117368d613b213a5dc2"
+    },
+    {
+      "route": "home",
+      "viewport": [
+        1440,
+        900
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1440x900/home.png",
+      "sha256": "77c4b2d014da191d9a05d7743316a4dbf76356de38ab0096440ec245e681aec7"
+    },
+    {
+      "route": "library",
+      "viewport": [
+        1440,
+        900
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1440x900/library.png",
+      "sha256": "80dfe425dc3674f633dc95feaa2e52eb148a2b5e8e399db4485ad1c61ab8e4da"
+    },
+    {
+      "route": "portfolio",
+      "viewport": [
+        1440,
+        900
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1440x900/portfolio.png",
+      "sha256": "76546efb3d754badfdfca6f231a888608351f95141b933499ee6e530eaba68a1"
+    },
+    {
+      "route": "projects",
+      "viewport": [
+        1440,
+        900
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1440x900/projects.png",
+      "sha256": "627c328f1f7461f0e76d5547963050a97af11b576a0e8922b52defb6cf21bbbd"
+    },
+    {
+      "route": "assets",
+      "viewport": [
+        1920,
+        1080
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1920x1080/assets.png",
+      "sha256": "31baf0efc86908881f63c5f2ddab0383a95fa8d0a680065b3e048c8bc50de25a"
+    },
+    {
+      "route": "home",
+      "viewport": [
+        1920,
+        1080
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1920x1080/home.png",
+      "sha256": "49bd98b6f6164fb7887227d43a65a2df2fac44601111c52d6139410834878498"
+    },
+    {
+      "route": "library",
+      "viewport": [
+        1920,
+        1080
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1920x1080/library.png",
+      "sha256": "f6ff70a76658d6d1262b259b5863996910801b3048e4b437f2d7b3cb7af0e6bc"
+    },
+    {
+      "route": "portfolio",
+      "viewport": [
+        1920,
+        1080
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1920x1080/portfolio.png",
+      "sha256": "f4a535980e77fb308170399373e758ffa17330bb6d8f5d0177907b03402576dd"
+    },
+    {
+      "route": "projects",
+      "viewport": [
+        1920,
+        1080
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "1920x1080/projects.png",
+      "sha256": "deffef9c705f5b39c745d4e5cc0988f5d4519472cb4b88e9179a89006f4e27ea"
+    },
+    {
+      "route": "assets",
+      "viewport": [
+        320,
+        568
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "320x568/assets.png",
+      "sha256": "785bbd0ff3dbfd14dda69cc9f9daed13ae0128af5aba1699d8331655481305f8"
+    },
+    {
+      "route": "home",
+      "viewport": [
+        320,
+        568
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "320x568/home.png",
+      "sha256": "5475be76f6dc852953c7a20cf63fcca1970fec2432a16bbb84f1ba7148d67088"
+    },
+    {
+      "route": "library",
+      "viewport": [
+        320,
+        568
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "320x568/library.png",
+      "sha256": "ca7c709b635fa84464b32b41c3f6a078b355c06f6d784a5015889e031b2c7e7e"
+    },
+    {
+      "route": "portfolio",
+      "viewport": [
+        320,
+        568
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "320x568/portfolio.png",
+      "sha256": "2972fe1c952f0bbdb01d6845c072ccdf2a31ae191e01c9d4a0c85f41825a8195"
+    },
+    {
+      "route": "projects",
+      "viewport": [
+        320,
+        568
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "320x568/projects.png",
+      "sha256": "c1d4d5aeb9d690cbcfa11db622d6b85b9eaa5c9d24b819a84f1aea62e8d51ed0"
+    },
+    {
+      "route": "assets",
+      "viewport": [
+        390,
+        844
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "390x844/assets.png",
+      "sha256": "cb9fc7c79f8f4a04f5add1b090696e30a49f9feac26deaa348d08cfb8c2788bf"
+    },
+    {
+      "route": "home",
+      "viewport": [
+        390,
+        844
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "390x844/home.png",
+      "sha256": "ddcf22bd14d57d2ea90f9b93ca6b9b81bb0ed98cff64c6248881f92bbea6eaf1"
+    },
+    {
+      "route": "library",
+      "viewport": [
+        390,
+        844
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "390x844/library.png",
+      "sha256": "cdc0e31278060fbb4819a7a5d008df83a4df2b665d874c92b7b41fa91a4933a3"
+    },
+    {
+      "route": "portfolio",
+      "viewport": [
+        390,
+        844
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "390x844/portfolio.png",
+      "sha256": "d9b80b28e2863bf2a51228647450d3ca2287d18c8cbb4c4f5ea054c78a1a9455"
+    },
+    {
+      "route": "projects",
+      "viewport": [
+        390,
+        844
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "390x844/projects.png",
+      "sha256": "c12fbfaf14512a6105326bfb0c5840800ca23721be8b1058989ec39b89c11bc2"
+    },
+    {
+      "route": "assets",
+      "viewport": [
+        768,
+        1024
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "768x1024/assets.png",
+      "sha256": "258ffb3e8ba738fed4b8175e45bc5b30dfcb348f6cb5e0f6f8124de7c8c4c97a"
+    },
+    {
+      "route": "home",
+      "viewport": [
+        768,
+        1024
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "768x1024/home.png",
+      "sha256": "d16f5d25146ccd2585f72e06202a19a47c1e83f40570f6c1343c3cc2ad6fef7f"
+    },
+    {
+      "route": "library",
+      "viewport": [
+        768,
+        1024
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "768x1024/library.png",
+      "sha256": "a9073be46f68c118d362a5b44be96afd92b0a695d251df03fd8e6806b5286fc9"
+    },
+    {
+      "route": "portfolio",
+      "viewport": [
+        768,
+        1024
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "768x1024/portfolio.png",
+      "sha256": "652a6a992519aa15d351d2bb1be49cf349218e7163436e08d41b1087423c67fb"
+    },
+    {
+      "route": "projects",
+      "viewport": [
+        768,
+        1024
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "768x1024/projects.png",
+      "sha256": "c77a28157f4dc6cb9de78a08e80915f15adf1f689870fe369b5195430757fcab"
+    },
+    {
+      "route": "assets",
+      "viewport": [
+        844,
+        390
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "844x390/assets.png",
+      "sha256": "c0b2f5051bd6caae9217b5ca3ebd5ec33df80261e04dd9a119a864ff1c7d1370"
+    },
+    {
+      "route": "home",
+      "viewport": [
+        844,
+        390
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "844x390/home.png",
+      "sha256": "8ca232b642ae38220a9f95c50170d08e949485279995835ee0735b656748b31f"
+    },
+    {
+      "route": "library",
+      "viewport": [
+        844,
+        390
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "844x390/library.png",
+      "sha256": "805ea9ee9b22c603ba1cf96f63b691954b64cfb072ef9a40c6edee1d249826a2"
+    },
+    {
+      "route": "portfolio",
+      "viewport": [
+        844,
+        390
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "844x390/portfolio.png",
+      "sha256": "18b8a80dd8ae197ecc103da3157612eaf08623ebf5243d942bbb8ad934674a22"
+    },
+    {
+      "route": "projects",
+      "viewport": [
+        844,
+        390
+      ],
+      "state": "primary workspace overview",
+      "fixture": "multidirectional_fixture; offline photographic artwork and mocked APIs",
+      "file": "844x390/projects.png",
+      "sha256": "525ee1e46645aa682627026a92bfcb33a5b08473d92d6565643277a108c9874b"
+    }
+  ]
+}
