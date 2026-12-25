@@ -61,7 +61,7 @@ class PrivateResponseHeaders:
         await self.app(scope,receive,private_send)
 
 app.add_middleware(PrivateResponseHeaders)
-app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=['GET', 'POST', 'PUT'], allow_headers=['Authorization', 'Content-Type'])
+app.add_middleware(CORSMiddleware, allow_origins=CORS_ORIGINS, allow_methods=['GET', 'POST', 'PUT'], allow_headers=['Authorization', 'Content-Type', 'Mcp-Session-Id', 'MCP-Protocol-Version'], expose_headers=['Mcp-Session-Id', 'MCP-Protocol-Version'])
 executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix='ftps')
 lock = threading.Lock()
 jobs: dict[str, dict] = {}
