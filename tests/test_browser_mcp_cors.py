@@ -21,3 +21,43 @@ assert 'mcp-protocol-version' in r.headers['access-control-expose-headers'].lowe
 assert 'access-control-allow-credentials' not in r.headers
 '''
     subprocess.run([sys.executable,'-c',script],cwd=Path(__file__).resolve().parents[1]/'bridge',env=env,check=True)
+
+
+def test_browser_mcp_negotiation(tmp_path):
+    env = dict(os.environ, CORS_ORIGINS='https://companion.test',
+               MCP_ALLOWED_ORIGINS='https://companion.test', MCP_ALLOWED_HOSTS='companion.test',
+               BRIDGE_TOKEN='qualification-' + 'x'*32, INVENTORY_DB=str(tmp_path/'inventory.sqlite3'),
+               UPLOAD_SPOOL_DIR=str(tmp_path/'spool'))
+    script = '''
+from contextlib import asynccontextmanager
+from unittest.mock import patch
+from fastapi.testclient import TestClient
+from server import app
+from companion import mcp, read_mcp, native
+@asynccontextmanager
+async def lifespan(app):
+    async with mcp.session_manager.run(), read_mcp.session_manager.run():
+        yield
+app.router.lifespan_context = lifespan
+headers = {'Origin':'https://companion.test', 'Authorization':'Bearer qualification-'+'x'*32,
+           'Accept':'application/json, text/event-stream'}
+with TestClient(app, base_url='https://companion.test') as client:
+    def call(method, params, ident=1, extra=None):
+        return client.post('/mcp/', headers={**headers, **(extra or {})},
+                           json={'jsonrpc':'2.0','id':ident,'method':method,'params':params})
+    r = call('initialize', {'protocolVersion':'2025-03-26','capabilities':{},
+                           'clientInfo':{'name':'qualification','version':'1'}})
+    assert r.status_code == 200, r.text
+    version = {'MCP-Protocol-Version':r.json()['result']['protocolVersion']}
+    r = call('tools/list', {}, 2, version)
+    assert r.status_code == 200 and any(t['name']=='search_segments' for t in r.json()['result']['tools'])
+    r = call('tools/call', {'name':'search_videos','arguments':{'query':'qualification'}}, 3, version)
+    assert r.status_code == 200 and not r.json()['result'].get('isError'), r.text
+    with patch.object(native, 'search', return_value={'matches': []}):
+        r = call('tools/call', {'name':'search_segments','arguments':{'query':'qualification'}}, 4, version)
+        assert r.status_code == 200 and not r.json()['result'].get('isError'), r.text
+    assert call('initialize', {}, extra={'Origin':'https://untrusted.test'}).status_code == 403
+    assert call('initialize', {}, extra={'Authorization':'Bearer wrong'}).status_code == 401
+'''
+    subprocess.run([sys.executable, '-c', script], cwd=Path(__file__).resolve().parents[1]/'bridge',
+                   env=env, check=True)
