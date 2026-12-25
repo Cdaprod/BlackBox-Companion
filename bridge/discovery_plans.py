@@ -443,7 +443,7 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=Fal
         if len({v[0] for v in typed})>1:conflicting+=1;continue
         stamp,basis,duration,_=(typed or values)[0]
         all_stamps.append(stamp)
-        if start_ms<=stamp<end_ms:
+        if _all or start_ms<=stamp<end_ms:
             entry={'asset_id':asset,'revision':revision,'capture_time_ms':stamp,
                    'time_basis':basis,'duration_seconds':duration}
             if _geo:entry['_location']=consistent_location([v[3] for v in values])
@@ -467,10 +467,21 @@ def capture_sessions(db, start_ms, end_ms, *, limit=30, gap_minutes=30, _all=Fal
         coverage_end=end if coverage_end is None else max(coverage_end,end)
     flush()
     geographic=geographic_groups(dated) if _geo else None
+    dated_in_range=sum(start_ms<=v['capture_time_ms']<end_ms for v in dated)
+    if _all:
+        # The ledger partitions complete sessions by their first capture.
+        # Group the bounded registry before selecting the requested year.
+        groups=[g for g in groups if start_ms<=g['start_ms']<end_ms]
+        if geographic is not None:
+            geographic['sessions']=[g for g in geographic['sessions'] if start_ms<=g['start_ms']<end_ms]
+            in_range=[v for v in dated if start_ms<=v['capture_time_ms']<end_ms]
+            geographic['located']=sum(v.get('_location') is not None for v in in_range)
+            geographic['usable']=sum(v.get('_location') is not None and
+                (v['_location'][2] is None or v['_location'][2]<=GEO_RADIUS_M) for v in in_range)
     for item in dated:item.pop('_location',None)
     return {**({'geographic':geographic} if _geo else {}),'schema_version':1,'range_start_ms':start_ms,'range_end_ms':end_ms,
             'eligible_videos':len(refs),'unknown_capture_time':unknown,'conflicting_capture_time':conflicting,
-            'dated_in_range':len(dated),'session_count':len(groups),'sessions':groups[::-1] if _all else groups[-limit:][::-1],
+            'dated_in_range':dated_in_range,'session_count':len(groups),'sessions':groups[::-1] if _all else groups[-limit:][::-1],
             'truncated':len(groups)>limit,'scope':'current authorized video references in indexing scope; no vector prerequisite',
             'time_zone':'UTC','earliest_capture_ms':min(all_stamps,default=None),'latest_capture_ms':max(all_stamps,default=None),'execution_authorized':False}
 
