@@ -254,3 +254,37 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(timeline_overlap_candidates(clock,mapped,{'overlaps':[overlap]})['acoustic'],[])
 
 if __name__=='__main__':unittest.main()
+
+
+class RecordingYearBoundaryTests(unittest.TestCase):
+    def test_recordings_across_new_year_are_reconciled_once(self):
+        from contextlib import contextmanager
+        from bridge.discovery_plans import RelationshipLedger, year_bounds
+        with tempfile.TemporaryDirectory() as tmp:
+            class Runtime:
+                @contextmanager
+                def db(self):
+                    db = sqlite3.connect(Path(tmp) / 'recordings.sqlite')
+                    try:
+                        with db: yield db
+                    finally: db.close()
+            runtime = Runtime()
+            with runtime.db() as db:
+                db.executescript("""CREATE TABLE media_assets(id,source,revision);
+                    CREATE TABLE media_agents(id,revoked);
+                    CREATE TABLE native_assets(asset_id,agent_id,local_id,payload);
+                    CREATE TABLE indexing_policy(id,payload);
+                    INSERT INTO indexing_policy VALUES(1,'{}');
+                    INSERT INTO media_agents VALUES('owner',0);""")
+                boundary = year_bounds(2025)[0]
+                for asset, stamp in [('before', boundary-30000), ('after', boundary+30000)]:
+                    payload = dict(local_identifier=asset, revision='r1', media_type='video',
+                                   duration=10, creation_date_ms=stamp)
+                    db.execute('INSERT INTO media_assets VALUES(?,?,?)',(asset,'apple_photos','r1'))
+                    db.execute('INSERT INTO native_assets VALUES(?,?,?,?)',(asset,'owner',asset,json.dumps(payload)))
+            ledger = RelationshipLedger(runtime)
+            self.assertEqual(ledger.reconcile_capture_year(2024)['candidates'], 1)
+            self.assertEqual(ledger.reconcile_capture_year(2025)['candidates'], 0)
+            groups = ledger.list()['relationships']
+            self.assertEqual(len(groups), 1)
+            self.assertEqual([s['asset_id'] for s in groups[0]['sources']], ['before','after'])
