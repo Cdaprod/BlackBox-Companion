@@ -97,6 +97,7 @@ def test_photo_preview_is_local_only_and_rechecks_scope(native):
         denied = broker.network_required(agent, job["session_id"])
         assert denied["state"] == "unavailable"
         assert browser.status(key)["state"] == "unavailable"
+        assert browser.status(key)["unavailable_reason"] == "local_source_requires_network"
         browser.close(key)
         preview = await browser.open(asset, "r1", 2)
         key = preview["session_id"]

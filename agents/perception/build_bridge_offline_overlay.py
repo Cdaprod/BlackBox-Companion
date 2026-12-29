@@ -117,7 +117,7 @@ def selected_files(revision, profile):
     if profile == "footage-mcp":
         return list(FOOTAGE_FILES)
     if profile == "owner-mcp":
-        return ["retrieval.py", "companion.py"]
+        return ["retrieval.py", "companion.py", "mcp_footage.py"]
     if profile != "full":
         raise ValueError("Unknown overlay profile")
     return overlay_files(source(revision, "Dockerfile.runtime-overlay"))

@@ -48,7 +48,7 @@ class OverlayTests(unittest.TestCase):
             module.overlay_files(prefix + b"other.html /app/")
         self.assertEqual(module.selected_files("unused", "footage-mcp"),
                          ["browser_previews.py", "companion.py", "mcp_footage.py", "footage_browser.html"])
-        self.assertEqual(module.selected_files("unused", "owner-mcp"), ["retrieval.py", "companion.py"])
+        self.assertEqual(module.selected_files("unused", "owner-mcp"), ["retrieval.py", "companion.py", "mcp_footage.py"])
         with self.assertRaises(ValueError):
             module.selected_files("unused", "unknown")
         with self.assertRaises(ValueError):

@@ -194,6 +194,7 @@ class FootageBrowser:
         p = self.get(key)
         size = len(p.data or b"")
         state = p.state
+        reason = None
         if p.photo:
             broker = self.runtime().native.browser_previews
             try:
@@ -201,11 +202,16 @@ class FootageBrowser:
                     s = broker.get(p.photo)
                     state = s.state
                     size = len(s.data) if state == "ready" else 0
+                    if state == "unavailable":
+                        reason = ("local_source_requires_network" if s.failure_reason == "source_network_required"
+                                  else "local_source_unavailable")
             except HTTPException:
                 state = "unavailable"
+                reason = "local_source_unavailable"
         if state in ("network_required", "policy_deferred", "unavailable", "source_or_manifest_changed"):
             state = "unavailable"
         return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
+                "unavailable_reason": reason,
                 "start_seconds": p.start, "end_seconds": p.end, "duration_seconds": p.duration}
 
     def chunk(self, key, offset):
@@ -270,23 +276,23 @@ def register(server, runtime):
 
     @server.tool(name="search_footage", meta={"ui": {"resourceUri": URI}}, annotations=read)
     async def search_footage(query: str, limit: int = 12) -> dict[str, object]:
-        """Search shared video evidence using local vector and text retrieval; browse playable previews."""
+        """Search owner-authorized video evidence; browse locally available previews."""
         return await browser.search(query, limit)
 
     @server.tool(name="footage_search_page", meta=app_only, annotations=read)
     async def footage_search_page(query: str, limit: int = 12) -> dict[str, object]:
-        """Search shared footage from the browser."""
+        """Search owner-authorized footage from the browser."""
         return await browser.search(query, limit)
 
     @server.tool(name="footage_poster", meta=app_only, annotations=read)
     async def footage_poster(asset_id: str, revision: str) -> CallToolResult:
-        """Load a shared footage poster."""
+        """Load an authorized footage poster."""
         summary, data = await browser.poster(asset_id, revision)
         return media_result(summary, "image/jpeg", data)
 
     @server.tool(name="footage_preview_open", meta=app_only, annotations=read)
     async def footage_preview_open(asset_id: str, revision: str, start: float = 0) -> dict[str, object]:
-        """Open a bounded local preview of shared footage."""
+        """Open an authorized bounded local preview."""
         return await browser.open(asset_id, revision, start)
 
     @server.tool(name="footage_preview_status", meta=app_only, annotations=read)
@@ -296,7 +302,7 @@ def register(server, runtime):
 
     @server.tool(name="footage_preview_chunk", meta=app_only, annotations=read)
     async def footage_preview_chunk(session_id: str, offset: int) -> CallToolResult:
-        """Read a bounded chunk of a shared preview for the player."""
+        """Read a bounded chunk of an authorized preview for the player."""
         summary, data = browser.chunk(session_id, offset)
         return media_result(summary, "video/mp4", data)
 
