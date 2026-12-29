@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from bridge import companion
 from bridge.browser_previews import BrowserPreviews, Chunk
-from bridge.mcp_footage import CHUNK, FootageBrowser, URI, register
+from bridge.mcp_footage import CHUNK, MAX_BYTES, MEDIA_META, MAX_SESSIONS, FootageBrowser, Preview, URI, register
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from test_native_agents import native, reference
@@ -41,7 +41,7 @@ def test_read_tunnel_discovery_and_search(native, monkeypatch):
     server = FastMCP("Test BlackBox", stateless_http=True, json_response=True, streamable_http_path="/",
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
             allowed_hosts=["localhost:*"], allowed_origins=[]))
-    register(server, lambda: native.r)
+    browser = register(server, lambda: native.r)
     @asynccontextmanager
     async def life(app):
         async with server.session_manager.run():
@@ -68,6 +68,18 @@ def test_read_tunnel_discovery_and_search(native, monkeypatch):
         hits = result["structuredContent"]["results"]
         assert len(hits) == 1 and hits[0]["start_seconds"] == 2
         assert "locator" not in hits[0]
+        key = "test-preview"
+        raw = b"video fixture" * (CHUNK // 10)
+        browser.sessions[key] = Preview(asset, "r1", 0, 2, time.monotonic()+60, 2, data=raw, state="ready")
+        response = rpc("tools/call", {"name": "footage_preview_chunk",
+            "arguments": {"session_id": key, "offset": 0}})
+        assert len(response.content) < 263000
+        chunk = response.json()["result"]
+        assert chunk["structuredContent"] == {"offset": 0, "size": len(raw)}
+        assert base64.b64decode(chunk["_meta"][MEDIA_META]["data"]) == raw[:CHUNK]
+        assert all("data" not in c for c in chunk["content"])
+        assert len(chunk["_meta"][MEDIA_META]["data"]) <= 262144
+        browser.close(key)
         native.retrieval.set_scope(asset, "private")
         result = rpc("tools/call", {"name": "search_footage", "arguments": {"query": "workshop"}}).json()["result"]
         assert result["structuredContent"]["results"] == []
@@ -95,7 +107,7 @@ def test_photo_preview_is_local_only_and_rechecks_scope(native):
             broker.receive(agent, job["session_id"], Chunk(offset=offset,
                 data=base64.b64encode(raw).decode(), final=offset + len(raw) == len(data)))
         assert browser.status(key)["size"] == len(data)
-        assert base64.b64decode(browser.chunk(key, 0)["data"]) == data[:CHUNK]
+        assert browser.chunk(key, 0)[1] == data[:CHUNK]
         with pytest.raises(ValueError):
             browser.chunk(key, 1)
         native.retrieval.set_scope(asset, "private")
@@ -127,7 +139,7 @@ def test_filesystem_preview_decodes_and_rechecks_revision(native, monkeypatch, t
         await browser.sessions[key].task
         state = browser.status(key)
         assert state["state"] == "ready"
-        data = b"".join(base64.b64decode(browser.chunk(key, i)["data"])
+        data = b"".join(browser.chunk(key, i)[1]
                         for i in range(0, state["size"], CHUNK))
         probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name",
                                 "-of", "json", "-i", "pipe:0"], input=data, capture_output=True, check=True)
@@ -161,3 +173,92 @@ def test_search_uses_existing_vectors_and_shared_scope(native):
         assert [hit["asset_id"] for hit in result["results"]] == [asset]
         assert result["degraded_reason"] is None
     asyncio.run(run())
+
+def test_preview_reservations_and_photo_byte_limit(native):
+    asset, agent = shared_asset(native)
+    browser = FootageBrowser(lambda: native.r)
+    broker = native.browser_previews
+    async def run():
+        keys = [(await browser.open(asset, "r1", 0))["session_id"] for _ in range(MAX_SESSIONS)]
+        with pytest.raises(ValueError, match="capacity"):
+            await browser.open(asset, "r1", 0)
+        job = broker.claim(agent)["job"]
+        session = broker.sessions[job["session_id"]]
+        assert session.max_bytes == MAX_BYTES and not job["network_allowed"]
+        session.data.extend(b"x" * (MAX_BYTES-1))
+        with pytest.raises(HTTPException) as exc:
+            broker.receive(agent, session.key, Chunk(offset=MAX_BYTES-1,
+                data=base64.b64encode(b"xx").decode(), final=False))
+        assert exc.value.status_code == 413 and session.key not in broker.sessions
+        for key in keys:
+            browser.close(key)
+        assert not browser.sessions
+    asyncio.run(run())
+
+@pytest.mark.parametrize("width", [900, 390])
+def test_widget_sandbox_playback_and_release(tmp_path, width):
+    import base64
+    import shutil
+    import subprocess
+    from pathlib import Path
+    playwright = pytest.importorskip("playwright.sync_api")
+    if not shutil.which("ffmpeg"):
+        pytest.skip("ffmpeg required")
+    clip = tmp_path / "preview.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=12",
+                    "-t", "3", "-c:v", "libx264", "-threads", "1", "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart", str(clip)], check=True, timeout=30)
+    media = base64.b64encode(clip.read_bytes()).decode()
+    csp = """<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; media-src data:">"""
+    html = (Path(__file__).resolve().parents[1] / "bridge/footage_browser.html").read_text()
+    with playwright.sync_playwright() as pw:
+        try:
+            browser = pw.chromium.launch()
+        except playwright.Error:
+            pytest.skip("Playwright Chromium is not installed or cannot launch")
+        try:
+            page = browser.new_page(viewport={"width": width, "height": 760})
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.set_content("<html><body></body></html>")
+            page.evaluate("""({html,media})=>{
+              const size=atob(media).length, frame=document.createElement('iframe');
+              window.calls=[];frame.setAttribute('sandbox','allow-scripts');
+              frame.style='width:100%;height:700px;border:0';
+              window.addEventListener('message',e=>{
+                if(e.source!==frame.contentWindow||e.data?.jsonrpc!=='2.0')return;
+                const m=e.data,reply=result=>e.source.postMessage({jsonrpc:'2.0',id:m.id,result},'*');
+                if(m.method==='ui/initialize')reply({hostContext:{availableDisplayModes:['inline']}});
+                else if(m.method==='ui/notifications/initialized')e.source.postMessage({jsonrpc:'2.0',
+                  method:'ui/notifications/tool-result',params:{structuredContent:{query:'workshop',
+                  results:[{asset_id:'fixture',revision:'r1',filename:'Workshop clip',start_seconds:0}]}}},'*');
+                else if(m.method==='tools/call'){
+                  const n=m.params.name,a=m.params.arguments;window.calls.push(n);let data={};
+                  if(n==='footage_poster')data={state:'missing'};
+                  if(n==='footage_preview_open')data={session_id:'fixture',state:'ready',size,
+                    start_seconds:0,end_seconds:3,duration_seconds:3};
+                  if(n==='footage_preview_chunk'){
+                    const bytes=atob(media).slice(a.offset,a.offset+196608);
+                    reply({structuredContent:{offset:a.offset,size},content:[],
+                      _meta:{'blackbox/media':{kind:'video/mp4',data:btoa(bytes)}}});return;
+                  }
+                  reply({structuredContent:data,content:[]});
+                }
+              });
+              frame.srcdoc=html;document.body.append(frame);
+            }""", {"html": html.replace("<head>", "<head>"+csp), "media": media})
+            frame = page.frame_locator("iframe")
+            play = frame.get_by_role("button", name="▶ Play")
+            play.wait_for()
+            assert "footage_preview_open" not in page.evaluate("window.calls")
+            play.click()
+            video = frame.locator("video")
+            video.wait_for()
+            video.evaluate("(v)=>{v.pause();v.currentTime=1.5}")
+            page.wait_for_timeout(500)
+            assert video.evaluate("(v)=>v.readyState>=2 && v.videoWidth===320 && Math.abs(v.currentTime-1.5)<0.2")
+            video.evaluate("(v)=>{v.currentTime=v.duration-0.02;v.play()}")
+            frame.get_by_role("button", name="Replay preview").wait_for()
+            assert video.count() == 0 and not errors
+        finally:
+            browser.close()

@@ -8,18 +8,21 @@ import time
 from pathlib import Path
 
 from fastapi import HTTPException
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 try:
     from .browser_previews import OpenPreview
 except ImportError:
     from browser_previews import OpenPreview
 
 URI = "ui://blackbox/footage-browser.html"
-CHUNK = 393216  # divisible by three for concatenated base64
-MAX_BYTES = 24 * 1024 * 1024
+CHUNK = 196608  # 256 KiB encoded; divisible by three
+MAX_BYTES = 8 * 1024 * 1024
+MAX_SESSIONS = 2
+PREVIEW_BUDGET = MAX_SESSIONS * MAX_BYTES
+POSTER_BYTES = 256 * 1024
+MEDIA_META = "blackbox/media"
 WINDOW = 20
 TTL = 180
-
 
 @dataclass
 class Preview:
@@ -34,12 +37,14 @@ class Preview:
     data: bytes | None = None
     state: str = "queued"
 
-
 class FootageBrowser:
     def __init__(self, runtime):
         self.runtime = runtime
         self.sessions = {}
-        self.encoders = asyncio.Semaphore(2)
+        self.encoders = asyncio.Semaphore(1)
+        self.poster_slots = asyncio.Semaphore(2)
+        self.search_slots = asyncio.Semaphore(2)
+        self.opening = 0
 
     def authorized(self, asset, revision=None):
         r = self.runtime()
@@ -54,8 +59,11 @@ class FootageBrowser:
         if not query.strip() or len(query) > 1000 or not 1 <= limit <= 30:
             raise ValueError("Invalid search")
         r = self.runtime()
-        reply = await asyncio.to_thread(r.native.search, query, min(50, limit * 4),
-                                         audience="personal_mcp", media_type="video")
+        if self.search_slots.locked():
+            raise ValueError("Search capacity reached")
+        async with self.search_slots:
+            reply = await asyncio.to_thread(r.native.search, query, min(50, limit * 4),
+                                             audience="personal_mcp", media_type="video")
         results, seen = [], set()
         for hit in reply.get("matches", []):
             aid, rev = hit["asset_id"], hit["revision"]
@@ -134,12 +142,20 @@ class FootageBrowser:
 
     async def open(self, asset, revision, start=0):
         self.prune()
+        if ((len(self.sessions) + self.opening + 1) * MAX_BYTES > PREVIEW_BUDGET):
+            raise ValueError("Preview capacity reached; close another preview")
+        self.opening += 1
+        try:
+            return await self._open(asset, revision, start)
+        finally:
+            self.opening -= 1
+
+    async def _open(self, asset, revision, start):
         item = self.authorized(asset, revision)
         if not math.isfinite(start) or start < 0:
             raise ValueError("Invalid preview start")
         r = self.runtime()
-        if len(self.sessions) >= 4:
-            raise ValueError("Preview capacity reached; close another preview")
+
         key = secrets.token_urlsafe(32)
         if item["source"] == "apple_photos":
             # The broker independently validates the native duration and revision.
@@ -152,20 +168,19 @@ class FootageBrowser:
             if current["revision"] != revision:
                 raise ValueError("Source changed")
             import json
-            probe = await r.pipe(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
-                "-show_entries", "format=duration", "-of", "json", str(path)], 4096, timeout=10)
+            async with self.encoders:
+                probe = await r.pipe(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+                    "-show_entries", "format=duration", "-of", "json", str(path)], 4096, timeout=10)
             duration = float(json.loads(probe)["format"]["duration"])
         if not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 <= start < duration:
             raise ValueError("Invalid preview interval")
-        self.prune()
-        if len(self.sessions) >= 4:
-            raise ValueError("Preview capacity reached; close another preview")
+        self.authorized(asset, revision)  # Recheck after source probing.
         end = min(duration, start + WINDOW)
         p = Preview(asset, revision, start, end, time.monotonic()+TTL, duration)
         if item["source"] == "apple_photos":
             try:
                 view = r.native.browser_previews.open(OpenPreview(asset_id=asset, revision=revision,
-                    start=float(start), end=float(end)), local_only=True)
+                    start=float(start), end=float(end)), local_only=True, max_bytes=MAX_BYTES)
             except HTTPException as exc:
                 raise ValueError("Local preview unavailable") from exc
             p.photo = view["session_id"]
@@ -214,14 +229,34 @@ class FootageBrowser:
             data, size = p.data[offset:offset+CHUNK], len(p.data)
         if not data or size > MAX_BYTES:
             raise ValueError("Invalid preview range")
-        return {"offset": offset, "size": size, "data": base64.b64encode(data).decode("ascii")}
+        return {"offset": offset, "size": size}, data
 
     async def poster(self, asset, revision):
         self.authorized(asset, revision)
-        data, state = await self.runtime().presentation.get(asset, revision)
+        if self.poster_slots.locked():
+            return {"state": "capacity"}, None
+        async with self.poster_slots:
+            data, state = await self.runtime().presentation.get(asset, revision)
         self.authorized(asset, revision)
-        return {"state": state, "jpeg": base64.b64encode(data).decode("ascii") if data else None}
+        if data and len(data) > POSTER_BYTES:
+            from io import BytesIO
+            from PIL import Image
+            with Image.open(BytesIO(data)) as image:
+                image.thumbnail((512, 512))
+                out = BytesIO()
+                image.convert("RGB").save(out, "JPEG", quality=70, optimize=True)
+                data = out.getvalue()
+            if len(data) > POSTER_BYTES:
+                data, state = None, "unavailable"
+        return {"state": state}, data
 
+def media_result(summary, kind, data):
+    """Keep media out of both model-facing text and structuredContent."""
+    meta = None
+    if data:
+        meta = {MEDIA_META: {"kind": kind, "data": base64.b64encode(data).decode("ascii")}}
+    return CallToolResult(content=[TextContent(type="text", text="Preview transport response")],
+                          structuredContent=summary, _meta=meta)
 
 def register(server, runtime):
     browser = FootageBrowser(runtime)
@@ -244,9 +279,10 @@ def register(server, runtime):
         return await browser.search(query, limit)
 
     @server.tool(name="footage_poster", meta=app_only, annotations=read)
-    async def footage_poster(asset_id: str, revision: str) -> dict[str, object]:
+    async def footage_poster(asset_id: str, revision: str) -> CallToolResult:
         """Load a shared footage poster."""
-        return await browser.poster(asset_id, revision)
+        summary, data = await browser.poster(asset_id, revision)
+        return media_result(summary, "image/jpeg", data)
 
     @server.tool(name="footage_preview_open", meta=app_only, annotations=read)
     async def footage_preview_open(asset_id: str, revision: str, start: float = 0) -> dict[str, object]:
@@ -259,9 +295,10 @@ def register(server, runtime):
         return browser.status(session_id)
 
     @server.tool(name="footage_preview_chunk", meta=app_only, annotations=read)
-    async def footage_preview_chunk(session_id: str, offset: int) -> dict[str, object]:
+    async def footage_preview_chunk(session_id: str, offset: int) -> CallToolResult:
         """Read a bounded chunk of a shared preview for the player."""
-        return browser.chunk(session_id, offset)
+        summary, data = browser.chunk(session_id, offset)
+        return media_result(summary, "video/mp4", data)
 
     @server.tool(name="footage_preview_close", meta=app_only, annotations=read)
     async def footage_preview_close(session_id: str) -> dict[str, object]:

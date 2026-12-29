@@ -50,6 +50,7 @@ class Session:
     failure_reason:str=''
     policy_managed:bool=False
     local_only:bool=False
+    max_bytes:int=MAX_BYTES
     next_policy_attempt:float=0
 
 class BrowserPreviews:
@@ -90,7 +91,9 @@ class BrowserPreviews:
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
                 'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason}
-    def open(self,b,*,local_only=False):
+    def open(self,b,*,local_only=False,max_bytes=MAX_BYTES):
+        if type(max_bytes) is not int or not 0<max_bytes<=MAX_BYTES:
+            raise ValueError('Invalid preview byte limit')
         with self.lock:
             source=self.source(b.asset_id,b.revision)
             if not source:raise HTTPException(409,'No current local native source is available')
@@ -105,6 +108,7 @@ class BrowserPreviews:
             key=secrets.token_hex(24)
             s=Session(key,b.asset_id,b.revision,agent,local,b.start,end,duration,time.monotonic()+TTL)
             s.local_only=local_only
+            s.max_bytes=max_bytes
             service=getattr(self.native,'acquisition',None)
             if service and not local_only:
                 with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
@@ -130,7 +134,7 @@ class BrowserPreviews:
             if s.state!='claimed' or b.offset!=len(s.data):raise HTTPException(409,'Preview offset or state changed')
             try:raw=base64.b64decode(b.data,validate=True)
             except ValueError:raise HTTPException(422,'Invalid preview chunk')
-            if not raw or len(raw)>CHUNK_BYTES or len(s.data)+len(raw)>MAX_BYTES:
+            if not raw or len(raw)>CHUNK_BYTES or len(s.data)+len(raw)>s.max_bytes:
                 self.remove(key);raise HTTPException(413,'Preview exceeds bounded size')
             s.data.extend(raw)
             if b.final:

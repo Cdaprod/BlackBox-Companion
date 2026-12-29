@@ -48,7 +48,21 @@ function payload(result){
   if(!text)throw Error('Invalid response');
   return JSON.parse(text);
 }
-async function call(name,args){return payload(await send('tools/call',{name,arguments:args}))}
+async function call(name,args){
+  const result=await send('tools/call',{name,arguments:args});
+  const summary=payload(result);
+  if(name==='footage_poster'||name==='footage_preview_chunk'){
+    const media=result?._meta?.['blackbox/media'];
+    if(media){
+      const expected=name==='footage_poster'?'image/jpeg':'video/mp4';
+      const max=name==='footage_poster'?349528:262144;
+      if(media.kind!==expected||typeof media.data!=='string'||media.data.length>max)
+        throw Error('Invalid media response');
+      summary.media=media.data;
+    }else if(name==='footage_preview_chunk')throw Error('Host did not forward preview metadata');
+  }
+  return summary;
+}
 function node(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n}
 function button(text,fn){const b=node('button','',text);b.type='button';b.onclick=fn;return b}
 function status(s){$('status').textContent=s}
@@ -65,7 +79,7 @@ async function poster(item,img,g,attempt=0){
   try{
     const p=await call('footage_poster',{asset_id:item.asset_id,revision:item.revision});
     if(g!==generation)return;
-    if(p.jpeg){img.src='data:image/jpeg;base64,'+p.jpeg;img.hidden=false;return}
+    if(p.media){img.src='data:image/jpeg;base64,'+p.media;img.hidden=false;return}
     if(attempt<14&&['queued','claimed','capacity'].includes(p.state)){
       setTimeout(()=>{
         if(g!==generation)return;
@@ -120,24 +134,32 @@ async function play(item,start){
       if(g!==playback)return;
       p=await call('footage_preview_status',{session_id:key});
     }
-    if(p.state!=='ready'||!p.size||p.size>24*1024*1024)throw Error('Preview unavailable or too large');
+    if(p.state!=='ready'||!Number.isSafeInteger(p.size)||p.size<=0||p.size>8*1024*1024)throw Error('Preview unavailable or too large');
     const parts=[];
-    for(let offset=0;offset<p.size;offset+=393216){
+    for(let offset=0;offset<p.size;offset+=196608){
       if(g!==playback)return;
       const part=await call('footage_preview_chunk',{session_id:key,offset});
       if(part.offset!==offset||part.size!==p.size)throw Error('Preview changed');
-      parts.push(part.data);
+      const expected=4*Math.ceil(Math.min(196608,p.size-offset)/3);
+      if(!part.media||part.media.length!==expected)throw Error('Invalid preview chunk');
+      parts.push(part.media);
     }
     if(g!==playback)return;
     const video=node('video');video.controls=true;video.playsInline=true;video.preload='metadata';
-    video.src='data:video/mp4;base64,'+parts.join('');
+    video.src='data:video/mp4;base64,'+parts.join('');parts.length=0;
     const actions=node('div','actions');
     actions.append(button('Close',release));
     if(p.end_seconds<p.duration_seconds)
       actions.append(button('Next 20 seconds',()=>play(item,p.end_seconds)));
     area.replaceChildren(node('p','name',item.filename),video,
       node('small','','Source '+p.start_seconds.toFixed(1)+'–'+p.end_seconds.toFixed(1)+' s'),actions);
-    video.onerror=()=>status('This host could not play the preview.');
+    const clear=()=>{video.onerror=null;video.onended=null;video.pause();video.removeAttribute('src');video.load()};
+    video.onended=()=>{
+      clear();
+      video.replaceWith(button('Replay preview',()=>play(item,start)));
+    };
+    video.onerror=()=>{clear();video.replaceWith(button('Retry preview',()=>play(item,start)));
+      status('This host could not play the preview.')};
     video.play().catch(()=>status('Tap the video play control to begin.'));
     call('footage_preview_close',{session_id:key}).catch(()=>{});session=null;
   }catch(e){
