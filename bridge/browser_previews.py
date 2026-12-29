@@ -50,6 +50,7 @@ class Session:
     failure_reason:str=''
     policy_managed:bool=False
     local_only:bool=False
+    interactive:bool=False
     max_bytes:int=MAX_BYTES
     next_policy_attempt:float=0
 
@@ -65,7 +66,10 @@ class BrowserPreviews:
             s=self.sessions.pop(key,None)
             if s:
                 if s.acquisition:
-                    try:self.native.acquisition.finish(s.agent,s.acquisition['id'],len(s.data),'completed' if s.state=='ready' else 'failed')
+                    try:
+                        if s.interactive and s.state!='ready':
+                            self.native.acquisition.cancel_interactive(s.agent,s.acquisition['id'])
+                        else:self.native.acquisition.finish(s.agent,s.acquisition['id'],len(s.data),'completed' if s.state=='ready' else 'failed')
                     except ValueError:pass
                 s.data.clear()
                 if s.timer:s.timer.cancel()
@@ -82,7 +86,7 @@ class BrowserPreviews:
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
-        if (s.acquisition and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not self.source(s.asset_id,s.revision,s.agent,s.local_id):
+        if (s.interactive and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not self.source(s.asset_id,s.revision,s.agent,s.local_id):
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
         return s
     def view(self,s):
@@ -91,9 +95,10 @@ class BrowserPreviews:
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
                 'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason}
-    def open(self,b,*,local_only=False,max_bytes=MAX_BYTES):
+    def open(self,b,*,local_only=False,interactive=False,max_bytes=MAX_BYTES):
         if type(max_bytes) is not int or not 0<max_bytes<=MAX_BYTES:
             raise ValueError('Invalid preview byte limit')
+        if local_only and interactive:raise ValueError('Conflicting preview policies')
         with self.lock:
             source=self.source(b.asset_id,b.revision)
             if not source:raise HTTPException(409,'No current local native source is available')
@@ -108,9 +113,11 @@ class BrowserPreviews:
             key=secrets.token_hex(24)
             s=Session(key,b.asset_id,b.revision,agent,local,b.start,end,duration,time.monotonic()+TTL)
             s.local_only=local_only
+            s.interactive=interactive
             s.max_bytes=max_bytes
             service=getattr(self.native,'acquisition',None)
-            if service and not local_only:
+            if interactive:s.policy_managed=True
+            elif service and not local_only:
                 with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
@@ -151,9 +158,10 @@ class BrowserPreviews:
         service=self.native.acquisition
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            s.acquisition=service.reserve(db,s.agent,s.asset_id,s.revision,'preview')
+            s.acquisition=service.reserve(db,s.agent,s.asset_id,s.revision,'interactive_preview' if s.interactive else 'preview')
         s.network_allowed=bool(s.acquisition)
-        s.state='queued' if s.acquisition else 'policy_deferred'
+        s.state='queued' if s.acquisition else ('unavailable' if s.interactive else 'policy_deferred')
+        if s.interactive and not s.acquisition:s.failure_reason='cloud_admission_denied'
         s.next_policy_attempt=time.monotonic()+15
 
     def network_required(self,agent,key):
@@ -184,6 +192,8 @@ class BrowserPreviews:
         with self.lock:
             s=self.get(key,agent)
             if s.state!='claimed':raise HTTPException(409,'Preview no longer claimed')
+            if s.interactive and s.acquisition:
+                self.native.acquisition.finish(s.agent,s.acquisition['id'],0,'failed')
             s.data.clear();s.state='unavailable';s.failure_reason=reason
             return self.view(s)
     def video(self,key,req):

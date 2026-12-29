@@ -180,7 +180,7 @@ class FootageBrowser:
         if item["source"] == "apple_photos":
             try:
                 view = r.native.browser_previews.open(OpenPreview(asset_id=asset, revision=revision,
-                    start=float(start), end=float(end)), local_only=True, max_bytes=MAX_BYTES)
+                    start=float(start), end=float(end)), interactive=True, max_bytes=MAX_BYTES)
             except HTTPException as exc:
                 raise ValueError("Local preview unavailable") from exc
             p.photo = view["session_id"]
@@ -195,6 +195,7 @@ class FootageBrowser:
         size = len(p.data or b"")
         state = p.state
         reason = None
+        phase = "preparing_preview"
         if p.photo:
             broker = self.runtime().native.browser_previews
             try:
@@ -202,16 +203,23 @@ class FootageBrowser:
                     s = broker.get(p.photo)
                     state = s.state
                     size = len(s.data) if state == "ready" else 0
+                    phase = "resolving_source"
+                    if s.acquisition:
+                        with broker.r.db() as db:
+                            receipt = db.execute("SELECT actual FROM acquisition_leases WHERE id=?", (s.acquisition["id"],)).fetchone()
+                        phase = "preparing_preview" if receipt and receipt[0] > 0 else "retrieving_cloud"
                     if state == "unavailable":
-                        reason = ("local_source_requires_network" if s.failure_reason == "source_network_required"
-                                  else "local_source_unavailable")
+                        reason = {"source_network_required":"local_source_requires_network",
+                                  "cloud_admission_denied":"cloud_admission_denied",
+                                  "networkpolicy":"network_policy", "budget":"source_budget",
+                                  "cancelled":"cancelled", "write":"storage_unavailable"}.get(s.failure_reason,"local_source_unavailable")
             except HTTPException:
                 state = "unavailable"
                 reason = "local_source_unavailable"
         if state in ("network_required", "policy_deferred", "unavailable", "source_or_manifest_changed"):
             state = "unavailable"
         return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
-                "unavailable_reason": reason,
+                "unavailable_reason": reason, "phase": phase,
                 "start_seconds": p.start, "end_seconds": p.end, "duration_seconds": p.duration}
 
     def chunk(self, key, offset):

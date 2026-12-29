@@ -85,8 +85,10 @@ def test_read_tunnel_discovery_and_search(native, monkeypatch):
         assert result["structuredContent"]["results"] == []
 
 
-def test_photo_preview_is_local_only_and_rechecks_scope(native):
+def test_photo_preview_uses_scoped_cloud_grant_and_rechecks_scope(native):
+    from bridge.acquisition_policy import AcquisitionPolicy
     asset, agent = shared_asset(native)
+    native.acquisition = AcquisitionPolicy(native)
     browser = FootageBrowser(lambda: native.r)
     broker = native.browser_previews
     async def run():
@@ -94,11 +96,18 @@ def test_photo_preview_is_local_only_and_rechecks_scope(native):
         key = preview["session_id"]
         job = broker.claim(agent)["job"]
         assert job and not job["network_allowed"]
-        denied = broker.network_required(agent, job["session_id"])
-        assert denied["state"] == "unavailable"
-        assert browser.status(key)["state"] == "unavailable"
-        assert browser.status(key)["unavailable_reason"] == "local_source_requires_network"
+        admitted = broker.network_required(agent, job["session_id"])
+        assert admitted["state"] == "queued" and admitted["network_allowed"]
+        assert browser.status(key)["phase"] == "retrieving_cloud"
+        cloud = broker.claim(agent)["job"]
+        assert cloud["network_allowed"] and cloud["acquisition"]["network_allowed"]
+        grant = cloud["acquisition"]["id"]
+        assert native.acquisition.active(agent, grant)
+        assert not native.acquisition.active("other-agent", grant)
+        native.acquisition.finish(agent, grant, 1024, "active")
+        assert browser.status(key)["phase"] == "preparing_preview"
         browser.close(key)
+        assert not native.acquisition.active(agent, grant)
         preview = await browser.open(asset, "r1", 2)
         key = preview["session_id"]
         job = broker.claim(agent)["job"]
@@ -118,6 +127,73 @@ def test_photo_preview_is_local_only_and_rechecks_scope(native):
         with pytest.raises(ValueError):
             await browser.open(asset, "r1", 0)
     asyncio.run(run())
+
+
+def test_interactive_cloud_is_scoped_and_revocable(native):
+    from bridge.acquisition_policy import AcquisitionPolicy, Update
+    from bridge.browser_previews import OpenPreview
+    from bridge.transcription import NativeAudio
+    asset, agent = shared_asset(native)
+    native.audio = NativeAudio(native)
+    native.acquisition = AcquisitionPolicy(native)
+    broker = native.browser_previews
+    policy = native.acquisition
+    request = OpenPreview(asset_id=asset, revision="r1", start=0.0)
+    # Local-only/background requests cannot request a cloud grant.
+    local = broker.open(request, local_only=True)["session_id"]
+    broker.claim(agent)
+    assert broker.network_required(agent, local)["failure_reason"] == "source_network_required"
+    broker.remove(local)
+    with native.r.db() as db:
+        assert policy.reserve(db, agent, asset, "r1", "preview") is None
+    key = broker.open(request, interactive=True)["session_id"]
+    broker.claim(agent)
+    assert broker.network_required(agent, key)["state"] == "queued"
+    job = broker.claim(agent)["job"]
+    grant = job["acquisition"]["id"]
+    native.retrieval.set_scope(asset, "private")
+    with pytest.raises(HTTPException):
+        broker.get(key)
+    assert not policy.active(agent, grant)
+    native.retrieval.set_scope(asset, "personal")
+    current = policy.status()
+    policy.configure(Update(**{**current['policy'], 'paused': True}, expected_epoch=current['epoch'],
+                            confirmed=True, provenance='Synthetic pause'))
+    key = broker.open(request, interactive=True)["session_id"]
+    broker.claim(agent)
+    assert broker.network_required(agent, key)["failure_reason"] == "cloud_admission_denied"
+    broker.remove(key)
+
+
+def test_interactive_preview_cancel_expiry_and_budget(native):
+    from bridge.acquisition_policy import AcquisitionPolicy
+    from bridge.browser_previews import OpenPreview
+    asset, agent = shared_asset(native)
+    native.acquisition = AcquisitionPolicy(native)
+    broker = native.browser_previews
+    request = OpenPreview(asset_id=asset, revision="r1", start=0.0)
+    key = broker.open(request, interactive=True)["session_id"]
+    broker.claim(agent)
+    broker.network_required(agent, key)
+    grant = broker.claim(agent)["job"]["acquisition"]["id"]
+    broker.remove(key)
+    assert not native.acquisition.active(agent, grant)
+    with native.r.db() as db:
+        assert native.acquisition.reserve(db, agent, asset, "r1", "interactive_preview") is None
+        db.execute("UPDATE acquisition_leases SET expires=0 WHERE id=?", (grant,))
+    key = broker.open(request, interactive=True)["session_id"]
+    broker.claim(agent)
+    assert broker.network_required(agent, key)["state"] == "queued"
+    broker.claim(agent)
+    broker.fail(agent, key, "budget")
+    browser = FootageBrowser(lambda: native.r)
+    from bridge.mcp_footage import Preview
+    browser.sessions["test"] = Preview(asset, "r1", 0, 5, time.monotonic()+60, 10, photo=key)
+    assert browser.status("test")["unavailable_reason"] == "source_budget"
+    broker.sessions[key].expiry = time.monotonic()-1
+    with pytest.raises(HTTPException):
+        broker.get(key)
+    browser.close("test")
 
 def test_filesystem_preview_decodes_and_rechecks_revision(native, monkeypatch, tmp_path):
     import json
@@ -309,6 +385,7 @@ def test_widget_sandbox_playback_and_release(tmp_path, width):
                   if(n==='footage_poster')data={state:'missing'};
                   if(n==='footage_preview_open')data={session_id:'fixture',state:'ready',size,
                     start_seconds:0,end_seconds:3,duration_seconds:3};
+                  if(n==='footage_preview_open'&&window.deferOpen){window.finishOpen=()=>reply({structuredContent:data,content:[]});return}
                   if(n==='footage_preview_chunk'){
                     const bytes=atob(media).slice(a.offset,a.offset+196608);
                     reply({structuredContent:{offset:a.offset,size},content:[],
@@ -324,13 +401,16 @@ def test_widget_sandbox_playback_and_release(tmp_path, width):
             play.wait_for()
             assert "footage_preview_open" not in page.evaluate("window.calls")
             page.wait_for_function("window.sizes.length > 0")
-            frame.get_by_role("button", name="Select").click()
+            assert frame.locator("#grid .tile").count() == 2
+            if width == 390:
+                assert frame.locator("body").evaluate("b=>b.getBoundingClientRect().height") <= 340
+            frame.get_by_role("button", name="Select Second clip").click()
             assert frame.locator("#featured").get_by_text("Second clip").count() == 1
-            frame.get_by_role("button", name="Select").click()
+            frame.get_by_role("button", name="Select Workshop clip").click()
             play.click()
             video = frame.locator("video")
             video.wait_for()
-            video.evaluate("v=>{window.previewRef=v}")
+            video.evaluate("v=>{window.previewRef=v;v.pause()}")
             frame.get_by_role("button", name="Expand browser").click()
             assert video.evaluate("v=>v===window.previewRef")
             frame.get_by_role("button", name="Return to chat").click()
@@ -339,8 +419,19 @@ def test_widget_sandbox_playback_and_release(tmp_path, width):
             page.wait_for_timeout(500)
             assert video.evaluate("(v)=>v.readyState>=2 && v.videoWidth===320 && Math.abs(v.currentTime-1.5)<0.2")
             video.evaluate("(v)=>{v.currentTime=v.duration-0.02;v.play()}")
-            frame.get_by_role("button", name="Replay preview").wait_for()
+            frame.get_by_role("button", name="Replay", exact=True).wait_for()
             assert video.count() == 0 and not errors
+            frame.locator("body").evaluate("""b=>{Object.defineProperty(window,'visualViewport',
+              {value:{height:100,addEventListener(){}},configurable:true});window.dispatchEvent(new Event('resize'))}""")
+            assert frame.locator("html").get_attribute("data-tight") == "true"
+            assert frame.locator("#stage").evaluate("e=>e.getBoundingClientRect().height") <= 110
+            page.evaluate("window.deferOpen=true")
+            frame.get_by_role("button", name="Replay", exact=True).click()
+            page.wait_for_function("typeof window.finishOpen==='function'")
+            frame.get_by_role("button", name="Select Second clip").click()
+            page.evaluate("window.finishOpen()")
+            page.wait_for_function("window.calls.includes('footage_preview_close')")
+            assert video.count() == 0 and frame.locator("#filename").inner_text() == "Second clip"
             page.evaluate("""()=>document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',
                 id:99999,method:'ui/resource-teardown',params:{reason:'test'}},'*')""")
             page.wait_for_function("window.teardowns.length===1")
