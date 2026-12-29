@@ -212,7 +212,7 @@ def test_query_cache_is_model_scoped_and_reuses_embedding(native):
 def test_operator_context_reindexes_without_vision_and_respects_privacy(native,monkeypatch):
     from bridge.curation import Context
     agent=native.pair('Mac')['agent_id'];a=native.discover(agent,reference())['assets'][0];asset=a['asset_id']
-    assert not native.retrieval.can_access(asset,'personal_mcp')
+    assert native.retrieval.can_access(asset,'personal_mcp')
     original=native.r.ollama;calls=[]
     def measured(endpoint,body=None):calls.append(endpoint);return original(endpoint,body)
     monkeypatch.setattr(native.r,'ollama',measured)
@@ -427,6 +427,8 @@ def test_direct_perception_indexes_frames_without_qwen(native,monkeypatch):
         assert (await native.analyze(asset,purpose='perception'))['key']==key
         assert native.r.observations.list(asset)==[]
         assert native.perception.search('tool')['matches'][0]['asset_id']==asset
+        assert native.perception.search('tool',audience='personal_mcp')['matches']
+        native.retrieval.set_scope(asset,'private')
         assert native.perception.search('tool',audience='personal_mcp')['matches']==[]
         assert native.index_status()['capabilities']['perceptually_indexed']==1
         with native.r.db() as db:
@@ -667,6 +669,7 @@ def test_zero_shot_candidates_reuse_vectors_and_preserve_privacy(native,monkeypa
     assert calls.count('/query')==len(VOCABULARY)
     assert native.tags.classify()['vocabulary_cache_hit']
     assert calls.count('/query')==len(VOCABULARY)
+    native.retrieval.set_scope(asset,'private')
     assert native.search('candidate',audience='personal_mcp')['matches']==[]
     assert native.r.observations.list(asset)==[]
 

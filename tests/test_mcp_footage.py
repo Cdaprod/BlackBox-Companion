@@ -158,6 +158,7 @@ def test_search_uses_existing_vectors_and_shared_scope(native):
                               filename="private.mov")
     from bridge.native_agents import Discovery
     private = native.discover(agent, Discovery.model_validate(other))["assets"][0]["asset_id"]
+    native.retrieval.set_scope(private, "private")
     space = json.dumps({"model":"all-minilm:22m", "digest":"text1", "modality":"text",
                         "dimensions":2, "normalization":"l2", "version":1}, sort_keys=True)
     for aid, identity in [(asset, "test-shared-vector"), (private, "test-private-vector")]:
@@ -194,6 +195,72 @@ def test_preview_reservations_and_photo_byte_limit(native):
             browser.close(key)
         assert not browser.sessions
     asyncio.run(run())
+
+
+def test_owner_access_without_positive_scope_and_explicit_denial(native, monkeypatch):
+    import json
+    from bridge.native_agents import Discovery
+    agent = native.pair("Mac")["agent_id"]
+    owner = native.discover(agent, reference())["assets"][0]["asset_id"]
+    other = reference().model_dump()
+    other["assets"][0].update(local_identifier="denied", cloud_identifier="denied", filename="denied.mov")
+    denied = native.discover(agent, Discovery.model_validate(other))["assets"][0]["asset_id"]
+    native.retrieval.set_scope(denied, "private")
+    monkeypatch.setattr(companion, "assets", native.r)
+    monkeypatch.setattr(companion, "native", native)
+    assert native.retrieval.can_access(owner, "personal_mcp")
+    assert not native.retrieval.can_access(denied, "personal_mcp")
+    assert not native.retrieval.can_access("missing", "personal_mcp")
+    assert [a["asset_id"] for a in companion.read_assets()["assets"]] == [owner]
+    with pytest.raises(ValueError, match="private"):
+        companion.read_segment(denied)
+    space = json.dumps({"model":"all-minilm:22m","digest":"text1","modality":"text",
+                        "dimensions":2,"normalization":"l2","version":1}, sort_keys=True)
+    for asset, identity in [(owner, "owner-vector"), (denied, "denied-vector")]:
+        native.retrieval.upsert_many(space, [{"id":identity,"asset_id":asset,"revision":"r1",
+            "level":"L1","provider":"apple_photos","vector":[1.,0.],
+            "payload":{"value":"Workshop equipment","start_seconds":2,"end_seconds":5}}])
+    native.retrieval.governor.last_background = time.monotonic() - 3
+    native.retrieval.reconcile()
+    assert {r["asset_id"] for r in native.search("workshop", audience="personal_mcp")["matches"]} == {owner}
+    browser = FootageBrowser(lambda: native.r)
+    assert browser.authorized(owner)["asset_id"] == owner
+    with pytest.raises(ValueError):
+        browser.authorized(denied)
+    # A denial also invalidates an already prepared preview on the next read.
+    key = "prepared"
+    browser.sessions[key] = Preview(owner, "r1", 0, 2, time.monotonic()+60, 2, data=b"fixture", state="ready")
+    native.retrieval.set_scope(owner, "private")
+    with pytest.raises(ValueError):
+        browser.chunk(key, 0)
+    browser.close(key)
+    assert native.retrieval.scope(owner)["publishing_allowed"] is False
+
+
+def test_read_connection_revocation_rejects_subsequent_requests(monkeypatch):
+    @asynccontextmanager
+    async def life(app):
+        async with server.session_manager.run():
+            yield
+    server = FastMCP("Owner", stateless_http=True, json_response=True, streamable_http_path="/",
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
+            allowed_hosts=["localhost:*"], allowed_origins=[]))
+    @server.tool()
+    def owner_data() -> dict:
+        return {"ok": True}
+    app = FastAPI(lifespan=life)
+    app.mount("/mcp-read", companion.AuthenticatedMCP(server.streamable_http_app(), companion.require_read_token))
+    token = "a" * 32
+    monkeypatch.setenv("MCP_READ_TOKEN", token)
+    headers = {"authorization": "Bearer " + token, "Accept": "application/json, text/event-stream"}
+    body = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owner_data","arguments":{}}}
+    with TestClient(app, base_url="http://localhost:8795") as client:
+        assert client.post("/mcp-read/", headers=headers, json=body).status_code == 200
+        assert client.post("/mcp-read/", json=body).status_code == 401
+        monkeypatch.setenv("MCP_READ_TOKEN", "")
+        assert client.post("/mcp-read/", headers=headers, json=body).status_code == 401
+        monkeypatch.setenv("MCP_READ_TOKEN", "b" * 32)
+        assert client.post("/mcp-read/", headers=headers, json=body).status_code == 401
 
 @pytest.mark.parametrize("width", [900, 390])
 def test_widget_sandbox_playback_and_release(tmp_path, width):

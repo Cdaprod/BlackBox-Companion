@@ -116,6 +116,8 @@ def require_absent(tag):
 def selected_files(revision, profile):
     if profile == "footage-mcp":
         return list(FOOTAGE_FILES)
+    if profile == "owner-mcp":
+        return ["retrieval.py", "companion.py"]
     if profile != "full":
         raise ValueError("Unknown overlay profile")
     return overlay_files(source(revision, "Dockerfile.runtime-overlay"))
@@ -138,6 +140,21 @@ assert not (p/'footage_browser.html').exists()
            base_id, "-c", probe, timeout=60)
 
 
+def verify_owner_base(base_id, base_revision):
+    if not isinstance(base_revision, str) or not REVISION.fullmatch(base_revision):
+        raise ValueError("Require full source revision for owner policy base")
+    expected = {n: hashlib.sha256(source(base_revision, n)).hexdigest()
+                for n in ("retrieval.py", "companion.py", "mcp_footage.py", "footage_browser.html")}
+    probe = """import hashlib,json,os,pathlib
+p=pathlib.Path('/app')
+for name,digest in json.loads(os.environ['EXPECTED']).items():
+    assert hashlib.sha256((p/name).read_bytes()).hexdigest()==digest
+"""
+    docker("run", "--rm", "--pull=never", "--network=none", "--read-only",
+           "--entrypoint", "python", "-e", "EXPECTED=" + json.dumps(expected),
+           base_id, "-c", probe, timeout=60)
+
+
 def build(base_id, revision, tag, *, profile="full", base_revision=None):
     if not DIGEST.fullmatch(base_id) or not REVISION.fullmatch(revision) or not TAG.fullmatch(tag):
         raise ValueError("Require full local image ID, full Git SHA and candidate tag")
@@ -147,6 +164,8 @@ def build(base_id, revision, tag, *, profile="full", base_revision=None):
     require_absent(tag)
     if profile == "footage-mcp":
         verify_footage_base(base_id, base_revision)
+    elif profile == "owner-mcp":
+        verify_owner_base(base_id, base_revision)
     elif base_revision is not None:
         raise ValueError("Base source revision is only used by the footage profile")
     sources = {n: source(revision, n) for n in selected_files(revision, profile)}
@@ -235,7 +254,7 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--tag", required=True)
-    parser.add_argument("--profile", choices=("full", "footage-mcp"), default="full")
+    parser.add_argument("--profile", choices=("full", "footage-mcp", "owner-mcp"), default="full")
     parser.add_argument("--base-revision", help="Full source revision of the footage profile base")
     args = parser.parse_args()
     print(json.dumps(build(args.base, args.revision, args.tag, profile=args.profile,

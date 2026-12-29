@@ -48,10 +48,13 @@ class OverlayTests(unittest.TestCase):
             module.overlay_files(prefix + b"other.html /app/")
         self.assertEqual(module.selected_files("unused", "footage-mcp"),
                          ["browser_previews.py", "companion.py", "mcp_footage.py", "footage_browser.html"])
+        self.assertEqual(module.selected_files("unused", "owner-mcp"), ["retrieval.py", "companion.py"])
         with self.assertRaises(ValueError):
             module.selected_files("unused", "unknown")
         with self.assertRaises(ValueError):
             module.verify_footage_base("unused", "short")
+        with self.assertRaises(ValueError):
+            module.verify_owner_base("unused", "short")
 
     def test_docker_commit_may_omit_default_arm64_variant(self):
         import copy

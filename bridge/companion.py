@@ -406,15 +406,15 @@ for tool in (list_submitted_videos, list_workspace, get_video, search_videos, ge
 
 @read_mcp.tool(name='list_assets',annotations=read)
 def read_assets(query: str = '', offset: int = 0) -> dict:
-    """Read only explicitly shared personal/commercial references. Private media stays operator-only."""
+    """Read owner-authorized references, excluding explicit private denials."""
     with assets.db() as db:
-        rows=db.execute("SELECT a.id FROM media_assets a JOIN asset_scopes s ON s.asset_id=a.id WHERE s.visibility IN ('personal','commercial_candidate') AND (a.filename LIKE ? OR a.id IN (SELECT asset_id FROM media_analysis WHERE state='completed' AND result LIKE ?)) ORDER BY a.filename LIMIT 50 OFFSET ?",('%'+query+'%','%'+query+'%',max(0,offset))).fetchall()
+        rows=db.execute("SELECT a.id FROM media_assets a LEFT JOIN asset_scopes s ON s.asset_id=a.id WHERE (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate')) AND (a.filename LIKE ? OR a.id IN (SELECT asset_id FROM media_analysis WHERE state='completed' AND result LIKE ?)) ORDER BY a.filename,a.id LIMIT 50 OFFSET ?",('%'+query+'%','%'+query+'%',max(0,offset))).fetchall()
     values=[assets.get(r[0]) for r in rows]
     return {'assets':[{k:v for k,v in a.items() if k!='locator'} for a in values]}
 
 @read_mcp.tool(name='search_segments',annotations=read)
 async def read_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None, orientation: Literal['landscape','portrait','square'] | None = None) -> dict:
-    """Search indexed knowledge explicitly shared with personal ChatGPT. Private assets are excluded."""
+    """Search owner-authorized indexed knowledge, excluding explicit denials."""
     import asyncio
     return await asyncio.to_thread(native.search,query,limit,level,None,None,'personal_mcp',orientation=orientation)
 
