@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BlackBox footage</title>
+<style>
+:root{color-scheme:light dark;font:15px system-ui,sans-serif;--line:light-dark(#d8dce2,#41454c);--muted:light-dark(#53606e,#b2bac5)}
+*{box-sizing:border-box}body{margin:0;padding:14px;color:light-dark(#18212b,#f2f4f7)}
+h1{font-size:19px;margin:0 0 4px}p{margin:4px 0}.muted,small{color:var(--muted)}
+form,nav,.actions{display:flex;gap:8px;align-items:center;margin:12px 0}
+input{min-width:0;flex:1}button,input{font:inherit;border:1px solid var(--line);border-radius:9px;padding:8px 12px;background:transparent;color:inherit}
+button{cursor:pointer}button:disabled{opacity:.45;cursor:default}
+#grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(205px,100%),1fr));gap:12px}
+article{border:1px solid var(--line);border-radius:13px;overflow:hidden;min-width:0}
+.cover{aspect-ratio:16/9;background:light-dark(#e8edf2,#292d34);display:grid;place-items:center;position:relative;overflow:hidden}
+.cover img{width:100%;height:100%;object-fit:cover}.cover button{position:absolute;background:#111b;color:white;border-color:#fff8}
+.info{padding:10px;overflow-wrap:anywhere}.name{font-weight:650}.desc{font-size:13px;line-height:1.4}
+video{width:100%;max-height:65vh;background:#111;border-radius:10px}
+#player:empty{display:none}#player{margin:14px 0}nav{justify-content:space-between}#status{min-height:1.4em}
+</style>
+</head>
+<body>
+<header><h1>BlackBox footage</h1><p class="muted">Search shared video evidence and play a local preview.</p></header>
+<form id="search"><input id="query" aria-label="Search footage" placeholder="Search footage"><button>Search</button></form>
+<p id="status" role="status" aria-live="polite"></p>
+<section id="player" aria-label="Video player"></section>
+<button id="expand" hidden>Expand browser</button>
+<section id="grid" aria-label="Search results"></section>
+<nav id="pages" hidden><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button></nav>
+<script>
+const $=id=>document.getElementById(id);
+let seq=0, host={}, results=[], page=0, generation=0, playback=0, session=null;
+const pending=new Map(), delay=ms=>new Promise(r=>setTimeout(r,ms));
+function send(method,params,notify=false){
+  if(notify){parent.postMessage({jsonrpc:'2.0',method,params},'*');return}
+  return new Promise((resolve,reject)=>{
+    const id=++seq;
+    const timer=setTimeout(()=>{pending.delete(id);reject(Error('Connection timed out'))},90000);
+    pending.set(id,{resolve,reject,timer});
+    parent.postMessage({jsonrpc:'2.0',id,method,params},'*');
+  });
+}
+function payload(result){
+  if(result?.isError)throw Error('Footage unavailable');
+  if(result?.structuredContent)return result.structuredContent;
+  const text=result?.content?.find(c=>c.type==='text')?.text;
+  if(!text)throw Error('Invalid response');
+  return JSON.parse(text);
+}
+async function call(name,args){return payload(await send('tools/call',{name,arguments:args}))}
+function node(tag,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n}
+function button(text,fn){const b=node('button','',text);b.type='button';b.onclick=fn;return b}
+function status(s){$('status').textContent=s}
+function release(){
+  ++playback;
+  const key=session;session=null;
+  const video=$('player').querySelector('video');
+  if(video){video.pause();video.removeAttribute('src');video.load()}
+  $('player').replaceChildren();
+  if(key)call('footage_preview_close',{session_id:key}).catch(()=>{});
+}
+async function poster(item,img,g,attempt=0){
+  if(g!==generation)return;
+  try{
+    const p=await call('footage_poster',{asset_id:item.asset_id,revision:item.revision});
+    if(g!==generation)return;
+    if(p.jpeg){img.src='data:image/jpeg;base64,'+p.jpeg;img.hidden=false;return}
+    if(attempt<14&&['queued','claimed','capacity'].includes(p.state)){
+      setTimeout(()=>{
+        if(g!==generation)return;
+        thumbnailQueue.push(()=>poster(item,img,g,attempt+1));pump();
+      },3000);
+    }
+  }catch{}
+}
+function render(){
+  const g=++generation, grid=$('grid');grid.replaceChildren();thumbnailQueue.length=0;
+  const pages=Math.ceil(results.length/6);
+  $('pages').hidden=pages<=1;$('pages').style.display=pages<=1?'none':'flex';
+  $('page').textContent=(page+1)+' / '+Math.max(1,pages);
+  $('prev').disabled=page===0;$('next').disabled=page>=pages-1;
+  for(const item of results.slice(page*6,page*6+6)){
+    const card=node('article'),cover=node('div','cover'),img=node('img');
+    img.alt='';img.hidden=true;cover.append(img);
+    cover.append(button('▶ Play',()=>play(item,item.start_seconds||0)));
+    const info=node('div','info');
+    info.append(node('p','name',item.filename),node('p','desc',item.description||''),
+      node('small','', 'Match at '+Number(item.start_seconds||0).toFixed(1)+' s'));
+    card.append(cover,info);grid.append(card);
+    // Limit simultaneous thumbnail requests on the host bridge.
+    thumbnailQueue.push(()=>poster(item,img,g));
+  }
+  pump();
+}
+const thumbnailQueue=[];let pumping=false;
+async function pump(){
+  if(pumping)return;pumping=true;
+  try{await Promise.all([0,1].map(async()=>{while(thumbnailQueue.length){await thumbnailQueue.shift()()}}))}finally{pumping=false}
+}
+function show(data){
+  if(!data||!Array.isArray(data.results))return;
+  results=data.results;page=0;release();
+  $('query').value=data.query||'';
+  status(results.length+' video matches'+(data.degraded_reason?' · '+data.degraded_reason:''));
+  render();
+}
+async function play(item,start){
+  release();const g=playback, area=$('player');
+  area.append(node('p','muted','Preparing local preview…'),button('Close',release));
+  let key=null;
+  try{
+    let p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start});
+    key=p.session_id;
+    if(g!==playback){await call('footage_preview_close',{session_id:key});return}
+    session=key;
+    for(let i=0;p.state!=='ready'&&i<75;i++){
+      if(p.state==='unavailable')throw Error('Local preview unavailable. Check the source in Companion.');
+      await delay(1500);
+      if(g!==playback)return;
+      p=await call('footage_preview_status',{session_id:key});
+    }
+    if(p.state!=='ready'||!p.size||p.size>24*1024*1024)throw Error('Preview unavailable or too large');
+    const parts=[];
+    for(let offset=0;offset<p.size;offset+=393216){
+      if(g!==playback)return;
+      const part=await call('footage_preview_chunk',{session_id:key,offset});
+      if(part.offset!==offset||part.size!==p.size)throw Error('Preview changed');
+      parts.push(part.data);
+    }
+    if(g!==playback)return;
+    const video=node('video');video.controls=true;video.playsInline=true;video.preload='metadata';
+    video.src='data:video/mp4;base64,'+parts.join('');
+    const actions=node('div','actions');
+    actions.append(button('Close',release));
+    if(p.end_seconds<p.duration_seconds)
+      actions.append(button('Next 20 seconds',()=>play(item,p.end_seconds)));
+    area.replaceChildren(node('p','name',item.filename),video,
+      node('small','','Source '+p.start_seconds.toFixed(1)+'–'+p.end_seconds.toFixed(1)+' s'),actions);
+    video.onerror=()=>status('This host could not play the preview.');
+    video.play().catch(()=>status('Tap the video play control to begin.'));
+    call('footage_preview_close',{session_id:key}).catch(()=>{});session=null;
+  }catch(e){
+    if(g!==playback)return;
+    release();area.append(node('p','muted',e.message||'Preview unavailable'),button('Close',release));
+  }
+}
+$('search').onsubmit=async e=>{
+  e.preventDefault();const query=$('query').value.trim();if(!query)return;
+  status('Searching…');
+  try{show(await call('footage_search_page',{query,limit:24}))}
+  catch{status('Search unavailable. Try again.')}
+};
+$('prev').onclick=()=>{if(page>0){page--;render()}};
+$('next').onclick=()=>{if((page+1)*6<results.length){page++;render()}};
+function displayControls(){
+  const available=host.availableDisplayModes||[];
+  $('expand').hidden=!available.includes('fullscreen');
+  $('expand').textContent=host.displayMode==='fullscreen'?'Return to chat':'Expand browser';
+}
+$('expand').onclick=async()=>{
+  try{
+    const mode=host.displayMode==='fullscreen'?'inline':'fullscreen';
+    const result=await send('ui/request-display-mode',{mode});
+    host.displayMode=result.mode;displayControls();
+  }catch{status('Display mode unavailable.')}
+};
+window.addEventListener('message',e=>{
+  if(e.source!==parent||e.data?.jsonrpc!=='2.0')return;
+  const m=e.data;
+  if(m.id!==undefined&&pending.has(m.id)){
+    const p=pending.get(m.id);pending.delete(m.id);clearTimeout(p.timer);
+    if(m.error)p.reject(Error(m.error.message||'Host error'));else p.resolve(m.result);
+  }else if(m.method==='ui/notifications/tool-result'){
+    try{show(payload(m.params))}catch{status('Search results unavailable.')}
+  }else if(m.method==='ui/notifications/host-context-changed'){host={...host,...m.params};displayControls()}
+});
+window.addEventListener('pagehide',release);
+(async()=>{
+  try{
+    const init=await send('ui/initialize',{appInfo:{name:'BlackBox footage',version:'1.0.0'},
+      appCapabilities:{availableDisplayModes:['inline','fullscreen']},protocolVersion:'2026-01-26'});
+    host=init.hostContext||{};displayControls();
+    send('ui/notifications/initialized',{},true);
+  }catch{status('MCP Apps connection unavailable.')}
+})();
+</script>
+</body>
+</html>

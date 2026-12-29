@@ -441,6 +441,11 @@ def shared_editorial_plan(relationship_id: str, profile: str | None = None) -> d
     return native.production.shared_editorial_proposal(relationship_id,profile)
 
 
+try:from .mcp_footage import register as register_footage
+except ImportError:from mcp_footage import register as register_footage
+footage_browser = register_footage(read_mcp, lambda: assets)
+
+
 def require_read_token(req):
     import hmac
     token = os.getenv('MCP_READ_TOKEN', '')

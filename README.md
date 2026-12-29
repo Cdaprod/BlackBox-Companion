@@ -335,3 +335,23 @@ The native Photos agent has registered 100 recent video references and completed
 The optional **semantic** Compose profile separates query embeddings from vision and indexing. It runs a resident, two-thread local encoder plus authenticated private Qdrant HNSW retrieval. SQLite retains observations and recoverable float32 vectors; FTS5 provides lexical search. No new host ports are published, and existing Ollama weights are shared read-only with the query service. To provision this profile, run `python3 bridge/setup_semantic.py --photos-profile host` on this MacBook, or use `--photos-profile container` when native Mac inference is unavailable, then run the startup command printed by the script. Existing account credentials and volumes are preserved. The script creates ignored mode-0600 service configuration; do not commit it.
 
 Search embeds only the query and uses indexed knowledge. It does not resolve originals or invoke vision. Query caches are model-digest scoped, and lexical degradation is reported explicitly. Qdrant is rebuildable from SQLite through a durable reconciliation queue. The 300 ms p95 goal is a benchmark target, not a claim for every library size or hardware configuration.
+
+### ChatGPT footage browser
+
+The private read tunnel exposes `search_footage` with an MCP Apps browser. Search
+uses the existing text vector and lexical index, returns one result per video,
+and respects the existing personal/commercial sharing scope. Ranking is not a
+confidence score. The player opens up to 20 seconds at a time, with a next
+window for longer sources. Posters and previews travel through the authenticated
+MCP connection; no public media URL or permanent credential is sent to the UI.
+
+PhotoKit previews require the paired Mac agent to be online and the source to be
+available locally. The browser never authorizes iCloud retrieval. Registered
+filesystem videos require ffmpeg and ffprobe in the bridge. If a source is offline,
+changed, private, or requires network acquisition, the preview is unavailable.
+Playback is bounded to 24 MiB and sessions expire after three minutes.
+
+After a reviewed bridge deployment, refresh the installed BlackBox plugin's
+tool discovery. Try “@BlackBox find workshop footage.” Hosts must support MCP Apps
+and allow video data URLs in the widget sandbox. Verify actual playback and
+seeking in the target ChatGPT client, including iOS; host support varies.

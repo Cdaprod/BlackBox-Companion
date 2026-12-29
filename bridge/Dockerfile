@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libn
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 # Package every bridge module, including newly introduced render and transcript modules.
-COPY --chown=companion:companion *.py library_grid.js /app/
+COPY --chown=companion:companion *.py library_grid.js footage_browser.html /app/
 COPY --chown=companion:companion policies/ /app/policies/
 COPY --chown=companion:companion supervisord.conf /app/supervisord.conf
 USER companion

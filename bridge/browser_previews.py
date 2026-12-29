@@ -49,6 +49,7 @@ class Session:
     acquisition:dict|None=None
     failure_reason:str=''
     policy_managed:bool=False
+    local_only:bool=False
     next_policy_attempt:float=0
 
 class BrowserPreviews:
@@ -89,7 +90,7 @@ class BrowserPreviews:
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
                 'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason}
-    def open(self,b):
+    def open(self,b,*,local_only=False):
         with self.lock:
             source=self.source(b.asset_id,b.revision)
             if not source:raise HTTPException(409,'No current local native source is available')
@@ -103,8 +104,9 @@ class BrowserPreviews:
             if len(self.sessions)>=4 or sum(s.agent==agent for s in self.sessions.values())>=2:raise HTTPException(429,'Preview capacity reached; close another preview')
             key=secrets.token_hex(24)
             s=Session(key,b.asset_id,b.revision,agent,local,b.start,end,duration,time.monotonic()+TTL)
+            s.local_only=local_only
             service=getattr(self.native,'acquisition',None)
-            if service:
+            if service and not local_only:
                 with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
@@ -155,6 +157,9 @@ class BrowserPreviews:
             s=self.get(key,agent)
             if s.state!='claimed' or s.network_allowed or s.data:
                 raise HTTPException(409,'Network approval not applicable')
+            if s.local_only:
+                s.state='unavailable';s.failure_reason='source_network_required'
+                return self.view(s)
             s.state='network_required'
             if s.policy_managed:self.admit_policy(s)
             return self.view(s)
