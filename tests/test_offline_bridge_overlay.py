@@ -53,6 +53,20 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.verify_footage_base("unused", "short")
 
+    def test_docker_commit_may_omit_default_arm64_variant(self):
+        import copy
+        base = {"Os": "linux", "Architecture": "arm64", "Variant": "v8",
+                "RootFS": {"Layers": ["base"]}, "Config": {}}
+        candidate = copy.deepcopy(base)
+        candidate["RootFS"]["Layers"].append("overlay")
+        del candidate["Variant"]
+        module.verify_config(base, candidate)
+        for variant in ("v7", "v9"):
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                module.verify_config(base, dict(candidate, Variant=variant))
+        with self.assertRaises(ValueError):
+            module.verify_config(dict(base, Architecture="arm"), dict(candidate, Architecture="arm"))
+
     def test_tar(self):
         with tarfile.open(fileobj=io.BytesIO(module.archive({"a.py": b"hello"}))) as tar:
             m = tar.getmembers()[0]

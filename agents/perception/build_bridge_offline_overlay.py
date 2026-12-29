@@ -81,9 +81,14 @@ def archive(sources):
 def verify_config(base, candidate):
     if candidate["RootFS"]["Layers"][:-1] != base["RootFS"]["Layers"]:
         raise ValueError("Base layers changed")
-    for field in ("Os", "Architecture", "Variant"):
+    for field in ("Os", "Architecture"):
         if candidate.get(field) != base.get(field):
             raise ValueError("Platform changed: " + field)
+    # Docker commit can omit the default ARM64 variant from the image config.
+    if candidate.get("Variant") != base.get("Variant"):
+        if not (base.get("Os") == "linux" and base.get("Architecture") == "arm64"
+                and base.get("Variant") == "v8" and candidate.get("Variant") in (None, "")):
+            raise ValueError("Platform changed: Variant")
     a, b = dict(base["Config"]), dict(candidate["Config"])
     # Docker commit can omit legacy Windows command escaping metadata on Linux.
     # A true flag is safe to normalize only for explicit, identical argv arrays.
