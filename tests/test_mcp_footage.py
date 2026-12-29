@@ -223,15 +223,19 @@ def test_widget_sandbox_playback_and_release(tmp_path, width):
             page.set_content("<html><body></body></html>")
             page.evaluate("""({html,media})=>{
               const size=atob(media).length, frame=document.createElement('iframe');
-              window.calls=[];frame.setAttribute('sandbox','allow-scripts');
+              window.calls=[];window.sizes=[];window.teardowns=[];frame.setAttribute('sandbox','allow-scripts');
               frame.style='width:100%;height:700px;border:0';
               window.addEventListener('message',e=>{
                 if(e.source!==frame.contentWindow||e.data?.jsonrpc!=='2.0')return;
                 const m=e.data,reply=result=>e.source.postMessage({jsonrpc:'2.0',id:m.id,result},'*');
-                if(m.method==='ui/initialize')reply({hostContext:{availableDisplayModes:['inline']}});
+                if(m.id===99999){window.teardowns.push(m);return}
+                if(m.method==='ui/notifications/size-changed'){window.sizes.push(m.params);return}
+                if(m.method==='ui/request-display-mode'){reply({mode:m.params.mode});return}
+                if(m.method==='ui/initialize')reply({hostContext:{displayMode:'inline',theme:'dark',availableDisplayModes:['inline','fullscreen']}});
                 else if(m.method==='ui/notifications/initialized')e.source.postMessage({jsonrpc:'2.0',
                   method:'ui/notifications/tool-result',params:{structuredContent:{query:'workshop',
-                  results:[{asset_id:'fixture',revision:'r1',filename:'Workshop clip',start_seconds:0}]}}},'*');
+                  results:[{asset_id:'fixture',revision:'r1',filename:'Workshop clip',start_seconds:0},
+                  {asset_id:'other',revision:'r1',filename:'Second clip',start_seconds:0}]}}},'*');
                 else if(m.method==='tools/call'){
                   const n=m.params.name,a=m.params.arguments;window.calls.push(n);let data={};
                   if(n==='footage_poster')data={state:'missing'};
@@ -251,14 +255,27 @@ def test_widget_sandbox_playback_and_release(tmp_path, width):
             play = frame.get_by_role("button", name="▶ Play")
             play.wait_for()
             assert "footage_preview_open" not in page.evaluate("window.calls")
+            page.wait_for_function("window.sizes.length > 0")
+            frame.get_by_role("button", name="Select").click()
+            assert frame.locator("#featured").get_by_text("Second clip").count() == 1
+            frame.get_by_role("button", name="Select").click()
             play.click()
             video = frame.locator("video")
             video.wait_for()
+            video.evaluate("v=>{window.previewRef=v}")
+            frame.get_by_role("button", name="Expand browser").click()
+            assert video.evaluate("v=>v===window.previewRef")
+            frame.get_by_role("button", name="Return to chat").click()
+            assert video.evaluate("v=>v===window.previewRef")
             video.evaluate("(v)=>{v.pause();v.currentTime=1.5}")
             page.wait_for_timeout(500)
             assert video.evaluate("(v)=>v.readyState>=2 && v.videoWidth===320 && Math.abs(v.currentTime-1.5)<0.2")
             video.evaluate("(v)=>{v.currentTime=v.duration-0.02;v.play()}")
             frame.get_by_role("button", name="Replay preview").wait_for()
             assert video.count() == 0 and not errors
+            page.evaluate("""()=>document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',
+                id:99999,method:'ui/resource-teardown',params:{reason:'test'}},'*')""")
+            page.wait_for_function("window.teardowns.length===1")
+            assert page.evaluate("window.teardowns[0].result !== undefined")
         finally:
             browser.close()

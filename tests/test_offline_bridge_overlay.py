@@ -40,6 +40,19 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.overlay_files(prefix + second)
 
+    def test_footage_profile_and_html_allowlist(self):
+        prefix = b"ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY --chown=10001:10001 "
+        self.assertEqual(module.overlay_files(prefix + b"footage_browser.html /app/"),
+                         ["footage_browser.html"])
+        with self.assertRaises(ValueError):
+            module.overlay_files(prefix + b"other.html /app/")
+        self.assertEqual(module.selected_files("unused", "footage-mcp"),
+                         ["browser_previews.py", "companion.py", "mcp_footage.py", "footage_browser.html"])
+        with self.assertRaises(ValueError):
+            module.selected_files("unused", "unknown")
+        with self.assertRaises(ValueError):
+            module.verify_footage_base("unused", "short")
+
     def test_tar(self):
         with tarfile.open(fileobj=io.BytesIO(module.archive({"a.py": b"hello"}))) as tar:
             m = tar.getmembers()[0]
