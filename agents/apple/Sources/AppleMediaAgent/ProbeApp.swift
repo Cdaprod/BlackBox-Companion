@@ -407,11 +407,12 @@ import Darwin
             let acquisitionID=acquisition?["id"] as? String
             var acquired:ManagedAcquisition.Source?
             var acquisitionState="unused"
+            let acquisitionMeter=ManagedAcquisition.Meter()
             defer {
                 acquired?.cleanup()
                 if let acquisitionID {
                     let count=acquired?.bytes ?? 0,state=acquisitionState
-                    Task {_=try? await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",["actual_bytes":count,"state":state],timeout:5)}
+                    Task {_=try? await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",(acquired == nil ? acquisitionMeter.receipt(state:state) : ["actual_bytes":count,"state":state]),timeout:5)}
                 }
             }
             var result:[String:Any]=["state":"unavailable"]
@@ -423,7 +424,7 @@ import Darwin
                    let maximum=acquisition?["max_source_bytes"] as? Int,let unmetered=acquisition?["unmetered_only"] as? Bool,
                    audioWorkPermitted(speech:speech) {
                     acquisitionState="failed"
-                    let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered)}
+                    let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered,meter:acquisitionMeter)}
                     let watchdog=Task {
                         while !Task.isCancelled {
                             try? await Task.sleep(nanoseconds:1_000_000_000)
@@ -436,7 +437,7 @@ import Darwin
                         acquired=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
                         if let acquired {source=AVURLAsset(url:acquired.url);acquisitionState="completed"}
                     } catch ManagedAcquisition.Failure.networkPolicy {acquisitionState="unused";result=["state":"cancelled"]}
-                    catch {result=["state":"unavailable","failure_reason":ManagedAcquisition.failureCode(error)]}
+                    catch {if ManagedAcquisition.wasCancelled(error) || Task.isCancelled {acquisitionState="cancelled"};result=["state":"unavailable","failure_reason":ManagedAcquisition.failureCode(error)]}
                     watchdog.cancel()
                 }
                 if let source,audioWorkPermitted(speech:speech) {
@@ -1087,14 +1088,16 @@ import Darwin
             let sampling=try AnalysisSamplingPolicy.parse(rawSampling)
             failure="source_unavailable"
             var managedVisual:ManagedAcquisition.Source?
+            let visualMeter=ManagedAcquisition.Meter()
+            var visualAcquisitionState="failed"
             let visualAcquisition=job["acquisition"] as? [String:Any]
             let visualAcquisitionID=visualAcquisition?["id"] as? String
             var receiptSent=false
             defer {
                 managedVisual?.cleanup()
                 if let visualAcquisitionID,!receiptSent {
-                    let bytes=managedVisual?.bytes ?? 0,state=managedVisual == nil ? "failed":"completed"
-                    Task {_=try? await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/receipt",["actual_bytes":bytes,"state":state],timeout:5)}
+                    let bytes=managedVisual?.bytes ?? 0,state=managedVisual == nil ? (Task.isCancelled ? "cancelled":visualAcquisitionState):"completed"
+                    Task {_=try? await client.post("api/media/agent/acquisition/"+visualAcquisitionID+"/receipt",(managedVisual == nil ? visualMeter.receipt(state:state) : ["actual_bytes":bytes,"state":state]),timeout:5)}
                 }
             }
             var item:AVPlayerItem?
@@ -1109,7 +1112,7 @@ import Darwin
                 automaticNetworkGrant=false
                 if let visualAcquisitionID,let maximum=visualAcquisition?["max_source_bytes"] as? Int,
                    let unmetered=visualAcquisition?["unmetered_only"] as? Bool {
-                    let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered)}
+                    let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered,meter:visualMeter)}
                     let watchdog=Task {
                         while !Task.isCancelled {
                             try? await Task.sleep(nanoseconds:1_000_000_000)
@@ -1119,7 +1122,10 @@ import Darwin
                         }
                     }
                     defer {watchdog.cancel()}
-                    managedVisual=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+                    do {managedVisual=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})} catch {
+                        if ManagedAcquisition.wasCancelled(error) {visualAcquisitionState="cancelled"}
+                        throw error
+                    }
                     if let managedVisual {item=AVPlayerItem(url:managedVisual.url)}
                 } else {
                     (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,timeout:try budget(45))

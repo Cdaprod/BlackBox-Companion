@@ -31,6 +31,11 @@ public enum ManagedAcquisition {
         public func cleanup() { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
     }
     public enum Failure: Error { case networkPolicy, unavailable, budget, sourceByteLimit(maximum:Int,observed:Int), diskReserve(available:Int64,required:Int64), cancelled, write }
+    public static func wasCancelled(_ error:Error)->Bool {
+        if error is CancellationError {return true}
+        if let failure=error as? Failure,case .cancelled=failure {return true}
+        return false
+    }
     public static func failureCode(_ error:Error)->String {
         if let own=error as? Failure {
             switch own {
@@ -51,6 +56,20 @@ public enum ManagedAcquisition {
         default:return [:]
         }
     }
+    /// App-received source bytes only; PhotoKit cache and wire traffic are not observable.
+    public final class Meter: @unchecked Sendable {
+        private let lock=NSLock()
+        private var started=false,settled=false,received=0
+        public init() {}
+        fileprivate func start() {lock.lock();started=true;lock.unlock()}
+        fileprivate func add(_ n:Int) {lock.lock();received+=n;lock.unlock()}
+        fileprivate func settle() {lock.lock();settled=true;lock.unlock()}
+        public func receipt(state:String)->[String:Any] {
+            lock.lock();defer {lock.unlock()}
+            let kind = !started ? "pre_transfer" : settled ? "partial" : "unknown"
+            return ["actual_bytes":received,"state":state,"measurement":kind]
+        }
+    }
     private final class Gate: @unchecked Sendable {
         let lock=NSLock()
         var done=false
@@ -60,10 +79,11 @@ public enum ManagedAcquisition {
         let maximum:Int
         let completion:CheckedContinuation<Int,Error>
         let progress:((Int)->Void)?
+        let meter:Meter?
         var lastReport=0
         var lastReportTime=DispatchTime.now().uptimeNanoseconds
-        init(_ file:FileHandle,_ maximum:Int,_ completion:CheckedContinuation<Int,Error>,_ progress:((Int)->Void)?) {
-            self.file=file;self.maximum=maximum;self.completion=completion;self.progress=progress
+        init(_ file:FileHandle,_ maximum:Int,_ completion:CheckedContinuation<Int,Error>,_ progress:((Int)->Void)?,_ meter:Meter?) {
+            self.file=file;self.maximum=maximum;self.completion=completion;self.progress=progress;self.meter=meter
         }
         func set(_ request:PHAssetResourceDataRequestID) {
             lock.lock();self.request=request;let cancel=done;lock.unlock()
@@ -73,7 +93,7 @@ public enum ManagedAcquisition {
             lock.lock();guard !done else {lock.unlock();return}
             if data.count>maximum-count {let observed=count+data.count;lock.unlock();finish(Failure.sourceByteLimit(maximum:maximum,observed:observed));return}
             do {
-                try file.write(contentsOf:data);count+=data.count
+                try file.write(contentsOf:data);count+=data.count;meter?.add(data.count)
                 let now=DispatchTime.now().uptimeNanoseconds
                 let report=count-lastReport>=4*1024*1024 && now-lastReportTime>=1_000_000_000
                 let bytes=count
@@ -83,8 +103,9 @@ public enum ManagedAcquisition {
             }
             catch {lock.unlock();finish(Failure.write)}
         }
-        func finish(_ error:Error?=nil) {
+        func finish(_ error:Error?=nil,fromPhotos:Bool=false) {
             lock.lock();guard !done else {lock.unlock();return};done=true
+            if fromPhotos {meter?.settle()}
             let request=self.request;let count=self.count
             try? file.close();lock.unlock()
             if let error {if let request {PHAssetResourceManager.default().cancelDataRequest(request)};completion.resume(throwing:error)}
@@ -122,7 +143,7 @@ public enum ManagedAcquisition {
                let date=value.contentModificationDate,Date().timeIntervalSince(date)>300 {try? FileManager.default.removeItem(at:old)}
         }
     }
-    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil,progress:((Int)->Void)?=nil) async throws -> Source {
+    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil,progress:((Int)->Void)?=nil,meter:Meter?=nil) async throws -> Source {
         guard maximumBytes>=8*1024*1024,maximumBytes<=1024*1024*1024 else {throw Failure.budget}
         if let renderLease {
             guard renderLease.count==48,renderLease.allSatisfy({"0123456789abcdef".contains($0)}) else {throw Failure.budget}
@@ -159,9 +180,10 @@ public enum ManagedAcquisition {
             defer {monitor.cancel();pressure.cancel()}
             let bytes=try await withTaskCancellationHandler(operation:{
                 try await withCheckedThrowingContinuation { (completion:CheckedContinuation<Int,Error>) in
-                    let gate=Gate(file,maximumBytes,completion,progress);box.set(gate)
+                    let gate=Gate(file,maximumBytes,completion,progress,meter);box.set(gate)
                     let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=true
-                    let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0)})
+                    meter?.start()
+                    let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0,fromPhotos:true)})
                     gate.set(request)
                     DispatchQueue.global().asyncAfter(deadline:.now()+90) {gate.finish(Failure.cancelled)}
                 }

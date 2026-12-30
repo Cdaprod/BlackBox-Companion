@@ -707,3 +707,37 @@ def test_interactive_capacity_preserves_protected_quota_and_reports_reason(nativ
         assert broker.interactive_capacity(db)['reason']=='concurrency_limit'
         db.execute("UPDATE acquisition_leases SET state='completed',actual=reserved WHERE id=?",(grant['id'],))
         assert broker.interactive_capacity(db)['reason']=='daily_budget'
+
+
+@pytest.mark.parametrize('kind,state,observed,charged',[
+    ('pre_transfer','failed',0,0),('pre_transfer','unused',0,0),
+    ('partial','failed',1234,1234),('partial','cancelled',0,0),
+    ('unknown','cancelled',1234,8*1024**2),('unknown','failed',0,8*1024**2),
+])
+def test_measured_acquisition_receipts_preserve_budget(native,kind,state,observed,charged):
+    broker,owner,asset=setup(native)
+    configure(broker,max_source_bytes=8*1024**2)
+    grant=reserve(broker,owner,asset)
+    assert grant
+    with pytest.raises(ValueError):broker.finish('other',grant['id'],observed,state,kind)
+    broker.finish(owner,grant['id'],observed,state,kind)
+    assert broker.status()['daily_accounted_source_bytes']==charged
+    broker.finish(owner,grant['id'],observed,state,kind)
+    assert broker.status()['daily_accounted_source_bytes']==charged
+
+def test_acquisition_measurement_rejects_unproven_free_receipts(native):
+    broker,owner,asset=setup(native)
+    configure(broker,max_source_bytes=8*1024**2)
+    grant=reserve(broker,owner,asset)
+    for amount,state,kind in [(1,'failed','pre_transfer'),(0,'unused','unknown'),
+                              (0,'active','partial'),(9*1024**2,'failed','partial')]:
+        with pytest.raises(ValueError):broker.finish(owner,grant['id'],amount,state,kind)
+    assert broker.status()['daily_accounted_source_bytes']==8*1024**2
+
+def test_acquisition_measurement_summary_is_aggregate(native):
+    broker,owner,asset=setup(native)
+    configure(broker,max_source_bytes=8*1024**2)
+    grant=reserve(broker,owner,asset)
+    broker.finish(owner,grant['id'],1234,'cancelled','partial')
+    summary=broker.status()['recent_measurements']
+    assert summary['partial']=={'requests':1,'observed_bytes':1234}

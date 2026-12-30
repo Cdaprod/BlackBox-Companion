@@ -19,6 +19,9 @@ import AppleMediaCore
         let confirmed_bytes:Int
         let reconciliation:String
         let size:Int
+        var measurement:String?=nil
+        var observed_bytes:Int?=nil
+        var receipt_state:String?=nil
     }
     private static var outcomeDirectory:URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -49,9 +52,10 @@ import AppleMediaCore
             guard reply["state"] as? String == "failed" else {return false}
             if let id=outcome.acquisition {
                 guard ManagedAcquisition.removeRenderCopy(id) else {return false}
+                var receiptBody:[String:Any]=["actual_bytes":outcome.observed_bytes ?? outcome.size,"state":outcome.receipt_state ?? "failed"]
+                if let kind=outcome.measurement {receiptBody["measurement"]=kind}
                 let receipt=try await TerminalReceiptRecovery.send(operation:{
-                    try await client.post("api/media/agent/acquisition/"+id+"/receipt",
-                        ["actual_bytes":outcome.size,"state":"failed"],timeout:5)
+                    try await client.post("api/media/agent/acquisition/"+id+"/receipt",receiptBody,timeout:5)
                 })
                 guard receipt["recorded"] as? Bool == true else {return false}
             }
@@ -183,6 +187,7 @@ import AppleMediaCore
         }
         var managed:ManagedAcquisition.Source?
         var acquisitionID:String?
+        let acquisitionMeter=ManagedAcquisition.Meter()
         var size=0
         let began=ContinuousClock.now
         var phase="acquisition",operation="active",confirmed=0,reconciliation="not_started"
@@ -195,7 +200,7 @@ import AppleMediaCore
                       grant["network_allowed"] as? Bool == true,
                       let unmetered=grant["unmetered_only"] as? Bool else {throw Failure.invalid}
                 acquisitionID=id;maximum=limit
-                let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:limit,unmeteredOnly:unmetered,renderLease:jit ? id:nil)}
+                let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:limit,unmeteredOnly:unmetered,renderLease:jit ? id:nil,meter:acquisitionMeter)}
                 let watchdog=Task {
                     while !Task.isCancelled {
                         do {try await Task.sleep(nanoseconds:1_000_000_000);try await active()}
@@ -272,10 +277,17 @@ import AppleMediaCore
                 let status:Int?
                 if let e=error as? CompanionClient.ClientError,case .response(let code)=e {status=code}
                 else {status=nil}
-                let outcome=Outcome(session:key,acquisition:acquisitionID,reason:failureCode(error),
+                var outcome=Outcome(session:key,acquisition:acquisitionID,reason:failureCode(error),
                     phase:phase,operation:operation,status:status,
                     elapsed_ms:min(3600000,max(0,Int(elapsed.seconds)*1000+Int(elapsed.attoseconds/1_000_000_000_000_000))),
                     confirmed_bytes:confirmed,reconciliation:reconciliation,size:size)
+                if acquisitionID != nil && managed == nil {
+                    let state=Task.isCancelled || ManagedAcquisition.wasCancelled(error) ? "cancelled":"failed"
+                    outcome.receipt_state=state
+                    let receipt=acquisitionMeter.receipt(state:state)
+                    outcome.measurement=receipt["measurement"] as? String
+                    outcome.observed_bytes=receipt["actual_bytes"] as? Int
+                }
                 do {try save(outcome)} catch {
                     fputs("render outcome persistence failed\n",stderr)
                 }
@@ -345,7 +357,8 @@ import AppleMediaCore
                       (8*1024*1024...256*1024*1024).contains(limit),
                       let unmetered=reply["unmetered_only"] as? Bool,
                       reply["network_allowed"] as? Bool==true else {throw Failure.invalid}
-                let worker=Task {try await ManagedAcquisition.acquire(photo,maximumBytes:limit,unmeteredOnly:unmetered,renderLease:id)}
+                let meter=ManagedAcquisition.Meter()
+                let worker=Task {try await ManagedAcquisition.acquire(photo,maximumBytes:limit,unmeteredOnly:unmetered,renderLease:id,meter:meter)}
                 let watchdog=Task {
                     while !Task.isCancelled {
                         do {
@@ -363,7 +376,7 @@ import AppleMediaCore
                 } catch {
                     if ManagedAcquisition.removeRenderCopy(id) {
                         _=try? await client.post("api/media/agent/acquisition/"+id+"/receipt",
-                            ["actual_bytes":0,"state":"failed"],timeout:5)
+                            meter.receipt(state:Task.isCancelled || ManagedAcquisition.wasCancelled(error) ? "cancelled":"failed"),timeout:5)
                     }
                     throw error
                 }

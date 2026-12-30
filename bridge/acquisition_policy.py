@@ -5,6 +5,7 @@ PhotoKit's private cache and physical wire traffic are not observable budgets.
 """
 import json,secrets,time
 import re,shutil
+from typing import Literal
 from pathlib import Path
 from pydantic import BaseModel,ConfigDict,Field
 from fastapi import HTTPException,Request
@@ -30,6 +31,8 @@ class Update(Policy):
 SCHEMA='''CREATE TABLE IF NOT EXISTS acquisition_policy(id INTEGER PRIMARY KEY CHECK(id=1),epoch INTEGER NOT NULL,payload TEXT NOT NULL,provenance TEXT NOT NULL,updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS acquisition_authorizations(epoch INTEGER PRIMARY KEY,payload TEXT NOT NULL,provenance TEXT NOT NULL,updated REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS acquisition_leases(id TEXT PRIMARY KEY,owner TEXT NOT NULL,asset TEXT NOT NULL,revision TEXT NOT NULL,purpose TEXT NOT NULL,epoch INTEGER NOT NULL,state TEXT NOT NULL,reserved INTEGER NOT NULL,actual INTEGER NOT NULL DEFAULT 0,created REAL NOT NULL,expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS acquisition_measurements(
+ acquisition TEXT PRIMARY KEY, kind TEXT NOT NULL, observed INTEGER NOT NULL, received REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS audio_acquisitions(audio_lease TEXT PRIMARY KEY,acquisition TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS acquisition_event_origin(acquisition TEXT PRIMARY KEY,event_id TEXT NOT NULL,requested REAL NOT NULL,expires REAL NOT NULL,priority_turn INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS render_source_buffers(id TEXT PRIMARY KEY,root TEXT NOT NULL,reserved INTEGER NOT NULL,owner TEXT NOT NULL,acquisition TEXT);
@@ -96,7 +99,9 @@ class AcquisitionPolicy:
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
         if active[0]+held_count>=p['max_concurrent'] or active[1]+retained+maximum>p['temporary_budget_bytes']:return False
         # Failed or expired transfers may have consumed bytes; never treat them as free.
-        used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
+        used=db.execute("""SELECT coalesce(sum(CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
+            WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
+            WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?""",(now-86400,)).fetchone()[0]
         hourly=db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]
         # Protect ten percent of the unchanged rolling daily budget for
         # explicitly admitted native renders. Background callers cannot spend
@@ -118,7 +123,9 @@ class AcquisitionPolicy:
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]+held[1]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
-        used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
+        used=db.execute("""SELECT coalesce(sum(CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
+            WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
+            WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?""",(now-86400,)).fetchone()[0]
         hourly=db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]
         protected=min(p['daily_source_bytes']//10,max(0,p['daily_source_bytes']-maximum))
         daily=max(0,p['daily_source_bytes']-protected-used)
@@ -138,14 +145,14 @@ class AcquisitionPolicy:
         now=time.time() if now is None else now
         p=self.read(db)['policy']
         if not p['enabled'] or p['paused'] or self.n.maintenance:return None
-        rows=db.execute("""SELECT created,state,reserved,actual FROM acquisition_leases
+        rows=db.execute("""SELECT created,state,reserved,actual,coalesce((SELECT kind FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id),'legacy') FROM acquisition_leases
             WHERE created>? AND state!='unused' ORDER BY created""",(now-86400,)).fetchall()
-        used=sum(r[3] if r[3]>0 else r[2] for r in rows)
+        used=sum(r[2] if r[4]=='unknown' else r[3] if r[4] in ('pre_transfer','partial') or r[3]>0 else r[2] for r in rows)
         hourly=[r for r in rows if r[0]>now-3600]
         daily_at=now
         if used+maximum>p['daily_source_bytes']:
-            for created,state,reserved,actual in rows:
-                used-=actual if actual>0 else reserved
+            for created,state,reserved,actual,kind in rows:
+                used-=reserved if kind=='unknown' else actual if kind in ('pre_transfer','partial') or actual>0 else reserved
                 daily_at=created+86400
                 if used+maximum<=p['daily_source_bytes']:break
             else:return None
@@ -262,12 +269,22 @@ class AcquisitionPolicy:
                 "SELECT id FROM acquisition_leases WHERE owner=? AND purpose='native_render' "
                 "AND state IN ('active','retained') AND created<? ORDER BY created LIMIT 20",
                 (owner,time.time()-3600))]
-    def finish(self,owner,key,actual,state='completed'):
+    def finish(self,owner,key,actual,state='completed',measurement=None):
         if type(actual) is not int or actual<0 or state not in ('completed','failed','cancelled','unused','active','retained'):raise ValueError('Invalid acquisition receipt')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT reserved,state,actual,purpose FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
             if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
+            if measurement is not None:
+                if measurement not in ('pre_transfer','partial','unknown') or state not in ('failed','cancelled','unused'):
+                    raise ValueError('Invalid acquisition measurement')
+                if state=='unused' and measurement!='pre_transfer':
+                    raise ValueError('Unused requires confirmed pre-transfer measurement')
+                if measurement=='pre_transfer' and (actual!=0 or row[2]!=0):
+                    raise ValueError('Pre-transfer receipt conflicts with observed bytes')
+                if row[1]=='active' or (row[1]=='retained' and row[3]=='native_render'):
+                    db.execute('INSERT OR IGNORE INTO acquisition_measurements VALUES(?,?,?,?)',
+                               (key,measurement,actual,time.time()))
             if row[3]=='native_render' and state in ('completed','failed','cancelled','unused'):
                 # Reporting survives revocation and expiry; it never restores
                 # active authority or changes an earlier terminal receipt.
@@ -421,16 +438,27 @@ class AcquisitionPolicy:
             active=[dict(lease_id=k,purpose=p,reserved_bytes=b,expires_at=e) for k,p,b,e in db.execute("SELECT id,purpose,reserved,expires FROM acquisition_leases WHERE state='active' AND expires>? ORDER BY created LIMIT 4",(now,))]
             buffers=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
             states=dict(db.execute('SELECT state,count(*) FROM acquisition_leases GROUP BY state'))
-            used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
-        return {**row,'active':active,'states':states,'daily_accounted_source_bytes':used,
+            measurements={}
+            for kind,count,observed in db.execute("""SELECT coalesce(m.kind,
+                    CASE WHEN l.state='completed' AND l.actual>0 THEN 'complete'
+                         WHEN l.state='active' THEN 'active' ELSE 'legacy_unknown' END),
+                    count(*),coalesce(sum(coalesce(m.observed,l.actual)),0)
+                    FROM acquisition_leases l LEFT JOIN acquisition_measurements m ON m.acquisition=l.id
+                    WHERE l.created>? GROUP BY 1""",(now-86400,)):
+                measurements[kind]={'requests':count,'observed_bytes':observed}
+            used=db.execute("""SELECT coalesce(sum(CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
+            WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
+            WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?""",(now-86400,)).fetchone()[0]
+        return {**row,'active':active,'states':states,'daily_accounted_source_bytes':used,'recent_measurements':measurements,
             'processing_buffer_reserved_bytes':buffers,
             'temporary_accounted_bytes':sum(item['reserved_bytes'] for item in active)+buffers,
-            'measurement':'App-received source bytes; failed/expired attempts charged full reservation. Native staging and bridge processing copies are separately reserved until native cleanup is acknowledged. PhotoKit private cache and wire bytes are not observable.','external_uploads_allowed':False,'original_modification_allowed':False,'publication_allowed':False}
+            'measurement':'App-received source bytes; settled partial and confirmed pre-transfer receipts use measured bytes. Unknown and expired attempts retain the full reservation. Native staging and bridge processing copies are separately reserved until native cleanup is acknowledged. PhotoKit private cache and wire bytes are not observable.','external_uploads_allowed':False,'original_modification_allowed':False,'publication_allowed':False}
 
 class Receipt(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
     actual_bytes:int=Field(ge=0)
     state:str='completed'
+    measurement:Literal['pre_transfer','partial','unknown']|None=None
 
 class Control(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
@@ -471,4 +499,4 @@ def install(app,native,require_auth):
     @app.post('/api/media/agent/acquisition/{key}/active')
     def active(req:Request,key:str):return {'active':broker.active(native.authenticate(req),key)}
     @app.post('/api/media/agent/acquisition/{key}/receipt')
-    def receipt(req:Request,key:str,b:Receipt):return response(lambda:broker.finish(native.authenticate(req),key,b.actual_bytes,b.state))
+    def receipt(req:Request,key:str,b:Receipt):return response(lambda:broker.finish(native.authenticate(req),key,b.actual_bytes,b.state,b.measurement))

@@ -60,10 +60,11 @@ import AppleMediaCore
            let maximum=grant["max_source_bytes"] as? Int,let unmetered=grant["unmetered_only"] as? Bool {
             await report("retrieving_cloud")
             let acquisitionStart=clock.systemUptime
+            let meter=ManagedAcquisition.Meter()
             let worker=Task {
                 try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered,progress:{ bytes in
                     Task { _=try? await client.post(route+"/phase",["phase":"retrieving_cloud","source_bytes":bytes],timeout:3) }
-                })
+                },meter:meter)
             }
             let watchdog=Task {
                 while !Task.isCancelled {
@@ -74,7 +75,13 @@ import AppleMediaCore
                 }
             }
             defer {watchdog.cancel()}
-            acquired=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+            do {
+                acquired=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+            } catch {
+                _=try? await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",
+                                         meter.receipt(state:Task.isCancelled || ManagedAcquisition.wasCancelled(error) ? "cancelled":"failed"),timeout:5)
+                throw error
+            }
             guard let acquired else {throw Failure.unavailable}
             source=AVURLAsset(url:acquired.url)
             await report("preparing_preview",bytes:acquired.bytes,timings:["cloud_acquisition_ms":elapsed(acquisitionStart)])
