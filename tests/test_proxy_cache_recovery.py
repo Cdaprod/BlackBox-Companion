@@ -1,42 +1,7 @@
-"""Regression coverage for bounded proxy retention and offline cached reads."""
+"""Regression and synthetic workload checks for bounded proxy retention."""
 import time
-
 import unittest
-
-# Native fixture is available in the pytest environment; the cache tests also
-# run with the standard library on hosts without the application dependencies.
-try:
-    import pytest
-except ModuleNotFoundError:
-    pass
-else:
-    from test_native_agents import native
-from bridge.media_representations import PreviewCache, representation_key
-
-
-def test_cached_preview_survives_offline_agent_but_not_revocation(native):
-    import pytest
-    from fastapi import HTTPException
-    from test_mcp_footage import shared_asset
-    from bridge.browser_previews import OpenPreview
-    asset, agent = shared_asset(native)
-    broker = native.browser_previews
-    key = representation_key(asset, 'r1', 0, 5, 'standard')
-    assert broker.cache.put(key, b'cached proxy', 12, 5)
-    request = OpenPreview(asset_id=asset, revision='r1', start=0, end=5, profile='standard')
-    session = broker.open(request, interactive=True)['session_id']
-    try:
-        with native.r.db() as db:
-            db.execute('UPDATE media_agents SET last_seen=0 WHERE id=?', (agent,))
-        assert broker.read(broker.get(session), 0, 100)[0] == b'cached proxy'
-        native.retrieval.set_scope(asset, 'private')
-        with pytest.raises(HTTPException):
-            broker.get(session)
-    finally:
-        broker.remove(session)
-        broker.cache.close()
-
-
+from bridge.media_representations import PreviewCache
 
 class CacheRetentionTests(unittest.TestCase):
     def test_cache_prefers_measured_expensive_entries_and_collects_idle(self):
@@ -67,5 +32,33 @@ class CacheRetentionTests(unittest.TestCase):
             assert not cache.put(('new',), b'ccccccc', 1, 1)
             assert ('free',) in cache.entries
             cache.release(('pinned',))
+        finally:
+            cache.close()
+
+    def test_skewed_reuse_against_lru_reference(self):
+        # Controlled workload: costs are modeled inputs, not measured FFmpeg time.
+        from collections import OrderedDict
+        workload=[item for i in range(100) for item in
+                  [('hero',100),('short-'+str(i),1),('other-'+str(i),1)]]
+        lru=OrderedDict()
+        baseline_cost=candidate_cost=baseline_misses=candidate_misses=0
+        cache=PreviewCache(budget=16,ttl=300)
+        try:
+            for key,cost in workload:
+                if key in lru:
+                    lru.move_to_end(key)
+                else:
+                    baseline_cost+=cost;baseline_misses+=1
+                    if len(lru)==2:lru.popitem(last=False)
+                    lru[key]=True
+                if cache.acquire((key,)):
+                    cache.release((key,))
+                else:
+                    candidate_cost+=cost;candidate_misses+=1
+                    self.assertTrue(cache.put((key,),b'12345678',1,1,regeneration_ms=cost))
+            print('Synthetic cache workload:',len(workload),'requests; LRU',
+                  baseline_misses,'misses /',baseline_cost,'modeled cost units;',
+                  'cost aware',candidate_misses,'misses /',candidate_cost,'modeled cost units')
+            self.assertLess(candidate_cost,baseline_cost)
         finally:
             cache.close()

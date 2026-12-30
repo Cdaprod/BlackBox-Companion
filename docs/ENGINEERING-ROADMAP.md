@@ -128,3 +128,27 @@ RES-01 and its benchmark for the single-run limitations and unique-sample
 comparison. The cache is not deployed. The remaining persistent execution
 boundary is the registered dirty main checkout and lack of configured named
 checks for this project; Handoff reports automatic dispatch disabled.
+
+
+### Product delivery and backend gate · 2026-12-30
+
+PR #66 records the live retrieval ledger and corrects late receipt and preview
+byte accounting. The review integration also fixes cached reads when the
+native agent is offline, while rechecking current catalog identity and owner
+authorization. The shared proxy cache now evicts unpinned entries by measured
+encoding cost per byte, with LRU tie breaks and bounded idle expiry. Active
+readers remain pinned. No quota, original or production runtime was changed.
+
+The acquisition/MCP regression ran 83 tests, including offline cached reads
+and revocation. Three standard-library cache checks passed. A synthetic
+300-request skewed workload compared an LRU reference model (300 misses,
+10,200 modeled cost units) with the actual candidate cache (201 misses,
+300 modeled units). These are modeled regeneration costs, not measured
+production latency or FFmpeg savings. Live PhotoKit, cloud accounting and
+device playback still require controlled qualification.
+
+For review delivery, backend checks and the workspace browser gates are
+sufficient to proceed with product work. Production activation remains
+separate. QOE #63 retains playback qualification, QOS/RES #64 retains resource
+qualification, and PERF #15 remains open. Continue #52–59 workspace acceptance
+and #29 cross-platform parity; do not close them on fixture results.

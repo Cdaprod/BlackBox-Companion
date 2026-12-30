@@ -240,3 +240,20 @@ The browser regression uses offline photographic fixtures at mobile and
 desktop sizes with both motion preferences. Live PhotoKit coverage remains
 unverified: the documented Companion web origin did not finish loading in the
 available browser session. No claim is made that every source has artwork.
+
+
+## Artwork loading and recovery · 2026-12-30
+
+The integrated workspace candidate shows a restrained pending surface while
+poster requests are queued or claimed. Decoded artwork replaces it in place.
+Reduced-motion mode uses a static surface. A failed secondary mosaic tile
+cannot overwrite the ready state of another tile; the card exposes its
+aggregate busy state to assistive technology. Existing bounded requests and
+retry limits remain in force.
+
+Chromium exercised delayed artwork and stable geometry at 390 × 844 and
+1440 × 900 with both motion preferences. The workspace regression completed
+with 37 passed and 2 skipped; the six-size visual gate passed 6 tests.
+Screenshots produced by the new browser cases use offline photographs.
+Live library coverage, actual device rendering, native parity and owner
+acceptance remain open under #29 and #59. No baseline was refreshed.

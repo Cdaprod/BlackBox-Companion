@@ -607,6 +607,9 @@ def test_proxy_single_flight_shared_cache_and_revocation(native,monkeypatch):
     broker.remove(one);broker.remove(two)
     three=broker.open(request,interactive=True)["session_id"]
     assert broker.get(three).state=="ready" and broker.claim(agent)["job"] is None
+    with native.r.db() as db:
+        db.execute("UPDATE media_agents SET last_seen=0 WHERE id=?",(agent,))
+    assert broker.get(three).state=="ready"  # Cached bytes do not need a live worker.
     native.retrieval.set_scope(asset,"private")
     with pytest.raises(HTTPException):broker.get(three)
     broker.remove(three)

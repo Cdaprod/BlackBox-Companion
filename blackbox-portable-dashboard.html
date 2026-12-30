@@ -1079,8 +1079,10 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .mf-collection-cover{border:0;background:transparent;color:inherit;text-align:left;min-width:0;display:grid;gap:6px;padding:0;cursor:pointer}
 #view-media-first .mf-collection-entry{min-width:0;align-self:start;display:grid;gap:4px}
  @keyframes mf-artwork-in{from{opacity:0}to{opacity:1}}
+ @keyframes mf-artwork-wait{0%,100%{opacity:.3}50%{opacity:.75}}
+ :is(#view-media-first,#mf-session-layer) [data-artwork-state=pending] .media-visual::before{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(135deg,#34413f,#252c2c 60%,#343e3b);animation:mf-artwork-wait 1.6s ease-in-out infinite}
  :is(#view-media-first,#mf-session-layer) img.mf-poster-ready{animation:mf-artwork-in .22s ease-out}
- @media(prefers-reduced-motion:reduce){:is(#view-media-first,#mf-session-layer) img.mf-poster-ready{animation:none}}
+ @media(prefers-reduced-motion:reduce){:is(#view-media-first,#mf-session-layer) img.mf-poster-ready,:is(#view-media-first,#mf-session-layer) [data-artwork-state=pending] .media-visual::before{animation:none}}
 #view-media-first .mf-collection-status{margin:0;overflow-wrap:anywhere}
 #view-media-first .mf-cover-stack{position:relative;aspect-ratio:16/10;margin:8px 5px 4px}
 #view-media-first .mf-cover-layer{position:absolute;inset:0;border-radius:9px;background:var(--mf-panel);overflow:hidden;border:1px solid var(--mf-line)}
@@ -6814,12 +6816,20 @@ const MediaFirst=(()=>{
  }
  const pickKey=a=>[a.asset_id,a.revision,a.observation?.start_seconds??'',a.observation?.end_seconds??''].join(':');
  const posterQueue=[];let posterWorkers=0;
+ const artworkStates=new WeakMap();
+ function artworkState(card,img,state){
+  let states=artworkStates.get(card);if(!states){states=new Map();artworkStates.set(card,states)}
+  states.set(img,state);
+  const values=[...states.values()];
+  const overall=values.includes("ready")?"ready":values.includes("pending")?"pending":state;
+  card.dataset.artworkState=overall;card.setAttribute("aria-busy",String(overall==="pending"))
+ }
  function drainAssetPosters(){
   while(posterWorkers<32&&posterQueue.length){
    const {card,img,a,full=false,attempt=0}=posterQueue.shift();if(!card.isConnected)continue;
    const artwork=full?directCatalogPoster(a.asset_id,a.revision).then(p=>
     p.state==='ready'?p:catalogPoster(a.asset_id,a.revision)):catalogPoster(a.asset_id,a.revision);
-   card.dataset.artworkState='pending';
+   artworkState(card,img,'pending');
    posterWorkers++;void artwork.catch(()=>({state:'failed'})).then(async p=>{
     if(!card.isConnected)return;
     if(p.state==='ready'&&p.jpeg){
@@ -6829,11 +6839,12 @@ const MediaFirst=(()=>{
       else if(!img.complete)await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject});
       if(!img.naturalWidth)throw Error('Invalid artwork');
       if(!card.isConnected)return;
-      img.classList.add('mf-poster-ready');img.hidden=false;card.dataset.artworkState='ready';return
+      img.classList.add('mf-poster-ready');img.hidden=false;artworkState(card,img,'ready');return
      }catch{p={state:'failed'};img.removeAttribute('src')}
     }
-    card.dataset.artworkState=p.state||'unavailable';
-    if(['queued','claimed','capacity','pending','agent_offline','failed'].includes(p.state)&&attempt<4){
+    const retryable=['queued','claimed','capacity','pending','agent_offline','failed'].includes(p.state)&&attempt<4;
+    artworkState(card,img,retryable&&['queued','claimed','pending'].includes(p.state)?'pending':p.state||'unavailable');
+    if(retryable){
      setTimeout(()=>{
       if(!card.isConnected||!img.hidden)return;
       const r=card.getBoundingClientRect();
@@ -6841,7 +6852,7 @@ const MediaFirst=(()=>{
       posterQueue.push({card,img,a,full,attempt:attempt+1});drainAssetPosters()
      },[2000,5000,12000,25000][attempt])
     }
-   }).catch(()=>{}).finally(()=>{posterWorkers--;drainAssetPosters()})
+   }).catch(()=>{if(card.isConnected)artworkState(card,img,'failed')}).finally(()=>{posterWorkers--;drainAssetPosters()})
   }
  }
  const assetPosterObserver=new IntersectionObserver(entries=>{

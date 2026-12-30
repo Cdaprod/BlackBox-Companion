@@ -790,3 +790,59 @@ def test_workspace_artwork_reveals_after_decode_without_legacy_menu(photo_playba
     expect(page.get_by_role('button', name='Source library manager')).to_be_visible()
     assert page.get_by_role('button', name='Legacy asset tools').count() == 0
     assert not errors
+
+@pytest.mark.parametrize('size', [(390, 844), (1440, 900)])
+@pytest.mark.parametrize('motion', ['reduce', 'no-preference'])
+def test_pending_artwork_reveals_without_layout_shift(photo_playback, tmp_path, size, motion):
+    from io import BytesIO
+    from PIL import Image
+    from test_visual_contracts import PHOTOS
+
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.emulate_media(reduced_motion=motion)
+    tile = Image.open(PHOTOS / 'coffee.jpg').convert('RGB').resize((128, 128))
+    atlas = Image.new('RGB', (1024, 512))
+    for i in range(32):
+        atlas.paste(tile, ((i % 8) * 128, (i // 8) * 128))
+    buffer = BytesIO()
+    atlas.save(buffer, format='JPEG')
+    held, holding = [], [True]
+
+    def respond(route):
+        count = len(route.request.post_data_json['items'])
+        route.fulfill(body=buffer.getvalue(), content_type='image/jpeg',
+                      headers={'X-Atlas-Ready': '1' * count})
+
+    def intercept(route):
+        if holding[0]:
+            held.append(route)
+        else:
+            respond(route)
+
+    page.route('**/api/media/library/atlas', intercept)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Assets')
+    pending = page.locator('#view-media-first [data-artwork-state=pending]:visible').first
+    expect(pending).to_be_visible()
+    assert pending.get_attribute('aria-busy') == 'true'
+    animation = pending.locator('.media-visual').evaluate(
+        "(n) => getComputedStyle(n, '::before').animationName")
+    assert animation == ('none' if motion == 'reduce' else 'mf-artwork-wait')
+    before = pending.locator('.media-visual').bounding_box()
+    page.screenshot(path=str(tmp_path / 'artwork-pending.png'), animations='disabled')
+    holding[0] = False
+    for route in held:
+        respond(route)
+    ready = page.locator('#view-media-first img.mf-poster-ready:visible').first
+    expect(ready).to_be_visible()
+    assert ready.evaluate('(n) => n.complete && n.naturalWidth > 0')
+    assert ready.locator('xpath=ancestor::*[@data-artwork-state][1]').get_attribute('aria-busy') == 'false'
+    after = ready.locator('xpath=ancestor::*[contains(@class,"media-visual")][1]').bounding_box()
+    assert abs(before['width'] - after['width']) < 1
+    assert abs(before['height'] - after['height']) < 1
+    page.screenshot(path=str(tmp_path / 'artwork-ready.png'), animations='disabled')
+    assert not errors
