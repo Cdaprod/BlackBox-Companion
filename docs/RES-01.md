@@ -18,3 +18,21 @@ The bounded 45 s repeat also timed out: at 30 s, 27 picture encodes, 54 checked 
 2. When an owner-authorized external volume is present, verify identity, mount generation, filesystem, free space and guest visibility. Measure bounded I/O only on authorized scratch. Do not format or relocate data.
 3. Evaluate adapter, reservation and failure contracts before implementing optional scratch/spill. Keep original media and authoritative databases in place. Any Docker reconfiguration or production activation requires separate authorization.
 4. Compare identical workloads with QoE and resource measurements. Reject material playback regressions; test removal, stale reservations and bounded fallback.
+
+## Stress attribution increment
+
+The existing profiler now measures completed stage wall time, counts failures,
+and reports bounded p50/p95 samples without recording source paths. Run
+`python tools/qoe_stress_profile.py --timeout 30` in the project environment.
+The 30-second synthetic run timed out. At its 15-second snapshot, 11 picture
+encodes took 1.34 s total, 66 picture fidelity samples took 5.07 s, 11 frame
+hash checks took 0.77 s, and 22 probes took 1.50 s. The sample stage p95 was
+96 ms. Child CPU totaled 40.2 s for the run. Durations are sums of observed
+stage calls, not an end-to-end latency decomposition; other work is not timed.
+The profiler adds overhead and the snapshot covers only completed calls.
+
+This points to repeated fidelity sampling as a significant measured cost in
+this fixture. Investigate reuse or batching of equivalent decoded samples
+under the existing source revision and authorization checks. Preserve every
+fidelity check and test assertion; no renderer change or memory exhaustion
+claim follows from this observation.

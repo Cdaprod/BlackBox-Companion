@@ -1,6 +1,6 @@
 """Profile the existing synthetic 256-source stress test with a hard deadline."""
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import faulthandler
 import json
 import os
@@ -14,30 +14,91 @@ import threading
 import time
 
 
+def command_kind(command):
+    """Classify without retaining paths, arguments or source identities."""
+    if not isinstance(command, (list, tuple)) or not command:
+        return 'other'
+    executable = Path(str(command[0])).name
+    if executable == 'ffprobe':
+        return 'probe'
+    if executable != 'ffmpeg':
+        return 'other'
+    if '-filter_complex' in command:
+        return 'picture_encode'
+    if '-frames:v' in command and 'rawvideo' in command:
+        return 'picture_fidelity_sample'
+    if 'copy' in command:
+        return 'stream_copy'
+    if 'framehash' in command:
+        return 'frame_hash'
+    if 'aac' in command and '-c:a' in command:
+        return 'audio_encode'
+    if 'f32le' in command:
+        return 'audio_decode'
+    return 'other_ffmpeg'
+
+
+class StageTimings:
+    """Bounded per-stage observations; durations are local monotonic intervals."""
+    def __init__(self, sample_limit=8192):
+        self.lock = threading.Lock()
+        self.counts = Counter()
+        self.samples = defaultdict(list)
+        self.sample_limit = sample_limit
+
+    def begin(self, label):
+        with self.lock:
+            self.counts[label + '_started'] += 1
+        return time.monotonic()
+
+    def end(self, label, started, failed):
+        elapsed = time.monotonic() - started
+        with self.lock:
+            self.counts[label + ('_failed' if failed else '_completed')] += 1
+            if len(self.samples[label]) < self.sample_limit:
+                self.samples[label].append(elapsed)
+
+    def snapshot(self):
+        with self.lock:
+            counts = dict(self.counts)
+            samples = {k: sorted(v) for k, v in self.samples.items()}
+        stages = {}
+        for label, values in samples.items():
+            n = len(values)
+            stages[label] = dict(samples=n, total_seconds=round(sum(values), 4),
+                p50_ms=round(values[(n-1)//2]*1000, 2),
+                p95_ms=round(values[min(n-1, (95*n+99)//100-1)]*1000, 2))
+        return dict(commands=counts, stages=stages)
+
+
 def worker(base):
     import pytest
     import bridge.render_executor as render
-    counts=Counter();lock=threading.Lock();stop=threading.Event();start=time.monotonic()
+    timings=StageTimings();stop=threading.Event();start=time.monotonic()
     def instrument(name,fn):
         def wrapped(args,*a,**kw):
-            label=name
-            if isinstance(args,(list,tuple)) and args:
-                cmd=str(args[0])
-                label+=('_probe' if 'ffprobe' in cmd else
-                        '_encode' if '-filter_complex' in args else
-                        '_copy' if 'copy' in args else '_other')
-            with lock:counts[label+'_started']+=1
-            result=fn(args,*a,**kw)
-            with lock:counts[label+'_completed']+=1
-            return result
+            label=name+'_'+command_kind(args)
+            started=timings.begin(label); failed=True
+            try:
+                result=fn(args,*a,**kw);failed=False
+                return result
+            finally:timings.end(label,started,failed)
+        return wrapped
+    def instrument_hashes(fn):
+        def wrapped(*a,**kw):
+            label='verify_frame_hash';started=timings.begin(label);failed=True
+            try:
+                yield from fn(*a,**kw)
+                failed=False
+            finally:timings.end(label,started,failed)
         return wrapped
     render.checked_process=instrument('checked',render.checked_process)
     render.capture_file=instrument('capture',render.capture_file)
+    render.frame_hashes=instrument_hashes(render.frame_hashes)
     def sample():
         while not stop.is_set():
-            with lock:values=dict(counts)
             print('QOE_STRESS_PROGRESS '+json.dumps(dict(seconds=round(time.monotonic()-start,1),
-                commands=values)),flush=True)
+                **timings.snapshot())),flush=True)
             stop.wait(15)
     thread=threading.Thread(target=sample,daemon=True);thread.start()
     faulthandler.dump_traceback_later(30,repeat=True)
@@ -73,7 +134,7 @@ def main():
         for line in log.read_text(errors='replace').splitlines():
             if line.startswith('QOE_STRESS_PROGRESS '):
                 progress.append(json.loads(line.split(' ',1)[1]))
-        print(json.dumps(dict(schema=1,source='synthetic',sources=256,timeout_seconds=a.timeout,
+        print(json.dumps(dict(schema=2,source='synthetic',sources=256,timeout_seconds=a.timeout,
             timed_out=timed_out,exit_code=code,elapsed_seconds=round(time.monotonic()-t,1),
             progress=progress,child_cpu_seconds=round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime+
             resource.getrusage(resource.RUSAGE_CHILDREN).ru_stime,1)),indent=2))
