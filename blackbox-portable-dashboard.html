@@ -1077,6 +1077,11 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first .mf-studio-sessions{padding:12px 0}
 #view-media-first .mf-collection-shelf{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 14px;margin:20px 0}
 #view-media-first .mf-collection-cover{border:0;background:transparent;color:inherit;text-align:left;min-width:0;display:grid;gap:6px;padding:0;cursor:pointer}
+#view-media-first .mf-collection-entry{min-width:0;align-self:start;display:grid;gap:4px}
+ @keyframes mf-artwork-in{from{opacity:0}to{opacity:1}}
+ :is(#view-media-first,#mf-session-layer) img.mf-poster-ready{animation:mf-artwork-in .22s ease-out}
+ @media(prefers-reduced-motion:reduce){:is(#view-media-first,#mf-session-layer) img.mf-poster-ready{animation:none}}
+#view-media-first .mf-collection-status{margin:0;overflow-wrap:anywhere}
 #view-media-first .mf-cover-stack{position:relative;aspect-ratio:16/10;margin:8px 5px 4px}
 #view-media-first .mf-cover-layer{position:absolute;inset:0;border-radius:9px;background:var(--mf-panel);overflow:hidden;border:1px solid var(--mf-line)}
 #view-media-first .mf-cover-layer:nth-child(1){transform:translate(0,-7px) scale(.92);opacity:.7}
@@ -1308,7 +1313,6 @@ body:has(#view-media-first:not(.hidden):not([hidden])){overflow:hidden;overscrol
     <button type="button" data-stage="library">Library</button><button type="button" data-stage="projects">Projects</button><button type="button" data-stage="review">Review</button><button type="button" data-stage="compose">Compose</button>
     <button type="button" data-stage="deliver">Deliver</button>
    </nav>
-   <button data-view="assets">Legacy asset tools</button>
    <button data-view="library">Source library manager</button><button data-view="workspace">Preparation</button>
    <button data-view="transfers">Transfers</button><button data-view="account">Account</button>
    <button data-view="settings">Settings</button>
@@ -6815,11 +6819,21 @@ const MediaFirst=(()=>{
    const {card,img,a,full=false,attempt=0}=posterQueue.shift();if(!card.isConnected)continue;
    const artwork=full?directCatalogPoster(a.asset_id,a.revision).then(p=>
     p.state==='ready'?p:catalogPoster(a.asset_id,a.revision)):catalogPoster(a.asset_id,a.revision);
-   posterWorkers++;void artwork.then(p=>{
+   card.dataset.artworkState='pending';
+   posterWorkers++;void artwork.catch(()=>({state:'failed'})).then(async p=>{
     if(!card.isConnected)return;
+    if(p.state==='ready'&&p.jpeg){
+     try{
+      img.src='data:image/jpeg;base64,'+p.jpeg;
+      if(img.decode)await img.decode();
+      else if(!img.complete)await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=reject});
+      if(!img.naturalWidth)throw Error('Invalid artwork');
+      if(!card.isConnected)return;
+      img.classList.add('mf-poster-ready');img.hidden=false;card.dataset.artworkState='ready';return
+     }catch{p={state:'failed'};img.removeAttribute('src')}
+    }
     card.dataset.artworkState=p.state||'unavailable';
-    if(p.state==='ready'&&p.jpeg){img.src='data:image/jpeg;base64,'+p.jpeg;img.hidden=false}
-    else if(['queued','claimed','capacity','pending','agent_offline','failed'].includes(p.state)&&attempt<4){
+    if(['queued','claimed','capacity','pending','agent_offline','failed'].includes(p.state)&&attempt<4){
      setTimeout(()=>{
       if(!card.isConnected||!img.hidden)return;
       const r=card.getBoundingClientRect();
@@ -7586,18 +7600,28 @@ const MediaFirst=(()=>{
     stack.append(art);art.assetPoster={img,a};assetPosterObserver.observe(art)
    }
   }
-  for(const [kind,title,desc] of [['kept','Kept intervals','Saved during review'],['library','Media index','Browse organized source references']]){
-   const card=button('',()=>open(kind,title),'mf-collection-cover');
-   const stack=el('div','mf-cover-stack');
-   card.append(stack,el('strong','',title),el('small','mf-muted',desc));shelf.append(card);
-   void assetPage(kind,0,3).then(r=>{
-    if(!card.isConnected)return;
-    if(!r.rows.length){card.remove();return}
-    for(const a of r.rows.slice(0,3)){
-     const art=el('div','mf-cover-layer'),img=el('img');img.alt='';img.hidden=true;art.append(img);
-     stack.append(art);art.assetPoster={img,a};assetPosterObserver.observe(art)
-    }
-   }).catch(()=>card.remove())
+  for(const [kind,title,desc,empty] of [['kept','Kept intervals','Saved during review','No saved intervals yet'],
+   ['library','Media index','Browse organized source references','No indexed media yet']]){
+   const entry=el('div','mf-collection-entry'),card=button('',()=>open(kind,title),'mf-collection-cover');
+   const stack=el('div','mf-cover-stack'),caption=el('small','mf-muted',desc);
+   const message=el('p','mf-collection-status mf-muted');message.setAttribute('role','status');message.hidden=true;
+   card.append(stack,el('strong','',title),caption);entry.append(card,message);shelf.append(entry);
+   let loading=false;
+   async function loadCover(){
+    if(loading)return;loading=true;card.setAttribute('aria-busy','true');message.hidden=true;message.replaceChildren();
+    try{
+     const r=await assetPage(kind,0,3);if(!entry.isConnected)return;
+     caption.textContent=r.rows.length?desc:empty;
+     for(const a of r.rows.slice(0,3)){
+      const art=el('div','mf-cover-layer'),img=el('img');img.alt='';img.hidden=true;art.append(img);
+      stack.append(art);art.assetPoster={img,a};assetPosterObserver.observe(art)
+     }
+    }catch(e){
+     if(!entry.isConnected)return;
+     message.hidden=false;message.append('Could not load '+title+'. ',button('Retry '+title,()=>void loadCover(),'mf-link'))
+    }finally{loading=false;card.removeAttribute('aria-busy')}
+   }
+   void loadCover()
   }
   async function loadCollections(){
    collectionStatus.hidden=true;collectionStatus.replaceChildren();
@@ -7627,7 +7651,8 @@ const MediaFirst=(()=>{
   section.append(button('← Collection shelf',()=>{libraryDetail=false;go('discover')},'mf-link'),
    el('p','mf-kicker','Collection'),el('h2','',title));
   const host=el('div','mf-collection-members');section.append(host);
-  progressiveWorkspace(host,'library:'+kind,i=>assetPage(kind,i,12),rows=>rows.map(a=>assetTile(a).tile),{estimate:500})
+  progressiveWorkspace(host,'library:'+kind,i=>assetPage(kind,i,12),rows=>rows.length?rows.map(a=>assetTile(a).tile):
+   [el('p','mf-muted','No available items in this collection.')],{estimate:500})
  }
  async function renderAssets(){
   if(assetSurface==='projects'){projectWorkspace();return}
@@ -7855,6 +7880,38 @@ const MediaFirst=(()=>{
      mounted.add(def.kind);mountRail(def)
     }
    }
+   function orderRails(kinds,tries=0){
+    if(!alive())return;
+    // Moving a focused card or an active player can interrupt an owner action.
+    if(browser.contains(document.activeElement)||browser.querySelector('video,[data-preview="true"]')){
+     if(tries<20)setTimeout(()=>orderRails(kinds,tries+1),500);
+     return
+    }
+    const current=sections.filter(n=>n.parentNode===browser);
+    const byKind=new Map(current.map(n=>[n.dataset.kind,n]));
+    const related=current.filter(n=>n.dataset.kind.startsWith('related:'));
+    const ranked=kinds.map(k=>byKind.get(k)).filter(Boolean);
+    const ordered=[...related,...ranked,...current.filter(n=>!related.includes(n)&&!ranked.includes(n))];
+    if(!current.length||ordered.every((n,i)=>n===current[i]))return;
+    const viewport=workspaceScroll.getBoundingClientRect();
+    const boxes=new Map(current.map(n=>[n,n.getBoundingClientRect()]));
+    const anchor=workspaceScrollTop()>0?current.find(n=>!n.hidden&&boxes.get(n).bottom>viewport.top):null;
+    let next=current.at(-1).nextSibling;
+    for(const n of [...ordered].reverse()){
+     if(n.nextSibling!==next)browser.insertBefore(n,next);
+     next=n
+    }
+    if(anchor){
+     const delta=anchor.getBoundingClientRect().top-boxes.get(anchor).top;
+     if(delta)scrollWorkspaceTo({top:workspaceScrollTop()+delta,behavior:'instant'})
+    }
+    if(matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+    for(const n of ordered){
+     const before=boxes.get(n),after=n.getBoundingClientRect(),dy=before.top-after.top;
+     if(!n.hidden&&dy&&Math.abs(dy)<600&&after.bottom>viewport.top&&after.top<viewport.bottom&&n.animate)
+      n.animate([{transform:'translateY('+dy+'px)'},{transform:'none'}],{duration:240,easing:'ease-out'})
+    }
+   }
    appendRails(definitions.sort((a,b)=>a.priority-b.priority||a.kind.localeCompare(b.kind)));
    if(relatedAssetSeed)appendRails([{...railDefinition('related'),kind:'related:'+exactSource(relatedAssetSeed),
     title:'Related to '+relatedAssetSeed.name,minimum:railDefaults.minimum}]);
@@ -7904,7 +7961,8 @@ const MediaFirst=(()=>{
    const order=await composeRailOrder(allDefinitions,groups,extra[2].status==='fulfilled'?extra[2].value.relationships||[]:[],clips);
    if(!alive())return;
 
-   appendRails(order.map(k=>allDefinitions.find(d=>d.kind===k)).filter(Boolean))
+   appendRails(order.map(k=>allDefinitions.find(d=>d.kind===k)).filter(Boolean));
+   orderRails(order)
    })().catch(()=>{/* Initial rails remain available if discovery fails. */});
    browser.append(empty);
    // Disconnect observers when this browser is replaced.
