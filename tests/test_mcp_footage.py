@@ -164,7 +164,7 @@ def test_interactive_cloud_is_scoped_and_revocable(native):
                             confirmed=True, provenance='Synthetic pause'))
     key = broker.open(request, interactive=True)["session_id"]
     broker.claim(agent)
-    assert broker.network_required(agent, key)["failure_reason"] == "cloud_admission_denied"
+    assert broker.network_required(agent, key)["failure_reason"] == "policy_paused"
     broker.remove(key)
 
 

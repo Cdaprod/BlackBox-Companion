@@ -18,7 +18,8 @@ try:
 except ImportError:
     from browser_previews import OpenPreview
 
-URI = "ui://blackbox/footage-browser.html"
+LEGACY_URI = "ui://blackbox/footage-browser.html"
+URI = "ui://blackbox/footage-browser-recovery-1.html"
 CHUNK = 196608  # 256 KiB encoded; divisible by three
 MAX_BYTES = 8 * 1024 * 1024
 MAX_SESSIONS = 2
@@ -384,6 +385,7 @@ class FootageBrowser:
     def status(self, key):
         p = self.get(key)
         size, state, reason, phase = len(p.data or b""), p.state, None, "preparing_preview"
+        admission = None
         if p.cache_key:
             with self.cache.lock:
                 size = self.cache.entries[p.cache_key]["size"]
@@ -419,8 +421,12 @@ class FootageBrowser:
                             p.state = "ready"
                         self.record_trace(key, p)
                     if state == "unavailable":
+                        admission = s.admission
                         reason = {"source_network_required":"local_source_requires_network",
                                   "cloud_admission_denied":"cloud_admission_denied",
+                                  "policy_paused":"policy_paused", "concurrency_limit":"concurrency_limit",
+                                  "hourly_limit":"hourly_limit", "temporary_budget":"temporary_budget",
+                                  "daily_budget":"daily_budget", "source_or_scope_denied":"source_or_scope_denied",
                                   "networkpolicy":"network_policy", "budget":"source_budget",
                                   "cancelled":"cancelled", "write":"storage_unavailable"}.get(s.failure_reason,"local_source_unavailable")
             except HTTPException:
@@ -439,7 +445,7 @@ class FootageBrowser:
         return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
                 "source_bytes": locals().get("source_bytes", 0), "preview_size": locals().get("preview_size", 0),
                 "cache_state": "server_cached" if p.cache_key else "uncached",
-                "unavailable_reason": reason, "phase": phase, "start_seconds": p.start,
+                "unavailable_reason": reason, "unavailable_details": admission, "phase": phase, "start_seconds": p.start,
                 "end_seconds": p.end, "duration_seconds": p.duration}
 
     def chunk(self, key, offset):
@@ -521,6 +527,12 @@ def register(server, runtime):
                      meta={"ui": {"prefersBorder": True}})
     def footage_ui() -> str:
         return Path(__file__).with_name("footage_browser.html").read_text(encoding="utf-8")
+
+    # Keep old descriptors usable while clients refresh their cached tool metadata.
+    @server.resource(LEGACY_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
+                     meta={"ui": {"prefersBorder": True}})
+    def legacy_footage_ui() -> str:
+        return footage_ui()
 
     @server.tool(name="search_footage", meta={"ui": {"resourceUri": URI}}, annotations=read)
     async def search_footage(query: str, limit: int = 12) -> dict[str, object]:

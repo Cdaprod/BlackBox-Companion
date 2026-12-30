@@ -105,6 +105,34 @@ class AcquisitionPolicy:
         protected=min(p['daily_source_bytes']//10, max(0,p['daily_source_bytes']-p['max_source_bytes'])) if purpose!='native_render' else 0
         return used+maximum<=p['daily_source_bytes']-protected and hourly<p['max_per_hour']
 
+    def interactive_capacity(self,db,now=None):
+        """Bound an explicit preview to remaining quota without spending protected headroom."""
+        now=time.time() if now is None else now
+        p=self.read(db)['policy']
+        maximum=p['max_source_bytes']
+        result={'requested_bytes':maximum,'granted_bytes':0}
+        if p['paused'] or self.n.maintenance:
+            return {**result,'reason':'policy_paused'}
+        active=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(now,)).fetchone()
+        held=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='interactive_preview' AND expires>?",(now,)).fetchone()
+        retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]+held[1]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
+        used=db.execute("SELECT coalesce(sum(CASE WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END),0) FROM acquisition_leases WHERE created>?",(now-86400,)).fetchone()[0]
+        hourly=db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]
+        protected=min(p['daily_source_bytes']//10,max(0,p['daily_source_bytes']-maximum))
+        daily=max(0,p['daily_source_bytes']-protected-used)
+        temporary=max(0,p['temporary_budget_bytes']-active[1]-retained)
+        result.update(daily_available_bytes=daily,temporary_available_bytes=temporary,
+                      protected_bytes=protected,accounted_bytes=used)
+        if active[0]+held[0]>=p['max_concurrent']:return {**result,'reason':'concurrency_limit'}
+        if hourly>=p['max_per_hour']:return {**result,'reason':'hourly_limit'}
+        if temporary<8*1024**2:return {**result,'reason':'temporary_budget'}
+        if daily<8*1024**2:return {**result,'reason':'daily_budget'}
+        # Round down, so the grant can never exceed either remaining budget.
+        grant=min(maximum,temporary,daily)//(1024**2)*(1024**2)
+        return {**result,'granted_bytes':grant,'reason':None}
+
     def quota_retry_at(self,db,maximum,now=None):
         """Earliest rolling quota release, or None for a non quota rejection."""
         now=time.time() if now is None else now
@@ -198,9 +226,9 @@ class AcquisitionPolicy:
     def reserve(self,db,owner,asset,revision,purpose,*,maximum_bytes=None):
         row=self.read(db);p=row['policy'];now=time.time()
         maximum=p['max_source_bytes'] if maximum_bytes is None else maximum_bytes
-        # Only exact managed render grants may request a smaller reservation.
+        # Managed renders and interactive previews may use a smaller bounded reservation.
         if (type(maximum) is not int or not 8*1024**2<=maximum<=p['max_source_bytes']
-                or (maximum_bytes is not None and purpose!='native_render')):
+                or (maximum_bytes is not None and purpose not in ('native_render','interactive_preview'))):
             return None
         db.execute("UPDATE acquisition_leases SET state='retained' WHERE state='active' AND purpose='native_render' AND expires<=?",(now,))
         db.execute("UPDATE acquisition_leases SET state='expired' WHERE state='active' AND expires<=?",(now,))

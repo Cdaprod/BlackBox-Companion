@@ -690,3 +690,20 @@ def test_editorial_headroom_preserves_rolling_charges(native):
         assert broker.reserve(db,owner,asset,'r1','audio') is None
         assert broker.reserve(db,owner,asset,'r1','native_render')
     assert not broker.active('wrong-owner','history')
+
+def test_interactive_capacity_preserves_protected_quota_and_reports_reason(native):
+    broker,owner,asset=setup(native)
+    mib=1024**2
+    configure(broker,max_source_bytes=128*mib,daily_source_bytes=256*mib)
+    with native.r.db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute("INSERT INTO acquisition_leases VALUES(?,?,?,?,?,?, 'completed',?,?,?,?)",
+                   ('prior',owner,'other','r1','audio',1,128*mib,120*mib,time.time(),time.time()+180))
+        cap=broker.interactive_capacity(db)
+        assert cap['reason'] is None and 0<cap['granted_bytes']<128*mib
+        assert cap['granted_bytes']<=cap['daily_available_bytes']
+        grant=broker.reserve(db,owner,asset,'r1','interactive_preview',maximum_bytes=cap['granted_bytes'])
+        assert grant and grant['max_source_bytes']==cap['granted_bytes']
+        assert broker.interactive_capacity(db)['reason']=='concurrency_limit'
+        db.execute("UPDATE acquisition_leases SET state='completed',actual=reserved WHERE id=?",(grant['id'],))
+        assert broker.interactive_capacity(db)['reason']=='daily_budget'

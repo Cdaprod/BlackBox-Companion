@@ -58,6 +58,7 @@ class Session:
     timer:object=None
     acquisition:dict|None=None
     failure_reason:str=''
+    admission:dict|None=None
     policy_managed:bool=False
     local_only:bool=False
     interactive:bool=False
@@ -110,7 +111,7 @@ class BrowserPreviews:
                 'start':s.start,'end':s.end,'source_duration':s.duration,
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
-                'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason}
+                'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason,'admission':s.admission}
     def open(self,b,*,local_only=False,interactive=False,max_bytes=MAX_BYTES):
         if type(max_bytes) is not int or not 0<max_bytes<=MAX_BYTES:
             raise ValueError('Invalid preview byte limit')
@@ -245,10 +246,16 @@ class BrowserPreviews:
         service=self.native.acquisition
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
-            s.acquisition=service.reserve(db,s.agent,s.asset_id,s.revision,'interactive_preview' if s.interactive else 'preview')
+            if s.interactive:
+                s.admission=service.interactive_capacity(db)
+                maximum=s.admission['granted_bytes']
+                s.acquisition=service.reserve(db,s.agent,s.asset_id,s.revision,'interactive_preview',
+                                              maximum_bytes=maximum) if maximum else None
+            else:
+                s.acquisition=service.reserve(db,s.agent,s.asset_id,s.revision,'preview')
         s.network_allowed=bool(s.acquisition)
         s.state='queued' if s.acquisition else ('unavailable' if s.interactive else 'policy_deferred')
-        if s.interactive and not s.acquisition:s.failure_reason='cloud_admission_denied'
+        if s.interactive and not s.acquisition:s.failure_reason=(s.admission or {}).get('reason') or 'source_or_scope_denied'
         s.next_policy_attempt=time.monotonic()+15
 
     def network_required(self,agent,key):
