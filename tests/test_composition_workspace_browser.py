@@ -400,7 +400,7 @@ def test_media_shelf_reveals_source_tools_without_covering_poster():
         expect(card).to_have_attribute('data-expanded', 'false')
         browser.close()
 
-def test_editor_source_playback_requires_consent_and_scrubs_authorized_stream(tmp_path):
+def test_editor_source_playback_on_demand_and_scrubs_authorized_stream(tmp_path):
     import subprocess
     media = tmp_path / 'source.mp4'
     subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
@@ -458,13 +458,8 @@ def test_editor_source_playback_requires_consent_and_scrubs_authorized_stream(tm
         panel = page.locator('#composition-builder')
         card = panel.locator('.edit-viewer-card')
         play = card.get_by_role('button', name='Play original video: Portrait.mov')
-        play.click()
-        prompt = card.get_by_role('group', name='iCloud preview approval')
-        expect(prompt).to_be_visible()
-        prompt.get_by_role('button', name='Not now').click()
-        assert not approvals
-        play.click()
-        prompt.get_by_role('button', name='Allow once').click()
+        assert not approvals  # Browsing does not retrieve from iCloud.
+        play.click()  # Explicit playback authorizes this one selected source.
         video = card.locator('video:not([hidden])')
         expect(video).to_be_visible()
         page.wait_for_function('v => v.readyState >= 2', arg=video.element_handle())

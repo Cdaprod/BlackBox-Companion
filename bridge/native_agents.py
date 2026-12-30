@@ -1568,11 +1568,18 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         return {'state':'indexed','space':json.loads(space),'observations':len(observations)}
 
     def search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator",_enqueued_at=None,orientation=None,media_type=None):
-        with self.retrieval.governor.interactive():
-            queue_ms=(time.perf_counter()-_enqueued_at)*1000 if _enqueued_at is not None else 0
-            result=self._search(query,limit,level,provider,asset_id,audience,orientation,media_type)
-            result['metrics']['application_queue_ms']=queue_ms
-            return result
+        began=time.perf_counter()
+        try:
+            with self.retrieval.governor.interactive():
+                queue_ms=(time.perf_counter()-_enqueued_at)*1000 if _enqueued_at is not None else 0
+                result=self._search(query,limit,level,provider,asset_id,audience,orientation,media_type)
+                result['metrics']['application_queue_ms']=queue_ms
+                return result
+        finally:
+            try:
+                store=getattr(self.r,'qoe',None)
+                if store:store.measurement('search',(time.perf_counter()-began)*1000,'proxy')
+            except Exception:pass
 
     def _search(self,query,limit=20,level=None,provider=None,asset_id=None,audience="operator",orientation=None,media_type=None):
         if orientation not in (None,"landscape","portrait","square"):raise ValueError("Invalid orientation")

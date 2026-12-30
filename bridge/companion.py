@@ -57,6 +57,13 @@ drafts = LocalMetadata(store)
 assets = AssetRuntime(store)
 native = NativeAgents(assets)
 assets.native = native
+try:
+    from .qoe import QoEStore
+    from .qoe_routes import install as install_qoe
+except ImportError:
+    from qoe import QoEStore
+    from qoe_routes import install as install_qoe
+assets.qoe = QoEStore(store)
 mcp = FastMCP('BlackBox Companion', stateless_http=True, json_response=True, streamable_http_path='/',
     transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
         allowed_hosts=[x.strip() for x in os.getenv('MCP_ALLOWED_HOSTS', 'localhost:*,127.0.0.1:*').split(',')],
@@ -468,6 +475,7 @@ class AuthenticatedMCP:
 
 
 def install(app, require_auth):
+    install_qoe(app, require_auth, assets, native, assets.qoe)
     class SourceAvailabilityRequest(BaseModel):
         model_config = ConfigDict(extra='forbid')
         asset_id: str = Field(pattern=r'^(?:[0-9a-f]{32}|[0-9a-f]{64})$')

@@ -102,14 +102,14 @@ def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
         video=card.locator('video')
         page.wait_for_function("()=>document.querySelector('#inline-fixture video').readyState>=2")
         video.evaluate('(v)=>{v.currentTime=2;v.pause()}')
-        page.wait_for_function("()=>document.querySelector('#inline-fixture video').currentTime>=1.75",timeout=5000)
+        page.wait_for_function("()=>document.querySelector('#inline-fixture video')?.currentTime>=1.75",timeout=5000)
         expect(card.locator('.timed-speech-label')).to_contain_text('Timed fixture speech')
         card.get_by_role('button',name='Open media inspector for Fixture.mov').click()
         modal=page.get_by_role('dialog',name='Expanded media preview: Fixture.mov')
         page.wait_for_function("()=>document.querySelector('dialog video')?.currentTime>=1.75",timeout=5000)
         assert abs(modal.locator('video').evaluate('(v)=>v.currentTime')-2)<.25
         modal.get_by_role('button',name='Close').click()
-        page.wait_for_function("()=>document.querySelector('#inline-fixture video').currentTime>=1.75",timeout=5000)
+        page.wait_for_function("()=>document.querySelector('#inline-fixture video')?.currentTime>=1.75",timeout=5000)
         assert abs(video.evaluate('(v)=>v.currentTime')-2)<.25
         assert len(calls)==1 and calls[0][0]=='POST'
         events=page.evaluate('window.playbackEvents')
@@ -121,11 +121,11 @@ def test_inline_source_expand_and_return_preserves_playhead(tmp_path):
             source:'apple_photos',media_type:'video',filename:'Long.mov',duration:65,context:{}});c.id='long-fixture';document.body.append(c)}""",asset)
         long=page.locator('#long-fixture')
         long.get_by_role('button',name='Play original video: Long.mov').click()
-        page.wait_for_function("()=>document.querySelector('#long-fixture video').readyState>=2")
+        page.wait_for_function("()=>document.querySelector('#long-fixture video')?.readyState>=2")
         long.locator('video').evaluate("(v)=>v.dispatchEvent(new Event('ended'))")
         long.get_by_role('button',name='Play next window').click()
-        page.wait_for_function("()=>document.querySelector('#long-fixture video').readyState>=2")
-        assert [(p['start'],p['end']) for _,p in calls]==[(0,5),(0,30),(30,60)]
+        page.wait_for_function("()=>document.querySelector('#long-fixture video')?.readyState>=2")
+        assert [(p['start'],p['end']) for _,p in calls]==[(0,5),(0,20),(20,40)]
         browser.close()
 
 

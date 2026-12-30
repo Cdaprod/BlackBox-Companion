@@ -22,7 +22,8 @@ except ImportError:
 LEGACY_URI = "ui://blackbox/footage-browser.html"
 RECOVERY_URI = "ui://blackbox/footage-browser-recovery-1.html"
 PREVIOUS_URI = "ui://blackbox/footage-browser-proxy-2.html"
-URI = "ui://blackbox/footage-browser-cache-3.html"
+URI = "ui://blackbox/footage-browser-qoe-1.html"
+CACHE_URI = "ui://blackbox/footage-browser-cache-3.html"
 CHUNK = 196608  # 256 KiB encoded; divisible by three
 MAX_BYTES = 8 * 1024 * 1024
 MAX_SESSIONS = 2
@@ -49,6 +50,8 @@ class Preview:
     marks: dict | None = None
     profile: str | None = None
     failure_reason: str = ""
+    qoe_id: str | None = None
+    qoe_reported: bool = False
 
 class FootageBrowser:
     def __init__(self, runtime):
@@ -287,17 +290,17 @@ class FootageBrowser:
         except (ValueError, OSError, TimeoutError):
             p.state = "unavailable"
 
-    async def open(self, asset, revision, start=0, profile=None):
+    async def open(self, asset, revision, start=0, profile=None, qoe_id=None):
         self.prune()
         if ((len(self.sessions) + self.opening + 1) * MAX_BYTES > PREVIEW_BUDGET):
             raise ValueError("Preview capacity reached; close another preview")
         self.opening += 1
         try:
-            return await self._open(asset, revision, start, profile)
+            return await self._open(asset, revision, start, profile, qoe_id)
         finally:
             self.opening -= 1
 
-    async def _open(self, asset, revision, start, profile=None):
+    async def _open(self, asset, revision, start, profile=None, qoe_id=None):
         began=time.monotonic()
         item=self.authorized(asset,revision)
         authorization_ms=round((time.monotonic()-began)*1000,1)
@@ -313,7 +316,7 @@ class FootageBrowser:
                       state='ready',cache_key=ck,created=t,
                       marks={'authorization_ms':authorization_ms,'cache_lookup_ms':cache_lookup_ms},profile=profile)
             self.trace(p,'cache_hit_ms',preview_bytes=hit[0])
-            self.sessions[key]=p;self.record_trace(key,p)
+            p.qoe_id=qoe_id;self.sessions[key]=p;self.record_trace(key,p)
             asyncio.get_running_loop().call_later(TTL,self.close,key)
             return self.status(key)
         # The shared broker owns file validation, duration probing and generation.
@@ -332,7 +335,7 @@ class FootageBrowser:
                       photo=view['session_id'],created=t,
                       marks={'authorization_ms':authorization_ms,'cache_lookup_ms':cache_lookup_ms},profile=profile)
             self.trace(p,'opened_ms',source_open_ms=round((time.monotonic()-t)*1000,1))
-            self.sessions[key]=p;self.record_trace(key,p)
+            p.qoe_id=qoe_id;self.sessions[key]=p;self.record_trace(key,p)
             asyncio.get_running_loop().call_later(TTL,self.close,key)
             return self.status(key)
         if item["source"]=="apple_photos":
@@ -371,7 +374,7 @@ class FootageBrowser:
                 p.photo=view["session_id"]
             else:
                 p.task=asyncio.create_task(self.encode(p))
-        self.sessions[key] = p
+        p.qoe_id=qoe_id;self.sessions[key] = p
         self.record_trace(key, p)
         asyncio.get_running_loop().call_later(TTL, self.close, key)
         return self.status(key)
@@ -390,7 +393,7 @@ class FootageBrowser:
                 with broker.lock:
                     s = broker.get(p.photo)
                     if p.marks is None:p.marks={}
-                    p.marks.update(s.timings_ms)
+                    p.marks.update({**s.phase_times,**s.timings_ms})
                     state = s.state
                     size = broker.size(s) if state == "ready" else 0
                     phase = getattr(s, "phase", "resolving_source")
@@ -446,6 +449,17 @@ class FootageBrowser:
             state = "unavailable"
         if key in self.traces:
             self.traces[key]["server"].update(p.marks or {})
+        if p.qoe_id and not p.qoe_reported and state in ('ready','unavailable'):
+            p.qoe_reported=True
+            store=getattr(self.runtime(),'qoe',None)
+            if store:
+                try:from .qoe_routes import server_stages
+                except ImportError:from qoe_routes import server_stages
+                try:
+                    source=self.availability(p.asset,p.revision,p.start)['source']
+                    server_stages(store,p.qoe_id,p.asset,p.marks or {},p.profile or 'standard',
+                                  'server' if 'cache_hit_ms' in (p.marks or {}) else 'miss',source)
+                except Exception:pass
         return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
                 "source_bytes": locals().get("source_bytes", 0), "preview_size": locals().get("preview_size", 0),
                 "cache_state": "server_cached" if cached or p.cache_key else "uncached",
@@ -532,6 +546,11 @@ def register(server, runtime):
     def footage_ui() -> str:
         return Path(__file__).with_name("footage_browser.html").read_text(encoding="utf-8")
 
+    @server.resource(CACHE_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
+                     meta={"ui":{"prefersBorder":True}})
+    def cache_footage_ui() -> str:
+        return footage_ui()
+
     @server.resource(RECOVERY_URI, name="BlackBox footage browser recovery", mime_type="text/html;profile=mcp-app",
                      meta={"ui": {"prefersBorder": True}})
     def recovery_footage_ui() -> str:
@@ -571,9 +590,12 @@ def register(server, runtime):
 
     @server.tool(name="footage_preview_open", meta=app_only, annotations=read)
     async def footage_preview_open(asset_id: str, revision: str, start: float = 0,
-                                   profile: Literal["economy","standard","expanded"] = "standard") -> dict[str, object]:
+                                   profile: Literal["economy","standard","expanded"] = "standard",
+                                   qoe_session_id: str | None = None) -> dict[str, object]:
         """Open an authorized bounded video representation."""
-        return await browser.open(asset_id, revision, start, profile)
+        if qoe_session_id is not None and (len(qoe_session_id)!=32 or any(c not in '0123456789abcdef' for c in qoe_session_id)):
+            raise ValueError('Invalid QoE session')
+        return await browser.open(asset_id, revision, start, profile, qoe_session_id)
 
     @server.tool(name="footage_preview_status", meta=app_only, annotations=read)
     async def footage_preview_status(session_id: str) -> dict[str, object]:
@@ -592,6 +614,20 @@ def register(server, runtime):
                                       chunk_latencies_ms: list[float] | None = None, assembly_ms: float = 0) -> dict[str, object]:
         """Record bounded player timing evidence for an authorized preview."""
         return browser.metrics(session_id, event, elapsed_ms, byte_count, chunk_count, chunk_latencies_ms, assembly_ms)
+
+    @server.tool(name="footage_qoe", meta=app_only, annotations=read)
+    async def footage_qoe(asset_id: str, revision: str, events: list[dict]) -> dict[str, object]:
+        """Submit bounded, best effort playback diagnostics for authorized footage."""
+        browser.authorized(asset_id,revision)
+        try:
+            from .qoe import Event
+        except ImportError:from qoe import Event
+        if len(events)>64:raise ValueError('Too many events')
+        parsed=[Event.model_validate(e) for e in events]
+        if any(e.asset_id!=asset_id or e.platform!='mcp' or e.clock_domain!='client' for e in parsed):
+            raise ValueError('Invalid playback evidence')
+        store=getattr(browser.runtime(),'qoe',None)
+        return {'accepted':bool(store and store.submit(parsed))}
 
     @server.tool(name="footage_preview_close", meta=app_only, annotations=read)
     async def footage_preview_close(session_id: str) -> dict[str, object]:

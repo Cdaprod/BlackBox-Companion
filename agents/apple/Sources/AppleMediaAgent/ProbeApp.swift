@@ -95,7 +95,10 @@ import Darwin
     @Published var selected: String = ""
     @Published var report = ""
     @Published var busy = false
-    @Published var player: AVPlayer? = nil
+    private var nativeQoE:NativePlaybackQoE?
+    @Published var player: AVPlayer? = nil {
+        didSet { if oldValue !== player { nativeQoE?.finish("cancelled");nativeQoE=nil } }
+    }
     @Published private(set) var compositionPlayback = false
     @Published private(set) var playbackCaption = ""
     @Published private(set) var playbackPosition: Double = 0
@@ -1353,13 +1356,21 @@ import Darwin
         let generation = UUID()
         previewGeneration = generation
         let local=asset.localIdentifier,revision=AssetDiscovery.revision(asset)
+        let intent=ProcessInfo.processInfo.systemUptime*1000
+        let knownAsset=identities[local]?["asset_id"] as? String
         Task {
+            var qoe=knownAsset.map {NativePlaybackQoE(asset:$0,client:client,began:intent)}
             defer { self.previewLoading=false;self.nativeProxyWaiting=false }
             var key:String?
             var failureReason:String?
             defer {if let key {Task {_=try? await client.post("api/media/agent/shared-previews/"+key+"/close",timeout:5)}}}
             do {
-                var state=try await client.post("api/media/agent/shared-previews/open",["local_identifier":local,"revision":revision,"start":start],timeout:8)
+                var body:[String:Any]=["local_identifier":local,"revision":revision,"start":start]
+                if let qoe {body["qoe_session_id"]=qoe.session}
+                var state=try await client.post("api/media/agent/shared-previews/open",body,timeout:8)
+                if qoe==nil,let id=state["asset_id"] as? String {
+                    qoe=NativePlaybackQoE(asset:id,client:client,began:intent)
+                }
                 guard let id=state["session_id"] as? String,id.count==48 else {throw MediaAccess.AccessError.noFrame}
                 key=id;self.nativeProxyWaiting=true
                 self.sourcePlaybackAvailability=state["state"] as? String == "ready" ? "Proxy ready" : "Preparing proxy"
@@ -1392,11 +1403,13 @@ import Darwin
                 do {try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)}
                 catch {try? FileManager.default.removeItem(at:file);throw error}
                 self.player?.pause();self.player=nil;self.releaseNativeProxy();self.nativeProxyFile=file
-                self.player=AVPlayer(url:file);self.player?.play()
+                let player=AVPlayer(url:file);self.player=player
+                self.nativeQoE=qoe;qoe?.bind(player);player.play()
                 self.sourcePlaybackAvailability="Proxy ready"
                 self.nativePreviewEnd=state["end"] as? Double ?? start
                 self.status="Playing Standard preview · up to 20 seconds"
             } catch {
+                if error is CancellationError {qoe?.finish("cancelled")} else {qoe?.fail(failureReason)}
                 if self.previewGeneration==generation {
                     self.status="Shared preview unavailable"+(failureReason.map {" · "+$0.replacingOccurrences(of:"_",with:" ")} ?? " · check the source or retry")
                 }
@@ -2018,6 +2031,23 @@ import AVKit
 struct NativePlayer: NSViewRepresentable {
     let player: AVPlayer
     var composition = false
-    func makeNSView(context: Context) -> AVPlayerView { let view=AVPlayerView();view.player=player;view.controlsStyle=composition ? .none : .inline;return view }
-    func updateNSView(_ view: AVPlayerView, context: Context) {view.player=player;view.controlsStyle=composition ? .none : .inline}
+    final class Coordinator {
+        var observation:NSKeyValueObservation?
+        func watch(_ view:AVPlayerView) {
+            observation=view.observe(\.isReadyForDisplay,options:[.initial,.new]) { view,_ in
+                if view.isReadyForDisplay,let player=view.player {
+                    NotificationCenter.default.post(name:Notification.Name("BlackBoxPlayerReadyForDisplay"),object:player)
+                }
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator {Coordinator()}
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view=AVPlayerView();view.player=player;view.controlsStyle=composition ? .none : .inline
+        context.coordinator.watch(view);return view
+    }
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        if view.player !== player {view.player=player;context.coordinator.watch(view)}
+        view.controlsStyle=composition ? .none : .inline
+    }
 }

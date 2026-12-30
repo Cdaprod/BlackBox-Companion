@@ -1,0 +1,143 @@
+{
+  "schema_version": 1,
+  "revision": "f49eee2a001722c69dd4eed56980defb1864eaa0",
+  "platform": "macOS-15.7.3-arm64-arm-64bit-Mach-O",
+  "machine": "arm64",
+  "cpu_count": 8,
+  "ffmpeg": "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers",
+  "normalization": {
+    "scale": "bicubic to proxy dimensions",
+    "pixel_format": "yuv420p",
+    "range": "limited",
+    "frame_alignment": "zero PTS, proxy fps; SSIM best global offset within \u00b12 frames",
+    "vmaf_model": "vmaf_v0.6.1",
+    "rotation": "ffmpeg autorotate",
+    "hdr": "excluded pending explicit tone mapping"
+  },
+  "peak_child_rss_platform_units": 115998720,
+  "peak_self_rss_platform_units": 20201472,
+  "child_cpu_seconds": 26.28,
+  "manifest_cases": 12,
+  "missing_cases": 11,
+  "cases": [
+    {
+      "case": "19f69f7bae1f94e6",
+      "categories": [
+        "portrait"
+      ],
+      "profile": "economy",
+      "duration_seconds": 3.0,
+      "reference": "derived_expanded",
+      "source_codec": "h264",
+      "source_transfer": "bt709",
+      "hdr_unscored": false,
+      "bytes": 112457,
+      "encode_ms": 779.0,
+      "geometry": {
+        "width": 202,
+        "height": 360,
+        "fps": "24/1",
+        "codec": "h264",
+        "alignment_offset_frames": -2
+      },
+      "metrics": {
+        "ssim": 0.753777,
+        "psnr": 21.852559,
+        "vmaf": 58.518231
+      }
+    },
+    {
+      "case": "19f69f7bae1f94e6",
+      "categories": [
+        "portrait"
+      ],
+      "profile": "standard",
+      "duration_seconds": 3.0,
+      "reference": "derived_expanded",
+      "source_codec": "h264",
+      "source_transfer": "bt709",
+      "hdr_unscored": false,
+      "bytes": 207104,
+      "encode_ms": 715.5,
+      "geometry": {
+        "width": 270,
+        "height": 480,
+        "fps": "24/1",
+        "codec": "h264",
+        "alignment_offset_frames": -2
+      },
+      "metrics": {
+        "ssim": 0.768827,
+        "psnr": 21.746917,
+        "vmaf": 59.044383
+      }
+    },
+    {
+      "case": "19f69f7bae1f94e6",
+      "categories": [
+        "portrait"
+      ],
+      "profile": "expanded",
+      "duration_seconds": 3.0,
+      "reference": "derived_expanded",
+      "source_codec": "h264",
+      "source_transfer": "bt709",
+      "hdr_unscored": false,
+      "bytes": 574805,
+      "encode_ms": 1576.9,
+      "geometry": {
+        "width": 540,
+        "height": 960,
+        "fps": "30/1",
+        "codec": "h264",
+        "alignment_offset_frames": 0
+      },
+      "metrics": {
+        "ssim": 0.985827,
+        "psnr": 41.647084,
+        "vmaf": 97.288537
+      }
+    }
+  ],
+  "working_tree_candidate": true,
+  "qualification": "partial: one derived local reference, no original or cloud quality validation",
+  "source_path_evidence": [
+    {
+      "case": "portrait-phone",
+      "status": "local_proxy_ready",
+      "elapsed_ms": 6683.3,
+      "bytes": 586683,
+      "timings_ms": {
+        "claimed_ms": 2176.8,
+        "resolving_source": 2229.9,
+        "preparing_preview": 2344.5,
+        "uploading_preview": 3394.8,
+        "ready": 6377.8,
+        "source_catalog_and_cache_ms": 14.3,
+        "local_fast_ms": 73.94412509165704,
+        "native_source_ms": 74.03150014579296,
+        "native_export_ms": 1015.8100000116974,
+        "native_upload_ms": 459.9,
+        "encoder_queue_ms": 0.2,
+        "temporary_staging_ms": 7.8,
+        "ffmpeg_start_ms": 11.5,
+        "proxy_encoding_ms": 2312.6,
+        "proxy_validation_ms": 181.5,
+        "cache_publication_ms": 2.0
+      }
+    },
+    {
+      "case": "portrait-phone",
+      "warm_state": "ready",
+      "warm_ms": 3.6,
+      "timings_ms": {
+        "source_catalog_and_cache_ms": 3.4
+      }
+    },
+    {
+      "case": "landscape-phone",
+      "status": "network_required",
+      "cloud_approved": false
+    }
+  ]
+}

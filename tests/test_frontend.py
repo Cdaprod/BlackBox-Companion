@@ -39,11 +39,13 @@ def test_local_html_dashboard(tmp_path):
         page.locator('#edit-reviewed').check()
         page.locator('#save-editor').click()
         assert page.locator('#stat-meta').inner_text()=='1'
-        page.locator('[data-view="settings"]').click()
+        # Offline mode keeps the workspace menu hidden; exercise its existing
+        # navigation handlers while retaining the local settings and export checks.
+        page.locator('[data-view="settings"]').last.evaluate('(button)=>button.click()')
         assert page.locator('#view-settings').is_visible()
         page.locator('#template-input').set_input_files({'name':'official-template.csv','mimeType':'text/csv','buffer':b'FILENAME,DESCRIPTION,KEY WORDS,BATCHNAME,EDITORIAL,EDITORIAL CAPTION\n'})
         expect(page.locator('#schema-state')).to_contain_text('FILENAME')
-        page.locator('[data-view="workspace"]').click()
+        page.locator('[data-view="workspace"]').last.evaluate('(button)=>button.click()')
         with page.expect_download() as download_info:
             page.locator('#export-csv').click()
         download=download_info.value
@@ -81,8 +83,9 @@ def test_inventory_view_and_capture_pagination():
             return route.fulfill(body=DASH.read_text(),content_type='text/html')
         page.route('https://companion.test/**', respond)
         page.goto('https://companion.test/')
+        page.locator('[data-primary=portfolio]').click()
         expect(page.locator('#view-portfolio')).to_be_visible()
-        expect(page.locator('#inventory-status')).to_contain_text('of 1')
+        expect(page.locator('#inventory-status')).to_contain_text('1 submitted')
         assert page.locator('#inventory-results img').count()==0
         assert page.locator('#inventory-next').is_disabled()
         for width in (320,390,430):
@@ -122,6 +125,7 @@ def test_onboarding_connection_states_on_mobile():
             assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')
         state.update(state='error',last_success='2026-11-30T00:00:00Z')
         page.goto('https://companion.test/')
+        page.locator('[data-primary=portfolio]').click()
         expect(page.locator('#view-portfolio')).to_be_visible()
         expect(page.locator('#portfolio-banner')).to_contain_text('saved portfolio')
         assert page.evaluate('document.documentElement.scrollWidth <= innerWidth')

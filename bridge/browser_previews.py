@@ -34,12 +34,14 @@ class OpenPreview(BaseModel):
     end:float|None=Field(default=None,gt=0,strict=True)
     profile:Literal['economy','standard','expanded']|None=None
     cache_only:bool=False
+    qoe_session_id:str|None=Field(default=None,pattern=r'^[0-9a-f]{32}$')
 
 class NativePreviewOpen(BaseModel):
     model_config=ConfigDict(extra='forbid')
     local_identifier:str=Field(min_length=1,max_length=500)
     revision:str=Field(min_length=1,max_length=200)
     start:float=Field(default=0,ge=0,strict=True,allow_inf_nan=False)
+    qoe_session_id:str|None=Field(default=None,pattern=r'^[0-9a-f]{32}$')
 
 class Chunk(BaseModel):
     model_config=ConfigDict(extra='forbid',hide_input_in_errors=True)
@@ -113,6 +115,8 @@ class Session:
     cancel:object=field(default_factory=threading.Event)
     ready_size:int=0
     timings_ms:dict=field(default_factory=dict)
+    qoe_id:str|None=None
+    qoe_reported:bool=False
 
 class BrowserPreviews:
     def __init__(self,runtime,native=None):
@@ -343,7 +347,7 @@ class BrowserPreviews:
             if not self.file_current(s):raise HTTPException(409,'Source changed')
             ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
             hit=self.cache.acquire(ck)
-            if hit:s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready'
+            if hit:s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready';s.phase_times['cache_hit_ms']=0
             elif ck in self.flights:s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
             else:
                 s.flight_key=ck;self.flights[ck]=key;s.state='preparing_proxy';s.phase='preparing_preview'
@@ -353,6 +357,18 @@ class BrowserPreviews:
                 threading.Thread(target=self.prepare_proxy,args=(key,None,path),daemon=True).start()
             return self.view(s)
     def view(self,s):
+        if s.qoe_id and not s.qoe_reported and s.state in ('ready','unavailable'):
+            s.qoe_reported=True
+            store=getattr(self.r,'qoe',None)
+            if store:
+                try:
+                    from .qoe_routes import server_stages
+                except ImportError:from qoe_routes import server_stages
+                try:
+                    source='cloud' if s.acquisition else 'local' if s.file_path else self.availability(s.asset_id,s.revision)['source']
+                    server_stages(store,s.qoe_id,s.asset_id,{**s.phase_times,**s.timings_ms},
+                                  s.profile or 'standard','server' if 'cache_hit_ms' in s.phase_times else 'miss',source)
+                except Exception:pass
         return {'session_id':s.key,'asset_id':s.asset_id,'revision':s.revision,'state':s.state,
                 'start':s.start,'end':s.end,'source_duration':s.duration,
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
@@ -645,6 +661,13 @@ class BrowserPreviews:
             headers['Content-Length']=str(hi-lo+1)
             data=b'' if req.method=='HEAD' else self.read(s,lo,hi-lo+1)[0]
             s.timings_ms['http_response_prepare_ms']=round((time.monotonic()-began)*1000,1)
+            if s.qoe_id:
+                try:
+                    try:from .qoe_routes import server_stages
+                    except ImportError:from qoe_routes import server_stages
+                    server_stages(getattr(self.r,'qoe',None),s.qoe_id,s.asset_id,
+                                  {'http_response_prepare_ms':s.timings_ms['http_response_prepare_ms']},s.profile or 'standard')
+                except Exception:pass
             return Response(data,status_code=status,media_type='video/mp4',headers=headers)
 
 def install(app,native,require_auth):
@@ -669,8 +692,11 @@ def install(app,native,require_auth):
     @app.post('/api/media/agent/shared-previews/open')
     def native_open(req:Request,b:NativePreviewOpen):
         agent,asset=native_asset(req,b)
-        return broker.open(OpenPreview(asset_id=asset,revision=b.revision,start=b.start,profile='standard'),
+        result=broker.open(OpenPreview(asset_id=asset,revision=b.revision,start=b.start,profile='standard'),
                            web_approval=True,native_agent=agent)
+        with broker.lock:
+            session=broker.get(result['session_id']);session.qoe_id=b.qoe_session_id
+            return broker.view(session)
     @app.post('/api/media/agent/shared-previews/{key}/status')
     def native_status(req:Request,key:str):return broker.view(native_session(req,key))
     @app.post('/api/media/agent/shared-previews/{key}/allow-network')
@@ -694,6 +720,7 @@ def install(app,native,require_auth):
         except (ValueError,OSError):raise HTTPException(409,'Source disconnected or unavailable')
         with broker.lock:
             session=broker.get(result['session_id'])
+            session.qoe_id=b.qoe_session_id
             session.timings_ms.update(authorization_ms=round((authorized-began)*1000,1),
                 open_ms=round((time.monotonic()-authorized)*1000,1))
             return broker.view(session)

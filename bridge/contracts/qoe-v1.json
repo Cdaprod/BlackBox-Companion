@@ -1,0 +1,526 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "session_id": {
+      "pattern": "^[0-9a-f]{32,64}$",
+      "title": "Session Id",
+      "type": "string"
+    },
+    "trace_id": {
+      "pattern": "^[0-9a-f]{32}$",
+      "title": "Trace Id",
+      "type": "string"
+    },
+    "span_id": {
+      "pattern": "^[0-9a-f]{16}$",
+      "title": "Span Id",
+      "type": "string"
+    },
+    "sequence": {
+      "maximum": 100000,
+      "minimum": 0,
+      "title": "Sequence",
+      "type": "integer"
+    },
+    "platform": {
+      "enum": [
+        "web",
+        "native",
+        "mcp",
+        "proxy",
+        "photokit"
+      ],
+      "title": "Platform",
+      "type": "string"
+    },
+    "asset_id": {
+      "pattern": "^[0-9a-f]{32,64}$",
+      "title": "Asset Id",
+      "type": "string"
+    },
+    "build": {
+      "default": "unknown",
+      "pattern": "^(unknown|[0-9a-f]{7,64})$",
+      "title": "Build",
+      "type": "string"
+    },
+    "widget_revision": {
+      "default": "unknown",
+      "pattern": "^(unknown|[0-9a-f]{7,64})$",
+      "title": "Widget Revision",
+      "type": "string"
+    },
+    "profile": {
+      "default": "unknown",
+      "enum": [
+        "economy",
+        "standard",
+        "expanded",
+        "original",
+        "unknown"
+      ],
+      "title": "Profile",
+      "type": "string"
+    },
+    "source": {
+      "default": "unknown",
+      "enum": [
+        "local",
+        "cloud",
+        "unknown",
+        "unavailable"
+      ],
+      "title": "Source",
+      "type": "string"
+    },
+    "cache": {
+      "default": "unknown",
+      "enum": [
+        "hit",
+        "miss",
+        "browser",
+        "server",
+        "generating",
+        "unknown"
+      ],
+      "title": "Cache",
+      "type": "string"
+    },
+    "orientation": {
+      "default": "unknown",
+      "enum": [
+        "portrait",
+        "landscape",
+        "unknown"
+      ],
+      "title": "Orientation",
+      "type": "string"
+    },
+    "codec": {
+      "default": "unknown",
+      "enum": [
+        "h264",
+        "hevc",
+        "vp9",
+        "av1",
+        "other",
+        "unknown"
+      ],
+      "title": "Codec",
+      "type": "string"
+    },
+    "kind": {
+      "pattern": "^(state|stage|first_frame|seek|replay|frames|transfer|poster|fullscreen|visual|resources|terminal)$",
+      "title": "Kind",
+      "type": "string"
+    },
+    "clock_domain": {
+      "default": "client",
+      "enum": [
+        "client",
+        "server",
+        "native"
+      ],
+      "title": "Clock Domain",
+      "type": "string"
+    },
+    "monotonic_ms": {
+      "maximum": 1000000000000000.0,
+      "minimum": 0,
+      "title": "Monotonic Ms",
+      "type": "number"
+    },
+    "elapsed_ms": {
+      "anyOf": [
+        {
+          "maximum": 600000,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Elapsed Ms"
+    },
+    "stage": {
+      "anyOf": [
+        {
+          "pattern": "^[a-z_]+$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Stage"
+    },
+    "state": {
+      "anyOf": [
+        {
+          "enum": [
+            "IDLE",
+            "REQUESTED",
+            "CACHE_LOOKUP",
+            "SOURCE_RESOLUTION",
+            "ADMISSION",
+            "ACQUIRING",
+            "ENCODING",
+            "TRANSFERRING",
+            "DECODING",
+            "PLAYING",
+            "PAUSED",
+            "BUFFERING",
+            "SEEKING",
+            "ENDED",
+            "CANCELLED",
+            "FAILED"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "State"
+    },
+    "duration_ms": {
+      "anyOf": [
+        {
+          "maximum": 86400000,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Duration Ms"
+    },
+    "position_ms": {
+      "anyOf": [
+        {
+          "maximum": 86400000,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Position Ms"
+    },
+    "bytes": {
+      "anyOf": [
+        {
+          "maximum": 1099511627776,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Bytes"
+    },
+    "requests": {
+      "anyOf": [
+        {
+          "maximum": 100000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Requests"
+    },
+    "encoded_bytes": {
+      "anyOf": [
+        {
+          "maximum": 1099511627776,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Encoded Bytes"
+    },
+    "concurrency": {
+      "anyOf": [
+        {
+          "maximum": 64,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Concurrency"
+    },
+    "request_attempts": {
+      "anyOf": [
+        {
+          "maximum": 100000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Request Attempts"
+    },
+    "request_p95_ms": {
+      "anyOf": [
+        {
+          "maximum": 600000,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Request P95 Ms"
+    },
+    "request_max_ms": {
+      "anyOf": [
+        {
+          "maximum": 600000,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Request Max Ms"
+    },
+    "width": {
+      "anyOf": [
+        {
+          "maximum": 32768,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Width"
+    },
+    "height": {
+      "anyOf": [
+        {
+          "maximum": 32768,
+          "minimum": 1,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Height"
+    },
+    "quality_score": {
+      "anyOf": [
+        {
+          "maximum": 100,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Quality Score"
+    },
+    "quality_model": {
+      "anyOf": [
+        {
+          "const": "vmaf_v0_6_1",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Quality Model"
+    },
+    "cpu_ms": {
+      "anyOf": [
+        {
+          "maximum": 600000,
+          "minimum": 0,
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cpu Ms"
+    },
+    "peak_rss_bytes": {
+      "anyOf": [
+        {
+          "maximum": 17592186044416,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Peak Rss Bytes"
+    },
+    "temporary_bytes": {
+      "anyOf": [
+        {
+          "maximum": 17592186044416,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Temporary Bytes"
+    },
+    "total_frames": {
+      "anyOf": [
+        {
+          "maximum": 1000000000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Total Frames"
+    },
+    "dropped_frames": {
+      "anyOf": [
+        {
+          "maximum": 1000000000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Dropped Frames"
+    },
+    "error": {
+      "default": "none",
+      "pattern": "^[a-z_]+$",
+      "title": "Error",
+      "type": "string"
+    },
+    "retry": {
+      "default": "unknown",
+      "enum": [
+        "yes",
+        "no",
+        "unknown"
+      ],
+      "title": "Retry",
+      "type": "string"
+    },
+    "cancellation": {
+      "anyOf": [
+        {
+          "enum": [
+            "user",
+            "switch",
+            "background",
+            "timeout",
+            "teardown",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Cancellation"
+    },
+    "outcome": {
+      "anyOf": [
+        {
+          "enum": [
+            "success",
+            "failure",
+            "denied",
+            "cancelled",
+            "unknown"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Outcome"
+    },
+    "measurement": {
+      "default": "unknown",
+      "enum": [
+        "presented",
+        "decoded",
+        "ready",
+        "unknown"
+      ],
+      "title": "Measurement",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id",
+    "trace_id",
+    "span_id",
+    "sequence",
+    "platform",
+    "asset_id",
+    "kind",
+    "monotonic_ms"
+  ],
+  "title": "Event",
+  "type": "object"
+}

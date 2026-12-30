@@ -1,0 +1,14 @@
+[
+  {"id":"portrait-phone","categories":["portrait"],"duration":3},
+  {"id":"landscape-phone","categories":["landscape"],"duration":3},
+  {"id":"workshop","categories":["workshop"],"duration":5},
+  {"id":"cnc","categories":["cnc"],"duration":5},
+  {"id":"electronics","categories":["electronics"],"duration":5},
+  {"id":"screen-text","categories":["text"],"duration":5},
+  {"id":"handheld","categories":["motion"],"duration":5},
+  {"id":"low-light","categories":["low_light"],"duration":5},
+  {"id":"nature","categories":["nature"],"duration":5},
+  {"id":"spoken","categories":["speech"],"duration":5},
+  {"id":"hdr","categories":["hdr"],"duration":3},
+  {"id":"codec-variant","categories":["codec_diversity"],"duration":5}
+]
