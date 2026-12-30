@@ -237,6 +237,7 @@ function badge(item){
   if(a.preview==='generating')return ['◌','Preview preparing'];
   if(source==='local')return ['▣','Local source observed'];
   if(source==='cloud')return ['☁','iCloud required at last check'];
+  if(source==='unavailable')return ['!','Temporarily unavailable'];
   return ['?','Source availability unknown'];
 }
 function renderGrid(){
@@ -324,7 +325,7 @@ async function play(item,start,position=0){
       if(p.phase==='retrieving_cloud')busy('retrieving_cloud','Retrieving from iCloud'+(p.source_bytes?' · '+(p.source_bytes/1048576).toFixed(1)+' MiB':'')+'…');
       else if(p.phase==='preparing_preview')busy('preparing_preview','Preparing preview…');
       else if(p.phase==='uploading_preview')busy('transferring_preview','Preparing transfer · '+Math.round(p.preview_size/1024)+' KiB');
-      await new Promise(r=>setTimeout(r,1000));if(g!==playback||disposed)return;
+      await new Promise(r=>setTimeout(r,performance.now()-began<5000?500:1000));if(g!==playback||disposed)return;
       p=await call('footage_preview_status',{session_id:key});if(g!==playback||disposed)return;
     }
     if(p.state!=='ready'||!Number.isSafeInteger(p.size)||p.size<=0||p.size>8*1048576)throw Error('Preview timed out or exceeds the size limit.');

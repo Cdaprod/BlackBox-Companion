@@ -197,11 +197,30 @@ def test_assets_spatial_grid_continuity_and_bounded_windows(surface):
     expect(page.locator('.mf-asset-rail[data-kind="rail:workshop"]')).to_be_visible()
     assert page.locator('#mf-content video').count() == 0
     assert page.locator('#mf-content .mf-tile').count() <= 24
-    page.locator('.mf-asset-rail[data-kind="rail:workshop"] [aria-label="Open Workshop sequence"]').click()
+    # Repeated cover sources are deferred behind distinct covers, but the
+    # production must remain reachable as the rail pages forward.
+    production = rail.get_by_role('button', name='Open Workshop sequence')
+    for _ in range(8):
+        if production.count():break
+        width = rail.evaluate('(n) => n.scrollWidth')
+        rail.evaluate('(n) => {n.scrollLeft = n.scrollWidth}')
+        page.wait_for_function('''width => {
+            const rail = document.querySelector('.mf-rail-scroll[data-rail="rail:workshop"]');
+            return rail.scrollWidth > width || !!rail.querySelector('[aria-label="Open Workshop sequence"]');
+        }''', arg=width, timeout=6500)
+    production.click()
     expect(page.locator('.mf-tile[data-preview=true]')).to_be_visible()
     page.get_by_role('button', name='Close preview').click()
     rail.evaluate('(n) => {n.scrollLeft = n.scrollWidth}')
-    expect(rail.locator('.mf-tile')).to_have_count(16)
+    # The rail may already have advanced beyond the second page while
+    # locating the deferred production; at most three pages remain mounted.
+    page.wait_for_function('''() => {
+        const n = document.querySelectorAll('.mf-rail-scroll[data-rail="rail:workshop"] .mf-tile').length;
+        return n >= 16 && n <= 24;
+    }''')
+    rail.evaluate('(n) => {n.focus({preventScroll:true}); n.scrollLeft = 0}')
+    page.wait_for_function('''() => document.querySelector(
+        '.mf-rail-scroll[data-rail="rail:workshop"]')?.dataset.page === '0' ''')
     rail.evaluate('(n) => {n.scrollLeft = 200}')
     offset = rail.evaluate('(n) => n.scrollLeft')
     rail.locator('.mf-tile .media-visual').nth(2).click()
@@ -507,7 +526,8 @@ def test_rail_registry_evidence_ranking_and_authorization(surface):
     rail = page.locator('[data-rail="rail:workshop"]')
     expect(rail.locator('.mf-tile')).to_have_count(3)
     keys = rail.locator('.mf-tile').evaluate_all('(ns) => ns.map(n => n.dataset.assetKey)')
-    assert keys[0].startswith(ASSET) and keys[1].startswith('compilation:') and keys[2].startswith(second)
+    # Distinct source covers precede a compilation using the first source.
+    assert keys[0].startswith(ASSET) and keys[1].startswith(second) and keys[2].startswith('compilation:')
     assert 'Stale cut' not in rail.inner_text()
     stock = page.locator('[data-kind="rail:stock_candidates"]')
     stock.evaluate("""async n => {
@@ -893,7 +913,7 @@ def test_source_availability_is_checked_only_on_request(surface):
     checks = []
     def availability(route):
         checks.append(route.request.post_data_json)
-        route.fulfill(json={'state':'local', 'availability':{'preview':'server_cached'}})
+        route.fulfill(json={'state':'local', 'availability':{'preview':'server_cached', 'playback_state':'proxy_ready'}})
     page.route('**/api/media/source-availability', availability)
     navigate(page, 'Assets')
     card = page.locator('[data-rail="rail:workshop"] .mf-media').first
@@ -905,7 +925,7 @@ def test_source_availability_is_checked_only_on_request(surface):
     inspector.get_by_text('Source availability', exact=True).click()
     assert not checks
     inspector.get_by_role('button', name='Check source').click()
-    expect(inspector.get_by_text('Available locally · Standard preview cached')).to_be_visible()
+    expect(inspector.get_by_text('Proxy ready')).to_be_visible()
     assert checks == [{'asset_id': ASSET, 'revision': REV}]
     assert not errors
 

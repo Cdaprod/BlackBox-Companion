@@ -36,9 +36,12 @@ class BrowserPreviewTests(MediaPresentationTests):
             time.sleep(.05)
         self.assertEqual(state['state'],'ready',state)
         self.assertEqual(self.c.get(route+'/video',headers=auth).status_code,200)
+        # A valid derivative needs no running Photos worker or original access.
+        self.n.browser_previews.workers.clear()
         web=self.c.post('/api/media/browser-previews',headers=self.h,json={'asset_id':aid,'revision':'r1','profile':'standard'}).json()
         self.addCleanup(self.n.browser_previews.remove,web['session_id'])
         self.assertEqual(web['cache_state'],'server_cached')
+        self.assertEqual(self.c.get('/api/media/browser-previews/'+web['session_id']+'/video',headers=self.h).status_code,200)
         self.assertEqual(self.c.post(route+'/close',headers=wrong).status_code,404)
         self.assertEqual(self.c.post(route+'/close',headers=auth).status_code,200)
         self.assertEqual(self.c.get(route+'/video',headers=auth).status_code,404)

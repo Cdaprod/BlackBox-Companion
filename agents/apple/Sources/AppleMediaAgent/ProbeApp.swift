@@ -88,6 +88,7 @@ import Darwin
     private var nativeProxyWaiting = false
     private var nativeProxyFile: URL?
     @Published private(set) var nativePreviewEnd:Double = 0
+    @Published private(set) var sourcePlaybackAvailability="Availability unknown"
     private func releaseNativeProxy() {
         if let file=nativeProxyFile {try? FileManager.default.removeItem(at:file);nativeProxyFile=nil}
     }
@@ -1296,6 +1297,20 @@ import Darwin
         player?.pause(); player = nil;releaseNativeProxy()
         nativePreviewEnd=0
         selected = id
+        sourcePlaybackAvailability="Availability unknown"
+        if let client,let asset=videos.first(where:{$0.localIdentifier==id}),asset.mediaType == .video {
+            let revision=AssetDiscovery.revision(asset)
+            Task {
+                let reply=try? await client.post("api/media/agent/shared-previews/availability",
+                    ["local_identifier":id,"revision":revision,"start":0.0],timeout:5)
+                guard selected==id,!previewLoading,player==nil else {return}
+                let state=reply?["playback_state"] as? String ?? "unknown"
+                sourcePlaybackAvailability=([
+                    "proxy_ready":"Proxy ready", "preparing":"Preparing proxy",
+                    "local_source":"Local source available", "icloud_required":"iCloud retrieval required",
+                    "temporarily_unavailable":"Temporarily unavailable"][state] ?? "Availability unknown")
+            }
+        }
     }
 
     func retrySelectedWithNetwork() {
@@ -1341,6 +1356,7 @@ import Darwin
                 var state=try await client.post("api/media/agent/shared-previews/open",["local_identifier":local,"revision":revision,"start":start],timeout:8)
                 guard let id=state["session_id"] as? String,id.count==48 else {throw MediaAccess.AccessError.noFrame}
                 key=id;self.nativeProxyWaiting=true
+                self.sourcePlaybackAvailability=state["state"] as? String == "ready" ? "Proxy ready" : "Preparing proxy"
                 let route="api/media/agent/shared-previews/"+id
                 let deadline=ContinuousClock.now.advanced(by:.seconds(120))
                 var approved=false
@@ -1348,6 +1364,7 @@ import Darwin
                     guard self.previewGeneration==generation,self.selected==local,!self.updateRequested,ContinuousClock.now<deadline else {throw CancellationError()}
                     let phase=state["state"] as? String ?? ""
                     if phase=="network_required" && !approved {
+                        self.sourcePlaybackAvailability="iCloud retrieval required"
                         // This action follows the owner's explicit Preview click.
                         state=try await client.post(route+"/allow-network",timeout:8);approved=true;continue
                     }
@@ -1370,6 +1387,7 @@ import Darwin
                 catch {try? FileManager.default.removeItem(at:file);throw error}
                 self.player?.pause();self.player=nil;self.releaseNativeProxy();self.nativeProxyFile=file
                 self.player=AVPlayer(url:file);self.player?.play()
+                self.sourcePlaybackAvailability="Proxy ready"
                 self.nativePreviewEnd=state["end"] as? Double ?? start
                 self.status="Playing Standard preview · up to 20 seconds"
             } catch {
@@ -1879,6 +1897,7 @@ struct LibraryBrowser: View {
                                 LibraryThumbnail(asset: asset).id(asset.localIdentifier + AssetDiscovery.revision(asset))
                             }
                             if asset.mediaType == .video {
+                                Text(probe.sourcePlaybackAvailability).font(.caption).foregroundStyle(.secondary)
                                 HStack {
                                     Button("Play preview", action: probe.preview).disabled(probe.busy)
                                     if probe.nativePreviewEnd>0 && probe.nativePreviewEnd<asset.duration {

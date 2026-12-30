@@ -74,12 +74,20 @@ public enum MediaAccess {
     }
 
     /// Resolve the same network-disabled representation for probes and playback.
-    @MainActor public static func localVideoRepresentation(_ asset:PHAsset) async -> (AVAsset?,Bool) {
+    @MainActor public static func localVideoRepresentation(_ asset:PHAsset,
+        timing: ((String,Double)->Void)? = nil) async -> (AVAsset?,Bool) {
+        let clock=ProcessInfo.processInfo
+        var began=clock.systemUptime
         let (fast,fastCloud)=await localCurrentVideo(asset,timeout:8)
+        timing?("local_fast_ms",(clock.systemUptime-began)*1000)
         if let fast {return (fast,false)}
+        began=clock.systemUptime
         let (item,info)=await requestVideo(asset,network:false,original:false,timeout:8)
+        timing?("local_player_ms",(clock.systemUptime-began)*1000)
         if let item,await verifiedLocalRepresentation(item.asset) {return (item.asset,false)}
+        began=clock.systemUptime
         let (full,fullCloud)=await localCurrentVideo(asset,timeout:12,highQuality:true)
+        timing?("local_quality_ms",(clock.systemUptime-began)*1000)
         if let full {return (full,false)}
         return (nil,fastCloud || fullCloud || networkRequired(info))
     }

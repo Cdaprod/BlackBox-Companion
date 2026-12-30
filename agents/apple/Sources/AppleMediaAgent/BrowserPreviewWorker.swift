@@ -33,8 +33,11 @@ import AppleMediaCore
               let maxBytes=(job["preview_limit"] as? Int) ?? (job["max_bytes"] as? Int),[8*1024*1024,24*1024*1024].contains(maxBytes),
               let networkAllowed=job["network_allowed"] as? Bool else {throw Failure.invalid}
         let route="api/media/agent/browser-previews/"+key
-        func report(_ phase:String,bytes:Int=0,size:Int=0) async {
-            _=try? await client.post(route+"/phase",["phase":phase,"source_bytes":bytes,"preview_size":size],timeout:3)
+        let clock=ProcessInfo.processInfo
+        func elapsed(_ start:Double)->Double {max(0,(clock.systemUptime-start)*1000)}
+        func report(_ phase:String,bytes:Int=0,size:Int=0,timings:[String:Double]=[:]) async {
+            let body:[String:Any]=["phase":phase,"source_bytes":bytes,"preview_size":size,"timings_ms":timings]
+            _=try? await client.post(route+"/phase",body,timeout:3)
         }
         func current() -> PHAsset? {
             guard let a=AssetDiscovery.asset(localIdentifier:local), a.mediaType == .video,
@@ -56,6 +59,7 @@ import AppleMediaCore
         if networkAllowed,let grant=job["acquisition"] as? [String:Any],let acquisitionID=grant["id"] as? String,
            let maximum=grant["max_source_bytes"] as? Int,let unmetered=grant["unmetered_only"] as? Bool {
             await report("retrieving_cloud")
+            let acquisitionStart=clock.systemUptime
             let worker=Task {
                 try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered,progress:{ bytes in
                     Task { _=try? await client.post(route+"/phase",["phase":"retrieving_cloud","source_bytes":bytes],timeout:3) }
@@ -73,7 +77,7 @@ import AppleMediaCore
             acquired=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
             guard let acquired else {throw Failure.unavailable}
             source=AVURLAsset(url:acquired.url)
-            await report("preparing_preview",bytes:acquired.bytes)
+            await report("preparing_preview",bytes:acquired.bytes,timings:["cloud_acquisition_ms":elapsed(acquisitionStart)])
             _=try await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",["actual_bytes":acquired.bytes,"state":"active"],timeout:5)
         } else {
         if networkAllowed {
@@ -82,7 +86,11 @@ import AppleMediaCore
             guard let item,await MediaAccess.verifiedLocalRepresentation(item.asset) else {throw Failure.unavailable}
             source=item.asset
         } else {
-            let (localSource,cloud)=await MediaAccess.localVideoRepresentation(asset)
+            let sourceStart=clock.systemUptime
+            var timings=[String:Double]()
+            let (localSource,cloud)=await MediaAccess.localVideoRepresentation(asset,timing:{stage,ms in timings[stage]=ms})
+            timings["native_source_ms"]=elapsed(sourceStart)
+            await report("resolving_source",timings:timings)
             if localSource == nil && cloud {
                 try await active()
                 let result=try await client.post(route+"/network-required",timeout:5)
@@ -110,6 +118,7 @@ import AppleMediaCore
                                        end:CMTime(seconds:end,preferredTimescale:600))
         exporter.shouldOptimizeForNetworkUse=true
         exporter.fileLengthLimit=Int64(maxBytes)
+        let exportStart=clock.systemUptime
         let watchdog=Task {
             for _ in 0..<30 {
                 do {try await Task.sleep(nanoseconds:2_000_000_000);try await active()}
@@ -128,7 +137,7 @@ import AppleMediaCore
         try await active()
         let size=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
         guard size>24,size<=maxBytes else {throw Failure.export}
-        await report("uploading_preview",size:size)
+        await report("uploading_preview",size:size,timings:["native_export_ms":elapsed(exportStart)])
         let file=try FileHandle(forReadingFrom:output);defer {try? file.close()}
         var offset=0
         while offset<size {

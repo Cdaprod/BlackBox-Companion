@@ -587,7 +587,7 @@ def test_proxy_single_flight_shared_cache_and_revocation(native,monkeypatch):
     asset,agent=shared_asset(native)
     broker=native.browser_previews
     entered=threading.Event();proceed=threading.Event();calls=[]
-    def encode(raw,profile,start,duration,cancel):
+    def encode(raw,profile,start,duration,cancel,timing=None):
         calls.append(profile);entered.set()
         assert proceed.wait(5)
         return b"\x00\x00\x00\x18ftyp"+b"proxy"*50

@@ -1211,7 +1211,7 @@ body:has(#view-media-first:not(.hidden):not([hidden])){overflow:hidden;overscrol
   flex-direction:column;align-items:start;min-height:54px;padding:6px;gap:3px
  }
  #view-media-first[data-stage=home] .mf-home-actions .mf-action strong{font-size:14px}
- #view-media-first[data-stage=home] .mf-home-hero :is(.mf-tile,.mf-session-object){flex-basis:clamp(130px,17cqw,160px)}
+ #view-media-first[data-stage=home] .mf-home-hero :is(.mf-tile,.mf-session-object){flex-basis:clamp(135px,17cqw,160px)}
 }
 @media(orientation:landscape) and (max-height:600px){
  #view-media-first[data-stage=home] #mf-content{gap:10px}
@@ -2302,7 +2302,9 @@ function openCutReview(cut,chapters=null){
  let epoch=0,position=0,transport=null,prepared=null,closed=false,approval=null,resumeAt=0,startedAt=0;
  function releasePrepared(){prepared?.transport.close();prepared=null}
  function release(){approval?.(false);approval=null;transport?.close();transport=null;video.pause();video.removeAttribute('src');video.load()}
- function prepareNext(index){releasePrepared();if(index>=windows.length||closed||document.hidden)return;const w=windows[index];const t=nativeBrowserPreview(w.asset,w.revision,w.start,w.end,()=>Promise.resolve(false));prepared={index,transport:t};}
+ // Prefetch only an existing proxy. A speculative request must never resolve
+ // or download a source; explicit playback can prepare a cache miss.
+ function prepareNext(index){releasePrepared();if(index>=windows.length||closed||document.hidden)return;const w=windows[index];const t=nativeBrowserPreview(w.asset,w.revision,w.start,w.end,()=>Promise.resolve(false),true);prepared={index,transport:t};}
 
  function stop(){if(closed)return;closed=true;epoch++;releasePrepared();release();document.removeEventListener('visibilitychange',visibility);if(activeCutReview===stop)activeCutReview=null;modal.close();modal.remove()}
  function visibility(){if(document.hidden){resumeAt=Number.isFinite(video.currentTime)?video.currentTime:0;epoch++;releasePrepared();release();status.textContent='Review paused. Return and select Resume to continue from your position.'}else if(!closed){status.textContent='Review paused at '+resumeAt.toFixed(2)+'s. Select Resume to continue.'}}
@@ -2334,7 +2336,9 @@ function openCutReview(cut,chapters=null){
  }
  video.onended=()=>{if(!closed&&transport)void play(position+1)};
  video.onerror=()=>{if(!closed&&transport&&video.getAttribute('src')){status.textContent='Interval playback failed; retry or close.';transport.close();transport=null}};
- close.onclick=stop;replay.onclick=()=>{resumeAt=0;void play(0)};next.onclick=()=>{resumeAt=0;void play(position+1)};resume.onclick=()=>void play(position,resumeAt);
+ close.onclick=stop;replay.onclick=()=>{resumeAt=0;
+  if(position===0&&transport&&video.getAttribute('src')){video.currentTime=0;void video.play().catch(()=>{});return}
+  void play(0)};next.onclick=()=>{resumeAt=0;void play(position+1)};resume.onclick=()=>void play(position,resumeAt);
  modal.addEventListener('close',stop,{once:true});document.addEventListener('visibilitychange',visibility);
  activeCutReview=stop;document.body.append(modal);modal.showModal();void play(0)
 }
@@ -3310,14 +3314,14 @@ function semanticMediaTitle(context,filename){
  if(terms.length)return terms.slice(0,3).map(x=>x[0].toUpperCase()+x.slice(1)).join(' · ');
  return 'Semantic context pending'
 }
-function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
- let closed=false,key=null,failure='';
+function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,cacheOnly=false){
+ const began=performance.now();let closed=false,key=null,failure='';
  const release=()=>{if(key){const id=key;key=null;void requestBridge('/api/media/browser-previews/'+id,{method:'DELETE',keepalive:true}).catch(()=>{})}};
  const close=()=>{closed=true;release()};
  const ready=(async()=>{
   if(!/^(?:[0-9a-f]{32}|[0-9a-f]{64})$/.test(asset)||!revision){failure='Source identity or revision unavailable';return null}
   try{
-   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end:end===null?null:Math.min(end,start+20),profile:'standard'})});
+   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end:end===null?null:Math.min(end,start+20),profile:'standard',cache_only:cacheOnly})});
    if(!/^[0-9a-f]{48}$/.test(state.session_id))return null;
    key=state.session_id;
    if(closed){release();return null}
@@ -3337,10 +3341,11 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
     if(state.state==='ready'){
      const expected='/api/media/browser-previews/'+key+'/video';
      if(state.url!==expected||!Number.isFinite(state.source_duration)||state.source_duration<boundEnd){release();return null}
-     return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true};
+     return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true,sessionId:key,startedAt:began};
     }
     if(!['queued','claimed','policy_deferred','waiting_shared','preparing_proxy'].includes(state.state)){failure='Local video representation unavailable'+(state.failure_reason?' · '+state.failure_reason:'');break;}
-    await new Promise(r=>setTimeout(r,1800));
+    const age=performance.now()-began;
+    await new Promise(r=>setTimeout(r,age<5000?250:age<20000?750:1500));
     if(closed)return null;
     state=await requestBridge('/api/media/browser-previews/'+key);
    }
@@ -3348,6 +3353,21 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
   if(!closed&&!failure)failure='Video preparation timed out';release();return null
  })();
  return {ready,close,get failure(){return failure}}
+}
+function observePreviewTiming(video,stream,signal){
+ if(!stream?.sessionId||!Number.isFinite(stream.startedAt))return;
+ const send=(event,elapsed_ms=performance.now()-stream.startedAt)=>{
+  if(elapsed_ms<=600000)void requestBridge('/api/media/browser-previews/'+stream.sessionId+'/timing',{
+   method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({event,elapsed_ms})}).catch(()=>{})};
+ video.addEventListener('loadedmetadata',()=>send('metadata'),{once:true,signal});
+ video.addEventListener('canplay',()=>send('canplay'),{once:true,signal});
+ let played=false,replayStart=null;
+ video.addEventListener('play',()=>{if(played)replayStart=performance.now()},{signal});
+ video.addEventListener('playing',()=>{if(replayStart!==null){send('replay',performance.now()-replayStart);replayStart=null}played=true},{signal});
+ if(video.requestVideoFrameCallback){
+  const id=video.requestVideoFrameCallback(()=>{if(!signal.aborted)send('first_frame')});
+  signal.addEventListener('abort',()=>video.cancelVideoFrameCallback(id),{once:true})
+ }else video.addEventListener('loadeddata',()=>send('first_frame'),{once:true,signal})
 }
 let activeInlineMedia=null,sharedSampleOwner=null;
 function sourceAvailabilityControl(source){
@@ -3364,9 +3384,10 @@ function sourceAvailabilityControl(source){
      headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:source.asset_id,revision:source.revision})});
     const state=result.state,preview=result.availability?.preview;
     if(!['queued','checking'].includes(state)){
-     status.textContent=({local:'Available locally',cloud:'iCloud source',unknown:'Source availability unknown',
-      capacity:'Availability check at capacity'})[state]||'Source availability unknown';
-     if(preview==='server_cached')status.textContent+=' · Standard preview cached';
+     status.textContent=({proxy_ready:'Proxy ready',preparing:'Preparing proxy',local_source:'Local source available',
+      icloud_required:'iCloud retrieval required',temporarily_unavailable:'Temporarily unavailable',unknown:'Availability unknown'})[result.availability?.playback_state]
+      ||({local:'Local source available',cloud:'iCloud retrieval required',unknown:'Availability unknown',
+       unavailable:'Temporarily unavailable',capacity:'Availability check at capacity'})[state]||'Availability unknown';
      return
     }
     await new Promise(resolve=>setTimeout(resolve,1500))
@@ -3396,6 +3417,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
  // Only actual video events enter this contract. Cached sample cursors are separate.
  function bindPlayback(video,stream,surface){
   const controller=new AbortController(),source=options.source;
+  observePreviewTiming(video,stream,controller.signal);
   const offset=stream.temporary?stream.start:0;
   const end=stream.temporary?stream.end:stream.duration;
   function emit(state){
@@ -5833,11 +5855,12 @@ function assetSequencePlayer(video,production,report,onPosition){
   end+=s.duration
  }
  if(end!==total)return null;
- let generation=0,index=-1,position=0,offset=0,windowEnd=0,transport=null,playing=false,loading=false,closed=false,frame=0,waitAbort=null,pendingSeek=null;
+ let generation=0,index=-1,position=0,offset=0,windowEnd=0,transport=null,playing=false,loading=false,closed=false,frame=0,waitAbort=null,pendingSeek=null,timingEvents=null;
  const events=new AbortController(), listen=(name,fn)=>video.addEventListener(name,fn,{signal:events.signal});
  const clamp=t=>Math.max(0,Math.min(total-1,Math.round(t*1000000)));
  const locate=us=>{let lo=0,hi=timeline.length-1;while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(timeline[mid].timeline_start<=us)lo=mid;else hi=mid-1}return lo};
  function release(){
+  timingEvents?.abort();timingEvents=null;
   waitAbort?.abort();waitAbort=null;transport?.close();transport=null;video.pause();video.removeAttribute('src');video.load()
  }
  function stop(){
@@ -5877,6 +5900,7 @@ function assetSequencePlayer(video,production,report,onPosition){
    if(!stream||Math.abs(stream.start-start)>.001||Math.abs(stream.end-end)>.001)throw Error(pending.failure||'Video preview unavailable');
    const url=bridgeConfig().url+stream.url,begin=stream.start;
    offset=begin;windowEnd=end;
+   timingEvents=new AbortController();observePreviewTiming(video,stream,timingEvents.signal);
    await new Promise((resolve,reject)=>{
     const abort=new AbortController();waitAbort=abort;
     const timer=setTimeout(()=>finish(Error('Video metadata timed out')),15000);
@@ -5917,6 +5941,10 @@ function assetSequencePlayer(video,production,report,onPosition){
   if(playing){playing=false;video.pause();runFrames();return}
   playing=true;
   if(loading)return;
+  if(position>=total&&index===0&&video.getAttribute('src')&&offset<=timeline[0].source_interval.start/1000000){
+   position=0;video.currentTime=timeline[0].source_interval.start/1000000-offset;
+   void video.play().then(runFrames).catch(()=>{playing=false;report('Press Play to retry',false)});return
+  }
   if(!video.getAttribute('src')||position>=total){void load(position>=total?0:locate(position),position>=total?0:(position-timeline[locate(position)].timeline_start)/1000000,true);return}
   void video.play().then(runFrames).catch(()=>{playing=false;report('Press Play to retry',false)})
  }

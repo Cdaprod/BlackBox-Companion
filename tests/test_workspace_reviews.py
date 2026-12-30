@@ -66,12 +66,13 @@ def test_responsive_workspace_matrix(photo_playback, size):
         selectors = {
             'Home': '.mf-home-feature .media-visual',
             'Assets': '.mf-asset-rail .mf-tile .media-visual',
-            'Library': '.mf-cover-stack',
+            'Library': '.mf-cover-stack:has(.mf-cover-layer)',
             'Projects': '.mf-studio-row .media-visual',
             'Portfolio': '#inventory-results .media-visual',
         }
         visual = page.locator(selectors[name]).first
-        expect(visual).to_be_attached()
+        # Collection shelves are populated asynchronously after navigation.
+        expect(visual).to_be_visible()
         box = visual.bounding_box()
         assert box and box['width'] >= 90 and box['height'] >= 50, (name, size, box)
         ratio = box['width'] / box['height']
@@ -408,12 +409,12 @@ def test_assets_grid_loads_progressively_and_restores(photo_playback):
     page.get_by_role('button', name='Grid browsing').click()
     page.get_by_role('button', name='Recordings', exact=True).click()
     page.locator('.mf-assets-grid-pages .mf-workspace-sentinel').scroll_into_view_if_needed()
-    expect(page.get_by_role('button', name='Open Study 13', exact=True)).to_be_visible()
-    assert 12 in offsets
-    page.get_by_role('button', name='Open Study 13', exact=True).scroll_into_view_if_needed()
+    expect(page.get_by_role('button', name='Open Study 25', exact=True)).to_be_visible()
+    assert 24 in offsets
+    page.get_by_role('button', name='Open Study 25', exact=True).scroll_into_view_if_needed()
     primary(page, 'Home')
     primary(page, 'Assets')
-    expect(page.get_by_role('button', name='Open Study 13', exact=True)).to_be_visible()
+    expect(page.get_by_role('button', name='Open Study 25', exact=True)).to_be_visible()
     assert page.locator('.mf-assets-grid-pages .mf-tile').count() <= 48
     assert not errors
 

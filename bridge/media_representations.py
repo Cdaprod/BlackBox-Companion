@@ -69,7 +69,24 @@ class PreviewCache:
             self.entries.move_to_end(key)
             return (e["size"], e["duration"], e["end"])
 
-    def put(self, key, data, duration, end):
+    def window(self, asset, revision, start, end, profile):
+        """Find a matching window using cached duration, without opening the source."""
+        with self.lock:
+            self._prune()
+            for key, entry in list(self.entries.items()):
+                if (len(key) != 6 or key[:3] != (asset, revision, float(start))
+                        or key[4:] != (profile, ENCODER_VERSION)):
+                    continue
+                expected = min(entry['duration'], start+PROXY_WINDOW,
+                               end if end is not None else entry['duration'])
+                if key[3] != expected:
+                    continue
+                hit = self.acquire(key)
+                if hit:
+                    return key, hit, entry.get('source_stamp')
+        return None
+
+    def put(self, key, data, duration, end, source_stamp=None):
         if not data or len(data) > MAX_BYTES or len(data) > self.budget:
             return False
         with self.lock:
@@ -93,7 +110,7 @@ class PreviewCache:
                     raise
             except OSError:
                 return False
-            self.entries[key] = {"file":f,"size":len(data),"duration":duration,
+            self.entries[key] = {"file":f,"size":len(data),"duration":duration,"source_stamp":source_stamp,
                                  "end":end,"until":self.clock()+self.ttl,"pins":0,
                                  "digest":hashlib.sha256(data).digest()}
             self.bytes += len(data)
@@ -127,15 +144,19 @@ class ProxyEncoder:
     def __init__(self):
         self.slot = threading.BoundedSemaphore(1)
 
-    def encode(self, source, profile, start, duration, cancel):
+    def encode(self, source, profile, start, duration, cancel, timing=None):
         if profile not in PROFILES or not 0 < duration <= 30.001 or start < 0:
             raise ProxyFailure("invalid_profile")
         edge,fps,video,peak,audio,limit = PROFILES[profile]
-        deadline = time.monotonic()+60
+        began=time.monotonic()
+        def mark(name, start):
+            if timing:timing(name,round((time.monotonic()-start)*1000,1))
+        deadline = began+60
         while not self.slot.acquire(timeout=.1):
             if cancel.is_set() or time.monotonic()>=deadline:
                 raise ProxyFailure("cancelled" if cancel.is_set() else "encoder_busy")
         try:
+            mark('encoder_queue_ms',began)
             if cancel.is_set():
                 raise ProxyFailure("cancelled")
             raw = source if isinstance(source,bytes) else None
@@ -145,7 +166,9 @@ class ProxyEncoder:
             with tempfile.TemporaryDirectory(prefix="companion-proxy-") as folder:
                 root=Path(folder)
                 if raw is not None:
+                    staging=time.monotonic()
                     inp=root/"input.mp4";inp.write_bytes(raw);seek=[]
+                    mark('temporary_staging_ms',staging)
                 else:
                     inp=Path(f"/dev/fd/{source_fd}") if source_fd is not None else Path(source)
                     seek=["-ss",str(start)]
@@ -159,22 +182,27 @@ class ProxyEncoder:
                       "-fpsmax",str(fps),"-pix_fmt","yuv420p","-c:a","aac","-b:a",f"{audio}k",
                       "-movflags","+faststart","-fs",str(limit),str(out)]
                 try:
+                    spawning=time.monotonic()
                     proc=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
                                           pass_fds=() if source_fd is None else (source_fd,))
+                    mark('ffmpeg_start_ms',spawning)
                 except OSError as exc:
                     raise ProxyFailure("encoder_unavailable") from exc
                 try:
+                    encoding=time.monotonic()
                     while proc.poll() is None:
                         if cancel.wait(.05) or time.monotonic()>=deadline:
                             raise ProxyFailure("cancelled" if cancel.is_set() else "encoder_timeout")
                     if proc.returncode:
                         raise ProxyFailure("encoder_failed")
+                    mark('proxy_encoding_ms',encoding)
                 finally:
                     if proc.poll() is None:
                         proc.kill();proc.wait()
                 if not out.exists() or not 24 < out.stat().st_size < limit:
                     raise ProxyFailure("preview_size_limit")
                 try:
+                    validating=time.monotonic()
                     probe=subprocess.run(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(out)],
                         capture_output=True,check=True,timeout=10)
                     info=json.loads(probe.stdout)
@@ -184,6 +212,7 @@ class ProxyEncoder:
                         or max(video_stream["width"],video_stream["height"])>edge
                         or actual < duration-.3):
                         raise ValueError("Invalid output")
+                    mark('proxy_validation_ms',validating)
                 except (OSError,ValueError,KeyError,StopIteration,subprocess.SubprocessError) as exc:
                     raise ProxyFailure("invalid_proxy") from exc
                 return out.read_bytes()

@@ -21,7 +21,8 @@ except ImportError:
 
 LEGACY_URI = "ui://blackbox/footage-browser.html"
 RECOVERY_URI = "ui://blackbox/footage-browser-recovery-1.html"
-URI = "ui://blackbox/footage-browser-proxy-2.html"
+PREVIOUS_URI = "ui://blackbox/footage-browser-proxy-2.html"
+URI = "ui://blackbox/footage-browser-cache-3.html"
 CHUNK = 196608  # 256 KiB encoded; divisible by three
 MAX_BYTES = 8 * 1024 * 1024
 MAX_SESSIONS = 2
@@ -74,6 +75,7 @@ class FootageBrowser:
         return (asset, revision, float(start), WINDOW, "h264-720p-v1")
 
     def observe(self, asset, revision, state):
+        self.runtime().native.browser_previews.observe(asset,revision,state)
         key = (asset, revision)
         self.observations[key] = (state, time.time())
         self.observations.move_to_end(key)
@@ -81,16 +83,7 @@ class FootageBrowser:
             self.observations.popitem(last=False)
 
     def availability(self, asset, revision, start):
-        row = self.observations.get((asset, revision))
-        state = row[0] if row and time.time()-row[1] < 300 else "unknown"
-        with self.cache.lock:
-            ready = any(len(k)==6 and k[:3]==(asset,revision,float(start)) and k[4]=="standard"
-                        and e["until"]>self.cache.clock() for k,e in self.cache.entries.items())
-        generating = any(p.asset==asset and p.revision==revision and p.start==start
-                         and not p.cache_key and p.state not in ("ready","unavailable")
-                         for p in self.sessions.values())
-        return {"source":state,"observed_at":row[1] if state!="unknown" else None,
-                "preview":"server_cached" if ready else "generating" if generating else "uncached"}
+        return self.runtime().native.browser_previews.availability(asset,revision,start)
 
     async def check_availability(self, asset, revision, check_local=False, start=0):
         if not math.isfinite(start) or start<0:raise ValueError("Invalid preview start")
@@ -103,23 +96,24 @@ class FootageBrowser:
             else:
                 try:
                     def inspect_file():
-                        import hashlib
                         path = r.path(item["source"], item["locator"])
                         if not path.is_file():return False
                         if item["source"] == "productions":
-                            with path.open("rb") as stream:
-                                current = hashlib.file_digest(stream, "sha256").hexdigest()
-                        else:
-                            current, _ = r.revision(path)
+                            # Locality is a filesystem observation. The source
+                            # digest is validated when opening a new representation.
+                            return True
+                        current, _ = r.revision(path)
                         return current == revision
                     if self.availability_slots.locked():
                         state = "capacity"
                     else:
                         async with self.availability_slots:
                             state = "local" if await asyncio.to_thread(inspect_file) else "unknown"
+                except FileNotFoundError:
+                    state = "unavailable"
                 except (ValueError, OSError):
                     state = "unknown"
-            if state in ("local","cloud","unknown"):
+            if state in ("local","cloud","unknown","unavailable"):
                 prior = self.observations.get((asset,revision))
                 if not prior or prior[0]!=state or time.time()-prior[1]>=300:
                     self.observe(asset, revision, state)
@@ -304,10 +298,43 @@ class FootageBrowser:
             self.opening -= 1
 
     async def _open(self, asset, revision, start, profile=None):
+        began=time.monotonic()
         item=self.authorized(asset,revision)
+        authorization_ms=round((time.monotonic()-began)*1000,1)
         if not math.isfinite(start) or start<0 or (profile is not None and profile not in PROFILES):
             raise ValueError("Invalid preview request")
         r=self.runtime();key=secrets.token_urlsafe(32);path=None
+        t=time.monotonic()
+        cached=r.native.browser_previews.cached_window(item,revision,start,None,profile)
+        cache_lookup_ms=round((time.monotonic()-t)*1000,1)
+        if cached:
+            ck,hit=cached;_,duration,end=hit
+            p=Preview(asset,revision,start,end,time.monotonic()+TTL,duration,
+                      state='ready',cache_key=ck,created=t,
+                      marks={'authorization_ms':authorization_ms,'cache_lookup_ms':cache_lookup_ms},profile=profile)
+            self.trace(p,'cache_hit_ms',preview_bytes=hit[0])
+            self.sessions[key]=p;self.record_trace(key,p)
+            asyncio.get_running_loop().call_later(TTL,self.close,key)
+            return self.status(key)
+        # The shared broker owns file validation, duration probing and generation.
+        # Resolving here as well hashes production originals twice on a cold open.
+        if item['source']!='apple_photos' and profile:
+            try:
+                view=await asyncio.to_thread(r.native.browser_previews.open_file,
+                    OpenPreview(asset_id=asset,revision=revision,start=float(start),profile=profile),
+                    interactive=True)
+            except HTTPException as exc:
+                raise ValueError('Source unavailable or preview capacity reached') from exc
+            try:self.authorized(asset,revision)
+            except ValueError:
+                r.native.browser_previews.remove(view['session_id']);raise
+            p=Preview(asset,revision,start,view['end'],time.monotonic()+TTL,view['source_duration'],
+                      photo=view['session_id'],created=t,
+                      marks={'authorization_ms':authorization_ms,'cache_lookup_ms':cache_lookup_ms},profile=profile)
+            self.trace(p,'opened_ms',source_open_ms=round((time.monotonic()-t)*1000,1))
+            self.sessions[key]=p;self.record_trace(key,p)
+            asyncio.get_running_loop().call_later(TTL,self.close,key)
+            return self.status(key)
         if item["source"]=="apple_photos":
             source=r.native.browser_previews.source(asset,revision)
             if not source:raise ValueError("Source unavailable")
@@ -315,17 +342,11 @@ class FootageBrowser:
         else:
             current,path=await asyncio.to_thread(r.resolve,asset)
             if current["revision"]!=revision:raise ValueError("Source changed")
-            if profile:
-                try:from .assets import stat_revision
-                except ImportError:from assets import stat_revision
-                stamp=stat_revision(path.stat())
-                duration=await asyncio.to_thread(r.native.browser_previews.file_duration,path,stamp)
-            else:
-                import json
-                async with self.encoders:
-                    probe=await r.pipe(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
-                        "-show_entries","format=duration","-of","json",str(path)],4096,timeout=10)
-                duration=float(json.loads(probe)["format"]["duration"])
+            import json
+            async with self.encoders:
+                probe=await r.pipe(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
+                    "-show_entries","format=duration","-of","json",str(path)],4096,timeout=10)
+            duration=float(json.loads(probe)["format"]["duration"])
         if not isinstance(duration,(int,float)) or not math.isfinite(duration) or not 0<=start<duration:
             raise ValueError("Invalid preview interval")
         self.authorized(asset,revision)
@@ -333,7 +354,8 @@ class FootageBrowser:
         cache_key=self.preview_key(asset,revision,start,end,profile)
         cached=self.cache.acquire(cache_key)
         p=Preview(asset,revision,start,end,time.monotonic()+TTL,duration,
-                  created=time.monotonic(),marks={},profile=profile)
+                  created=time.monotonic(),marks={'authorization_ms':authorization_ms,
+                  'cache_lookup_ms':cache_lookup_ms},profile=profile)
         if cached:
             p.state="ready";p.cache_key=cache_key
             self.trace(p,"cache_hit_ms",preview_bytes=cached[0])
@@ -344,14 +366,6 @@ class FootageBrowser:
                     view=r.native.browser_previews.open(OpenPreview(asset_id=asset,revision=revision,
                         start=float(start),end=float(end),profile=profile),interactive=True,
                         max_bytes=24*1024*1024 if profile else MAX_BYTES)
-                except HTTPException as exc:
-                    raise ValueError("Source unavailable or preview capacity reached") from exc
-                p.photo=view["session_id"]
-            elif profile:
-                try:
-                    view=await asyncio.to_thread(r.native.browser_previews.open_file,
-                        OpenPreview(asset_id=asset,revision=revision,start=float(start),end=float(end),profile=profile),
-                        interactive=True)
                 except HTTPException as exc:
                     raise ValueError("Source unavailable or preview capacity reached") from exc
                 p.photo=view["session_id"]
@@ -375,6 +389,8 @@ class FootageBrowser:
             try:
                 with broker.lock:
                     s = broker.get(p.photo)
+                    if p.marks is None:p.marks={}
+                    p.marks.update(s.timings_ms)
                     state = s.state
                     size = broker.size(s) if state == "ready" else 0
                     phase = getattr(s, "phase", "resolving_source")
@@ -519,6 +535,11 @@ def register(server, runtime):
     @server.resource(RECOVERY_URI, name="BlackBox footage browser recovery", mime_type="text/html;profile=mcp-app",
                      meta={"ui": {"prefersBorder": True}})
     def recovery_footage_ui() -> str:
+        return footage_ui()
+
+    @server.resource(PREVIOUS_URI, name="BlackBox footage browser previous", mime_type="text/html;profile=mcp-app",
+                     meta={"ui": {"prefersBorder": True}})
+    def previous_footage_ui() -> str:
         return footage_ui()
 
     # Keep old descriptors usable while clients refresh their cached tool metadata.
