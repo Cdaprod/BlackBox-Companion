@@ -108,7 +108,11 @@ class AcquisitionPolicy:
         # this headroom; existing leases and all historical charges still count.
         # Storage and concurrency remain independent hard constraints.
         protected=min(p['daily_source_bytes']//10, max(0,p['daily_source_bytes']-p['max_source_bytes'])) if purpose!='native_render' else 0
-        return used+maximum<=p['daily_source_bytes']-protected and hourly<p['max_per_hour']
+        # Keep part of the existing hourly allowance available to explicit
+        # playback and renders. All grants still count against the hard cap.
+        reserve_hourly=min(p['max_per_hour']-1,max(1,p['max_per_hour']//10))
+        hourly_limit=p['max_per_hour'] if purpose in ('interactive_preview','native_render') else p['max_per_hour']-reserve_hourly
+        return used+maximum<=p['daily_source_bytes']-protected and hourly<hourly_limit
 
     def interactive_capacity(self,db,now=None):
         """Bound an explicit preview to remaining quota without spending protected headroom."""
@@ -133,7 +137,10 @@ class AcquisitionPolicy:
         result.update(daily_available_bytes=daily,temporary_available_bytes=temporary,
                       protected_bytes=protected,accounted_bytes=used)
         if active[0]+held[0]>=p['max_concurrent']:return {**result,'reason':'concurrency_limit'}
-        if hourly>=p['max_per_hour']:return {**result,'reason':'hourly_limit'}
+        if hourly>=p['max_per_hour']:
+            row=db.execute("SELECT created FROM acquisition_leases WHERE created>? AND state!='unused' ORDER BY created LIMIT 1 OFFSET ?",
+                           (now-3600,hourly-p['max_per_hour'])).fetchone()
+            return {**result,'reason':'hourly_limit','retry_at':row[0]+3600 if row else None}
         if temporary<8*1024**2:return {**result,'reason':'temporary_budget'}
         if daily<8*1024**2:return {**result,'reason':'daily_budget'}
         # Round down, so the grant can never exceed either remaining budget.

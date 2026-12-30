@@ -3451,7 +3451,18 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
      opened=true;
      return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true,sessionId:key,startedAt:began,qoe};
     }
-    if(!['queued','claimed','policy_deferred','waiting_shared','preparing_proxy'].includes(state.state)){qoe?.fail(state.failure_reason);failure='Local video representation unavailable'+(state.failure_reason?' · '+state.failure_reason:'');break;}
+    if(!['queued','claimed','policy_deferred','waiting_shared','preparing_proxy'].includes(state.state)){
+     qoe?.fail(state.failure_reason);
+     if(state.failure_reason==='hourly_limit'){
+      const retry=Number(state.admission?.retry_at);
+      failure='iCloud retrieval reached its hourly limit.'+(Number.isFinite(retry)&&retry>0?' Try again after '+new Date(retry*1000).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'})+'.':' Try again later.');
+     }else if(state.failure_reason==='daily_budget'){
+      failure='The iCloud retrieval budget is exhausted. Try again when capacity becomes available.';
+     }else if(state.failure_reason==='concurrency_limit'){
+      failure='Another source retrieval is in progress. Try again shortly.';
+     }else failure='Video preview unavailable'+(state.failure_reason?' · '+state.failure_reason:'');
+     break;
+    }
     const age=performance.now()-began;
     await new Promise(r=>setTimeout(r,age<5000?250:age<20000?750:1500));
     if(closed)return null;
