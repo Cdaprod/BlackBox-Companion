@@ -93,7 +93,11 @@ import AppleMediaCore
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:dir)}
         let output=dir.appendingPathComponent("preview.mp4")
-        guard let exporter=AVAssetExportSession(asset:source,presetName:AVAssetExportPreset1280x720),
+        let profile=job["representation_profile"] as? String
+        guard profile == nil || ["economy","standard","expanded"].contains(profile!) else {throw Failure.invalid}
+        // Reduce intermediate transfer for compact proxies; the bridge enforces the final profile.
+        let preset=(profile=="economy" || profile=="standard") ? AVAssetExportPreset640x480 : AVAssetExportPreset1280x720
+        guard let exporter=AVAssetExportSession(asset:source,presetName:preset),
               exporter.supportedFileTypes.contains(.mp4) else {throw Failure.export}
         exporter.outputURL=output;exporter.outputFileType = .mp4
         exporter.timeRange=CMTimeRange(start:CMTime(seconds:start,preferredTimescale:600),

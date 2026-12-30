@@ -1,8 +1,6 @@
 """Read-only MCP Apps surface for shared footage. No public media URLs or source paths."""
 import asyncio
 from collections import OrderedDict
-import shutil
-import tempfile
 import threading
 import base64
 from dataclasses import dataclass
@@ -10,16 +8,20 @@ import math
 import secrets
 import time
 from pathlib import Path
+from typing import Literal
 
 from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 try:
     from .browser_previews import OpenPreview
+    from .media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES
 except ImportError:
     from browser_previews import OpenPreview
+    from media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES
 
 LEGACY_URI = "ui://blackbox/footage-browser.html"
-URI = "ui://blackbox/footage-browser-recovery-1.html"
+RECOVERY_URI = "ui://blackbox/footage-browser-recovery-1.html"
+URI = "ui://blackbox/footage-browser-proxy-2.html"
 CHUNK = 196608  # 256 KiB encoded; divisible by three
 MAX_BYTES = 8 * 1024 * 1024
 MAX_SESSIONS = 2
@@ -44,85 +46,8 @@ class Preview:
     cache_key: tuple | None = None
     created: float = 0
     marks: dict | None = None
-
-class PreviewCache:
-    """Bounded anonymous temporary files; no original media is retained."""
-    def __init__(self, budget=64*1024*1024, ttl=300, clock=time.monotonic):
-        self.budget, self.ttl, self.clock = budget, ttl, clock
-        self.entries = OrderedDict()
-        self.lock = threading.RLock()
-        self.bytes = 0
-
-    def _drop(self, key):
-        entry = self.entries.pop(key)
-        self.bytes -= entry["size"]
-        entry["file"].close()
-
-    def _prune(self):
-        now = self.clock()
-        for key, entry in list(self.entries.items()):
-            if entry["until"] <= now and not entry["pins"]:
-                self._drop(key)
-
-    def acquire(self, key):
-        with self.lock:
-            self._prune()
-            e = self.entries.get(key)
-            if not e or e["until"] <= self.clock():
-                return None
-            e["pins"] += 1
-            self.entries.move_to_end(key)
-            return (e["size"], e["duration"], e["end"])
-
-    def put(self, key, data, duration, end):
-        if not data or len(data) > MAX_BYTES or len(data) > self.budget:
-            return False
-        with self.lock:
-            self._prune()
-            if key in self.entries:
-                return False
-            while self.bytes + len(data) > self.budget:
-                victim = next((k for k,e in self.entries.items() if not e["pins"]), None)
-                if victim is None:
-                    return False
-                self._drop(victim)
-            try:
-                if shutil.disk_usage(tempfile.gettempdir()).free < len(data)+128*1024*1024:
-                    return False
-                f = tempfile.TemporaryFile()
-                try:
-                    f.write(data)
-                    f.flush()
-                except OSError:
-                    f.close()
-                    raise
-            except OSError:
-                return False
-            self.entries[key] = {"file":f,"size":len(data),"duration":duration,
-                                 "end":end,"until":self.clock()+self.ttl,"pins":0}
-            self.bytes += len(data)
-            return True
-
-    def read(self, key, offset):
-        with self.lock:
-            e = self.entries.get(key)
-            if not e or not e["pins"] or not 0 <= offset < e["size"]:
-                raise ValueError("Cached preview expired")
-            e["file"].seek(offset)
-            return e["file"].read(CHUNK), e["size"]
-
-    def release(self, key):
-        with self.lock:
-            e = self.entries.get(key)
-            if e:
-                e["pins"] = max(0, e["pins"]-1)
-                self._prune()
-
-    def close(self):
-        with self.lock:
-            for key in list(self.entries):
-                self._drop(key)
-
+    profile: str | None = None
+    failure_reason: str = ""
 
 class FootageBrowser:
     def __init__(self, runtime):
@@ -132,15 +57,19 @@ class FootageBrowser:
         self.poster_slots = asyncio.Semaphore(2)
         self.search_slots = asyncio.Semaphore(2)
         self.opening = 0
-        self.cache = PreviewCache()
+        self.file_flights = {}
         self.observations = OrderedDict()
         self.traces = OrderedDict()
         self.poster_cache = OrderedDict()
         self.poster_bytes = 0
 
+    @property
+    def cache(self):
+        return self.runtime().native.browser_previews.cache
+
     @staticmethod
-    def preview_key(asset, revision, start):
-        # End is min(source duration, start + WINDOW), bound to the revision.
+    def preview_key(asset, revision, start, end=None, profile=None):
+        if profile:return representation_key(asset,revision,start,end,profile)
         return (asset, revision, float(start), WINDOW, "h264-720p-v1")
 
     def observe(self, asset, revision, state):
@@ -153,10 +82,9 @@ class FootageBrowser:
     def availability(self, asset, revision, start):
         row = self.observations.get((asset, revision))
         state = row[0] if row and time.time()-row[1] < 300 else "unknown"
-        key = self.preview_key(asset, revision, start)
         with self.cache.lock:
-            e = self.cache.entries.get(key)
-            ready = bool(e and e["until"] > self.cache.clock())
+            ready = any(len(k)==6 and k[:3]==(asset,revision,float(start)) and k[4]=="standard"
+                        and e["until"]>self.cache.clock() for k,e in self.cache.entries.items())
         generating = any(p.asset==asset and p.revision==revision and p.start==start
                          and not p.cache_key and p.state not in ("ready","unavailable")
                          for p in self.sessions.values())
@@ -295,6 +223,34 @@ class FootageBrowser:
         self.authorized(p.asset, p.revision)
         return p
 
+    async def encode_profile(self,p,path):
+        r=self.runtime()
+        key=self.preview_key(p.asset,p.revision,p.start,p.end,p.profile)
+        flight=self.file_flights.get(key)
+        if flight is None:
+            cancel=threading.Event()
+            task=asyncio.create_task(asyncio.to_thread(r.native.browser_previews.encoder.encode,
+                path,p.profile,p.start,p.end-p.start,cancel))
+            flight=[task,cancel,0];self.file_flights[key]=flight
+        flight[2]+=1
+        try:
+            data=await asyncio.shield(flight[0])
+            self.authorized(p.asset,p.revision)
+            current,_=await asyncio.to_thread(r.resolve,p.asset)
+            if current["revision"]!=p.revision:raise ValueError("Source changed")
+            p.data=data;p.state="ready"
+        except asyncio.CancelledError:
+            raise
+        except ProxyFailure as exc:
+            p.state="unavailable";p.failure_reason=str(exc)
+        except (ValueError,OSError,TimeoutError):
+            p.state="unavailable";p.failure_reason="encoder_failed"
+        finally:
+            flight[2]-=1
+            if not flight[2]:
+                flight[1].set()
+                if self.file_flights.get(key) is flight:self.file_flights.pop(key,None)
+
     async def encode(self, p):
         r = self.runtime()
         try:
@@ -323,60 +279,56 @@ class FootageBrowser:
         except (ValueError, OSError, TimeoutError):
             p.state = "unavailable"
 
-    async def open(self, asset, revision, start=0):
+    async def open(self, asset, revision, start=0, profile=None):
         self.prune()
         if ((len(self.sessions) + self.opening + 1) * MAX_BYTES > PREVIEW_BUDGET):
             raise ValueError("Preview capacity reached; close another preview")
         self.opening += 1
         try:
-            return await self._open(asset, revision, start)
+            return await self._open(asset, revision, start, profile)
         finally:
             self.opening -= 1
 
-    async def _open(self, asset, revision, start):
-        item = self.authorized(asset, revision)
-        if not math.isfinite(start) or start < 0:
-            raise ValueError("Invalid preview start")
-        r = self.runtime()
-        key = secrets.token_urlsafe(32)
-        cache_key = self.preview_key(asset, revision, start)
-        cached = self.cache.acquire(cache_key)
-        if cached:
-            size, duration, end = cached
-            p = Preview(asset, revision, start, end, time.monotonic()+TTL, duration,
-                        state="ready", cache_key=cache_key, created=time.monotonic(), marks={})
-            self.trace(p, "cache_hit_ms", preview_bytes=size)
+    async def _open(self, asset, revision, start, profile=None):
+        item=self.authorized(asset,revision)
+        if not math.isfinite(start) or start<0 or (profile is not None and profile not in PROFILES):
+            raise ValueError("Invalid preview request")
+        r=self.runtime();key=secrets.token_urlsafe(32);path=None
+        if item["source"]=="apple_photos":
+            source=r.native.browser_previews.source(asset,revision)
+            if not source:raise ValueError("Source unavailable")
+            duration=source[2]
         else:
-            if item["source"] == "apple_photos":
-                source = r.native.browser_previews.source(asset, revision)
-                if not source:
-                    raise ValueError("Source unavailable")
-                duration = source[2]
-            else:
-                current, path = await asyncio.to_thread(r.resolve, asset)
-                if current["revision"] != revision:
-                    raise ValueError("Source changed")
-                import json
-                async with self.encoders:
-                    probe = await r.pipe(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
-                        "-show_entries", "format=duration", "-of", "json", str(path)], 4096, timeout=10)
-                duration = float(json.loads(probe)["format"]["duration"])
-            if not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 <= start < duration:
-                raise ValueError("Invalid preview interval")
-            self.authorized(asset, revision)
-            end = min(duration, start + WINDOW)
-            p = Preview(asset, revision, start, end, time.monotonic()+TTL, duration,
-                        created=time.monotonic(), marks={})
-            self.trace(p, "opened_ms")
-            if item["source"] == "apple_photos":
+            current,path=await asyncio.to_thread(r.resolve,asset)
+            if current["revision"]!=revision:raise ValueError("Source changed")
+            import json
+            async with self.encoders:
+                probe=await r.pipe(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
+                    "-show_entries","format=duration","-of","json",str(path)],4096,timeout=10)
+            duration=float(json.loads(probe)["format"]["duration"])
+        if not isinstance(duration,(int,float)) or not math.isfinite(duration) or not 0<=start<duration:
+            raise ValueError("Invalid preview interval")
+        self.authorized(asset,revision)
+        end=min(duration,start+WINDOW)
+        cache_key=self.preview_key(asset,revision,start,end,profile)
+        cached=self.cache.acquire(cache_key)
+        p=Preview(asset,revision,start,end,time.monotonic()+TTL,duration,
+                  created=time.monotonic(),marks={},profile=profile)
+        if cached:
+            p.state="ready";p.cache_key=cache_key
+            self.trace(p,"cache_hit_ms",preview_bytes=cached[0])
+        else:
+            self.trace(p,"opened_ms")
+            if item["source"]=="apple_photos":
                 try:
-                    view = r.native.browser_previews.open(OpenPreview(asset_id=asset, revision=revision,
-                        start=float(start), end=float(end)), interactive=True, max_bytes=MAX_BYTES)
+                    view=r.native.browser_previews.open(OpenPreview(asset_id=asset,revision=revision,
+                        start=float(start),end=float(end),profile=profile),interactive=True,
+                        max_bytes=24*1024*1024 if profile else MAX_BYTES)
                 except HTTPException as exc:
                     raise ValueError("Source unavailable or preview capacity reached") from exc
-                p.photo = view["session_id"]
+                p.photo=view["session_id"]
             else:
-                p.task = asyncio.create_task(self.encode(p))
+                p.task=asyncio.create_task(self.encode_profile(p,path) if profile else self.encode(p))
         self.sessions[key] = p
         self.record_trace(key, p)
         asyncio.get_running_loop().call_later(TTL, self.close, key)
@@ -384,8 +336,9 @@ class FootageBrowser:
 
     def status(self, key):
         p = self.get(key)
-        size, state, reason, phase = len(p.data or b""), p.state, None, "preparing_preview"
+        size, state, reason, phase = len(p.data or b""), p.state, p.failure_reason or None, "preparing_preview"
         admission = None
+        cached = bool(p.cache_key)
         if p.cache_key:
             with self.cache.lock:
                 size = self.cache.entries[p.cache_key]["size"]
@@ -395,7 +348,7 @@ class FootageBrowser:
                 with broker.lock:
                     s = broker.get(p.photo)
                     state = s.state
-                    size = len(s.data) if state == "ready" else 0
+                    size = broker.size(s) if state == "ready" else 0
                     phase = getattr(s, "phase", "resolving_source")
                     for stage, ms in getattr(s, "phase_times", {}).items():
                         p.marks["native_"+stage+"_ms"] = ms
@@ -413,12 +366,12 @@ class FootageBrowser:
                     if state == "ready":
                         self.observe(p.asset, p.revision, "cloud" if s.acquisition else "local")
                         self.trace(p, "preview_ready_ms", preview_bytes=size)
-                        cache_key = self.preview_key(p.asset, p.revision, p.start)
-                        if self.cache.put(cache_key, bytes(s.data), p.duration, p.end) and self.cache.acquire(cache_key):
-                            p.cache_key = cache_key
-                            broker.remove(p.photo)
-                            p.photo = None
-                            p.state = "ready"
+                        if s.cache_key:
+                            cached=True;p.state="ready"
+                        else:
+                            cache_key=self.preview_key(p.asset,p.revision,p.start,p.end,p.profile)
+                            if self.cache.put(cache_key,bytes(s.data),p.duration,p.end) and self.cache.acquire(cache_key):
+                                p.cache_key=cache_key;broker.remove(p.photo);p.photo=None;p.state="ready";cached=True
                         self.record_trace(key, p)
                     if state == "unavailable":
                         admission = s.admission
@@ -428,15 +381,19 @@ class FootageBrowser:
                                   "hourly_limit":"hourly_limit", "temporary_budget":"temporary_budget",
                                   "daily_budget":"daily_budget", "source_or_scope_denied":"source_or_scope_denied",
                                   "networkpolicy":"network_policy", "budget":"source_budget",
+                                  "source_size_limit":"source_size_limit","filesystem_reserve":"filesystem_reserve",
+                                  "preview_size_limit":"preview_size_limit","encoder_failed":"encoder_failed",
+                                  "encoder_timeout":"encoder_timeout","cache_capacity":"cache_capacity",
+                                  "encoder_busy":"encoder_busy","encoder_unavailable":"encoder_unavailable","invalid_proxy":"invalid_proxy",
                                   "cancelled":"cancelled", "write":"storage_unavailable"}.get(s.failure_reason,"local_source_unavailable")
             except HTTPException:
                 state, reason = "unavailable", "local_source_unavailable"
         elif state == "ready" and p.data is not None:
             self.observe(p.asset, p.revision, "local")
             self.trace(p, "preview_ready_ms", preview_bytes=size)
-            cache_key = self.preview_key(p.asset, p.revision, p.start)
+            cache_key = self.preview_key(p.asset, p.revision, p.start,p.end,p.profile)
             if self.cache.put(cache_key, p.data, p.duration, p.end) and self.cache.acquire(cache_key):
-                p.cache_key, p.data = cache_key, None
+                p.cache_key, p.data = cache_key, None;cached=True
             self.record_trace(key, p)
         if state in ("network_required", "policy_deferred", "unavailable", "source_or_manifest_changed"):
             state = "unavailable"
@@ -444,7 +401,7 @@ class FootageBrowser:
             self.traces[key]["server"].update(p.marks or {})
         return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
                 "source_bytes": locals().get("source_bytes", 0), "preview_size": locals().get("preview_size", 0),
-                "cache_state": "server_cached" if p.cache_key else "uncached",
+                "cache_state": "server_cached" if cached or p.cache_key else "uncached",
                 "unavailable_reason": reason, "unavailable_details": admission, "phase": phase, "start_seconds": p.start,
                 "end_seconds": p.end, "duration_seconds": p.duration}
 
@@ -463,7 +420,7 @@ class FootageBrowser:
                     raise ValueError("Preview unavailable") from exc
                 if s.state != "ready":
                     raise ValueError("Preview not ready")
-                data, size = bytes(s.data[offset:offset+CHUNK]), len(s.data)
+                data, size = broker.read(s,offset,CHUNK)
         else:
             if p.state != "ready" or p.data is None:
                 raise ValueError("Preview not ready")
@@ -528,6 +485,11 @@ def register(server, runtime):
     def footage_ui() -> str:
         return Path(__file__).with_name("footage_browser.html").read_text(encoding="utf-8")
 
+    @server.resource(RECOVERY_URI, name="BlackBox footage browser recovery", mime_type="text/html;profile=mcp-app",
+                     meta={"ui": {"prefersBorder": True}})
+    def recovery_footage_ui() -> str:
+        return footage_ui()
+
     # Keep old descriptors usable while clients refresh their cached tool metadata.
     @server.resource(LEGACY_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
                      meta={"ui": {"prefersBorder": True}})
@@ -556,9 +518,10 @@ def register(server, runtime):
         return await browser.check_availability(asset_id, revision, check_local, start)
 
     @server.tool(name="footage_preview_open", meta=app_only, annotations=read)
-    async def footage_preview_open(asset_id: str, revision: str, start: float = 0) -> dict[str, object]:
-        """Open an authorized bounded local preview."""
-        return await browser.open(asset_id, revision, start)
+    async def footage_preview_open(asset_id: str, revision: str, start: float = 0,
+                                   profile: Literal["economy","standard","expanded"] = "standard") -> dict[str, object]:
+        """Open an authorized bounded video representation."""
+        return await browser.open(asset_id, revision, start, profile)
 
     @server.tool(name="footage_preview_status", meta=app_only, annotations=read)
     async def footage_preview_status(session_id: str) -> dict[str, object]:

@@ -67,7 +67,9 @@ header{grid-area:header}form{grid-area:search}#searchStatus{grid-area:status}#fi
   <div id="selected" class="row"><span id="filename"></span><small id="match"></small>
     <button id="replay" aria-label="Replay" hidden>↻ Replay</button><button id="infoButton" aria-label="Show footage information" aria-expanded="false">ⓘ</button></div>
 </section>
-<div id="details" hidden><small>Player build: recovery-1</small><div id="detailText"></div><small id="timings"></small><button id="nextClip" hidden>Next 20 seconds</button></div>
+<div id="details" hidden><small>Player build: proxy-2</small><div id="detailText"></div>
+<label>Preview quality <select id="quality"><option value="standard">Standard</option><option value="economy">Economy</option><option value="expanded">High quality</option></select></label>
+<div id="legend">⚡ Cached · ▣ Local · ☁ iCloud · ? Unknown</div><small id="timings"></small><button id="nextClip" hidden>Next 20 seconds</button></div>
 <section id="grid" aria-label="Footage filmstrip"></section>
 <script>
 const $=id=>document.getElementById(id);
@@ -75,7 +77,7 @@ let seq=0,host={},results=[],selected=null,video=null,session=null,playback=0,se
 let initialized=false,disposed=false,observer=null,intersection=null,lastSize='',sizeFrame=0,traceId=null;
 let preparedStart=0,preparedEnd=0,transferStats={},lastDiagnostics=null,posterGeneration=0,transferBusy=false;
 const pending=new Map(),posterCache=new Map(),posterFlights=new Map(),queue=[],previewCache=new Map();
-let previewChars=0,checkGeneration=0,checking=false;
+let previewChars=0,checkGeneration=0,checking=false,quality='standard';
 let posterBytes=0,pumping=false;
 let resume=typeof window.openai?.widgetState?.privateContent==='object'?window.openai.widgetState.privateContent:{};
 function send(method,params,notify=false,timeout=90000){
@@ -112,7 +114,7 @@ function state(name,message='',action=null){
 function title(name){return (name||'Untitled').replace(/^\d{4}-\d\d-\d\dT[\d:.-]+Z\s*[·•|]\s*/,'')}
 function duration(n){if(!Number.isFinite(n)||n<0)return '';n=Math.round(n);return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')}
 function key(item){return item.asset_id+'|'+item.revision}
-function previewKey(item,start=item.start_seconds||0){return key(item)+'|'+start}
+function previewKey(item,start=item.start_seconds||0){return key(item)+'|'+start+'|'+quality}
 function cachedPreview(k){
   const e=previewCache.get(k);if(!e)return null;
   previewCache.delete(k);previewChars-=e.uri.length;
@@ -192,7 +194,9 @@ async function poster(job){
   if(!flight){flight=call('footage_poster',{asset_id:item.asset_id,revision:item.revision}).finally(()=>posterFlights.delete(k));posterFlights.set(k,flight)}
   try{
     const p=await flight;if(g!==posterGeneration||!img.isConnected||disposed)return;
-    if(p.media){const uri='data:image/jpeg;base64,'+p.media;putPoster(k,uri);img.src=uri;img.hidden=false;return}
+    if(p.media){const uri='data:image/jpeg;base64,'+p.media;putPoster(k,uri);img.src=uri;img.hidden=false;
+      if(selected&&key(selected)===k){const heroImg=$('hero');heroImg.src=uri;heroImg.hidden=false;$('stageFallback').hidden=true}
+      return}
     if(job.attempt++<18&&['queued','claimed','capacity'].includes(p.state))
       setTimeout(()=>{if(g===posterGeneration&&img.isConnected&&!disposed){queue.push(job);pump()}},3000);
     else img.title='Poster unavailable';
@@ -218,6 +222,7 @@ function updateSelection(){
   $('match').textContent=selected?'Match '+Number(selected.start_seconds||0).toFixed(1)+'s':'';
   for(const b of $('grid').children)b.setAttribute('aria-pressed',String(b._item===selected));
   $('detailText').textContent=selected?[selected.filename,selected.description||'',duration(selected.duration_seconds),
+    'Original '+duration(selected.duration_seconds),'Preview '+Math.min(20,Math.max(0,(selected.duration_seconds||0)-(selected.start_seconds||0))).toFixed(1)+'s',
     selected.availability?.source||'unknown'].filter(Boolean).join(' · '):'';
   $('details').hidden=true;$('infoButton').setAttribute('aria-expanded','false');$('nextClip').hidden=true;$('timings').textContent='';
 }
@@ -252,6 +257,7 @@ function renderGrid(){
     const img=document.createElement('img');img.alt='';img.hidden=true;
     const ph=document.createElement('span');ph.className='placeholder';ph.textContent='No poster';
     const d=document.createElement('span');d.className='duration';d.textContent=duration(item.duration_seconds);
+    b.title=label+' · Original '+duration(item.duration_seconds)+' · Preview up to 20s';
     const a=document.createElement('span');a.className='badge';a.textContent=icon;
     b.append(img,ph,d,a);b.onclick=()=>select(item);grid.append(b);
     if(intersection)intersection.observe(b);else attachPoster(item,img);
@@ -270,8 +276,16 @@ function failure(reason,details){
   const mib=n=>Number.isFinite(n)?(n/1048576).toFixed(1)+' MiB':'unknown';
   if(reason==='daily_budget')return 'Daily retrieval budget exhausted. Available: '+mib(details?.daily_available_bytes)+'.';
   if(reason==='temporary_budget')return 'Temporary retrieval budget exhausted. Available: '+mib(details?.temporary_available_bytes)+'.';
+  if(reason==='source_size_limit')return 'Original exceeded its '+mib(details?.source_limit_bytes)+' retrieval limit (observed at least '+mib(details?.observed_source_bytes)+').';
+  if(reason==='filesystem_reserve')return 'Insufficient disk space: '+mib(details?.available_disk_bytes)+' available; '+mib(details?.required_disk_bytes)+' required including reserve.';
   return ({policy_paused:'Cloud retrieval is paused.',concurrency_limit:'Another retrieval is using the available slot. Try again later.',
-    hourly_limit:'Hourly retrieval limit reached. Try again later.',source_or_scope_denied:'Source access changed or retrieval is already active.',cloud_admission_denied:'iCloud retrieval exceeds the current policy or storage budget.',
+    hourly_limit:'Hourly retrieval limit reached. Try again later.',source_or_scope_denied:'Source access changed or retrieval is already active.',
+    source_size_limit:'The original exceeds its source retrieval allowance.',
+    filesystem_reserve:'The filesystem has insufficient free space above the safety reserve.',
+    preview_size_limit:'The generated preview exceeded its profile limit.',
+    encoder_busy:'The preview encoder is busy. Try again later.',encoder_timeout:'Preview encoding timed out.',
+    encoder_failed:'Preview encoding failed.',invalid_proxy:'The generated preview failed validation.',
+    cache_capacity:'The preview cache has insufficient space.',encoder_unavailable:'The preview encoder is unavailable.',cloud_admission_denied:'iCloud retrieval exceeds the current policy or storage budget.',
     network_policy:'An allowed network connection is required.',source_budget:'Source exceeds the size or storage budget.',
     cancelled:'Retrieval timed out or was cancelled.',storage_unavailable:'Temporary storage is unavailable.'})[reason]||'Preview unavailable. Try again.';
 }
@@ -302,7 +316,7 @@ async function play(item,start,position=0){
       if(g!==playback||disposed)return;
       ({p,uri,stats}=hit);transferStats=stats
     }else{
-    p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start});key=p.session_id;
+    p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start,profile:quality});key=p.session_id;
     if(g!==playback||disposed){closeSession(key);return}session=key;traceId=key;
     const deadline=performance.now()+170000;
     while(p.state!=='ready'&&performance.now()<deadline){
@@ -317,7 +331,7 @@ async function play(item,start,position=0){
     if(selected===item&&p.cache_state==='server_cached'){item.availability={...item.availability,preview:'server_cached'};
       for(const b of $('grid').children)if(b._item===item){const [icon,label]=badge(item);b.querySelector('.badge').textContent=icon;b.title=label;b.setAttribute('aria-label','Select '+title(item.filename)+'. '+label)}}
     transferBusy=true;busy('transferring_preview','Transferring 0 / '+Math.ceil(p.size/1024)+' KiB');
-    const parts=[],latencies=[],total=Math.ceil(p.size/196608);let received=0;
+    const parts=[],latencies=[],total=Math.ceil(p.size/196608),transferStart=performance.now();let received=0,receivedBytes=0;
     let parallel=3;
     const fetchPart=async i=>{
       const offset=i*196608,t=performance.now();
@@ -336,9 +350,12 @@ async function play(item,start,position=0){
         if(batch[j].status==='rejected'){parallel=1;part=await fetchPart(first+j)}
         if(g!==playback||disposed)return;
         parts[part.i]=part.media;latencies[part.i]=Math.round(part.ms*10)/10;received++;
+        receivedBytes+=Math.min(196608,p.size-part.i*196608);
       }
       first+=width;
-      busy('transferring_preview','Transferring '+Math.ceil(Math.min(received*196608,p.size)/1024)+' / '+Math.ceil(p.size/1024)+' KiB');
+      const seconds=Math.max(.001,(performance.now()-transferStart)/1000),rate=receivedBytes/seconds;
+      const eta=rate>0?Math.ceil((p.size-receivedBytes)/rate):null;
+      busy('transferring_preview','Transferring '+Math.ceil(receivedBytes/1024)+' / '+Math.ceil(p.size/1024)+' KiB · '+Math.round(rate/1024)+' KiB/s · '+seconds.toFixed(1)+'s'+(eta?' · ~'+eta+'s left':''));
     }
     const assemble=performance.now();uri='data:video/mp4;base64,'+parts.join('');parts.length=0;
     stats={bytes:p.size,latencies,assembly:performance.now()-assemble};transferStats=stats;
@@ -376,6 +393,7 @@ $('play').onclick=()=>{
     same&&Number.isFinite(resume.position_seconds)?resume.position_seconds:0);
 };
 $('replay').onclick=replay;
+$('quality').onchange=()=>{quality=$('quality').value;release();state('idle');refreshBadges()};
 $('nextClip').onclick=()=>{if(selected&&preparedEnd)play(selected,preparedEnd)};
 $('infoButton').onclick=()=>{$('details').hidden=!$('details').hidden;$('infoButton').setAttribute('aria-expanded',String(!$('details').hidden));
   if(lastDiagnostics?.server)$('timings').textContent='Server: '+JSON.stringify(lastDiagnostics.server);scheduleSize()};

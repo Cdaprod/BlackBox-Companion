@@ -30,12 +30,26 @@ public enum ManagedAcquisition {
         public let bytes: Int
         public func cleanup() { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
     }
-    public enum Failure: Error { case networkPolicy, unavailable, budget, cancelled, write }
+    public enum Failure: Error { case networkPolicy, unavailable, budget, sourceByteLimit(maximum:Int,observed:Int), diskReserve(available:Int64,required:Int64), cancelled, write }
     public static func failureCode(_ error:Error)->String {
-        if let own=error as? Failure {return String(describing:own).lowercased()}
+        if let own=error as? Failure {
+            switch own {
+            case .sourceByteLimit:return "source_size_limit"
+            case .diskReserve:return "filesystem_reserve"
+            default:return String(describing:own).lowercased()
+            }
+        }
         let value=error as NSError
         if ["PHPhotosErrorDomain","AVFoundationErrorDomain","NSOSStatusErrorDomain","NSCocoaErrorDomain"].contains(value.domain) {return "photos_error_"+String(value.code)}
         return error is CancellationError ? "cancelled":"unavailable"
+    }
+    public static func failureDetails(_ error:Error)->[String:Int64] {
+        guard let failure=error as? Failure else {return [:]}
+        switch failure {
+        case .sourceByteLimit(let maximum,let observed):return ["source_limit_bytes":Int64(maximum),"observed_source_bytes":Int64(observed)]
+        case .diskReserve(let available,let required):return ["available_disk_bytes":available,"required_disk_bytes":required]
+        default:return [:]
+        }
     }
     private final class Gate: @unchecked Sendable {
         let lock=NSLock()
@@ -57,7 +71,7 @@ public enum ManagedAcquisition {
         }
         func append(_ data:Data) {
             lock.lock();guard !done else {lock.unlock();return}
-            if data.count>maximum-count {lock.unlock();finish(Failure.budget);return}
+            if data.count>maximum-count {let observed=count+data.count;lock.unlock();finish(Failure.sourceByteLimit(maximum:maximum,observed:observed));return}
             do {
                 try file.write(contentsOf:data);count+=data.count
                 let now=DispatchTime.now().uptimeNanoseconds
@@ -129,7 +143,8 @@ public enum ManagedAcquisition {
                let date=value.contentModificationDate,Date().timeIntervalSince(date)>3600 {try? FileManager.default.removeItem(at:old)}
         }
         let capacity=try root.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
-        guard capacity>Int64(maximumBytes)+512*1024*1024 else {throw Failure.budget}
+        let required=Int64(maximumBytes)+512*1024*1024
+        guard capacity>required else {throw Failure.diskReserve(available:capacity,required:required)}
         let directory=root.appendingPathComponent(renderLease.map{"render-"+$0} ?? UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         let output=directory.appendingPathComponent("source.mov")

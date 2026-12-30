@@ -543,7 +543,7 @@ import Darwin
             do {try await BrowserPreviewWorker.process(job,client:client)}
             catch {
                 if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({ "0123456789abcdef".contains($0) }) {
-                    _=try? await client.post("api/media/agent/browser-previews/"+key+"/fail",["reason":ManagedAcquisition.failureCode(error)],timeout:5)
+                    _=try? await client.post("api/media/agent/browser-previews/"+key+"/fail",["reason":ManagedAcquisition.failureCode(error),"details":ManagedAcquisition.failureDetails(error)],timeout:5)
                 }
             }
             return true

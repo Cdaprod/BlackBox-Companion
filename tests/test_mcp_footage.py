@@ -212,9 +212,10 @@ def test_filesystem_preview_decodes_and_rechecks_revision(native, monkeypatch, t
     monkeypatch.setattr(native.r, "native", native, raising=False)
     item = native.r.register("share", "clip.mp4")
     native.retrieval.set_scope(item["asset_id"], "personal")
+    native.browser_previews = BrowserPreviews(native.r, native)
     browser = FootageBrowser(lambda: native.r)
     async def run():
-        p = await browser.open(item["asset_id"], item["revision"], 0)
+        p = await browser.open(item["asset_id"], item["revision"], 0, "standard")
         key = p["session_id"]
         await browser.sessions[key].task
         state = browser.status(key)
@@ -469,6 +470,14 @@ def test_preview_cache_limits_expiry_pins_and_lru():
     assert cache.read(("a",), 0)[0] == b"aaaaaa"
     cache.release(("a",))
     assert cache.bytes == 0
+    assert cache.put(("b",),b"video",1,1)
+    assert cache.acquire(("b",))
+    cache.entries[("b",)]["file"].seek(0)
+    cache.entries[("b",)]["file"].write(b"other")
+    assert cache.acquire(("b",)) is None
+    with pytest.raises(ValueError):cache.read_range(("b",),0,5)
+    cache.release(("b",))
+    assert ("b",) not in cache.entries
     cache.close()
 
 
@@ -516,3 +525,82 @@ def test_availability_probe_is_local_only_scoped_and_prioritized(native):
         broker.probe_receipt(agent, probe["session_id"], "local")
     broker.revoke(agent)
     assert not broker.probes
+
+
+def test_proxy_profiles_encode_and_validate(tmp_path):
+    import json, shutil, subprocess, threading
+    from bridge.media_representations import ProxyEncoder, PROFILES, ProxyFailure, representation_key
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("ffmpeg and ffprobe required")
+    source=tmp_path/"source.mp4"
+    subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","testsrc2=size=640x360:rate=60",
+        "-f","lavfi","-i","sine=frequency=440","-t","1.5","-c:v","libx264","-threads","1",
+        "-pix_fmt","yuv420p","-c:a","aac",str(source)],check=True,timeout=30)
+    encoder=ProxyEncoder()
+    for profile,(edge,fps,_,_,_,limit) in PROFILES.items():
+        data=encoder.encode(source,profile,0.1,1.2,threading.Event())
+        assert len(data)<limit and data.index(b"moov")<data.index(b"mdat")
+        target=tmp_path/(profile+".mp4");target.write_bytes(data)
+        info=json.loads(subprocess.check_output(["ffprobe","-v","error","-show_streams","-of","json",str(target)]))
+        video=next(s for s in info["streams"] if s["codec_type"]=="video")
+        num,den=map(int,video["avg_frame_rate"].split("/"))
+        assert max(video["width"],video["height"])<=edge
+        assert num/den<=fps+0.1 and video["codec_name"]=="h264" and video["pix_fmt"]=="yuv420p"
+        assert any(s["codec_name"]=="aac" for s in info["streams"])
+    cancel=threading.Event();cancel.set()
+    with pytest.raises(ProxyFailure,match="cancelled"):
+        encoder.encode(source,"standard",0,1,cancel)
+    assert representation_key("a","r",0,1,"standard")!=representation_key("a","r",0,1,"economy")
+
+
+def test_proxy_single_flight_shared_cache_and_revocation(native,monkeypatch):
+    import threading
+    from bridge.browser_previews import OpenPreview,Chunk
+    asset,agent=shared_asset(native)
+    broker=native.browser_previews
+    entered=threading.Event();proceed=threading.Event();calls=[]
+    def encode(raw,profile,start,duration,cancel):
+        calls.append(profile);entered.set()
+        assert proceed.wait(5)
+        return b"\x00\x00\x00\x18ftyp"+b"proxy"*50
+    monkeypatch.setattr(broker.encoder,"encode",encode)
+    request=OpenPreview(asset_id=asset,revision="r1",start=0.0,end=5.0,profile="standard")
+    one=broker.open(request,interactive=True)["session_id"]
+    two=broker.open(request,interactive=True)["session_id"]
+    job=broker.claim(agent)["job"]
+    assert job["session_id"]==one and broker.claim(agent)["job"] is None
+    raw=b"\x00\x00\x00\x18ftyp"+b"source"*30
+    broker.receive(agent,one,Chunk(offset=0,data=base64.b64encode(raw).decode(),final=True))
+    assert entered.wait(5);proceed.set()
+    deadline=time.monotonic()+5
+    while broker.get(two).state!="ready" and time.monotonic()<deadline:time.sleep(.01)
+    assert broker.get(one).state==broker.get(two).state=="ready" and calls==["standard"]
+    assert broker.read(broker.get(two),0,1000)[0].endswith(b"proxy")
+    broker.remove(one);broker.remove(two)
+    three=broker.open(request,interactive=True)["session_id"]
+    assert broker.get(three).state=="ready" and broker.claim(agent)["job"] is None
+    native.retrieval.set_scope(asset,"private")
+    with pytest.raises(HTTPException):broker.get(three)
+    broker.remove(three)
+
+
+def test_representation_cache_rejects_corrupt_content():
+    from bridge.media_representations import PreviewCache
+    cache=PreviewCache()
+    assert cache.put(("a",),b"video",1,1)
+    cache.entries[("a",)]["file"].seek(0)
+    cache.entries[("a",)]["file"].write(b"other")
+    assert cache.acquire(("a",)) is None and cache.bytes==0
+    cache.close()
+
+
+def test_native_proxy_failure_keeps_measured_admission(native):
+    from bridge.browser_previews import OpenPreview, FailureDetails
+    asset,agent=shared_asset(native)
+    broker=native.browser_previews
+    key=broker.open(OpenPreview(asset_id=asset,revision="r1",start=0.0,profile="standard"),interactive=True)["session_id"]
+    assert broker.claim(agent)["job"]["representation_profile"]=="standard"
+    details=FailureDetails(source_limit_bytes=100,observed_source_bytes=101).model_dump(exclude_none=True)
+    result=broker.fail(agent,key,"source_size_limit",details)
+    assert result["failure_reason"]=="source_size_limit" and result["admission"]==details
+    broker.remove(key)

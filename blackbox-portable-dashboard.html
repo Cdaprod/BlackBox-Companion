@@ -2387,7 +2387,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
  const ready=(async()=>{
   if(!/^[0-9a-f]{64}$/.test(asset)||!revision){failure='Source identity or revision unavailable';return null}
   try{
-   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end})});
+   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end,profile:'standard'})});
    if(!/^[0-9a-f]{48}$/.test(state.session_id))return null;
    key=state.session_id;
    if(closed){release();return null}
@@ -2407,7 +2407,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
      if(state.url!==expected||!Number.isFinite(state.source_duration)||state.source_duration<boundEnd){release();return null}
      return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true};
     }
-    if(!['queued','claimed','policy_deferred'].includes(state.state)){failure='Local video representation unavailable'+(state.failure_reason?' · '+state.failure_reason:'');break;}
+    if(!['queued','claimed','policy_deferred','waiting_shared','preparing_proxy'].includes(state.state)){failure='Local video representation unavailable'+(state.failure_reason?' · '+state.failure_reason:'');break;}
     await new Promise(r=>setTimeout(r,1800));
     if(closed)return null;
     state=await requestBridge('/api/media/browser-previews/'+key);

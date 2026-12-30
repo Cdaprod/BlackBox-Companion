@@ -8,6 +8,11 @@ from dataclasses import dataclass, field
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
+from typing import Literal
+try:
+    from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key
+except ImportError:
+    from media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key
 
 MAX_BYTES=24*1024*1024
 CHUNK_BYTES=512*1024
@@ -20,6 +25,7 @@ class OpenPreview(BaseModel):
     revision:str=Field(min_length=1,max_length=200)
     start:float=Field(default=0,ge=0,strict=True)
     end:float|None=Field(default=None,gt=0,strict=True)
+    profile:Literal['economy','standard','expanded']|None=None
 
 class Chunk(BaseModel):
     model_config=ConfigDict(extra='forbid',hide_input_in_errors=True)
@@ -37,9 +43,17 @@ class AvailabilityReceipt(BaseModel):
     model_config=ConfigDict(extra='forbid')
     state:str=Field(pattern=r'^(local|cloud|unknown)$')
 
+class FailureDetails(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    source_limit_bytes:int|None=Field(default=None,ge=0)
+    observed_source_bytes:int|None=Field(default=None,ge=0)
+    available_disk_bytes:int|None=Field(default=None,ge=0)
+    required_disk_bytes:int|None=Field(default=None,ge=0)
+
 class FailureReceipt(BaseModel):
     model_config=ConfigDict(extra='forbid')
     reason:str=Field(default='unavailable',max_length=100,pattern=r'^[a-z0-9_:-]+$')
+    details:FailureDetails|None=None
 
 @dataclass
 class Session:
@@ -69,6 +83,11 @@ class Session:
     created:float=field(default_factory=time.monotonic)
     source_bytes:int=0
     preview_size:int=0
+    profile:str|None=None
+    cache_key:tuple|None=None
+    flight_key:tuple|None=None
+    cancel:object=field(default_factory=threading.Event)
+    ready_size:int=0
 
 class BrowserPreviews:
     def __init__(self,runtime,native=None):
@@ -78,10 +97,19 @@ class BrowserPreviews:
         self.sessions={}
         self.workers={}
         self.probes={}
+        self.cache=PreviewCache()
+        self.encoder=ProxyEncoder()
+        self.flights={}
     def remove(self,key):
         with self.lock:
             s=self.sessions.pop(key,None)
             if s:
+                if s.cache_key:self.cache.release(s.cache_key)
+                if s.flight_key and self.flights.get(s.flight_key)==key:
+                    self.flights.pop(s.flight_key,None);s.cancel.set()
+                    for other in self.sessions.values():
+                        if other.flight_key==s.flight_key:
+                            other.state='unavailable';other.failure_reason='cancelled'
                 if s.acquisition:
                     try:
                         if s.interactive and s.state!='ready':
@@ -111,7 +139,8 @@ class BrowserPreviews:
                 'start':s.start,'end':s.end,'source_duration':s.duration,
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
-                'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason,'admission':s.admission}
+                'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason,'admission':s.admission,'profile':s.profile,
+                'preview_bytes':self.size(s) if s.state=='ready' else 0,'cache_state':'server_cached' if s.cache_key else 'uncached'}
     def open(self,b,*,local_only=False,interactive=False,max_bytes=MAX_BYTES):
         if type(max_bytes) is not int or not 0<max_bytes<=MAX_BYTES:
             raise ValueError('Invalid preview byte limit')
@@ -132,6 +161,16 @@ class BrowserPreviews:
             s.local_only=local_only
             s.interactive=interactive
             s.max_bytes=max_bytes
+            s.profile=b.profile
+            if s.profile:
+                ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
+                hit=self.cache.acquire(ck)
+                if hit:
+                    s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready'
+                elif ck in self.flights:
+                    s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
+                else:
+                    s.flight_key=ck;self.flights[ck]=key
             service=getattr(self.native,'acquisition',None)
             if interactive:s.policy_managed=True
             elif service and not local_only:
@@ -203,7 +242,7 @@ class BrowserPreviews:
                 if s.state!='queued':continue
                 s.state='claimed'
                 return {'job':{'session_id':key,'asset_id':s.asset_id,'revision':s.revision,'local_identifier':s.local_id,
-                        'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'preview_limit':s.max_bytes,'network_allowed':s.network_allowed,'acquisition':s.acquisition}}
+                        'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'preview_limit':s.max_bytes,'representation_profile':s.profile,'network_allowed':s.network_allowed,'acquisition':s.acquisition}}
             now=time.monotonic()
             if any(p['agent']==agent and p['state']=='checking' and now-p['claimed']<=20
                    for p in self.probes.values()):return {'job':None}
@@ -231,10 +270,48 @@ class BrowserPreviews:
             if b.final:
                 if len(s.data)<24 or s.data[4:8]!=b'ftyp':
                     self.remove(key);raise HTTPException(422,'Invalid MP4 preview')
-                s.state='ready'
-                s.phase='ready'
-                s.phase_times['ready']=round((time.monotonic()-s.created)*1000,1)
+                size=len(s.data)
+                if s.profile:
+                    raw=bytes(s.data);s.data.clear()
+                    s.state='preparing_proxy';s.phase='preparing_preview'
+                    threading.Thread(target=self.prepare_proxy,args=(key,raw),daemon=True).start()
+                else:
+                    s.state='ready';s.phase='ready'
+                    s.phase_times['ready']=round((time.monotonic()-s.created)*1000,1)
+                return {'state':s.state,'offset':size}
             return {'state':s.state,'offset':len(s.data)}
+    def size(self,s):
+        return s.ready_size if s.cache_key else len(s.data)
+    def read(self,s,offset,length):
+        if s.cache_key:return self.cache.read_range(s.cache_key,offset,length)
+        return bytes(s.data[offset:offset+length]),len(s.data)
+    def prepare_proxy(self,key,raw):
+        with self.lock:
+            s=self.sessions.get(key)
+            if not s or not s.flight_key:return
+            ck=s.flight_key;profile=s.profile;cancel=s.cancel;duration=s.end-s.start
+        data=None;reason=''
+        try:
+            data=self.encoder.encode(raw,profile,0,duration,cancel)
+        except ProxyFailure as exc:reason=str(exc)
+        except (OSError,ValueError):reason='encoder_failed'
+        with self.lock:
+            if self.flights.get(ck)!=key:return
+            self.flights.pop(ck,None)
+            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end):
+                # A concurrent publisher may already have supplied the same representation.
+                with self.cache.lock:
+                    exists=ck in self.cache.entries
+                if not exists:reason='cache_capacity'
+            for current in self.sessions.values():
+                if current.flight_key!=ck:continue
+                current.flight_key=None
+                hit=self.cache.acquire(ck) if data and not cancel.is_set() and not reason else None
+                if hit:
+                    current.cache_key=ck;current.ready_size=hit[0];current.state='ready';current.phase='ready'
+                    current.phase_times['ready']=round((time.monotonic()-current.created)*1000,1)
+                else:
+                    current.state='unavailable';current.failure_reason=reason or 'cancelled'
     def revoke(self,agent):
         with self.lock:
             self.workers.pop(agent,None)
@@ -282,19 +359,20 @@ class BrowserPreviews:
             s.expiry=time.monotonic()+TTL
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
             return self.view(s)
-    def fail(self,agent,key,reason='unavailable'):
+    def fail(self,agent,key,reason='unavailable',details=None):
         with self.lock:
             s=self.get(key,agent)
             if s.state!='claimed':raise HTTPException(409,'Preview no longer claimed')
             if s.interactive and s.acquisition:
                 self.native.acquisition.finish(s.agent,s.acquisition['id'],0,'failed')
+            if details:s.admission={**(s.admission or {}),**details}
             s.data.clear();s.state='unavailable';s.failure_reason=reason
             return self.view(s)
     def video(self,key,req):
         with self.lock:
             s=self.get(key)
             if s.state!='ready':raise HTTPException(409,'Preview not ready')
-            length=len(s.data);lo=0;hi=length-1;status=200
+            length=self.size(s);lo=0;hi=length-1;status=200
             headers={**HEADERS,'Accept-Ranges':'bytes'}
             r=req.headers.get('range')
             if r:
@@ -308,7 +386,8 @@ class BrowserPreviews:
                     return Response(status_code=416,headers={**headers,'Content-Range':f'bytes */{length}'})
                 headers['Content-Range']=f'bytes {lo}-{hi}/{length}';status=206
             headers['Content-Length']=str(hi-lo+1)
-            return Response(b'' if req.method=='HEAD' else bytes(memoryview(s.data)[lo:hi+1]),status_code=status,media_type='video/mp4',headers=headers)
+            data=b'' if req.method=='HEAD' else self.read(s,lo,hi-lo+1)[0]
+            return Response(data,status_code=status,media_type='video/mp4',headers=headers)
 
 def install(app,native,require_auth):
     broker=BrowserPreviews(native.r,native)
@@ -350,4 +429,5 @@ def install(app,native,require_auth):
         return broker.network_required(native.authenticate(req),key)
     @app.post('/api/media/agent/browser-previews/{key}/fail')
     def fail(req:Request,key:str,b:FailureReceipt|None=None):
-        return broker.fail(native.authenticate(req),key,b.reason if b else 'unavailable')
+        return broker.fail(native.authenticate(req),key,b.reason if b else 'unavailable',
+                           b.details.model_dump(exclude_none=True) if b and b.details else None)
