@@ -1,0 +1,752 @@
+{
+  "schema": 1,
+  "revision": "9592b6cbe26de0529a36351774acef99a83bb2b1",
+  "worktree_dirty": true,
+  "benchmark_sha256": "d6b5a08e844c6e8bddc544c058aa811f517ca2cc5a8a64422bc53c34052f1d6c",
+  "machine": {
+    "system": "Darwin",
+    "release": "24.6.0",
+    "architecture": "arm64",
+    "logical_cpus": 8
+  },
+  "encoder_sha256": "fb439437c255ef218aad304d8a952869c026f468221d75a7635228c1b6f4c4a5",
+  "ffmpeg": "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers",
+  "normalization": "480px long edge, encoded frame rate, yuv420p limited, bicubic; monotonic nearest luma frame matching; vmaf_v0.6.1; SDR only",
+  "limits": "3s, sequential, 1GiB source cap, bounded proxy output; CLI decode timings are not UI presentation",
+  "unsupported": [
+    "human text/motion/color/audio assessment",
+    "device playback and audio sync",
+    "HDR tone mapping",
+    "per-job peak RSS (cumulative child high-water only)",
+    "motion fidelity (frame matching can conceal cadence loss)"
+  ],
+  "cases": [
+    {
+      "category": "sample-01",
+      "status": "measured",
+      "reference": "derived_expanded",
+      "source_revision_hash": "be77d5dce18f6c1aee770895225e614733bff729791b6e26d60be5e12b3460d2",
+      "duration_seconds": 2.933333,
+      "source_geometry": [
+        540,
+        960
+      ],
+      "source_fps": "30/1",
+      "source_codec": "h264",
+      "color": {
+        "color_space": "bt709",
+        "color_transfer": "bt709",
+        "color_primaries": "bt709",
+        "color_range": "tv"
+      },
+      "rotation": 0,
+      "display_geometry": [
+        270,
+        480
+      ],
+      "variants": [
+        {
+          "variant": "baseline_economy",
+          "status": "ok",
+          "bytes": 111682,
+          "effective_kbps": 304.59,
+          "encode_ms_p50": 224.1,
+          "encode_samples_ms": [
+            232.7740411274135,
+            224.12508400157094,
+            223.5745000652969
+          ],
+          "child_cpu_ms_p50": 387.3,
+          "decode_ms": 69.4,
+          "first_frame_decode_ms": 56.5,
+          "seek_decode_ms": 57.8,
+          "quality": {
+            "vmaf": 87.320065,
+            "ssim": 0.924815,
+            "psnr": 32.873058,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 71,
+            "source_frames": 88,
+            "encoded_frames": 71
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            202,
+            360
+          ],
+          "fps": "24/1",
+          "peak_child_rss_highwater": 55099392
+        },
+        {
+          "variant": "baseline_standard",
+          "status": "ok",
+          "bytes": 205082,
+          "effective_kbps": 559.31,
+          "encode_ms_p50": 231.2,
+          "encode_samples_ms": [
+            231.05491697788239,
+            231.177750043571,
+            231.56674997881055
+          ],
+          "child_cpu_ms_p50": 459.0,
+          "decode_ms": 81.8,
+          "first_frame_decode_ms": 55.6,
+          "seek_decode_ms": 58.0,
+          "quality": {
+            "vmaf": 96.460243,
+            "ssim": 0.963987,
+            "psnr": 36.734316,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 71,
+            "source_frames": 88,
+            "encoded_frames": 71
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            270,
+            480
+          ],
+          "fps": "24/1",
+          "peak_child_rss_highwater": 56508416
+        },
+        {
+          "variant": "baseline_expanded",
+          "status": "ok",
+          "bytes": 574247,
+          "effective_kbps": 1566.13,
+          "encode_ms_p50": 399.4,
+          "encode_samples_ms": [
+            387.04091706313193,
+            399.41333304159343,
+            407.7263749204576
+          ],
+          "child_cpu_ms_p50": 961.2,
+          "decode_ms": 160.0,
+          "first_frame_decode_ms": 65.5,
+          "seek_decode_ms": 74.4,
+          "quality": {
+            "vmaf": 99.291851,
+            "ssim": 0.991768,
+            "psnr": 43.70944,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 88,
+            "source_frames": 88,
+            "encoded_frames": 88
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            540,
+            960
+          ],
+          "fps": "30/1",
+          "peak_child_rss_highwater": 104529920
+        },
+        {
+          "variant": "x264_fast",
+          "status": "ok",
+          "bytes": 208209,
+          "effective_kbps": 567.84,
+          "encode_ms_p50": 283.8,
+          "encode_samples_ms": [
+            283.76700007356703,
+            283.64133299328387,
+            294.42870803177357
+          ],
+          "child_cpu_ms_p50": 613.1,
+          "decode_ms": 85.5,
+          "first_frame_decode_ms": 58.7,
+          "seek_decode_ms": 60.6,
+          "quality": {
+            "vmaf": 98.099684,
+            "ssim": 0.968609,
+            "psnr": 37.51201,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 71,
+            "source_frames": 88,
+            "encoded_frames": 71
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            270,
+            480
+          ],
+          "fps": "24/1",
+          "peak_child_rss_highwater": 104529920
+        },
+        {
+          "variant": "x264_crf23",
+          "status": "ok",
+          "bytes": 266361,
+          "effective_kbps": 726.44,
+          "encode_ms_p50": 194.6,
+          "encode_samples_ms": [
+            194.59449988789856,
+            188.39679192751646,
+            196.33195782080293
+          ],
+          "child_cpu_ms_p50": 494.0,
+          "decode_ms": 90.9,
+          "first_frame_decode_ms": 59.9,
+          "seek_decode_ms": 60.7,
+          "quality": {
+            "vmaf": 98.402326,
+            "ssim": 0.973625,
+            "psnr": 38.636314,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 71,
+            "source_frames": 88,
+            "encoded_frames": 71
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            270,
+            480
+          ],
+          "fps": "24/1",
+          "peak_child_rss_highwater": 104529920
+        },
+        {
+          "variant": "x264_crf26",
+          "status": "ok",
+          "bytes": 192505,
+          "effective_kbps": 525.01,
+          "encode_ms_p50": 175.4,
+          "encode_samples_ms": [
+            175.63483281992376,
+            175.4197080153972,
+            173.78712492063642
+          ],
+          "child_cpu_ms_p50": 401.2,
+          "decode_ms": 80.3,
+          "first_frame_decode_ms": 56.6,
+          "seek_decode_ms": 61.6,
+          "quality": {
+            "vmaf": 97.170263,
+            "ssim": 0.962465,
+            "psnr": 36.670256,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 71,
+            "source_frames": 88,
+            "encoded_frames": 71
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            270,
+            480
+          ],
+          "fps": "24/1",
+          "peak_child_rss_highwater": 104529920
+        },
+        {
+          "variant": "x264_crf28",
+          "status": "ok",
+          "bytes": 157092,
+          "effective_kbps": 428.43,
+          "encode_ms_p50": 178.8,
+          "encode_samples_ms": [
+            181.04295805096626,
+            178.77916689030826,
+            177.26104194298387
+          ],
+          "child_cpu_ms_p50": 410.0,
+          "decode_ms": 76.3,
+          "first_frame_decode_ms": 56.3,
+          "seek_decode_ms": 57.5,
+          "quality": {
+            "vmaf": 95.21775,
+            "ssim": 0.952506,
+            "psnr": 35.364192,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 71,
+            "source_frames": 88,
+            "encoded_frames": 71
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            270,
+            480
+          ],
+          "fps": "24/1",
+          "peak_child_rss_highwater": 104529920
+        },
+        {
+          "variant": "x264_18fps",
+          "status": "ok",
+          "bytes": 212979,
+          "effective_kbps": 580.85,
+          "encode_ms_p50": 176.7,
+          "encode_samples_ms": [
+            177.8680831193924,
+            176.70170799829066,
+            176.05233401991427
+          ],
+          "child_cpu_ms_p50": 380.6,
+          "decode_ms": 76.9,
+          "first_frame_decode_ms": 55.8,
+          "seek_decode_ms": 55.8,
+          "quality": {
+            "vmaf": 97.480673,
+            "ssim": 0.968948,
+            "psnr": 37.512234,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 53,
+            "source_frames": 88,
+            "encoded_frames": 53
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            270,
+            480
+          ],
+          "fps": "18/1",
+          "peak_child_rss_highwater": 104529920
+        },
+        {
+          "variant": "videotoolbox",
+          "status": "ok",
+          "bytes": 160407,
+          "effective_kbps": 437.47,
+          "encode_ms_p50": 331.9,
+          "encode_samples_ms": [
+            340.1067501399666,
+            331.8883329629898,
+            327.2749159950763
+          ],
+          "child_cpu_ms_p50": 336.0,
+          "decode_ms": 76.4,
+          "first_frame_decode_ms": 56.3,
+          "seek_decode_ms": 56.7,
+          "quality": {
+            "vmaf": 94.720717,
+            "ssim": 0.942032,
+            "psnr": 34.627575,
+            "alignment": "nearest_luma_monotonic",
+            "matched_frames": 71,
+            "source_frames": 88,
+            "encoded_frames": 71
+          },
+          "audio": [
+            {
+              "codec_name": "aac",
+              "start_time": "0.000000",
+              "duration": "2.901995",
+              "sample_rate": "44100"
+            }
+          ],
+          "geometry": [
+            270,
+            480
+          ],
+          "fps": "24/1",
+          "peak_child_rss_highwater": 104529920
+        }
+      ],
+      "pareto": [
+        "baseline_economy",
+        "baseline_expanded",
+        "x264_fast",
+        "x264_crf23",
+        "x264_crf26",
+        "x264_crf28",
+        "x264_18fps"
+      ],
+      "standard_comparison": {
+        "baseline_economy": {
+          "bytes_change_pct": -45.54,
+          "encode_change_pct": -3.07,
+          "vmaf_delta": -9.14,
+          "ssim_delta": -0.03917
+        },
+        "baseline_standard": {
+          "bytes_change_pct": 0.0,
+          "encode_change_pct": 0.0,
+          "vmaf_delta": 0.0,
+          "ssim_delta": 0.0
+        },
+        "baseline_expanded": {
+          "bytes_change_pct": 180.01,
+          "encode_change_pct": 72.75,
+          "vmaf_delta": 2.832,
+          "ssim_delta": 0.02778
+        },
+        "x264_fast": {
+          "bytes_change_pct": 1.52,
+          "encode_change_pct": 22.75,
+          "vmaf_delta": 1.639,
+          "ssim_delta": 0.00462
+        },
+        "x264_crf23": {
+          "bytes_change_pct": 29.88,
+          "encode_change_pct": -15.83,
+          "vmaf_delta": 1.942,
+          "ssim_delta": 0.00964
+        },
+        "x264_crf26": {
+          "bytes_change_pct": -6.13,
+          "encode_change_pct": -24.13,
+          "vmaf_delta": 0.71,
+          "ssim_delta": -0.00152
+        },
+        "x264_crf28": {
+          "bytes_change_pct": -23.4,
+          "encode_change_pct": -22.66,
+          "vmaf_delta": -1.242,
+          "ssim_delta": -0.01148
+        },
+        "x264_18fps": {
+          "bytes_change_pct": 3.85,
+          "encode_change_pct": -23.57,
+          "vmaf_delta": 1.02,
+          "ssim_delta": 0.00496
+        },
+        "videotoolbox": {
+          "bytes_change_pct": -21.78,
+          "encode_change_pct": 43.56,
+          "vmaf_delta": -1.74,
+          "ssim_delta": -0.02196
+        }
+      }
+    }
+  ],
+  "corpus_manifest": {
+    "classification": "one derived local reference; no original-reference measurements",
+    "requested_categories": [
+      "engineering",
+      "electronics",
+      "screen",
+      "portrait",
+      "landscape",
+      "motion",
+      "low_light",
+      "nature",
+      "speech",
+      "hdr",
+      "codec_diversity"
+    ],
+    "measured": [
+      {
+        "case": "sample-01",
+        "hints": [
+          "portrait"
+        ],
+        "reference": "derived_expanded",
+        "provenance": "bounded local-only native preview, re-encoded as Expanded; not an original",
+        "semantic_categories_verified": false
+      }
+    ],
+    "unmeasured": "All other requested categories and original-source references remain unqualified.",
+    "photo_probe": {
+      "attempted": 52,
+      "network_required": 52,
+      "network_enabled": false,
+      "selection": "metadata hints from locally observed, authorized assets; not proof of original residency"
+    },
+    "additional_local_resolution": {
+      "successful_derived": 1,
+      "other_candidates_unavailable": 5,
+      "cloud_retrievals": 0
+    }
+  },
+  "qualification": {
+    "profile_changes": false,
+    "production_activation": false,
+    "python_focused": {
+      "passed": 40,
+      "includes": "QoE, Chromium adapter, MCP and shared proxy"
+    },
+    "swift": {
+      "passed": 26
+    },
+    "native_proxy_observation": {
+      "cold_ready_ms": 4089.0,
+      "warm_ready_ms": 1.9,
+      "scope": "isolated signed agent and bridge; local-only Expanded preview; not first frame"
+    },
+    "stress": {
+      "schema": 1,
+      "source": "synthetic",
+      "sources": 256,
+      "timeout_seconds": 120,
+      "timed_out": true,
+      "exit_code": null,
+      "elapsed_seconds": 120.0,
+      "progress": [
+        {
+          "seconds": 0.0,
+          "commands": {}
+        },
+        {
+          "seconds": 15.0,
+          "commands": {
+            "checked_probe_started": 26,
+            "checked_probe_completed": 26,
+            "checked_encode_started": 13,
+            "checked_encode_completed": 13,
+            "checked_other_started": 112,
+            "checked_other_completed": 111,
+            "capture_copy_started": 12,
+            "capture_copy_completed": 12,
+            "capture_other_started": 12,
+            "capture_other_completed": 12
+          }
+        },
+        {
+          "seconds": 30.0,
+          "commands": {
+            "checked_probe_started": 53,
+            "checked_probe_completed": 53,
+            "checked_encode_started": 27,
+            "checked_encode_completed": 26,
+            "checked_other_started": 234,
+            "checked_other_completed": 234,
+            "capture_copy_started": 26,
+            "capture_copy_completed": 26,
+            "capture_other_started": 26,
+            "capture_other_completed": 26
+          }
+        },
+        {
+          "seconds": 45.0,
+          "commands": {
+            "checked_probe_started": 80,
+            "checked_probe_completed": 80,
+            "checked_encode_started": 40,
+            "checked_encode_completed": 40,
+            "checked_other_started": 357,
+            "checked_other_completed": 356,
+            "capture_copy_started": 39,
+            "capture_copy_completed": 39,
+            "capture_other_started": 39,
+            "capture_other_completed": 39
+          }
+        },
+        {
+          "seconds": 60.0,
+          "commands": {
+            "checked_probe_started": 107,
+            "checked_probe_completed": 107,
+            "checked_encode_started": 54,
+            "checked_encode_completed": 53,
+            "checked_other_started": 477,
+            "checked_other_completed": 477,
+            "capture_copy_started": 53,
+            "capture_copy_completed": 53,
+            "capture_other_started": 53,
+            "capture_other_completed": 53
+          }
+        },
+        {
+          "seconds": 75.0,
+          "commands": {
+            "checked_probe_started": 134,
+            "checked_probe_completed": 134,
+            "checked_encode_started": 67,
+            "checked_encode_completed": 67,
+            "checked_other_started": 600,
+            "checked_other_completed": 600,
+            "capture_copy_started": 67,
+            "capture_copy_completed": 67,
+            "capture_other_started": 67,
+            "capture_other_completed": 66
+          }
+        },
+        {
+          "seconds": 90.1,
+          "commands": {
+            "checked_probe_started": 161,
+            "checked_probe_completed": 161,
+            "checked_encode_started": 81,
+            "checked_encode_completed": 80,
+            "checked_other_started": 720,
+            "checked_other_completed": 720,
+            "capture_copy_started": 80,
+            "capture_copy_completed": 80,
+            "capture_other_started": 80,
+            "capture_other_completed": 80
+          }
+        },
+        {
+          "seconds": 105.1,
+          "commands": {
+            "checked_probe_started": 188,
+            "checked_probe_completed": 188,
+            "checked_encode_started": 94,
+            "checked_encode_completed": 94,
+            "checked_other_started": 845,
+            "checked_other_completed": 844,
+            "capture_copy_started": 94,
+            "capture_copy_completed": 94,
+            "capture_other_started": 94,
+            "capture_other_completed": 94
+          }
+        }
+      ],
+      "child_cpu_seconds": 169.7
+    },
+    "open_gates": [
+      "representative original-reference corpus",
+      "human visual/audio and HDR review",
+      "256-source stress completion",
+      "production indexing and Handoff workload attribution",
+      "authorized cloud acquisition when budget permits",
+      "actual ChatGPT iOS acceptance",
+      "native Companion UI first-frame and production path qualification"
+    ],
+    "playback_observations": {
+      "web": {
+        "scope": "candidate five-workspace HTML, read-only production search, isolated local-only preview broker, headless Chromium",
+        "first_presented_frame_ms_observed": [
+          7613.2,
+          1530.3
+        ],
+        "dimensions": [
+          270,
+          480
+        ],
+        "seek_replay": {
+          "play_promise_ms": 0.6000001430511475,
+          "ready": true
+        },
+        "comparison": "Unpaired observations; cache and scheduling conditions not controlled."
+      },
+      "mcp": {
+        "scope": "registered MCP tools and candidate HTML in simulated Chromium host, isolated local-only broker",
+        "first_frame_ms": 2097.6,
+        "replay_ms": 72.7,
+        "replay_new_chunks": 0,
+        "calls": {
+          "footage_poster": 2,
+          "footage_preview_open": 1,
+          "footage_qoe": 4,
+          "footage_preview_status": 3,
+          "footage_preview_chunk": 2,
+          "footage_preview_metrics": 7,
+          "footage_preview_close": 1
+        }
+      },
+      "native": {
+        "seek_to_decoded_frame_ms": 151.722333,
+        "width": 540,
+        "measurement": "AVPlayerItemVideoOutput; not presentation",
+        "height": 960,
+        "first_decoded_frame_ms": 251.534625,
+        "scope": "standalone AVFoundation diagnostic on derived Expanded proxy; not Companion UI presentation"
+      }
+    },
+    "workload_observation": {
+      "production_analysis_running": 0,
+      "active_native_leases": 11,
+      "handoff_unfinished_jobs": 0,
+      "scope": "single read-only observation; no matched indexing or Handoff contention benchmark"
+    },
+    "workspace_browser": {
+      "passed": 7,
+      "scope": "responsive navigation, home, inline playback and editor scrubbing"
+    }
+  },
+  "quality_worklist": [
+    {
+      "id": "qoe03-original-reference",
+      "status": "needs_evidence",
+      "baseline_revision": "9592b6cbe26de0529a36351774acef99a83bb2b1",
+      "deficiency": "No original-reference corpus; one derived portrait sample cannot justify profile changes.",
+      "proposal": "Collect authorized local originals across the manifest categories; compare CRF 26 against Standard using identical clips.",
+      "reproduce": "python tools/qoe_rd_benchmark.py --bindings PRIVATE_BINDINGS --limit 4 --repeats 3",
+      "expected_objective": "Reduce bytes or encode time without material visual, motion, audio or compatibility regression.",
+      "constraints": [
+        "local-only acquisition",
+        "no quota or production profile changes",
+        "bounded sequential jobs"
+      ],
+      "regression_criteria": [
+        "review VMAF and SSIM together",
+        "verify text, motion, color, audio and orientation",
+        "retain playback and cache gates"
+      ],
+      "evidence": "sample-01 is derived; see standard_comparison.x264_crf26",
+      "release_gate": "matched original references and separate production approval"
+    },
+    {
+      "id": "qoe03-stress-duration",
+      "status": "measured_timeout",
+      "baseline_revision": "9592b6cbe26de0529a36351774acef99a83bb2b1",
+      "deficiency": "256-source synthetic render did not finish within 120s; 94 picture encodes had completed at 105s.",
+      "proposal": "Profile repeated per-segment process launches and assess bounded batching without changing fidelity checks.",
+      "reproduce": "python tools/qoe_stress_profile.py --timeout 120",
+      "expected_objective": "Explain tail runtime and complete the unchanged 256-source assertions within an agreed bound.",
+      "constraints": [
+        "synthetic local fixtures only",
+        "bounded process group",
+        "preserve resource and fidelity assertions"
+      ],
+      "regression_criteria": [
+        "no scratch or decoder-context budget regression",
+        "complete output fidelity checks"
+      ],
+      "release_gate": "full stress completion required"
+    }
+  ],
+  "runtime_reconciliation": {
+    "running_image": "sha256:faec66c106c1869121524ecf3577db213e63c1148f9e60b8a42ebfc86e53d2e2",
+    "image_tag": "playback-recovery-1f8aca8",
+    "oci_revision": "c079d36379c2dea9540fcd9432eb90dd3283683a",
+    "source_comparison": "Running mcp_footage.py and browser_previews.py match 1f8aca8; server.py differs by one CORS middleware line. Image label and tag differ.",
+    "production_modified": false
+  }
+}

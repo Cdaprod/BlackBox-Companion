@@ -1979,6 +1979,7 @@ struct LibraryBrowser: View {
     }
 }
 
+#if !COMPANION_QOE_REFERENCE_PROBE
 @main struct PhotosProbeApp: App {
     @AppStorage("collectVideoLocations") private var collectVideoLocations=false
     @AppStorage("automaticCloudHydration") private var automaticCloudHydration=false
@@ -2027,6 +2028,7 @@ struct LibraryBrowser: View {
         }
     }
 }
+#endif
 import AVKit
 struct NativePlayer: NSViewRepresentable {
     let player: AVPlayer
