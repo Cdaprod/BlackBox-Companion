@@ -190,9 +190,19 @@ class ProxyEncoder:
                     raise ProxyFailure("encoder_unavailable") from exc
                 try:
                     encoding=time.monotonic()
-                    while proc.poll() is None:
-                        if cancel.wait(.05) or time.monotonic()>=deadline:
+                    # Wake on process exit instead of adding up to 50 ms to
+                    # every short encode. The single encoder slot bounds waiters.
+                    finished=threading.Event()
+                    def reap():
+                        try:proc.wait()
+                        finally:finished.set()
+                    waiter=threading.Thread(target=reap,daemon=True)
+                    waiter.start()
+                    while not finished.wait(.05):
+                        if cancel.is_set() or time.monotonic()>=deadline:
                             raise ProxyFailure("cancelled" if cancel.is_set() else "encoder_timeout")
+                    if cancel.is_set():
+                        raise ProxyFailure("cancelled")
                     if proc.returncode:
                         raise ProxyFailure("encoder_failed")
                     mark('proxy_encoding_ms',encoding)

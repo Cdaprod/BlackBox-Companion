@@ -1,0 +1,1304 @@
+{
+  "schema": 1,
+  "revision": "ecaa0ed909e211445f098afd5d97d6a6b45995fd",
+  "platform": "macOS-15.7.3-arm64-arm-64bit-Mach-O",
+  "cpu_count": 8,
+  "baseline_ref": "ecaa0ed",
+  "source_sha256": "dae0b5209c89b9c5c73e09e07b1ede151410cc7a7af9b478b7cc4ba226c88013",
+  "repeats": 5,
+  "source_kind": "synthetic",
+  "endpoint": "proxy encode and cache only; no PhotoKit or browser",
+  "workload_notes": "render_load is one bounded FFmpeg process; other system workloads uncontrolled",
+  "elapsed_s": 41.13,
+  "working_tree_dirty": true,
+  "encoder_sha256": "fb439437c255ef218aad304d8a952869c026f468221d75a7635228c1b6f4c4a5",
+  "child_cpu_percent": 54.9,
+  "self_peak_rss_platform_units": 21921792,
+  "child_io_blocks": {
+    "input": 0,
+    "output": 0
+  },
+  "system_vm_delta": {
+    "Decompressions": 567438,
+    "Compressions": 579884,
+    "Pageouts": 240,
+    "Swapouts": 0
+  },
+  "child_cpu_s": 22.58,
+  "child_peak_rss_platform_units": 60030976,
+  "results": {
+    "baseline": {
+      "idle": {
+        "samples": [
+          {
+            "elapsed_ms": 175.13,
+            "bytes": 157514,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 120.2,
+            "proxy_validation_ms": 52.8
+          },
+          {
+            "elapsed_ms": 223.18,
+            "bytes": 157675,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 167.3,
+            "proxy_validation_ms": 53.8
+          },
+          {
+            "elapsed_ms": 169.88,
+            "bytes": 157607,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 114.9,
+            "proxy_validation_ms": 52.9
+          },
+          {
+            "elapsed_ms": 173.82,
+            "bytes": 157657,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.4,
+            "proxy_encoding_ms": 120.2,
+            "proxy_validation_ms": 51.6
+          },
+          {
+            "elapsed_ms": 225.79,
+            "bytes": 157769,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 170.8,
+            "proxy_validation_ms": 52.9
+          }
+        ],
+        "metrics": {
+          "elapsed_ms": {
+            "n": 5,
+            "p50": 175.13,
+            "p95": 225.79
+          },
+          "encoder_queue_ms": {
+            "n": 5,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 5,
+            "p50": 120.2,
+            "p95": 170.8
+          },
+          "proxy_validation_ms": {
+            "n": 5,
+            "p50": 52.9,
+            "p95": 53.8
+          },
+          "bytes": {
+            "n": 5,
+            "p50": 157657,
+            "p95": 157769
+          }
+        }
+      },
+      "concurrent_proxy": {
+        "samples": [
+          {
+            "elapsed_ms": 505.26,
+            "bytes": 157791,
+            "encoder_queue_ms": 331.7,
+            "ffmpeg_start_ms": 1.4,
+            "proxy_encoding_ms": 118.6,
+            "proxy_validation_ms": 52.6
+          },
+          {
+            "elapsed_ms": 331.65,
+            "bytes": 157891,
+            "encoder_queue_ms": 162.5,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 114.0,
+            "proxy_validation_ms": 52.2
+          },
+          {
+            "elapsed_ms": 162.46,
+            "bytes": 157848,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 109.3,
+            "proxy_validation_ms": 50.9
+          },
+          {
+            "elapsed_ms": 397.74,
+            "bytes": 157906,
+            "encoder_queue_ms": 174.6,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 166.6,
+            "proxy_validation_ms": 54.6
+          },
+          {
+            "elapsed_ms": 617.86,
+            "bytes": 157964,
+            "encoder_queue_ms": 397.8,
+            "ffmpeg_start_ms": 1.4,
+            "proxy_encoding_ms": 160.5,
+            "proxy_validation_ms": 57.0
+          },
+          {
+            "elapsed_ms": 174.57,
+            "bytes": 157633,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.4,
+            "proxy_encoding_ms": 120.3,
+            "proxy_validation_ms": 52.2
+          },
+          {
+            "elapsed_ms": 615.63,
+            "bytes": 157889,
+            "encoder_queue_ms": 387.7,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 159.7,
+            "proxy_validation_ms": 66.0
+          },
+          {
+            "elapsed_ms": 387.6,
+            "bytes": 157888,
+            "encoder_queue_ms": 162.2,
+            "ffmpeg_start_ms": 1.4,
+            "proxy_encoding_ms": 172.1,
+            "proxy_validation_ms": 51.1
+          },
+          {
+            "elapsed_ms": 162.31,
+            "bytes": 157698,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 106.7,
+            "proxy_validation_ms": 53.2
+          },
+          {
+            "elapsed_ms": 436.52,
+            "bytes": 157808,
+            "encoder_queue_ms": 216.7,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 166.4,
+            "proxy_validation_ms": 51.7
+          },
+          {
+            "elapsed_ms": 606.57,
+            "bytes": 157426,
+            "encoder_queue_ms": 436.6,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 119.1,
+            "proxy_validation_ms": 48.6
+          },
+          {
+            "elapsed_ms": 216.79,
+            "bytes": 157931,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 160.6,
+            "proxy_validation_ms": 54.2
+          },
+          {
+            "elapsed_ms": 385.91,
+            "bytes": 157612,
+            "encoder_queue_ms": 222.7,
+            "ffmpeg_start_ms": 1.4,
+            "proxy_encoding_ms": 110.4,
+            "proxy_validation_ms": 50.4
+          },
+          {
+            "elapsed_ms": 556.98,
+            "bytes": 157660,
+            "encoder_queue_ms": 386.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 120.2,
+            "proxy_validation_ms": 48.6
+          },
+          {
+            "elapsed_ms": 222.7,
+            "bytes": 157555,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 168.8,
+            "proxy_validation_ms": 51.8
+          }
+        ],
+        "metrics": {
+          "elapsed_ms": {
+            "n": 15,
+            "p50": 387.6,
+            "p95": 617.86
+          },
+          "encoder_queue_ms": {
+            "n": 15,
+            "p50": 174.6,
+            "p95": 436.6
+          },
+          "proxy_encoding_ms": {
+            "n": 15,
+            "p50": 120.3,
+            "p95": 172.1
+          },
+          "proxy_validation_ms": {
+            "n": 15,
+            "p50": 52.2,
+            "p95": 66.0
+          },
+          "bytes": {
+            "n": 15,
+            "p50": 157808,
+            "p95": 157964
+          }
+        }
+      },
+      "render_load": {
+        "samples": [
+          {
+            "elapsed_ms": 221.43,
+            "bytes": 158025,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.8,
+            "proxy_encoding_ms": 167.0,
+            "proxy_validation_ms": 51.6
+          },
+          {
+            "elapsed_ms": 234.68,
+            "bytes": 157536,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.9,
+            "proxy_encoding_ms": 176.7,
+            "proxy_validation_ms": 54.9
+          },
+          {
+            "elapsed_ms": 231.64,
+            "bytes": 157607,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.4,
+            "proxy_encoding_ms": 170.2,
+            "proxy_validation_ms": 59.0
+          },
+          {
+            "elapsed_ms": 178.92,
+            "bytes": 157833,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 120.5,
+            "proxy_validation_ms": 56.0
+          },
+          {
+            "elapsed_ms": 178.72,
+            "bytes": 157821,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 0.9,
+            "proxy_encoding_ms": 123.2,
+            "proxy_validation_ms": 53.9
+          }
+        ],
+        "metrics": {
+          "elapsed_ms": {
+            "n": 5,
+            "p50": 221.43,
+            "p95": 234.68
+          },
+          "encoder_queue_ms": {
+            "n": 5,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 5,
+            "p50": 167.0,
+            "p95": 176.7
+          },
+          "proxy_validation_ms": {
+            "n": 5,
+            "p50": 54.9,
+            "p95": 59.0
+          },
+          "bytes": {
+            "n": 5,
+            "p50": 157821,
+            "p95": 158025
+          }
+        }
+      },
+      "cache_lookup_ms": {
+        "samples": [
+          0.099,
+          0.085,
+          0.081,
+          0.077,
+          0.083,
+          0.075,
+          0.077,
+          0.082,
+          0.076,
+          0.079,
+          0.112,
+          0.078,
+          0.077,
+          0.077,
+          0.077,
+          0.076,
+          0.076,
+          0.076,
+          0.076,
+          0.076,
+          0.119,
+          0.079,
+          0.077,
+          0.077,
+          0.077,
+          0.073,
+          0.073,
+          0.074,
+          0.074,
+          0.073,
+          0.105,
+          0.078,
+          0.077,
+          0.077,
+          0.077,
+          0.077,
+          0.079,
+          0.106,
+          0.134,
+          0.079,
+          0.112,
+          0.075,
+          0.074,
+          0.073,
+          0.073,
+          0.073,
+          0.074,
+          0.075,
+          0.079,
+          0.117
+        ],
+        "n": 50,
+        "p50": 0.077,
+        "p95": 0.117
+      }
+    },
+    "candidate": {
+      "idle": {
+        "samples": [
+          {
+            "elapsed_ms": 171.47,
+            "bytes": 157595,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 117.7,
+            "proxy_validation_ms": 51.6
+          },
+          {
+            "elapsed_ms": 164.49,
+            "bytes": 157665,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 110.4,
+            "proxy_validation_ms": 51.9
+          },
+          {
+            "elapsed_ms": 165.22,
+            "bytes": 157913,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 111.0,
+            "proxy_validation_ms": 52.0
+          },
+          {
+            "elapsed_ms": 160.82,
+            "bytes": 157787,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 107.9,
+            "proxy_validation_ms": 51.1
+          },
+          {
+            "elapsed_ms": 151.63,
+            "bytes": 157753,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 98.5,
+            "proxy_validation_ms": 51.3
+          }
+        ],
+        "metrics": {
+          "elapsed_ms": {
+            "n": 5,
+            "p50": 164.49,
+            "p95": 171.47
+          },
+          "encoder_queue_ms": {
+            "n": 5,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 5,
+            "p50": 110.4,
+            "p95": 117.7
+          },
+          "proxy_validation_ms": {
+            "n": 5,
+            "p50": 51.6,
+            "p95": 52.0
+          },
+          "bytes": {
+            "n": 5,
+            "p50": 157753,
+            "p95": 157913
+          }
+        }
+      },
+      "concurrent_proxy": {
+        "samples": [
+          {
+            "elapsed_ms": 577.38,
+            "bytes": 157699,
+            "encoder_queue_ms": 396.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 124.9,
+            "proxy_validation_ms": 54.2
+          },
+          {
+            "elapsed_ms": 396.06,
+            "bytes": 157707,
+            "encoder_queue_ms": 169.5,
+            "ffmpeg_start_ms": 1.5,
+            "proxy_encoding_ms": 166.2,
+            "proxy_validation_ms": 58.1
+          },
+          {
+            "elapsed_ms": 169.47,
+            "bytes": 157631,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 114.2,
+            "proxy_validation_ms": 53.0
+          },
+          {
+            "elapsed_ms": 518.55,
+            "bytes": 157757,
+            "encoder_queue_ms": 339.9,
+            "ffmpeg_start_ms": 1.5,
+            "proxy_encoding_ms": 123.1,
+            "proxy_validation_ms": 51.7
+          },
+          {
+            "elapsed_ms": 339.91,
+            "bytes": 157910,
+            "encoder_queue_ms": 164.6,
+            "ffmpeg_start_ms": 1.6,
+            "proxy_encoding_ms": 120.0,
+            "proxy_validation_ms": 52.6
+          },
+          {
+            "elapsed_ms": 164.61,
+            "bytes": 157933,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.5,
+            "proxy_encoding_ms": 110.4,
+            "proxy_validation_ms": 51.9
+          },
+          {
+            "elapsed_ms": 502.15,
+            "bytes": 157778,
+            "encoder_queue_ms": 329.4,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 119.2,
+            "proxy_validation_ms": 51.6
+          },
+          {
+            "elapsed_ms": 329.42,
+            "bytes": 157467,
+            "encoder_queue_ms": 173.3,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 103.8,
+            "proxy_validation_ms": 50.1
+          },
+          {
+            "elapsed_ms": 173.34,
+            "bytes": 157507,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 121.2,
+            "proxy_validation_ms": 50.1
+          },
+          {
+            "elapsed_ms": 342.47,
+            "bytes": 157594,
+            "encoder_queue_ms": 177.6,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 111.8,
+            "proxy_validation_ms": 51.2
+          },
+          {
+            "elapsed_ms": 524.24,
+            "bytes": 157481,
+            "encoder_queue_ms": 342.6,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 126.9,
+            "proxy_validation_ms": 52.4
+          },
+          {
+            "elapsed_ms": 177.68,
+            "bytes": 157670,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 124.2,
+            "proxy_validation_ms": 51.6
+          },
+          {
+            "elapsed_ms": 310.6,
+            "bytes": 157733,
+            "encoder_queue_ms": 150.7,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 105.8,
+            "proxy_validation_ms": 51.9
+          },
+          {
+            "elapsed_ms": 465.28,
+            "bytes": 157723,
+            "encoder_queue_ms": 310.7,
+            "ffmpeg_start_ms": 1.2,
+            "proxy_encoding_ms": 102.4,
+            "proxy_validation_ms": 50.3
+          },
+          {
+            "elapsed_ms": 150.78,
+            "bytes": 157410,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 97.5,
+            "proxy_validation_ms": 51.2
+          }
+        ],
+        "metrics": {
+          "elapsed_ms": {
+            "n": 15,
+            "p50": 339.91,
+            "p95": 577.38
+          },
+          "encoder_queue_ms": {
+            "n": 15,
+            "p50": 169.5,
+            "p95": 396.0
+          },
+          "proxy_encoding_ms": {
+            "n": 15,
+            "p50": 119.2,
+            "p95": 166.2
+          },
+          "proxy_validation_ms": {
+            "n": 15,
+            "p50": 51.7,
+            "p95": 58.1
+          },
+          "bytes": {
+            "n": 15,
+            "p50": 157699,
+            "p95": 157933
+          }
+        }
+      },
+      "render_load": {
+        "samples": [
+          {
+            "elapsed_ms": 192.16,
+            "bytes": 157905,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 135.0,
+            "proxy_validation_ms": 52.8
+          },
+          {
+            "elapsed_ms": 180.19,
+            "bytes": 157660,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.6,
+            "proxy_encoding_ms": 124.1,
+            "proxy_validation_ms": 53.3
+          },
+          {
+            "elapsed_ms": 178.32,
+            "bytes": 157739,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.0,
+            "proxy_encoding_ms": 124.0,
+            "proxy_validation_ms": 52.5
+          },
+          {
+            "elapsed_ms": 187.24,
+            "bytes": 157513,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.3,
+            "proxy_encoding_ms": 132.5,
+            "proxy_validation_ms": 52.3
+          },
+          {
+            "elapsed_ms": 158.03,
+            "bytes": 157625,
+            "encoder_queue_ms": 0.0,
+            "ffmpeg_start_ms": 1.1,
+            "proxy_encoding_ms": 106.8,
+            "proxy_validation_ms": 49.3
+          }
+        ],
+        "metrics": {
+          "elapsed_ms": {
+            "n": 5,
+            "p50": 180.19,
+            "p95": 192.16
+          },
+          "encoder_queue_ms": {
+            "n": 5,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 5,
+            "p50": 124.1,
+            "p95": 135.0
+          },
+          "proxy_validation_ms": {
+            "n": 5,
+            "p50": 52.5,
+            "p95": 53.3
+          },
+          "bytes": {
+            "n": 5,
+            "p50": 157660,
+            "p95": 157905
+          }
+        }
+      },
+      "cache_lookup_ms": {
+        "samples": [
+          0.097,
+          0.076,
+          0.076,
+          0.074,
+          0.077,
+          0.075,
+          0.078,
+          0.076,
+          0.079,
+          0.074,
+          0.136,
+          0.086,
+          0.078,
+          0.087,
+          0.08,
+          0.084,
+          0.08,
+          0.077,
+          0.083,
+          0.081,
+          0.111,
+          0.076,
+          0.078,
+          0.081,
+          0.077,
+          0.076,
+          0.076,
+          0.077,
+          0.077,
+          0.076,
+          0.139,
+          0.078,
+          0.077,
+          0.076,
+          0.076,
+          0.078,
+          0.076,
+          0.076,
+          0.077,
+          0.076,
+          0.101,
+          0.076,
+          0.074,
+          0.074,
+          0.074,
+          0.074,
+          0.074,
+          0.074,
+          0.074,
+          0.074
+        ],
+        "n": 50,
+        "p50": 0.077,
+        "p95": 0.111
+      }
+    }
+  },
+  "fitness_task": {
+    "kind": "engineering_review",
+    "deficiency": "encoder_queue_ms",
+    "baseline_ref": "ecaa0ed",
+    "baseline_p95_ms": 436.6,
+    "candidate_p95_ms": 396.0,
+    "sample_count": 15,
+    "evidence_scope": "synthetic direct encoder, three simultaneous requests",
+    "reproduction": "python tools/qoe_workload_benchmark.py --baseline-ref ecaa0ed --repeats 5",
+    "proposed_correction": "Wake on encoder exit with cancellation deadline",
+    "expected_improvement": "Reduce the dominant stage and end-to-end proxy latency",
+    "resource_constraints": "One encoder slot; one bounded waiter; existing disk and timeout limits",
+    "regression_criteria": "No cancellation leaks, invalid output, or increased encoder concurrency",
+    "qualification": "Exploratory; repeat with authorized originals and real playback workloads before release",
+    "automatic_activation": false
+  },
+  "perceptual_synthetic": {
+    "schema_version": 1,
+    "revision": "ecaa0ed909e211445f098afd5d97d6a6b45995fd",
+    "platform": "macOS-15.7.3-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_count": 8,
+    "ffmpeg": "ffmpeg version 7.1 Copyright (c) 2000-2024 the FFmpeg developers",
+    "normalization": {
+      "scale": "bicubic to proxy dimensions",
+      "pixel_format": "yuv420p",
+      "range": "limited",
+      "frame_alignment": "zero PTS, proxy fps; SSIM best global offset within \u00b12 frames",
+      "vmaf_model": "vmaf_v0.6.1",
+      "rotation": "ffmpeg autorotate",
+      "hdr": "excluded pending explicit tone mapping"
+    },
+    "peak_child_rss_platform_units": 77004800,
+    "peak_self_rss_platform_units": 21037056,
+    "child_cpu_seconds": 5.564,
+    "manifest_cases": 12,
+    "missing_cases": [
+      "landscape-phone",
+      "workshop",
+      "cnc",
+      "electronics",
+      "screen-text",
+      "handheld",
+      "low-light",
+      "nature",
+      "spoken",
+      "hdr",
+      "codec-variant"
+    ],
+    "cases": [
+      {
+        "case": "19f69f7bae1f94e6",
+        "categories": [
+          "portrait"
+        ],
+        "profile": "economy",
+        "duration_seconds": 3.0,
+        "reference": "synthetic",
+        "source_codec": "h264",
+        "source_transfer": "unknown",
+        "hdr_unscored": false,
+        "bytes": 76741,
+        "encode_ms": 163.8,
+        "geometry": {
+          "width": 360,
+          "height": 202,
+          "fps": "24/1",
+          "codec": "h264",
+          "alignment_offset_frames": -2
+        },
+        "metrics": {
+          "ssim": 0.954798,
+          "psnr": 28.250619,
+          "vmaf": 64.857505
+        }
+      },
+      {
+        "case": "19f69f7bae1f94e6",
+        "categories": [
+          "portrait"
+        ],
+        "profile": "standard",
+        "duration_seconds": 3.0,
+        "reference": "synthetic",
+        "source_codec": "h264",
+        "source_transfer": "unknown",
+        "hdr_unscored": false,
+        "bytes": 158835,
+        "encode_ms": 157.8,
+        "geometry": {
+          "width": 480,
+          "height": 270,
+          "fps": "24/1",
+          "codec": "h264",
+          "alignment_offset_frames": -2
+        },
+        "metrics": {
+          "ssim": 0.955804,
+          "psnr": 27.937442,
+          "vmaf": 65.72223
+        }
+      },
+      {
+        "case": "19f69f7bae1f94e6",
+        "categories": [
+          "portrait"
+        ],
+        "profile": "expanded",
+        "duration_seconds": 3.0,
+        "reference": "synthetic",
+        "source_codec": "h264",
+        "source_transfer": "unknown",
+        "hdr_unscored": false,
+        "bytes": 479034,
+        "encode_ms": 187.8,
+        "geometry": {
+          "width": 640,
+          "height": 360,
+          "fps": "30/1",
+          "codec": "h264",
+          "alignment_offset_frames": 0
+        },
+        "metrics": {
+          "ssim": 0.998042,
+          "psnr": 48.368431,
+          "vmaf": 97.518545
+        }
+      }
+    ]
+  },
+  "qualification_limits": [
+    "No original-source perceptual corpus qualified",
+    "No PhotoKit, browser or actual ChatGPT iOS timing in paired benchmark",
+    "Concurrent direct encoder calls bypass broker single-flight",
+    "No isolated production indexing or Handoff worker load qualification; local inference overlaps only part of its run",
+    "System VM counters include other processes; child peak RSS is a high-water mark",
+    "Historical 65.22s end-to-end trace unavailable",
+    "256-source stress test timed out after 120s and process group was stopped"
+  ],
+  "isolated_native_local_observation": {
+    "agent_build_source": "41290a5",
+    "scope": "one local proxy, expanded profile, no UI first frame",
+    "observations": [
+      {
+        "case": "portrait-phone",
+        "status": "local_proxy_ready",
+        "elapsed_ms": 6100.5,
+        "bytes": 586773,
+        "timings_ms": {
+          "claimed_ms": 1976.2,
+          "resolving_source": 1996.0,
+          "preparing_preview": 4005.5,
+          "uploading_preview": 4839.0,
+          "ready": 5924.3,
+          "source_catalog_and_cache_ms": 1.9,
+          "native_source_ms": 1975.149916484952,
+          "local_fast_ms": 1974.9427917413414,
+          "native_export_ms": 814.3668749835342,
+          "native_upload_ms": 159.0,
+          "encoder_queue_ms": 0.0,
+          "temporary_staging_ms": 2.1,
+          "ffmpeg_start_ms": 3.2,
+          "proxy_encoding_ms": 859.9,
+          "proxy_validation_ms": 58.2,
+          "cache_publication_ms": 0.9
+        }
+      },
+      {
+        "case": "portrait-phone",
+        "warm_state": "ready",
+        "warm_ms": 1.8,
+        "timings_ms": {
+          "source_catalog_and_cache_ms": 1.7
+        }
+      },
+      {
+        "case": "landscape-phone",
+        "status": "network_required",
+        "cloud_approved": false
+      }
+    ]
+  },
+  "cloud_ledger_observation": {
+    "scope": "read-only production legacy ledger; no retrieval attempted",
+    "available_after_protection_bytes": 970976,
+    "minimum_preview_bytes": 8388608,
+    "reason": "daily_budget",
+    "next_8mib_utc": "2026-12-30T22:34:48.719076+00:00",
+    "conditional": "No additional charges; recheck live ledger"
+  },
+  "local_inference_observation": {
+    "load": {
+      "model": "qwen3.5:4b",
+      "load_to_first_token_ms": 3911.0,
+      "generation_ms": 9296.5,
+      "benchmark_window_ms": 16898.8,
+      "overlap_ms": 9296.5,
+      "benchmark_done_at_generation_end": false,
+      "scope": "One bounded local generation; overlap is not per-sample attribution"
+    },
+    "metrics": {
+      "baseline": {
+        "idle": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 164.02,
+            "p95": 234.46
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 109.4,
+            "p95": 170.3
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 52.3,
+            "p95": 61.1
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157555,
+            "p95": 157675
+          }
+        },
+        "concurrent_proxy": {
+          "elapsed_ms": {
+            "n": 6,
+            "p50": 343.83,
+            "p95": 687.02
+          },
+          "encoder_queue_ms": {
+            "n": 6,
+            "p50": 170.6,
+            "p95": 456.1
+          },
+          "proxy_encoding_ms": {
+            "n": 6,
+            "p50": 120.2,
+            "p95": 167.0
+          },
+          "proxy_validation_ms": {
+            "n": 6,
+            "p50": 51.2,
+            "p95": 61.1
+          },
+          "bytes": {
+            "n": 6,
+            "p50": 157492,
+            "p95": 158016
+          }
+        },
+        "render_load": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 162.61,
+            "p95": 228.1
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 110.4,
+            "p95": 164.6
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 50.2,
+            "p95": 56.2
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157559,
+            "p95": 157692
+          }
+        },
+        "cache_lookup_ms": {
+          "n": 20,
+          "p50": 0.074,
+          "p95": 0.095
+        }
+      },
+      "candidate": {
+        "idle": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 157.86,
+            "p95": 159.25
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 104.0,
+            "p95": 104.2
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 51.5,
+            "p95": 52.8
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157446,
+            "p95": 157521
+          }
+        },
+        "concurrent_proxy": {
+          "elapsed_ms": {
+            "n": 6,
+            "p50": 305.6,
+            "p95": 494.47
+          },
+          "encoder_queue_ms": {
+            "n": 6,
+            "p50": 152.2,
+            "p95": 314.9
+          },
+          "proxy_encoding_ms": {
+            "n": 6,
+            "p50": 99.8,
+            "p95": 119.6
+          },
+          "proxy_validation_ms": {
+            "n": 6,
+            "p50": 52.2,
+            "p95": 57.5
+          },
+          "bytes": {
+            "n": 6,
+            "p50": 157426,
+            "p95": 157742
+          }
+        },
+        "render_load": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 149.69,
+            "p95": 223.57
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 98.4,
+            "p95": 151.2
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 49.6,
+            "p95": 69.8
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157746,
+            "p95": 157837
+          }
+        },
+        "cache_lookup_ms": {
+          "n": 20,
+          "p50": 0.073,
+          "p95": 0.093
+        }
+      }
+    },
+    "qualification": "Two rounds; generation overlapped only part of the benchmark"
+  },
+  "isolated_render_observation": {
+    "load": {
+      "render_exit": 0,
+      "benchmark_exit": 0,
+      "render_window_ms": 19415.6,
+      "benchmark_window_ms": 16404.0,
+      "overlap_upper_bound_ms": 16404.0,
+      "scope": "isolated 8-source synthetic render test, not production"
+    },
+    "metrics": {
+      "baseline": {
+        "idle": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 169.73,
+            "p95": 172.03
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 113.6,
+            "p95": 120.1
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 50.0,
+            "p95": 53.7
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157691,
+            "p95": 157885
+          }
+        },
+        "concurrent_proxy": {
+          "elapsed_ms": {
+            "n": 6,
+            "p50": 340.15,
+            "p95": 669.35
+          },
+          "encoder_queue_ms": {
+            "n": 6,
+            "p50": 169.6,
+            "p95": 445.3
+          },
+          "proxy_encoding_ms": {
+            "n": 6,
+            "p50": 118.6,
+            "p95": 174.5
+          },
+          "proxy_validation_ms": {
+            "n": 6,
+            "p50": 51.1,
+            "p95": 53.4
+          },
+          "bytes": {
+            "n": 6,
+            "p50": 157801,
+            "p95": 157885
+          }
+        },
+        "render_load": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 163.24,
+            "p95": 165.63
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 111.1,
+            "p95": 115.1
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 48.3,
+            "p95": 50.6
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157444,
+            "p95": 157707
+          }
+        },
+        "cache_lookup_ms": {
+          "n": 20,
+          "p50": 0.077,
+          "p95": 0.095
+        }
+      },
+      "candidate": {
+        "idle": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 157.17,
+            "p95": 160.96
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 105.8,
+            "p95": 106.3
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 49.5,
+            "p95": 52.5
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157707,
+            "p95": 157836
+          }
+        },
+        "concurrent_proxy": {
+          "elapsed_ms": {
+            "n": 6,
+            "p50": 299.52,
+            "p95": 496.36
+          },
+          "encoder_queue_ms": {
+            "n": 6,
+            "p50": 150.0,
+            "p95": 334.9
+          },
+          "proxy_encoding_ms": {
+            "n": 6,
+            "p50": 98.5,
+            "p95": 116.9
+          },
+          "proxy_validation_ms": {
+            "n": 6,
+            "p50": 49.7,
+            "p95": 51.7
+          },
+          "bytes": {
+            "n": 6,
+            "p50": 157701,
+            "p95": 157777
+          }
+        },
+        "render_load": {
+          "elapsed_ms": {
+            "n": 2,
+            "p50": 149.6,
+            "p95": 161.3
+          },
+          "encoder_queue_ms": {
+            "n": 2,
+            "p50": 0.0,
+            "p95": 0.0
+          },
+          "proxy_encoding_ms": {
+            "n": 2,
+            "p50": 97.5,
+            "p95": 109.0
+          },
+          "proxy_validation_ms": {
+            "n": 2,
+            "p50": 49.5,
+            "p95": 50.5
+          },
+          "bytes": {
+            "n": 2,
+            "p50": 157884,
+            "p95": 158111
+          }
+        },
+        "cache_lookup_ms": {
+          "n": 20,
+          "p50": 0.075,
+          "p95": 0.096
+        }
+      }
+    },
+    "qualification": "Eight-source synthetic render test passed; overlap is a window bound"
+  }
+}

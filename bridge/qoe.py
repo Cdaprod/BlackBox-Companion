@@ -192,6 +192,32 @@ def quality_objectives(summary, searches, rows):
             objective('seek_p95_ms',seek['p95'],seek['n'],250),
             objective('search_p95_ms',percentile([r['elapsed_ms'] for r in searches],.95),len(searches),500),
             objective('fullscreen_success',summary['fullscreen_success'],summary['fullscreen_samples'],.99,False)]
+
+def quality_worklist(objectives, rows):
+    """Describe bounded review tasks; missing evidence is never a passing result."""
+    investigations={
+        'eligible_startup_success':'Inspect failed startup stages and source admission',
+        'local_cold_ttff_p95_ms':'Compare local source, queue, encode and decode spans',
+        'replay_p95_ms':'Check whether replay reuses the active media representation',
+        'seek_p95_ms':'Compare seek-to-frame timing by cache and delivery mode',
+        'search_p95_ms':'Inspect search stage latency by platform',
+        'fullscreen_success':'Inspect host transition failures by platform',
+    }
+    builds=sorted({str(r['build']) for r in rows if r.get('build')})[:8]
+    pending=sorted((o for o in objectives if o['status'] in ('missed','insufficient')),
+                   key=lambda o:(o['status']!='missed',o['name']))
+    return [{**o,'task':{
+        'kind':'investigate' if o['status']=='missed' else 'collect_evidence',
+        'baseline_builds':builds,'measurement':o['name'],
+        'reproduction':'Query /api/qoe/summary and group by platform, source or cache; retain cohort counts',
+        'proposed_correction':investigations.get(o['name'],'Review the measured stage'),
+        'expected_improvement':'Meet the recorded objective on a matched cohort',
+        'resource_constraints':'Preserve authorization, storage, concurrency and retrieval limits',
+        'regression_criteria':'Compare matched cohorts and required tests; report missing evidence',
+        'qualification':'Independent platform and release gates required',
+        'after':None,'automatic_activation':False
+    }} for o in pending]
+
 def reduce_events(events):
     """Rebuild from sequence order so late events cannot double count."""
     row={'outcome':'unknown','cache':'unknown','started':False,'completed':False}
@@ -392,8 +418,7 @@ class QoEStore:
             combined=aggregate(rows)
             objectives=quality_objectives(combined,search,rows)
             # Handoff consumes verified deficits first; sparse evidence stays visible.
-            worklist=sorted((o for o in objectives if o['status'] in ('missed','insufficient')),
-                            key=lambda o:(o['status']!='missed',o['name']))
+            worklist=quality_worklist(objectives,rows)
             return {'objectives':objectives,'quality_worklist':worklist,'search_ms':distribution([r['elapsed_ms'] for r in search]),
                     'search_by_platform':{p:distribution([r['elapsed_ms'] for r in search if r['platform']==p])
                                           for p in sorted({r['platform'] for r in search})},
