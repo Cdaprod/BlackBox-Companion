@@ -428,6 +428,13 @@ def test_widget_sandbox_playback_and_release(tmp_path, width):
             frame.get_by_role("button", name="Replay", exact=True).click()
             assert page.evaluate("window.calls.filter(x=>x==='footage_preview_open').length") == opens
             video.evaluate("v=>v.pause()")
+            frame.get_by_role("button", name="Select Second clip").click()
+            frame.get_by_role("button", name="Select Workshop clip").click()
+            frame.get_by_role("button", name="▶ Play").click()
+            video.wait_for()
+            assert page.evaluate("window.calls.filter(x=>x==='footage_preview_open').length") == opens
+            assert page.evaluate("window.calls.includes('footage_availability')")
+            video.evaluate("v=>v.pause()")
             frame.locator("body").evaluate("""b=>{Object.defineProperty(window,'visualViewport',
               {value:{height:100,addEventListener(){}},configurable:true});window.dispatchEvent(new Event('resize'))}""")
             assert frame.locator("html").get_attribute("data-tight") == "true"
@@ -487,3 +494,25 @@ def test_preview_phase_is_scoped_and_monotonic(native):
     with pytest.raises(HTTPException):
         broker.phase(agent, key, "preparing_preview", 2**40)
     broker.remove(key)
+
+def test_availability_probe_is_local_only_scoped_and_prioritized(native):
+    from bridge.browser_previews import OpenPreview
+    asset, agent = shared_asset(native)
+    broker = native.browser_previews
+    assert broker.claim(agent)["job"] is None
+    assert broker.probe(asset, "r1") == "queued"
+    preview = broker.open(OpenPreview(asset_id=asset, revision="r1", start=0.0), local_only=True)["session_id"]
+    assert not broker.claim(agent)["job"].get("probe_only", False)
+    broker.remove(preview)
+    probe = broker.claim(agent)["job"]
+    assert probe["probe_only"] and "network_allowed" not in probe
+    with pytest.raises(HTTPException):
+        broker.probe_receipt("other", probe["session_id"], "local")
+    broker.probe_receipt(agent, probe["session_id"], "cloud")
+    assert broker.probe(asset, "r1") == "cloud"
+    native.retrieval.set_scope(asset, "private")
+    assert broker.probe(asset, "r1") == "unknown"
+    with pytest.raises(HTTPException):
+        broker.probe_receipt(agent, probe["session_id"], "local")
+    broker.revoke(agent)
+    assert not broker.probes

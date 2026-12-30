@@ -59,7 +59,8 @@ header{grid-area:header}form{grid-area:search}#searchStatus{grid-area:status}#fi
 <button id="expand" hidden aria-label="Expand browser">⛶</button></header>
 <form id="search"><input id="query" aria-label="Search footage" placeholder="Search private footage"><button aria-label="Search">→</button></form>
 <div id="searchStatus" role="status" aria-live="polite" hidden></div>
-<div id="filters" hidden><label>Availability <select id="filter"><option value="all">All results</option><option value="ready">Ready to play</option><option value="local">Local</option><option value="cloud">iCloud</option></select></label></div>
+<div id="filters" hidden><label>Availability <select id="filter"><option value="all">All results</option><option value="ready">Ready to play</option><option value="local">Local</option><option value="cloud">iCloud</option></select></label>
+<button id="checkSources">Check sources</button><small id="checkStatus" role="status"></small></div>
 <section id="featured" aria-label="Selected footage" hidden>
   <div id="stage"><span id="stageFallback">No poster</span><img id="hero" alt="" hidden>
     <button id="play">▶ Play</button><div id="playback" role="status" aria-live="polite" hidden></div></div>
@@ -73,7 +74,8 @@ const $=id=>document.getElementById(id);
 let seq=0,host={},results=[],selected=null,video=null,session=null,playback=0,searchSeq=0;
 let initialized=false,disposed=false,observer=null,intersection=null,lastSize='',sizeFrame=0,traceId=null;
 let preparedStart=0,preparedEnd=0,transferStats={},lastDiagnostics=null,posterGeneration=0,transferBusy=false;
-const pending=new Map(),posterCache=new Map(),posterFlights=new Map(),queue=[];
+const pending=new Map(),posterCache=new Map(),posterFlights=new Map(),queue=[],previewCache=new Map();
+let previewChars=0,checkGeneration=0,checking=false;
 let posterBytes=0,pumping=false;
 let resume=typeof window.openai?.widgetState?.privateContent==='object'?window.openai.widgetState.privateContent:{};
 function send(method,params,notify=false){
@@ -110,6 +112,52 @@ function state(name,message='',action=null){
 function title(name){return (name||'Untitled').replace(/^\d{4}-\d\d-\d\dT[\d:.-]+Z\s*[·•|]\s*/,'')}
 function duration(n){if(!Number.isFinite(n)||n<0)return '';n=Math.round(n);return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')}
 function key(item){return item.asset_id+'|'+item.revision}
+function previewKey(item,start=item.start_seconds||0){return key(item)+'|'+start}
+function cachedPreview(k){
+  const e=previewCache.get(k);if(!e)return null;
+  previewCache.delete(k);previewChars-=e.uri.length;
+  if(e.until<Date.now())return null;
+  previewCache.set(k,e);previewChars+=e.uri.length;return e;
+}
+function keepPreview(k,entry){
+  const old=previewCache.get(k);if(old){previewChars-=old.uri.length;previewCache.delete(k)}
+  if(entry.uri.length>12*1024*1024)return;
+  entry.until=Date.now()+300000;previewCache.set(k,entry);previewChars+=entry.uri.length;
+  while(previewChars>12*1024*1024||previewCache.size>2){
+    const first=previewCache.keys().next().value;previewChars-=previewCache.get(first).uri.length;previewCache.delete(first)
+  }
+}
+function refreshBadges(){
+  for(const b of $('grid').children){const [icon,label]=badge(b._item);
+    b.querySelector('.badge').textContent=icon;b.title=label;
+    b.setAttribute('aria-label','Select '+title(b._item.filename)+'. '+label)}
+}
+function stopChecks(){
+  ++checkGeneration;if(checking){checking=false;$('checkSources').textContent='Check sources';$('checkStatus').textContent='Check stopped.'}
+}
+async function checkSources(){
+  if(checking){stopChecks();return}
+  const generation=++checkGeneration;checking=true;$('checkSources').textContent='Stop check';
+  let done=0;const items=[...results];
+  try{
+    for(const item of items){
+      if(generation!==checkGeneration||disposed)return;
+      $('checkStatus').textContent='Checking '+(done+1)+' / '+items.length+' · network disabled';
+      let r=await call('footage_availability',{asset_id:item.asset_id,revision:item.revision,check_local:true,start:item.start_seconds||0});
+      const deadline=performance.now()+60000;
+      while(['queued','checking'].includes(r.state)&&performance.now()<deadline){
+        await new Promise(resolve=>setTimeout(resolve,1500));
+        if(generation!==checkGeneration||disposed)return;
+        r=await call('footage_availability',{asset_id:item.asset_id,revision:item.revision,check_local:true,start:item.start_seconds||0})
+      }
+      if(generation!==checkGeneration||disposed)return;
+      if(r.availability)item.availability=r.availability;done++;refreshBadges()
+    }
+    if($('filter').value!=='all')renderGrid();
+    $('checkStatus').textContent='Checked '+done+' sources. Unknown means locality could not be verified.'
+  }catch{if(generation===checkGeneration)$('checkStatus').textContent='Source check unavailable. Try again.'}
+  finally{if(generation===checkGeneration){checking=false;$('checkSources').textContent='Check sources'}}
+}
 function remember(pos=0){
   if(!selected)return;
   resume={query:$('query').value,asset_id:selected.asset_id,revision:selected.revision,
@@ -179,7 +227,9 @@ function select(item){
 }
 function badge(item){
   const a=item.availability||{},source=a.source||'unknown';
-  if(a.preview==='server_cached')return ['⚡','Preview cached'];
+  if(cachedPreview(previewKey(item)))return ['⚡','Preview cached in this browser'];
+  if(a.preview==='server_cached')return ['⚡','Preview cached on server'];
+  if(a.preview==='generating')return ['◌','Preview preparing'];
   if(source==='local')return ['▣','Local source observed'];
   if(source==='cloud')return ['☁','iCloud required at last check'];
   return ['?','Source availability unknown'];
@@ -187,7 +237,7 @@ function badge(item){
 function renderGrid(){
   const grid=$('grid');intersection?.disconnect();intersection=null;grid.replaceChildren();
   const filter=$('filter').value;
-  const visible=results.filter(x=>filter==='all'||(filter==='ready'?x.availability?.preview==='server_cached':x.availability?.source===filter));
+  const visible=results.filter(x=>filter==='all'||(filter==='ready'?(!!cachedPreview(previewKey(x))||x.availability?.preview==='server_cached'):x.availability?.source===filter));
   $('count').textContent=visible.length+' matches';
   if(typeof IntersectionObserver!=='undefined'){
     intersection=new IntersectionObserver(entries=>{
@@ -210,6 +260,7 @@ function renderGrid(){
 }
 function show(data){
   if(!data||!Array.isArray(data.results))return;
+  stopChecks();
   release();lastDiagnostics=null;++posterGeneration;queue.length=0;results=data.results;$('query').value=data.query||'';
   selected=results.find(x=>resume?.query===$('query').value&&x.asset_id===resume.asset_id&&x.revision===resume.revision)||results[0]||null;
   preparedStart=0;preparedEnd=0;$('featured').hidden=!selected;updateSelection();hero(selected);state('idle');
@@ -235,12 +286,19 @@ function replay(){
 }
 async function play(item,start,position=0){
   if(video&&selected===item&&preparedStart===start){replay();return}
-  release();const g=playback,began=performance.now();let key=null;
+  stopChecks();release();const g=playback,began=performance.now();let key=null;
   const cancel=()=>{release();state('cancelled','Playback cancelled.',{label:'Retry',run:()=>play(item,start)})};
   const busy=(n,t)=>state(n,t,{label:'Cancel',run:cancel});
   busy('resolving_source','Resolving source…');
   try{
-    let p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start});key=p.session_id;
+    let p,uri,stats;const cacheKey=previewKey(item,start),hit=cachedPreview(cacheKey);
+    if(hit){
+      busy('resolving_source','Checking preview access…');
+      await call('footage_availability',{asset_id:item.asset_id,revision:item.revision,check_local:false,start});
+      if(g!==playback||disposed)return;
+      ({p,uri,stats}=hit);transferStats=stats
+    }else{
+    p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start});key=p.session_id;
     if(g!==playback||disposed){closeSession(key);return}session=key;traceId=key;
     const deadline=performance.now()+170000;
     while(p.state!=='ready'&&performance.now()<deadline){
@@ -269,10 +327,13 @@ async function play(item,start,position=0){
       for(const part of batch){parts[part.i]=part.media;latencies[part.i]=Math.round(part.ms*10)/10;received++}
       busy('transferring_preview','Transferring '+Math.ceil(Math.min(received*196608,p.size)/1024)+' / '+Math.ceil(p.size/1024)+' KiB');
     }
-    const assemble=performance.now(),uri='data:video/mp4;base64,'+parts.join('');parts.length=0;
-    const stats={bytes:p.size,latencies,assembly:performance.now()-assemble};transferStats=stats;
+    const assemble=performance.now();uri='data:video/mp4;base64,'+parts.join('');parts.length=0;
+    stats={bytes:p.size,latencies,assembly:performance.now()-assemble};transferStats=stats;
+    keepPreview(cacheKey,{p,uri,stats});refreshBadges();
     diagnostic('transfer',performance.now()-began,stats,key);
-    transferBusy=false;pump();preparedStart=start;preparedEnd=p.end_seconds;
+    transferBusy=false;pump();
+    }
+    preparedStart=start;preparedEnd=p.end_seconds;
     video=document.createElement('video');const v=video;v.controls=true;v.playsInline=true;v.preload='auto';
     v.setAttribute('aria-label','Preview of '+title(item.filename));$('stage').append(v);state('ready');
     const report=e=>diagnostic(e,performance.now()-began,stats,key);
@@ -306,9 +367,10 @@ $('nextClip').onclick=()=>{if(selected&&preparedEnd)play(selected,preparedEnd)};
 $('infoButton').onclick=()=>{$('details').hidden=!$('details').hidden;$('infoButton').setAttribute('aria-expanded',String(!$('details').hidden));
   if(lastDiagnostics?.server)$('timings').textContent='Server: '+JSON.stringify(lastDiagnostics.server);scheduleSize()};
 $('filterButton').onclick=()=>{$('filters').hidden=!$('filters').hidden;$('filterButton').setAttribute('aria-expanded',String(!$('filters').hidden));scheduleSize()};
+$('checkSources').onclick=checkSources;
 $('filter').onchange=()=>{++posterGeneration;queue.length=0;renderGrid();hero(selected)};
 $('search').onsubmit=async e=>{
-  e.preventDefault();const query=$('query').value.trim();if(!query)return;
+  e.preventDefault();const query=$('query').value.trim();if(!query)return;stopChecks();
   const request=++searchSeq;status('Searching…');
   try{const data=await call('footage_search_page',{query,limit:24});if(request===searchSeq)show(data)}
   catch{if(request===searchSeq)status('Search unavailable. Try again.')}
@@ -340,7 +402,7 @@ function scheduleSize(){
 }
 function teardown(){
   if(disposed)return Promise.resolve();
-  const closing=release();disposed=true;++posterGeneration;++searchSeq;queue.length=0;posterCache.clear();
+  stopChecks();const closing=release();disposed=true;++posterGeneration;++searchSeq;queue.length=0;posterCache.clear();previewCache.clear();previewChars=0;
   observer?.disconnect();intersection?.disconnect();if(sizeFrame)cancelAnimationFrame(sizeFrame);
   for(const [id,p] of pending){if(!p.closing){clearTimeout(p.timer);p.reject(Error('Browser closed'));pending.delete(id)}}
   return Promise.race([closing,new Promise(r=>setTimeout(r,1500))]).finally(()=>{

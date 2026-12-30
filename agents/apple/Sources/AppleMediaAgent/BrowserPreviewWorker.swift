@@ -7,6 +7,20 @@ import AppleMediaCore
 @MainActor enum BrowserPreviewWorker {
     enum Failure: Error { case invalid, unavailable, inactive, export }
     static func process(_ job:[String:Any], client:CompanionClient) async throws {
+        if job["probe_only"] as? Bool == true {
+            guard let key=job["session_id"] as? String,key.count==48,
+                  key.allSatisfy({ "0123456789abcdef".contains($0) }),
+                  let local=job["local_identifier"] as? String,
+                  let revision=job["revision"] as? String,
+                  let asset=AssetDiscovery.asset(localIdentifier:local),asset.mediaType == .video,
+                  AssetDiscovery.revision(asset)==revision else {return}
+            // A current local representation is evidence of fast access, not original residency.
+            // PhotoKit network access stays disabled for this check.
+            let (source,cloud)=await MediaAccess.localCurrentVideo(asset,timeout:4)
+            let state=source != nil ? "local" : cloud ? "cloud" : "unknown"
+            _=try? await client.post("api/media/agent/browser-previews/"+key+"/availability",["state":state],timeout:5)
+            return
+        }
         guard let key=job["session_id"] as? String, key.count==48,
               key.allSatisfy({ "0123456789abcdef".contains($0) }),
               let local=job["local_identifier"] as? String,

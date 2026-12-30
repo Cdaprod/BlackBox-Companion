@@ -33,6 +33,10 @@ class PhaseReceipt(BaseModel):
     source_bytes:int=Field(default=0,ge=0,strict=True)
     preview_size:int=Field(default=0,ge=0,strict=True)
 
+class AvailabilityReceipt(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    state:str=Field(pattern=r'^(local|cloud|unknown)$')
+
 class FailureReceipt(BaseModel):
     model_config=ConfigDict(extra='forbid')
     reason:str=Field(default='unavailable',max_length=100,pattern=r'^[a-z0-9_:-]+$')
@@ -72,6 +76,7 @@ class BrowserPreviews:
         self.lock=threading.RLock()
         self.sessions={}
         self.workers={}
+        self.probes={}
     def remove(self,key):
         with self.lock:
             s=self.sessions.pop(key,None)
@@ -150,6 +155,42 @@ class BrowserPreviews:
                 s.preview_size=max(s.preview_size,preview_size)
             return {"accepted":True}
 
+    def probe(self,asset,revision):
+        """Queue a network-disabled check of the current representation, never an export."""
+        with self.lock:
+            now=time.monotonic()
+            for k,p in list(self.probes.items()):
+                if p['expires']<=now:self.probes.pop(k)
+                elif p['state']=='checking' and now-p['claimed']>20:
+                    p['state']='unknown';p['expires']=now+60
+            key=(asset,revision)
+            source=self.source(asset,revision)
+            if not source or not self.native.retrieval.can_access(asset,'personal_mcp'):
+                return 'unknown'
+            if key in self.probes:return self.probes[key]['state']
+            agent,local,_=source
+            if time.monotonic()-self.workers.get(agent,float('-inf'))>120:return 'unknown'
+            if len(self.probes)>=32:
+                old=next((k for k,p in self.probes.items() if p['state'] not in ('queued','checking')),None)
+                if old is None:return 'capacity'
+                self.probes.pop(old)
+            self.probes[key]={'id':secrets.token_hex(24),'agent':agent,'local':local,
+                              'state':'queued','expires':now+120,'claimed':0}
+            return 'queued'
+
+    def probe_receipt(self,agent,key,state):
+        with self.lock:
+            for (asset,revision),p in self.probes.items():
+                if p['id']!=key:continue
+                if (p['agent']!=agent or p['state']!='checking' or p['expires']<=time.monotonic()
+                    or state not in ('local','cloud','unknown')
+                    or not self.native.retrieval.can_access(asset,'personal_mcp')
+                    or not self.source(asset,revision,agent,p['local'])):
+                    raise HTTPException(409,'Availability check expired')
+                p['state']=state;p['expires']=time.monotonic()+(30 if state=='unknown' else 300)
+                return {'accepted':True}
+            raise HTTPException(404,'Availability check unavailable')
+
     def claim(self,agent):
         with self.lock:
             self.workers={a:t for a,t in self.workers.items() if time.monotonic()-t<=120}
@@ -162,6 +203,19 @@ class BrowserPreviews:
                 s.state='claimed'
                 return {'job':{'session_id':key,'asset_id':s.asset_id,'revision':s.revision,'local_identifier':s.local_id,
                         'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'preview_limit':s.max_bytes,'network_allowed':s.network_allowed,'acquisition':s.acquisition}}
+            now=time.monotonic()
+            if any(p['agent']==agent and p['state']=='checking' and now-p['claimed']<=20
+                   for p in self.probes.values()):return {'job':None}
+            for (asset,revision),p in list(self.probes.items()):
+                if p['expires']<=now:
+                    self.probes.pop((asset,revision));continue
+                if p['agent']!=agent or p['state']!='queued':continue
+                if (not self.native.retrieval.can_access(asset,'personal_mcp')
+                    or not self.source(asset,revision,agent,p['local'])):
+                    self.probes.pop((asset,revision));continue
+                p['state']='checking';p['claimed']=now
+                return {'job':{'session_id':p['id'],'asset_id':asset,'revision':revision,
+                               'local_identifier':p['local'],'probe_only':True}}
             return {'job':None}
     def receive(self,agent,key,b):
         with self.lock:
@@ -183,6 +237,8 @@ class BrowserPreviews:
     def revoke(self,agent):
         with self.lock:
             self.workers.pop(agent,None)
+            for key,p in list(self.probes.items()):
+                if p['agent']==agent:self.probes.pop(key)
             for key,s in list(self.sessions.items()):
                 if s.agent==agent:self.remove(key)
     def admit_policy(self,s):
@@ -270,6 +326,9 @@ def install(app,native,require_auth):
     def active(req:Request,key:str):
         agent=native.authenticate(req)
         with broker.lock:return {'active':broker.get(key,agent).state=='claimed'}
+    @app.post('/api/media/agent/browser-previews/{key}/availability')
+    def availability(req:Request,key:str,b:AvailabilityReceipt):
+        return broker.probe_receipt(native.authenticate(req),key,b.state)
     @app.post('/api/media/agent/browser-previews/{key}/phase')
     def phase(req:Request,key:str,b:PhaseReceipt):
         return broker.phase(native.authenticate(req),key,b.phase,b.source_bytes,b.preview_size)

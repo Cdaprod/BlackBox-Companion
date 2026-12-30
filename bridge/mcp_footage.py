@@ -156,8 +156,31 @@ class FootageBrowser:
         with self.cache.lock:
             e = self.cache.entries.get(key)
             ready = bool(e and e["until"] > self.cache.clock())
+        generating = any(p.asset==asset and p.revision==revision and p.start==start
+                         and not p.cache_key and p.state not in ("ready","unavailable")
+                         for p in self.sessions.values())
         return {"source":state,"observed_at":row[1] if state!="unknown" else None,
-                "preview":"server_cached" if ready else "uncached"}
+                "preview":"server_cached" if ready else "generating" if generating else "uncached"}
+
+    async def check_availability(self, asset, revision, check_local=False, start=0):
+        if not math.isfinite(start) or start<0:raise ValueError("Invalid preview start")
+        item = self.authorized(asset, revision)
+        state = None
+        if check_local:
+            r = self.runtime()
+            if item["source"] == "apple_photos":
+                state = r.native.browser_previews.probe(asset, revision)
+            else:
+                try:
+                    current, path = await asyncio.to_thread(r.resolve, asset)
+                    state = "local" if current["revision"]==revision and path.is_file() else "unknown"
+                except (ValueError, OSError):
+                    state = "unknown"
+            if state in ("local","cloud","unknown"):
+                prior = self.observations.get((asset,revision))
+                if not prior or prior[0]!=state or time.time()-prior[1]>=300:
+                    self.observe(asset, revision, state)
+        return {"state":state,"availability":self.availability(asset, revision, start)}
 
     def trace(self, p, event, **values):
         if p.marks is None:
@@ -514,6 +537,11 @@ def register(server, runtime):
         """Load an authorized footage poster."""
         summary, data = await browser.poster(asset_id, revision)
         return media_result(summary, "image/jpeg", data)
+
+    @server.tool(name="footage_availability", meta=app_only, annotations=read)
+    async def footage_availability(asset_id: str, revision: str, check_local: bool = False, start: float = 0) -> dict[str, object]:
+        """Recheck access or request a network-disabled local representation check."""
+        return await browser.check_availability(asset_id, revision, check_local, start)
 
     @server.tool(name="footage_preview_open", meta=app_only, annotations=read)
     async def footage_preview_open(asset_id: str, revision: str, start: float = 0) -> dict[str, object]:
