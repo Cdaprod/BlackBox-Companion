@@ -144,3 +144,5 @@ Native AVPlayer view readiness is recorded separately from a decoded pixel buffe
 observed through AVPlayerItemVideoOutput. The periodic observer gives a
 sampling bound, not a display presentation timestamp. If no buffer is observed,
 readiness alone does not count as a successful measured first frame.
+
+A subsequent signed build of 41290a5 repeated the isolated local-path check: 4,051 ms to proxy readiness, 34 ms native resolution, 700 ms native export, 858 ms encoding, 57 ms validation, 181 ms upload and 2.4 ms cached reopen. Other tests were running concurrently. A second source required network access and was not downloaded. This does not measure native UI or browser first frame.

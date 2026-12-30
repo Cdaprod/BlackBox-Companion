@@ -139,5 +139,48 @@
       "status": "network_required",
       "cloud_approved": false
     }
-  ]
+  ],
+  "final_signed_candidate": {
+    "revision": "41290a5bf5525d68710f7e72ba1b786c07bdc543",
+    "scope": "isolated local source and server cache; concurrent suite load",
+    "observations": [
+      {
+        "case": "portrait-phone",
+        "status": "local_proxy_ready",
+        "elapsed_ms": 4050.9,
+        "bytes": 586626,
+        "timings_ms": {
+          "claimed_ms": 2032.6,
+          "resolving_source": 2052.9,
+          "preparing_preview": 2098.5,
+          "uploading_preview": 2812.2,
+          "ready": 3922.5,
+          "source_catalog_and_cache_ms": 2.0,
+          "native_source_ms": 34.212291706353426,
+          "local_fast_ms": 34.183333395048976,
+          "native_export_ms": 700.0064165331423,
+          "native_upload_ms": 181.4,
+          "encoder_queue_ms": 0.0,
+          "temporary_staging_ms": 1.6,
+          "ffmpeg_start_ms": 7.7,
+          "proxy_encoding_ms": 858.0,
+          "proxy_validation_ms": 57.3,
+          "cache_publication_ms": 1.0
+        }
+      },
+      {
+        "case": "portrait-phone",
+        "warm_state": "ready",
+        "warm_ms": 2.4,
+        "timings_ms": {
+          "source_catalog_and_cache_ms": 2.2
+        }
+      },
+      {
+        "case": "landscape-phone",
+        "status": "network_required",
+        "cloud_approved": false
+      }
+    ]
+  }
 }
