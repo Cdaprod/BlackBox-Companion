@@ -273,7 +273,7 @@ Persistent-browser recovery now uses a stable Compose hostname and an exclusive 
 
 ## Private ChatGPT tunnel
 
-The optional `chatgpt` Compose profile runs the official OpenAI tunnel client as an outbound-only container. It targets `/mcp-read/` on the internal bridge network. That endpoint requires a separate `MCP_READ_TOKEN` and registers ten read tools: portfolio/workspace/video/search/earnings/export, canonical media references, persisted media analyses, semantic segment search and evidence inspection. The installed plugin version must be refreshed to advertise added tools. Upload, FTPS, session controls, synchronization, administration, and metadata generation are absent from this surface. The existing dashboard retains its local functionality. No new host ports are published.
+The optional `chatgpt` Compose profile runs the official OpenAI tunnel client as an outbound-only container. It targets `/mcp-read/` on the internal bridge network. That endpoint requires a separate `MCP_READ_TOKEN` and registers read tools for portfolio data, media references, analyses, semantic search and evidence inspection. The installed plugin version must be refreshed to advertise added tools. Upload, FTPS, session controls, synchronization, administration, and metadata generation are absent from this surface. The existing dashboard retains its local functionality. No new host ports are published.
 
 Each self-hosted deployment must provision its own tunnel associated with its intended personal ChatGPT workspace, its own runtime key with tunnel Read + Use access, and its own random MCP read token. Never reuse this commissioning account's secrets or tunnel identity. Store the control-plane key, tunnel identity, and `MCP_READ_AUTH=Bearer <read-token>` in ignored `.env.local` with mode 600; store the matching `MCP_READ_TOKEN` in private `bridge/.env`. The runtime key remains inside the tunnel container; only the MCP bearer reaches the internal read endpoint.
 
@@ -335,3 +335,58 @@ The native Photos agent has registered 100 recent video references and completed
 The optional **semantic** Compose profile separates query embeddings from vision and indexing. It runs a resident, two-thread local encoder plus authenticated private Qdrant HNSW retrieval. SQLite retains observations and recoverable float32 vectors; FTS5 provides lexical search. No new host ports are published, and existing Ollama weights are shared read-only with the query service. To provision this profile, run `python3 bridge/setup_semantic.py --photos-profile host` on this MacBook, or use `--photos-profile container` when native Mac inference is unavailable, then run the startup command printed by the script. Existing account credentials and volumes are preserved. The script creates ignored mode-0600 service configuration; do not commit it.
 
 Search embeds only the query and uses indexed knowledge. It does not resolve originals or invoke vision. Query caches are model-digest scoped, and lexical degradation is reported explicitly. Qdrant is rebuildable from SQLite through a durable reconciliation queue. The 300 ms p95 goal is a benchmark target, not a claim for every library size or hardware configuration.
+
+### ChatGPT footage browser
+
+The private read tunnel exposes `search_footage` with an MCP Apps browser. Search
+uses the existing text vector and lexical index, returns one result per video,
+and respects the existing personal/commercial sharing scope. Ranking is not a
+confidence score. The player opens up to 20 seconds at a time, with a next
+window for longer sources. Posters and previews travel through the authenticated
+MCP connection; no public media URL or permanent credential is sent to the UI.
+Media is carried in app result metadata, never in model-facing text or
+structured content. Hosts that strip result metadata cannot play previews.
+
+PhotoKit previews require the paired Mac agent to be online and the source to be
+available locally. The browser never authorizes iCloud retrieval. Registered
+filesystem videos require ffmpeg and ffprobe in the bridge. If a source is offline,
+changed, private, or requires network acquisition, the preview is unavailable.
+Playback is bounded to 8 MiB per preview, two sessions and 16 MiB of retained
+preview data per bridge process. Chunks contain at most 192 KiB of media
+(256 KiB base64), carried only in MCP result metadata for the app. Posters are
+limited to 256 KiB. Sessions expire after three minutes. The native Photos
+worker retains its existing 24 MiB export ceiling; the bridge rejects chunks
+above the smaller MCP limit. Encoding and serialization have transient memory
+costs in addition to the retained preview budget.
+
+After a reviewed bridge deployment, refresh the installed BlackBox plugin's
+tool discovery. Try “@BlackBox find workshop footage.” Hosts must support MCP Apps
+and allow video data URLs in the widget sandbox. Verify actual playback and
+seeking in the target ChatGPT client, including iOS; host support varies.
+
+The existing authenticated HTTP alternatives remain available to Companion:
+`/api/media/browser-previews/{session}/video` supports byte ranges for native
+previews, and `/api/assets/{asset}/stream?revision=...` serves registered
+filesystem sources. These routes require operator authentication and are not
+public ChatGPT URLs. A separately authorized HTTPS media gateway could be
+commissioned for direct ChatGPT delivery; no gateway is enabled here.
+
+The widget uses a `data:video/mp4` source because the MCP Apps default CSP
+permits data media. The host may impose a stricter policy or omit result
+metadata. Standalone sandbox playback does not establish ChatGPT or iOS
+support. Verify tool discovery and playback in the target ChatGPT client
+after the normal reviewed deployment.
+
+Qualification on 2026-12-29: the RPC test checks the actual response envelope,
+including a 263,000-byte upper bound for a full preview chunk. A local synthetic
+serialization probe measured 262,331 bytes for a 196,608-byte chunk. With two
+8 MiB buffers allocated, Python traced peak memory was 17,631,125 bytes. This
+probe excludes native worker, FFmpeg, browser and transport overhead; it is not
+a process RSS or production load measurement.
+
+The browser tests use a simulated MCP Apps host with a restrictive CSP at
+desktop and phone widths. They verify H.264 decoding, seeking and release
+after playback. They do not establish ChatGPT host or iOS support. Search and
+poster requests never open a video preview; selecting Play opens one.
+Search and poster admission each allow two concurrent requests; filesystem
+probing and encoding share one slot.

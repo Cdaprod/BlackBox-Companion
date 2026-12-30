@@ -25,6 +25,29 @@ public struct CompanionClient: Equatable {
     private static let controlSessions:[TimeInterval:URLSession] =
         Dictionary(uniqueKeysWithValues:[5.0,8.0,15.0,25.0,45.0].map {($0,makeSession($0))})
 
+    /// Read only the bounded representation associated with this agent's lease.
+    public func sharedPreview(_ key:String) async throws -> Data {
+        guard key.count==48,key.allSatisfy({"0123456789abcdef".contains($0)}) else {throw ClientError.configuration}
+        var request=URLRequest(url:base.appendingPathComponent("api/media/agent/shared-previews/"+key+"/video"))
+        request.setValue("Bearer "+token,forHTTPHeaderField:"Authorization")
+        let session=Self.makeSession(25)
+        defer {session.invalidateAndCancel()}
+        let (bytes,response)=try await session.bytes(for:request)
+        guard let http=response as? HTTPURLResponse,http.statusCode==200,
+              http.mimeType=="video/mp4",response.expectedContentLength>0,
+              response.expectedContentLength<=2*1024*1024 else {
+            throw ClientError.response((response as? HTTPURLResponse)?.statusCode ?? 0)
+        }
+        var data=Data();data.reserveCapacity(Int(response.expectedContentLength))
+        for try await byte in bytes {
+            guard data.count<2*1024*1024 else {throw ClientError.oversized}
+            data.append(byte)
+        }
+        guard data.count==Int(response.expectedContentLength),data.count>=8,
+              data[4..<8]==Data("ftyp".utf8) else {throw ClientError.configuration}
+        return data
+    }
+
     /// Binary render-source transport; the bridge retains lease and offset authority.
     public func sourceOffset(_ path:String) async throws -> Int {
         let reply=try await sourceRequest(path+"/offset",method:"GET",offset:nil,data:nil,timeout:5)

@@ -389,11 +389,18 @@ def test_unrendered_compilation_uses_one_video_and_composition_time(surface, med
                        content=dict(timeline=timeline, duration=2400000, audio='preserve'))
     page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': [composition]}))
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': sources}))
-    for i in ids:
-        response = dict(asset_id=i, revision=REV, url='/api/assets/'+i+'/stream?revision='+REV,
-                        capabilities=['read', 'seek', 'stream'], requires_operator_session=True)
-        page.route('**/api/assets/'+i+'/playback', (lambda data: lambda r: r.fulfill(json=data))(response))
-        page.route('**/api/assets/'+i+'/stream?*', lambda r: r.fulfill(body=video, content_type='video/mp4'))
+    opened = []
+    def preview(route):
+        body = route.request.post_data_json
+        opened.append(body)
+        sid = ('c' if body['asset_id'] == ids[0] else 'e') * 48
+        route.fulfill(json=dict(asset_id=body['asset_id'], revision=REV, session_id=sid,
+            start=body['start'], end=body['end'], source_duration=4, state='ready',
+            network_allowed=False, policy_managed=False, original_export=False,
+            url='/api/media/browser-previews/'+sid+'/video'))
+    page.route('**/api/media/browser-previews', preview)
+    page.route('**/api/media/browser-previews/*/video',
+               lambda r: r.fulfill(body=video, content_type='video/mp4'))
     navigate(page, 'Projects')
     preview_production(page, 'Two clips')
     dialog = page.locator('.mf-tile[data-preview=true]')
@@ -412,7 +419,8 @@ def test_unrendered_compilation_uses_one_video_and_composition_time(surface, med
     assert dialog.locator('video').evaluate('(v) => v === window.sequenceElement')
     page.get_by_role('button', name='Close preview').click()
     expect(page.locator('#mf-content video')).to_have_count(0)
-    assert not any(method == 'POST' and ('render' in path or 'browser-previews' in path)
+    assert opened and all(body['profile'] == 'standard' for body in opened)
+    assert not any(method == 'POST' and ('render' in path or 'allow-network' in path)
                    for method, path in requests)
     assert not errors
 
@@ -700,13 +708,18 @@ def test_mixed_artwork_geometry_is_invariant_during_preview(surface, media):
     page.route('**/api/media/interval-suggestions', lambda r: r.fulfill(json={'suggestions': clips}))
     page.route('**/api/media/compositions', lambda r: r.fulfill(json={'compositions': comps}))
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': sources}))
+    opened = []
     def playback(r):
-        asset_id = urlsplit(r.request.url).path.split('/')[3]
-        r.fulfill(json=dict(asset_id=asset_id, revision=REV,
-            url=f'/api/assets/{asset_id}/stream?revision={REV}',
-            capabilities=['read', 'seek', 'stream'], requires_operator_session=True))
-    page.route('**/api/assets/*/playback', playback)
-    page.route('**/api/assets/*/stream?*', lambda r: r.fulfill(body=media[0], content_type='video/mp4'))
+        body = r.request.post_data_json
+        opened.append(body['asset_id'])
+        sid = 'c' * 48
+        r.fulfill(json=dict(asset_id=body['asset_id'], revision=REV, session_id=sid,
+            start=body['start'], end=body['end'], source_duration=4, state='ready',
+            network_allowed=False, policy_managed=False, original_export=False,
+            url='/api/media/browser-previews/'+sid+'/video'))
+    page.route('**/api/media/browser-previews', playback)
+    page.route('**/api/media/browser-previews/*/video',
+               lambda r: r.fulfill(body=media[0], content_type='video/mp4'))
     navigate(page, 'Assets')
     rail = page.locator('[data-rail="suggested:workshop"]')
     expect(rail.locator('.mf-tile')).to_have_count(6)
@@ -753,7 +766,8 @@ def test_mixed_artwork_geometry_is_invariant_during_preview(surface, media):
     page.get_by_role('button', name='Pause video').click()
     active.get_by_label('Playback position').fill('1.2')
     page.wait_for_function("""() => window.largeVideo?.readyState >= 2 &&
-      window.largeVideo.getAttribute('src')?.includes('0002/stream')""")
+      window.largeVideo.getAttribute('src')?.includes('/browser-previews/')""")
+    assert ids[1] in opened
     assert active.locator('video').evaluate('(v) => v === window.largeVideo')
     page.get_by_role('button', name='Close preview').click()
     assert not errors
@@ -842,6 +856,57 @@ def test_inline_play_review_keep_and_compose(surface):
     expect(page.locator('#view-media-first #composition-builder')).to_be_visible()
     assert any(path == '/api/media/browser-previews' and method == 'POST' for method, path in requests)
     assert not any('allow-network' in path for _, path in requests)
+    assert not errors
+
+
+def test_selected_inline_play_approves_only_its_cloud_preview(surface, media):
+    page, requests, errors = surface
+    video, _ = media
+    opened, approved = {}, []
+    def prepare(route):
+        body = route.request.post_data_json
+        opened.update(body)
+        route.fulfill(json=dict(**body, session_id=SESSION, state='network_required',
+            network_allowed=False, policy_managed=False, original_export=False))
+    def approve(route):
+        assert opened['asset_id'] == ASSET and opened['profile'] == 'standard'
+        approved.append(opened['asset_id'])
+        route.fulfill(json=dict(**opened, session_id=SESSION, state='ready', source_duration=4,
+            network_allowed=True, policy_managed=True, original_export=False,
+            url='/api/media/browser-previews/'+SESSION+'/video'))
+    page.route('**/api/media/browser-previews', prepare)
+    page.route('**/api/media/browser-previews/'+SESSION+'/allow-network', approve)
+    page.route('**/api/media/browser-previews/'+SESSION+'/video',
+               lambda route: route.fulfill(body=video, content_type='video/mp4'))
+    navigate(page, 'Assets')
+    card = page.locator('[data-rail="rail:workshop"] .mf-media').first
+    expect(card.locator('.media-visual img')).to_be_visible()
+    assert not opened
+    card.locator('.media-visual').click()
+    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
+    assert approved == [ASSET]
+    assert not errors
+
+
+def test_source_availability_is_checked_only_on_request(surface):
+    page, requests, errors = surface
+    checks = []
+    def availability(route):
+        checks.append(route.request.post_data_json)
+        route.fulfill(json={'state':'local', 'availability':{'preview':'server_cached'}})
+    page.route('**/api/media/source-availability', availability)
+    navigate(page, 'Assets')
+    card = page.locator('[data-rail="rail:workshop"] .mf-media').first
+    card.locator('.media-visual').click()
+    active = page.locator('.mf-tile[data-preview=true]')
+    active.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Inspect source evidence').click()
+    inspector = page.get_by_role('dialog', name='Source evidence')
+    inspector.get_by_text('Source availability', exact=True).click()
+    assert not checks
+    inspector.get_by_role('button', name='Check source').click()
+    expect(inspector.get_by_text('Available locally · Standard preview cached')).to_be_visible()
+    assert checks == [{'asset_id': ASSET, 'revision': REV}]
     assert not errors
 
 

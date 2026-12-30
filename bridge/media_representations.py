@@ -1,0 +1,191 @@
+"""Bounded video representations shared by the local browser and MCP surfaces.
+
+Source authorization is checked by callers on every open/read. Only derived
+previews are cached; original media is never retained.
+"""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from collections import OrderedDict
+
+CHUNK = 196608
+MAX_BYTES = 8 * 1024 * 1024
+PROXY_WINDOW = 20  # Shared window for Companion and MCP cache identities.
+ENCODER_VERSION = "h264-proxy-v1"
+# edge, fps, video target/max kbps, audio kbps, maximum output bytes
+PROFILES = {
+    "economy": (360, 24, 224, 252, 48, 1024 * 1024),
+    "standard": (480, 24, 448, 520, 64, 2 * 1024 * 1024),
+    "expanded": (960, 30, 1400, 1700, 96, MAX_BYTES),
+}
+DISK_RESERVE = 128 * 1024 * 1024
+
+def representation_key(asset, revision, start, end, profile):
+    if profile not in PROFILES:
+        raise ValueError("Unknown representation profile")
+    return (asset, revision, float(start), float(end), profile, ENCODER_VERSION)
+
+class ProxyFailure(ValueError):
+    pass
+
+class PreviewCache:
+    """Bounded anonymous files, pinned during reads and verified on acquisition."""
+    def __init__(self, budget=64*1024*1024, ttl=300, clock=time.monotonic):
+        self.budget, self.ttl, self.clock = budget, ttl, clock
+        self.entries = OrderedDict()
+        self.lock = threading.RLock()
+        self.bytes = 0
+
+    def _drop(self, key):
+        entry = self.entries.pop(key)
+        self.bytes -= entry["size"]
+        entry["file"].close()
+
+    def _prune(self):
+        now = self.clock()
+        for key, entry in list(self.entries.items()):
+            if (entry["until"] <= now or entry.get("invalid")) and not entry["pins"]:
+                self._drop(key)
+
+    def acquire(self, key):
+        with self.lock:
+            self._prune()
+            e = self.entries.get(key)
+            if not e or e.get("invalid") or e["until"] <= self.clock():
+                return None
+            e["file"].seek(0)
+            digest = hashlib.sha256(e["file"].read(e["size"])).digest()
+            if digest != e["digest"]:
+                e["invalid"] = True
+                if not e["pins"]:
+                    self._drop(key)
+                return None
+            e["pins"] += 1
+            self.entries.move_to_end(key)
+            return (e["size"], e["duration"], e["end"])
+
+    def put(self, key, data, duration, end):
+        if not data or len(data) > MAX_BYTES or len(data) > self.budget:
+            return False
+        with self.lock:
+            self._prune()
+            if key in self.entries:
+                return False
+            while self.bytes + len(data) > self.budget:
+                victim = next((k for k,e in self.entries.items() if not e["pins"]), None)
+                if victim is None:
+                    return False
+                self._drop(victim)
+            try:
+                if shutil.disk_usage(tempfile.gettempdir()).free < len(data)+DISK_RESERVE:
+                    return False
+                f = tempfile.TemporaryFile()
+                try:
+                    f.write(data)
+                    f.flush()
+                except OSError:
+                    f.close()
+                    raise
+            except OSError:
+                return False
+            self.entries[key] = {"file":f,"size":len(data),"duration":duration,
+                                 "end":end,"until":self.clock()+self.ttl,"pins":0,
+                                 "digest":hashlib.sha256(data).digest()}
+            self.bytes += len(data)
+            return True
+
+    def read_range(self, key, start, length):
+        with self.lock:
+            e = self.entries.get(key)
+            if not e or e.get("invalid") or not e["pins"] or not 0 <= start < e["size"] or length<=0:
+                raise ValueError("Cached preview expired")
+            e["file"].seek(start)
+            return e["file"].read(min(length,e["size"]-start)), e["size"]
+
+    def read(self, key, offset):
+        return self.read_range(key, offset, CHUNK)
+
+    def release(self, key):
+        with self.lock:
+            e = self.entries.get(key)
+            if e:
+                e["pins"] = max(0, e["pins"]-1)
+                self._prune()
+
+    def close(self):
+        with self.lock:
+            for key in list(self.entries):
+                self._drop(key)
+
+class ProxyEncoder:
+    """One encoder at a time across all surfaces; cancellation stops its process."""
+    def __init__(self):
+        self.slot = threading.BoundedSemaphore(1)
+
+    def encode(self, source, profile, start, duration, cancel):
+        if profile not in PROFILES or not 0 < duration <= 30.001 or start < 0:
+            raise ProxyFailure("invalid_profile")
+        edge,fps,video,peak,audio,limit = PROFILES[profile]
+        deadline = time.monotonic()+60
+        while not self.slot.acquire(timeout=.1):
+            if cancel.is_set() or time.monotonic()>=deadline:
+                raise ProxyFailure("cancelled" if cancel.is_set() else "encoder_busy")
+        try:
+            if cancel.is_set():
+                raise ProxyFailure("cancelled")
+            raw = source if isinstance(source,bytes) else None
+            source_fd = source if type(source) is int else None
+            if shutil.disk_usage(tempfile.gettempdir()).free < DISK_RESERVE+limit+(len(raw) if raw else 0):
+                raise ProxyFailure("filesystem_reserve")
+            with tempfile.TemporaryDirectory(prefix="companion-proxy-") as folder:
+                root=Path(folder)
+                if raw is not None:
+                    inp=root/"input.mp4";inp.write_bytes(raw);seek=[]
+                else:
+                    inp=Path(f"/dev/fd/{source_fd}") if source_fd is not None else Path(source)
+                    seek=["-ss",str(start)]
+                out=root/"proxy.mp4"
+                scale=f"scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+                args=["ffmpeg","-nostdin","-v","error","-threads","1","-filter_threads","1",
+                      *seek,"-protocol_whitelist","file,pipe","-i",str(inp),"-t",str(duration),
+                      "-map","0:v:0","-map","0:a:0?","-sn","-dn","-vf",scale,
+                      "-c:v","libx264","-threads","2","-preset","veryfast",
+                      "-b:v",f"{video}k","-maxrate",f"{peak}k","-bufsize",f"{peak*2}k",
+                      "-fpsmax",str(fps),"-pix_fmt","yuv420p","-c:a","aac","-b:a",f"{audio}k",
+                      "-movflags","+faststart","-fs",str(limit),str(out)]
+                try:
+                    proc=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                          pass_fds=() if source_fd is None else (source_fd,))
+                except OSError as exc:
+                    raise ProxyFailure("encoder_unavailable") from exc
+                try:
+                    while proc.poll() is None:
+                        if cancel.wait(.05) or time.monotonic()>=deadline:
+                            raise ProxyFailure("cancelled" if cancel.is_set() else "encoder_timeout")
+                    if proc.returncode:
+                        raise ProxyFailure("encoder_failed")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill();proc.wait()
+                if not out.exists() or not 24 < out.stat().st_size < limit:
+                    raise ProxyFailure("preview_size_limit")
+                try:
+                    probe=subprocess.run(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(out)],
+                        capture_output=True,check=True,timeout=10)
+                    info=json.loads(probe.stdout)
+                    video_stream=next(s for s in info["streams"] if s["codec_type"]=="video")
+                    actual=float(info["format"]["duration"])
+                    if (video_stream.get("codec_name")!="h264" or video_stream.get("pix_fmt")!="yuv420p"
+                        or max(video_stream["width"],video_stream["height"])>edge
+                        or actual < duration-.3):
+                        raise ValueError("Invalid output")
+                except (OSError,ValueError,KeyError,StopIteration,subprocess.SubprocessError) as exc:
+                    raise ProxyFailure("invalid_proxy") from exc
+                return out.read_bytes()
+        finally:
+            self.slot.release()

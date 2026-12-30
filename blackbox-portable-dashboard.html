@@ -3315,15 +3315,17 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
  const release=()=>{if(key){const id=key;key=null;void requestBridge('/api/media/browser-previews/'+id,{method:'DELETE',keepalive:true}).catch(()=>{})}};
  const close=()=>{closed=true;release()};
  const ready=(async()=>{
-  if(!/^[0-9a-f]{64}$/.test(asset)||!revision){failure='Source identity or revision unavailable';return null}
+  if(!/^(?:[0-9a-f]{32}|[0-9a-f]{64})$/.test(asset)||!revision){failure='Source identity or revision unavailable';return null}
   try{
-   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end})});
+   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end:end===null?null:Math.min(end,start+20),profile:'standard'})});
    if(!/^[0-9a-f]{48}$/.test(state.session_id))return null;
    key=state.session_id;
    if(closed){release();return null}
    if((state.network_allowed===true&&state.policy_managed!==true)||state.asset_id!==asset||state.revision!==revision||typeof state.network_allowed!=='boolean'||state.original_export!==false||state.start!==start||!Number.isFinite(state.end)||state.end<=start||state.end-start>30.001||(end!==null&&state.end>end+0.001)){release();return null}
    const boundEnd=state.end;let approved=state.network_allowed===true;
-   for(let i=0;i<35&&!closed;i++){
+   // Leave room for an explicitly approved cloud source while staying within
+   // the server's preview lease.
+   for(let i=0;i<80&&!closed;i++){
     if(state.asset_id!==asset||state.revision!==revision||state.session_id!==key||state.start!==start||state.end!==boundEnd){release();return null}
     if(state.policy_managed===true)approved=state.network_allowed===true;
     if(state.original_export!==false||state.network_allowed!==approved){release();return null}
@@ -3337,7 +3339,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
      if(state.url!==expected||!Number.isFinite(state.source_duration)||state.source_duration<boundEnd){release();return null}
      return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true};
     }
-    if(!['queued','claimed','policy_deferred'].includes(state.state)){failure='Local video representation unavailable'+(state.failure_reason?' · '+state.failure_reason:'');break;}
+    if(!['queued','claimed','policy_deferred','waiting_shared','preparing_proxy'].includes(state.state)){failure='Local video representation unavailable'+(state.failure_reason?' · '+state.failure_reason:'');break;}
     await new Promise(r=>setTimeout(r,1800));
     if(closed)return null;
     state=await requestBridge('/api/media/browser-previews/'+key);
@@ -3348,6 +3350,33 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
  return {ready,close,get failure(){return failure}}
 }
 let activeInlineMedia=null,sharedSampleOwner=null;
+function sourceAvailabilityControl(source){
+ const details=document.createElement('details'),summary=document.createElement('summary');
+ details.className='media-evidence';summary.textContent='Source availability';
+ const check=document.createElement('button'),status=document.createElement('small');
+ check.type='button';check.className='btn small';check.textContent='Check source';
+ status.setAttribute('role','status');status.textContent='Source not checked';
+ check.onclick=async()=>{
+  check.disabled=true;status.textContent='Checking local availability…';
+  try{
+   for(let i=0;i<20&&details.open&&details.isConnected;i++){
+    const result=await requestBridge('/api/media/source-availability',{method:'POST',
+     headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:source.asset_id,revision:source.revision})});
+    const state=result.state,preview=result.availability?.preview;
+    if(!['queued','checking'].includes(state)){
+     status.textContent=({local:'Available locally',cloud:'iCloud source',unknown:'Source availability unknown',
+      capacity:'Availability check at capacity'})[state]||'Source availability unknown';
+     if(preview==='server_cached')status.textContent+=' · Standard preview cached';
+     return
+    }
+    await new Promise(resolve=>setTimeout(resolve,1500))
+   }
+   status.textContent='Availability check pending'
+  }catch(error){status.textContent='Availability unavailable · '+error.message}
+  finally{check.disabled=false}
+ };
+ details.append(summary,check,status);return details
+}
 function attachImmersiveMedia(card,visual,image,options={}){
  card.classList.add('immersive-card');
  card.spatialBounds=()=>options.bounds||null;
@@ -3363,7 +3392,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
  });
  let frames=[],selected=0,motion=null,hoverDelay=null,holdDelay=null,playing=false,suppressTap=false,inspector=null;
  let sampleSequence=null;
- let inline=null,inlineEpoch=0,inlineApproval=null,inlineStatus=null,nextInline=null,unbindAuthorized=null;
+ let inline=null,inlineEpoch=0,inlineStatus=null,nextInline=null,unbindAuthorized=null;
  // Only actual video events enter this contract. Cached sample cursors are separate.
  function bindPlayback(video,stream,surface){
   const controller=new AbortController(),source=options.source;
@@ -3395,6 +3424,9 @@ function attachImmersiveMedia(card,visual,image,options={}){
  inspect.title='Open full-frame media inspector';inspect.setAttribute('aria-label','Open media inspector for '+label);
  tools.append(inspect);card.append(tools);
  const choose=document.createElement('button');choose.type='button';choose.textContent='⇄';choose.title='Select for comparison';choose.setAttribute('aria-label','Select for comparison');choose.setAttribute('aria-pressed','false');choose.onclick=()=>{if(selectedGalleryCards.has(card)){selectedGalleryCards.delete(card);choose.textContent='⇄';choose.setAttribute('aria-pressed','false')}else if(selectedGalleryCards.size<4){selectedGalleryCards.add(card);choose.textContent='✓';choose.setAttribute('aria-pressed','true')}updateGallerySelection()};tools.append(choose);
+ const mediaBody=card.querySelector('.media-body'),source=options.source;
+ if(options.openStream&&mediaBody&&source?.asset_id&&source?.revision)
+  mediaBody.append(sourceAvailabilityControl(source));
  function poster(){
   if(frames.length&&frames[selected]?.jpeg){
    image.src='data:image/jpeg;base64,'+frames[selected].jpeg;
@@ -3428,7 +3460,8 @@ function attachImmersiveMedia(card,visual,image,options={}){
   return true
  };
  function endInline(transfer=false){
-  ++inlineEpoch;inlineApproval?.(false);inlineApproval=null;
+  ++inlineEpoch;
+  if(inlineStatus)inlineStatus.hidden=true;
   if(nextInline)nextInline.hidden=true;
   if(!inline)return null;
   const session=inline;inline=null;
@@ -3441,19 +3474,9 @@ function attachImmersiveMedia(card,visual,image,options={}){
   if(!transfer)session.transport?.close();
   return saved
  }
- function inlineAsk(){
-  return new Promise(resolve=>{
-   const prompt=document.createElement('div');prompt.className='media-authorization-prompt';
-   prompt.setAttribute('role','group');prompt.setAttribute('aria-label','iCloud preview approval');
-   const text=document.createElement('p');text.textContent='Allow iCloud retrieval for this temporary preview?';
-   const yes=document.createElement('button'),no=document.createElement('button');
-   yes.type=no.type='button';yes.textContent='Allow once';no.textContent='Not now';
-   const finish=value=>{if(inlineApproval!==finish)return;inlineApproval=null;prompt.remove();resolve(value)};
-   inlineApproval=finish;yes.onclick=()=>finish(true);no.onclick=()=>finish(false);
-   if(card.closest('.mf-tile'))prompt.setAttribute('popover','manual');
-   prompt.append(text,yes,no);card.append(prompt);if(prompt.hasAttribute('popover'))prompt.showPopover();yes.focus();
-  })
- }
+ // Inline playback starts from a user action on this selected source.
+ // Browsing and sequence preloading never call this approval callback.
+ function inlineAsk(){return Promise.resolve(true)}
  async function playInline(resume=null){
   if(inline||!card.isConnected||card.sourceStale||card.dataset.frameState==='stale')return;
   sharedSampleOwner?.stopImmersive?.();
@@ -3463,7 +3486,10 @@ function attachImmersiveMedia(card,visual,image,options={}){
   activeInlineMedia=endInline;
   try{
    if(!inline.stream){
-    if(options.openStream){inline.transport=options.openStream(inlineAsk,resume?.windowStart,resume?.windowEnd);inline.stream=await inline.transport.ready}
+    if(options.openStream){
+     if(inlineStatus){inlineStatus.textContent='Preparing Standard preview…';inlineStatus.hidden=false}
+     inline.transport=options.openStream(inlineAsk,resume?.windowStart,resume?.windowEnd);inline.stream=await inline.transport.ready
+    }
     else if(options.resolveStream)inline.stream=await options.resolveStream();
    }
    if(epoch!==inlineEpoch||!inline)return;
@@ -4164,13 +4190,7 @@ function openCompositionSource(asset,interval,poster=null,host=null,existing=nul
    if(existing)card.editorRange=()=>({start:x.start,end:x.end});
    if(!existing)attachImmersiveMedia(card,visual,img,{editorSurface:true,label:x.name,source:{asset_id:a.asset_id,revision:a.revision},
     bounds:{get start(){return x.start},get end(){return x.end}},
-    openStream:a.source==='apple_photos'?(ask,at)=>nativeBrowserPreview(a.asset_id,a.revision,at??x.start,Math.min(x.end,(at??x.start)+30),ask):null,
-    resolveStream:a.source!=='apple_photos'&&a.media_type==='video'?async()=>{
-     const id=String(a.asset_id),revision=String(a.revision),data=await requestBridge('/api/assets/'+encodeURIComponent(id)+'/playback');
-     const expected='/api/assets/'+id+'/stream?revision='+revision;
-     if(data.asset_id!==id||data.revision!==revision||data.url!==expected||data.requires_operator_session!==true||!data.capabilities?.includes('stream'))throw Error('Authorized stream unavailable');
-     return {url:expected,temporary:false,duration:a.duration}
-    }:null
+    openStream:a.source==='apple_photos'&&a.media_type!=='image'||a.media_type==='video'?(ask,at)=>nativeBrowserPreview(a.asset_id,a.revision,at??x.start,Math.min(x.end,(at??x.start)+30),ask):null
    });
    if(!validPoster(x.poster))void photoPoster(a.asset_id,a.revision).then(p=>{
     if(p.state!=='ready'||!p.jpeg)return;
@@ -4523,18 +4543,12 @@ function mediaAssetCard(asset,selection=null,presentation='browse'){
   }
   card.contextLongText.textContent=desc;card.contextDetails.hidden=false
  }else if(card.contextDetails)card.contextDetails.hidden=true;concepts.textContent=data.context?.keywords?.length?'Generated descriptive keywords · '+data.context.keywords.join(' · '):data.context?.concept_candidates?.length?'Inferred candidates · '+data.context.concept_candidates.slice(0,6).join(' · ')+' · not publication keywords':'';concepts.hidden=!concepts.textContent;coverage.textContent=asset.coverage_label||(data.context?.description?'Semantic context available':data.context?.concept_candidates?.length?'Visual concepts available':data.perception_state==='completed'?'Visual indexed · concepts inconclusive':'Visual: '+(data.perception_state||'metadata available')+' · deeper context not yet requested');if(card.semanticEvidence)card.semanticEvidence.remove();if(review||historical){const evidence=document.createElement('details');evidence.className='media-evidence';const label=document.createElement('summary');label.textContent=review?'Sampled description · alternatives require review':'Previous revision · not verified against current video';evidence.append(label);if(review){for(const candidate of data.context.description_candidates||[]){const p=document.createElement('p');p.textContent=candidate.value;evidence.append(p)}}if(historical){const p=document.createElement('p');p.textContent=historical.description;const k=document.createElement('p');k.textContent='Historical keywords · '+(historical.keywords||[]).join(' · ');evidence.append(p,k);if(!desc)evidence.open=true}body.append(evidence);card.semanticEvidence=evidence;if(review)coverage.textContent='Sampled context · review competing descriptions';if(historical&&!desc)coverage.textContent='Prior description retained · current revision awaiting hydration'} };card.updateContext(asset);if(asset.media_type!=='image'){const total=Number(asset.duration);if(Number.isFinite(total)&&total>0){const timeline=makeStoryTimeline({start:interval?.start??0,end:interval?.end??total,duration:total,full_source:!interval});body.insertBefore(timeline,description);card.sourceTimeline=timeline}}card.append(visual,body);card.mediaBody=body;attachImmersiveMedia(card,visual,image,{variant:asset.media_type==='image'?'image':'asset',label:asset.filename,bounds:interval||(asset.duration>0?{start:0,end:asset.duration}:null),source:{asset_id:asset.asset_id,revision:asset.revision},semanticTitle:()=>title.textContent,
-  openStream:asset.source==='apple_photos'&&asset.media_type!=='image'?(ask,at,until)=>{const start=at??interval?.start??0,maximum=Number(asset.duration)>0?Number(asset.duration):null,limit=interval?.end??maximum,end=Number.isFinite(until)?Math.min(maximum??until,until):limit;return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
+  openStream:(asset.source==='apple_photos'&&asset.media_type!=='image'||asset.media_type==='video')?(ask,at,until)=>{const start=at??interval?.start??0,maximum=Number(asset.duration)>0?Number(asset.duration):null,limit=interval?.end??maximum,end=Number.isFinite(until)?Math.min(maximum??until,until):limit;return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
   acquireFrames:asset.source==='apple_photos'&&asset.media_type!=='image'?async()=>{
    const data=await sharedPreviewFrames(mediaPreviewKey('asset',asset.asset_id,asset.revision),'/api/assets/'+asset.asset_id+'/preview-frames?revision='+encodeURIComponent(asset.revision));
    if(card.isConnected&&data.frames?.length)card.setPreviewFrames(selectedFrames(data.frames))
   }:null,
-  resolveStream:!interval&&asset.source!=='apple_photos'&&asset.media_type==='video'?async()=>{
-   const id=String(asset.asset_id),revision=String(asset.revision);
-   const data=await requestBridge('/api/assets/'+encodeURIComponent(id)+'/playback');
-   const expected='/api/assets/'+id+'/stream?revision='+revision;
-   if(data.asset_id!==id||data.revision!==revision||data.url!==expected||data.requires_operator_session!==true||!Array.isArray(data.capabilities)||!data.capabilities.includes('stream'))throw Error('Source stream could not be verified');
-   return {url:expected}
-  }:null});
+});
  if(asset.media_type==='video'&&Number.isFinite(Number(asset.duration))&&Number(asset.duration)>0){
   const speechButton=document.createElement('button');speechButton.type='button';speechButton.className='btn small';speechButton.textContent='Show timed speech';
   const evidenceTools=document.createElement('details');evidenceTools.className='media-evidence-tools';
@@ -5854,22 +5868,14 @@ function assetSequencePlayer(video,production,report,onPosition){
    if(closed||token!==generation)return;
    const a=ctx.assets?.find(a=>a.asset_id===s.source.asset_id&&a.revision===s.source.revision);
    if(!a||a.media_type!=='video'||!Number.isFinite(a.duration)||limit>a.duration+.000001)throw Error('Source revision or interval unavailable');
-   let url,begin,end;
-   if(a.source==='apple_photos'){
-    // A local-only preview is bounded to 30 seconds. Never approve iCloud.
-    end=Math.min(limit,start+30);
-    pending=nativeBrowserPreview(a.asset_id,a.revision,start,end,()=>Promise.resolve(false));transport=pending;
-    const stream=await pending.ready;
-    if(closed||token!==generation){pending.close();return}
-    if(!stream||Math.abs(stream.start-start)>.001||Math.abs(stream.end-end)>.001)throw Error(pending.failure||'Local preview unavailable');
-    url=bridgeConfig().url+stream.url;begin=stream.start
-   }else{
-    const p=await requestBridge('/api/assets/'+a.asset_id+'/playback');
-    if(closed||token!==generation)return;
-    const expected='/api/assets/'+a.asset_id+'/stream?revision='+a.revision;
-    if(p.asset_id!==a.asset_id||p.revision!==a.revision||p.url!==expected||p.requires_operator_session!==true||!p.capabilities?.includes('stream'))throw Error('Authorized stream unavailable');
-    url=bridgeConfig().url+expected;begin=0;end=limit
-   }
+   // Every source uses the shared representation service. Sequence preloading
+   // never authorizes a cloud download.
+   const end=Math.min(limit,start+20);
+   pending=nativeBrowserPreview(a.asset_id,a.revision,start,end,()=>Promise.resolve(false));transport=pending;
+   const stream=await pending.ready;
+   if(closed||token!==generation){pending.close();return}
+   if(!stream||Math.abs(stream.start-start)>.001||Math.abs(stream.end-end)>.001)throw Error(pending.failure||'Video preview unavailable');
+   const url=bridgeConfig().url+stream.url,begin=stream.start;
    offset=begin;windowEnd=end;
    await new Promise((resolve,reject)=>{
     const abort=new AbortController();waitAbort=abort;
@@ -6875,6 +6881,8 @@ const MediaFirst=(()=>{
      if(sources.length){row('Sources',sources.length);
       for(const s of sources.slice(0,8))row('Source',s.asset_id+' · '+s.revision);
       if(sources.length>8)row('Additional sources',sources.length-8)}
+     if(a.media_type!=='image'&&assetId(a.asset_id)&&assetRevision(a.revision))
+      inspector.append(sourceAvailabilityControl(a));
      inspector.append(button('Close inspection',()=>{inspector.hidePopover();actionsButton.focus()},'mf-button'));
      card.append(inspector)
     }

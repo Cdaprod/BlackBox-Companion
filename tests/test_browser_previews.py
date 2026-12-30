@@ -1,5 +1,6 @@
 """Authenticated preview transfer against actual Runtime, NativeAgents and SQLite."""
 import base64
+import subprocess
 import time
 from test_media_presentation import MediaPresentationTests
 
@@ -7,6 +8,41 @@ from test_media_presentation import MediaPresentationTests
 DATA=bytes([0,0,0,24])+b'ftypisom'+b'0'*124
 
 class BrowserPreviewTests(MediaPresentationTests):
+    def test_native_shared_preview_is_agent_scoped_and_reused(self):
+        aid,agent,auth=self.photo()
+        other=self.c.post('/api/media/agents/pair',headers=self.h,json={'name':'Other'}).json()
+        wrong={'authorization':'Bearer '+other['token']}
+        self.c.post('/api/media/agent/browser-previews/claim',headers=auth)
+        base='/api/media/agent/shared-previews'
+        body={'local_identifier':'fixture','revision':'r1'}
+        self.assertEqual(self.c.post(base+'/open',json=body).status_code,401)
+        self.assertEqual(self.c.post(base+'/open',headers=wrong,json=body).status_code,404)
+        reply=self.c.post(base+'/open',headers=auth,json=body)
+        self.assertEqual(reply.status_code,200,reply.text)
+        key=reply.json()['session_id'];route=base+'/'+key
+        self.addCleanup(self.n.browser_previews.remove,key)
+        self.assertEqual(self.c.post(route+'/status',headers=wrong).status_code,404)
+        self.assertEqual(self.c.get(route+'/video',headers=wrong).status_code,404)
+        self.assertEqual(self.c.post('/api/media/agent/browser-previews/claim',headers=auth).json()['job']['session_id'],key)
+        source=self.root/'fixture.mp4'
+        subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=160x90:r=24:d=12',
+                        '-c:v','libx264','-pix_fmt','yuv420p',str(source)],check=True,timeout=15)
+        data=source.read_bytes()
+        chunk='/api/media/agent/browser-previews/'+key+'/chunk'
+        self.assertEqual(self.c.post(chunk,headers=auth,json={'offset':0,'data':base64.b64encode(data).decode(),'final':True}).status_code,200)
+        for _ in range(200):
+            state=self.c.post(route+'/status',headers=auth).json()
+            if state['state'] in ('ready','unavailable'):break
+            time.sleep(.05)
+        self.assertEqual(state['state'],'ready',state)
+        self.assertEqual(self.c.get(route+'/video',headers=auth).status_code,200)
+        web=self.c.post('/api/media/browser-previews',headers=self.h,json={'asset_id':aid,'revision':'r1','profile':'standard'}).json()
+        self.addCleanup(self.n.browser_previews.remove,web['session_id'])
+        self.assertEqual(web['cache_state'],'server_cached')
+        self.assertEqual(self.c.post(route+'/close',headers=wrong).status_code,404)
+        self.assertEqual(self.c.post(route+'/close',headers=auth).status_code,200)
+        self.assertEqual(self.c.get(route+'/video',headers=auth).status_code,404)
+
     def test_browser_preview_access_range_and_close(self):
         aid,agent,auth=self.photo()
         endpoint='/api/media/browser-previews'

@@ -5,17 +5,37 @@ import AppleMediaCore
 
 /// A user-opened, bounded preview derivative; cloud retrieval requires a scoped approval; no original-quality export grant.
 @MainActor enum BrowserPreviewWorker {
-    enum Failure: Error { case invalid, unavailable, inactive, export }
+    enum Failure: String, Error {
+        case invalid, unavailable, inactive, export
+        case sourceLocalityUnverified = "source_locality_unverified"
+    }
     static func process(_ job:[String:Any], client:CompanionClient) async throws {
+        if job["probe_only"] as? Bool == true {
+            guard let key=job["session_id"] as? String,key.count==48,
+                  key.allSatisfy({ "0123456789abcdef".contains($0) }),
+                  let local=job["local_identifier"] as? String,
+                  let revision=job["revision"] as? String,
+                  let asset=AssetDiscovery.asset(localIdentifier:local),asset.mediaType == .video,
+                  AssetDiscovery.revision(asset)==revision else {return}
+            // A current local representation is evidence of fast access, not original residency.
+            // PhotoKit network access stays disabled for this check.
+            let (source,cloud)=await MediaAccess.localVideoRepresentation(asset)
+            let state=source != nil ? "local" : cloud ? "cloud" : "unknown"
+            _=try? await client.post("api/media/agent/browser-previews/"+key+"/availability",["state":state],timeout:5)
+            return
+        }
         guard let key=job["session_id"] as? String, key.count==48,
               key.allSatisfy({ "0123456789abcdef".contains($0) }),
               let local=job["local_identifier"] as? String,
               let revision=job["revision"] as? String,
               let start=job["start"] as? Double, let end=job["end"] as? Double,
               start.isFinite,end.isFinite,start>=0,end>start,end-start<=30.001,
-              job["max_bytes"] as? Int == 24*1024*1024,
+              let maxBytes=(job["preview_limit"] as? Int) ?? (job["max_bytes"] as? Int),[8*1024*1024,24*1024*1024].contains(maxBytes),
               let networkAllowed=job["network_allowed"] as? Bool else {throw Failure.invalid}
         let route="api/media/agent/browser-previews/"+key
+        func report(_ phase:String,bytes:Int=0,size:Int=0) async {
+            _=try? await client.post(route+"/phase",["phase":phase,"source_bytes":bytes,"preview_size":size],timeout:3)
+        }
         func current() -> PHAsset? {
             guard let a=AssetDiscovery.asset(localIdentifier:local), a.mediaType == .video,
                   AssetDiscovery.revision(a)==revision,end<=a.duration+0.001 else{return nil}
@@ -28,13 +48,19 @@ import AppleMediaCore
             else {throw Failure.inactive}
         }
         try await active()
+        await report("resolving_source")
         guard let asset=current() else {throw Failure.unavailable}
         var acquired:ManagedAcquisition.Source?
         defer {acquired?.cleanup()}
         let source:AVAsset
         if networkAllowed,let grant=job["acquisition"] as? [String:Any],let acquisitionID=grant["id"] as? String,
            let maximum=grant["max_source_bytes"] as? Int,let unmetered=grant["unmetered_only"] as? Bool {
-            let worker=Task {try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered)}
+            await report("retrieving_cloud")
+            let worker=Task {
+                try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,unmeteredOnly:unmetered,progress:{ bytes in
+                    Task { _=try? await client.post(route+"/phase",["phase":"retrieving_cloud","source_bytes":bytes],timeout:3) }
+                })
+            }
             let watchdog=Task {
                 while !Task.isCancelled {
                     try? await Task.sleep(nanoseconds:1_000_000_000)
@@ -47,34 +73,43 @@ import AppleMediaCore
             acquired=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
             guard let acquired else {throw Failure.unavailable}
             source=AVURLAsset(url:acquired.url)
+            await report("preparing_preview",bytes:acquired.bytes)
             _=try await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",["actual_bytes":acquired.bytes,"state":"active"],timeout:5)
         } else {
-        let (item,info)=await MediaAccess.requestVideo(asset,network:networkAllowed,original:false,highQuality:true)
-        if item == nil && !networkAllowed {
-            let error=info?[PHImageErrorKey] as? NSError
-            if info?[PHImageResultIsInCloudKey] as? Bool == true ||
-                (error?.domain == PHPhotosErrorDomain && error?.code == PHPhotosError.Code.networkAccessRequired.rawValue) {
+        if networkAllowed {
+            guard job["representation_profile"] as? String == nil else {throw Failure.inactive}
+            let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,highQuality:true)
+            guard let item,await MediaAccess.verifiedLocalRepresentation(item.asset) else {throw Failure.unavailable}
+            source=item.asset
+        } else {
+            let (localSource,cloud)=await MediaAccess.localVideoRepresentation(asset)
+            if localSource == nil && cloud {
                 try await active()
                 let result=try await client.post(route+"/network-required",timeout:5)
                 guard let state=result["state"] as? String,["network_required","queued","policy_deferred"].contains(state) else {throw Failure.inactive}
                 return
             }
+            guard let localSource else {throw Failure.sourceLocalityUnverified}
+            source=localSource
         }
-        guard let item,await MediaAccess.verifiedLocalRepresentation(item.asset) else {throw Failure.unavailable}
-        source=item.asset
+        await report("preparing_preview")
         }
         try await active()
         let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionBrowserPreview-"+UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer {try? FileManager.default.removeItem(at:dir)}
         let output=dir.appendingPathComponent("preview.mp4")
-        guard let exporter=AVAssetExportSession(asset:source,presetName:AVAssetExportPreset1280x720),
+        let profile=job["representation_profile"] as? String
+        guard profile == nil || ["economy","standard","expanded"].contains(profile!) else {throw Failure.invalid}
+        // Reduce intermediate transfer for compact proxies; the bridge enforces the final profile.
+        let preset=(profile=="economy" || profile=="standard") ? AVAssetExportPreset640x480 : AVAssetExportPreset1280x720
+        guard let exporter=AVAssetExportSession(asset:source,presetName:preset),
               exporter.supportedFileTypes.contains(.mp4) else {throw Failure.export}
         exporter.outputURL=output;exporter.outputFileType = .mp4
         exporter.timeRange=CMTimeRange(start:CMTime(seconds:start,preferredTimescale:600),
                                        end:CMTime(seconds:end,preferredTimescale:600))
         exporter.shouldOptimizeForNetworkUse=true
-        exporter.fileLengthLimit=24*1024*1024
+        exporter.fileLengthLimit=Int64(maxBytes)
         let watchdog=Task {
             for _ in 0..<30 {
                 do {try await Task.sleep(nanoseconds:2_000_000_000);try await active()}
@@ -92,7 +127,8 @@ import AppleMediaCore
         guard exporter.status == .completed else {throw Failure.export}
         try await active()
         let size=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
-        guard size>24,size<=24*1024*1024 else {throw Failure.export}
+        guard size>24,size<=maxBytes else {throw Failure.export}
+        await report("uploading_preview",size:size)
         let file=try FileHandle(forReadingFrom:output);defer {try? file.close()}
         var offset=0
         while offset<size {

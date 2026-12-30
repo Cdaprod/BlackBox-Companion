@@ -18,6 +18,7 @@ DOCKER = "/Applications/Docker.app/Contents/Resources/bin/docker"
 GIT = "/opt/homebrew/Cellar/git/2.51.0/bin/git"
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 REVISION = re.compile(r"[0-9a-f]{40}")
+FOOTAGE_FILES = ("browser_previews.py", "companion.py", "mcp_footage.py", "footage_browser.html")
 TAG = re.compile(r"blackbox-companion-bridge-candidate:[a-z0-9][a-z0-9_.-]{0,100}")
 
 
@@ -57,7 +58,7 @@ def overlay_files(dockerfile):
         if not extra:raise ValueError("Unexpected secondary overlay instruction")
         files.extend(extra.group(1).split())
     if len(set(files)) != len(files) or not all(
-        re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*\.(py|js)", n) for n in files
+        (re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*\.(py|js)", n) or n == "footage_browser.html") for n in files
     ):
         raise ValueError("Unsafe or duplicate overlay path")
     if len(lines) in (4,5):
@@ -80,9 +81,14 @@ def archive(sources):
 def verify_config(base, candidate):
     if candidate["RootFS"]["Layers"][:-1] != base["RootFS"]["Layers"]:
         raise ValueError("Base layers changed")
-    for field in ("Os", "Architecture", "Variant"):
+    for field in ("Os", "Architecture"):
         if candidate.get(field) != base.get(field):
             raise ValueError("Platform changed: " + field)
+    # Docker commit can omit the default ARM64 variant from the image config.
+    if candidate.get("Variant") != base.get("Variant"):
+        if not (base.get("Os") == "linux" and base.get("Architecture") == "arm64"
+                and base.get("Variant") == "v8" and candidate.get("Variant") in (None, "")):
+            raise ValueError("Platform changed: Variant")
     a, b = dict(base["Config"]), dict(candidate["Config"])
     # Docker commit can omit legacy Windows command escaping metadata on Linux.
     # A true flag is safe to normalize only for explicit, identical argv arrays.
@@ -107,14 +113,62 @@ def require_absent(tag):
         raise RuntimeError("Cannot verify candidate tag absence")
 
 
-def build(base_id, revision, tag):
+def selected_files(revision, profile):
+    if profile == "footage-mcp":
+        return list(FOOTAGE_FILES)
+    if profile == "owner-mcp":
+        return ["retrieval.py", "companion.py", "mcp_footage.py"]
+    if profile != "full":
+        raise ValueError("Unknown overlay profile")
+    return overlay_files(source(revision, "Dockerfile.runtime-overlay"))
+
+
+def verify_footage_base(base_id, base_revision):
+    if not isinstance(base_revision, str) or not REVISION.fullmatch(base_revision):
+        raise ValueError("Require full base source revision for footage profile")
+    expected = {n: hashlib.sha256(source(base_revision, n)).hexdigest()
+                for n in ("browser_previews.py", "companion.py")}
+    probe = """import hashlib,json,os,pathlib
+p=pathlib.Path('/app')
+for n,h in json.loads(os.environ['EXPECTED']).items():
+    assert hashlib.sha256((p/n).read_bytes()).hexdigest()==h
+assert not (p/'mcp_footage.py').exists()
+assert not (p/'footage_browser.html').exists()
+"""
+    docker("run", "--rm", "--pull=never", "--network=none", "--read-only",
+           "--entrypoint", "python", "-e", "EXPECTED=" + json.dumps(expected),
+           base_id, "-c", probe, timeout=60)
+
+
+def verify_owner_base(base_id, base_revision):
+    if not isinstance(base_revision, str) or not REVISION.fullmatch(base_revision):
+        raise ValueError("Require full source revision for owner policy base")
+    expected = {n: hashlib.sha256(source(base_revision, n)).hexdigest()
+                for n in ("retrieval.py", "companion.py", "mcp_footage.py", "footage_browser.html")}
+    probe = """import hashlib,json,os,pathlib
+p=pathlib.Path('/app')
+for name,digest in json.loads(os.environ['EXPECTED']).items():
+    assert hashlib.sha256((p/name).read_bytes()).hexdigest()==digest
+"""
+    docker("run", "--rm", "--pull=never", "--network=none", "--read-only",
+           "--entrypoint", "python", "-e", "EXPECTED=" + json.dumps(expected),
+           base_id, "-c", probe, timeout=60)
+
+
+def build(base_id, revision, tag, *, profile="full", base_revision=None):
     if not DIGEST.fullmatch(base_id) or not REVISION.fullmatch(revision) or not TAG.fullmatch(tag):
         raise ValueError("Require full local image ID, full Git SHA and candidate tag")
     base = inspect(base_id)
     if base["Id"] != base_id or base["Config"].get("Volumes"):
         raise ValueError("Base identity mismatch or declared volumes")
     require_absent(tag)
-    sources = {n: source(revision, n) for n in overlay_files(source(revision, "Dockerfile.runtime-overlay"))}
+    if profile == "footage-mcp":
+        verify_footage_base(base_id, base_revision)
+    elif profile == "owner-mcp":
+        verify_owner_base(base_id, base_revision)
+    elif base_revision is not None:
+        raise ValueError("Base source revision is only used by the footage profile")
+    sources = {n: source(revision, n) for n in selected_files(revision, profile)}
     expected = {n: hashlib.sha256(data).hexdigest() for n, data in sources.items()}
     name = "companion-offline-overlay-" + uuid.uuid4().hex
     cid = None
@@ -153,6 +207,26 @@ if 'capability_inspection.py' in json.loads(os.environ['EXPECTED']):
     assert hasattr(capability_inspection.CapabilityInspections,'create_technical')
     assert 'track_plan' in inspect.signature(capability_inspection.CapabilityInspections).parameters
 """
+        if profile == "footage-mcp":
+            probe = """import asyncio,hashlib,json,os,pathlib,sys
+p=pathlib.Path('/app')
+for name,expected in json.loads(os.environ['EXPECTED']).items():
+    f=p/name
+    data=f.read_bytes()
+    assert hashlib.sha256(data).hexdigest()==expected
+    assert f.stat().st_uid==f.stat().st_gid==10001
+    if name.endswith('.py'): compile(data,name,'exec')
+sys.path.insert(0,str(p))
+from mcp.server.fastmcp import FastMCP
+import browser_previews, mcp_footage, inspect
+assert 'local_only' in inspect.signature(browser_previews.BrowserPreviews.open).parameters
+server=FastMCP('offline-footage-qualification')
+mcp_footage.register(server,lambda: None)
+tools={t.name:t.model_dump(by_alias=True) for t in asyncio.run(server.list_tools())}
+assert tools['search_footage']['_meta']['ui']['resourceUri']==mcp_footage.URI
+assert tools['footage_preview_chunk']['_meta']['ui']['visibility']==['app']
+assert (p/'footage_browser.html').is_file()
+"""
         docker("run", "--rm", "--pull=never", "--network=none", "--read-only",
                "--entrypoint", "python", "-e", "EXPECTED=" + json.dumps(expected),
                image, "-c", probe, timeout=60)
@@ -180,8 +254,11 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--revision", required=True)
     parser.add_argument("--tag", required=True)
+    parser.add_argument("--profile", choices=("full", "footage-mcp", "owner-mcp"), default="full")
+    parser.add_argument("--base-revision", help="Full source revision of the footage profile base")
     args = parser.parse_args()
-    print(json.dumps(build(args.base, args.revision, args.tag), sort_keys=True), flush=True)
+    print(json.dumps(build(args.base, args.revision, args.tag, profile=args.profile,
+                           base_revision=args.base_revision), sort_keys=True), flush=True)
 
 
 if __name__ == "__main__":

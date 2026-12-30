@@ -242,7 +242,14 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
         return {'visibility':value,'commercial_candidate':value=='commercial_candidate','rights_clearance':'unknown','publishing_allowed':False}
 
     def can_access(self,asset_id,audience='operator'):
-        return audience=='operator' or self.scope(asset_id)['visibility'] in ('personal','commercial_candidate')
+        if audience=='operator':return True
+        with self.r.db() as db:
+            row=db.execute('SELECT s.visibility FROM media_assets a LEFT JOIN asset_scopes s ON s.asset_id=a.id WHERE a.id=?',(asset_id,)).fetchone()
+        if not row:return False
+        # An absent classification permits authenticated owner retrieval. An
+        # explicit private classification remains a denial for that surface.
+        if audience=='personal_mcp':return row[0] is None or row[0] in ('personal','commercial_candidate')
+        return row[0] in ('personal','commercial_candidate')
 
     def _deactivate(self,db,identity):
         row=db.execute('SELECT rowid,space FROM retrieval_records WHERE id=?',(identity,)).fetchone()
@@ -256,7 +263,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
         self.r.get(asset_id)
         with self.r.db() as db:
             prior=db.execute('SELECT visibility FROM asset_scopes WHERE asset_id=?',(asset_id,)).fetchone()
-            if (prior[0] if prior else 'private')==value:return self.scope(asset_id)
+            if prior and prior[0]==value:return self.scope(asset_id)
             db.execute('INSERT OR REPLACE INTO asset_scopes VALUES(?,?,?)',(asset_id,value,time.time()))
             rows=db.execute('SELECT rowid,id,payload,provider,level FROM retrieval_records WHERE asset_id=?',(asset_id,)).fetchall()
             for rowid,identity,payload,provider,level in rows:
@@ -371,7 +378,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
         media_type=filters.pop('media_type',None)
         if media_type not in (None,'video','image'):raise ValueError('Invalid media type')
         if any(k not in ('asset_id','level','provider','scope','orientation') for k in filters):raise ValueError('Unsupported retrieval filter')
-        if audience=='personal_mcp':filters['scope']=['personal','commercial_candidate']
         semantic=[];unavailable=None
         try:
             if vector:semantic=self.backend.search(space,vector,min(200,max(20,limit*4)),filters)
@@ -405,7 +411,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
         with self.r.db() as db:
             connection_wait_ms+=(time.perf_counter()-opening)*1000
             for identity,ranks in sorted(ranked.items(),key=lambda x:x[1]['rrf'],reverse=True)[:200]:
-                row=db.execute("SELECT r.asset_id,r.payload,a.filename,a.source,r.revision,coalesce(s.visibility,'private'),(SELECT CASE WHEN count(*)=count(CASE WHEN json_valid(n.payload) THEN CASE WHEN json_type(n.payload,'$.duration') IN ('integer','real') AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<1000000000000 THEN json_extract(n.payload,'$.duration') END END) AND count(DISTINCT CASE WHEN json_valid(n.payload) THEN CASE WHEN json_type(n.payload,'$.duration') IN ('integer','real') AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<1000000000000 THEN json_extract(n.payload,'$.duration') END END)=1 THEN max(CASE WHEN json_valid(n.payload) THEN CASE WHEN json_type(n.payload,'$.duration') IN ('integer','real') AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<1000000000000 THEN json_extract(n.payload,'$.duration') END END) ELSE NULL END FROM native_assets n JOIN media_agents ag ON ag.id=n.agent_id AND ag.revoked=0 WHERE n.asset_id=r.asset_id AND CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.revision') END=r.revision),g.width,g.height,g.orientation FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN context_nodes c ON c.node_id=r.id LEFT JOIN asset_geometry g ON g.asset_id=r.asset_id WHERE r.id=? AND coalesce(c.active,1)=1",(identity,)).fetchone()
+                row=db.execute("SELECT r.asset_id,r.payload,a.filename,a.source,r.revision,coalesce(s.visibility,'private'),(SELECT CASE WHEN count(*)=count(CASE WHEN json_valid(n.payload) THEN CASE WHEN json_type(n.payload,'$.duration') IN ('integer','real') AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<1000000000000 THEN json_extract(n.payload,'$.duration') END END) AND count(DISTINCT CASE WHEN json_valid(n.payload) THEN CASE WHEN json_type(n.payload,'$.duration') IN ('integer','real') AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<1000000000000 THEN json_extract(n.payload,'$.duration') END END)=1 THEN max(CASE WHEN json_valid(n.payload) THEN CASE WHEN json_type(n.payload,'$.duration') IN ('integer','real') AND json_extract(n.payload,'$.duration')>0 AND json_extract(n.payload,'$.duration')<1000000000000 THEN json_extract(n.payload,'$.duration') END END) ELSE NULL END FROM native_assets n JOIN media_agents ag ON ag.id=n.agent_id AND ag.revoked=0 WHERE n.asset_id=r.asset_id AND CASE WHEN json_valid(n.payload) THEN json_extract(n.payload,'$.revision') END=r.revision),g.width,g.height,g.orientation,s.visibility FROM retrieval_records r JOIN media_assets a ON a.id=r.asset_id AND a.revision=r.revision LEFT JOIN asset_scopes s ON s.asset_id=r.asset_id LEFT JOIN context_nodes c ON c.node_id=r.id LEFT JOIN asset_geometry g ON g.asset_id=r.asset_id WHERE r.id=? AND coalesce(c.active,1)=1",(identity,)).fetchone()
                 if not row:continue
                 if ':speech:' in identity:
                     if audience!='operator':continue
@@ -425,7 +431,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS retrieval_fts USING fts5(id UNINDEXED,text,pr
                         if not db.execute("""SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
                             WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=? AND coalesce(json_extract(n.payload,'$.media_type'),'video')=?""",(row[0],row[4],media_type)).fetchone():continue
                     elif media_type!='video':continue
-                if audience=='personal_mcp' and row[5] not in ('personal','commercial_candidate'):continue
+                if audience=='personal_mcp' and row[10] not in (None,'personal','commercial_candidate'):continue
                 if filters.get('orientation') and row[9]!=filters['orientation']:continue
                 matches.append({'geometry':{'width':row[7],'height':row[8],'orientation':row[9]},'node_id':identity,'asset_id':row[0],'observation':json.loads(row[1]),'filename':row[2],'provider':row[3],'revision':row[4],'visibility':row[5],'duration':row[6],'score':ranks['rrf'],'signals':ranks['signals'],'availability':self.availability(db,row[0],row[3])})
                 if projection is not None:matches[-1]['projection']=projection

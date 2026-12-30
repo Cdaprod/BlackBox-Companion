@@ -30,12 +30,26 @@ public enum ManagedAcquisition {
         public let bytes: Int
         public func cleanup() { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
     }
-    public enum Failure: Error { case networkPolicy, unavailable, budget, cancelled, write }
+    public enum Failure: Error { case networkPolicy, unavailable, budget, sourceByteLimit(maximum:Int,observed:Int), diskReserve(available:Int64,required:Int64), cancelled, write }
     public static func failureCode(_ error:Error)->String {
-        if let own=error as? Failure {return String(describing:own).lowercased()}
+        if let own=error as? Failure {
+            switch own {
+            case .sourceByteLimit:return "source_size_limit"
+            case .diskReserve:return "filesystem_reserve"
+            default:return String(describing:own).lowercased()
+            }
+        }
         let value=error as NSError
         if ["PHPhotosErrorDomain","AVFoundationErrorDomain","NSOSStatusErrorDomain","NSCocoaErrorDomain"].contains(value.domain) {return "photos_error_"+String(value.code)}
         return error is CancellationError ? "cancelled":"unavailable"
+    }
+    public static func failureDetails(_ error:Error)->[String:Int64] {
+        guard let failure=error as? Failure else {return [:]}
+        switch failure {
+        case .sourceByteLimit(let maximum,let observed):return ["source_limit_bytes":Int64(maximum),"observed_source_bytes":Int64(observed)]
+        case .diskReserve(let available,let required):return ["available_disk_bytes":available,"required_disk_bytes":required]
+        default:return [:]
+        }
     }
     private final class Gate: @unchecked Sendable {
         let lock=NSLock()
@@ -45,8 +59,11 @@ public enum ManagedAcquisition {
         let file:FileHandle
         let maximum:Int
         let completion:CheckedContinuation<Int,Error>
-        init(_ file:FileHandle,_ maximum:Int,_ completion:CheckedContinuation<Int,Error>) {
-            self.file=file;self.maximum=maximum;self.completion=completion
+        let progress:((Int)->Void)?
+        var lastReport=0
+        var lastReportTime=DispatchTime.now().uptimeNanoseconds
+        init(_ file:FileHandle,_ maximum:Int,_ completion:CheckedContinuation<Int,Error>,_ progress:((Int)->Void)?) {
+            self.file=file;self.maximum=maximum;self.completion=completion;self.progress=progress
         }
         func set(_ request:PHAssetResourceDataRequestID) {
             lock.lock();self.request=request;let cancel=done;lock.unlock()
@@ -54,8 +71,16 @@ public enum ManagedAcquisition {
         }
         func append(_ data:Data) {
             lock.lock();guard !done else {lock.unlock();return}
-            if data.count>maximum-count {lock.unlock();finish(Failure.budget);return}
-            do {try file.write(contentsOf:data);count+=data.count;lock.unlock()}
+            if data.count>maximum-count {let observed=count+data.count;lock.unlock();finish(Failure.sourceByteLimit(maximum:maximum,observed:observed));return}
+            do {
+                try file.write(contentsOf:data);count+=data.count
+                let now=DispatchTime.now().uptimeNanoseconds
+                let report=count-lastReport>=4*1024*1024 && now-lastReportTime>=1_000_000_000
+                let bytes=count
+                if report {lastReport=count;lastReportTime=now}
+                lock.unlock()
+                if report {progress?(bytes)}
+            }
             catch {lock.unlock();finish(Failure.write)}
         }
         func finish(_ error:Error?=nil) {
@@ -97,7 +122,7 @@ public enum ManagedAcquisition {
                let date=value.contentModificationDate,Date().timeIntervalSince(date)>300 {try? FileManager.default.removeItem(at:old)}
         }
     }
-    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil) async throws -> Source {
+    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil,progress:((Int)->Void)?=nil) async throws -> Source {
         guard maximumBytes>=8*1024*1024,maximumBytes<=1024*1024*1024 else {throw Failure.budget}
         if let renderLease {
             guard renderLease.count==48,renderLease.allSatisfy({"0123456789abcdef".contains($0)}) else {throw Failure.budget}
@@ -118,7 +143,8 @@ public enum ManagedAcquisition {
                let date=value.contentModificationDate,Date().timeIntervalSince(date)>3600 {try? FileManager.default.removeItem(at:old)}
         }
         let capacity=try root.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
-        guard capacity>Int64(maximumBytes)+512*1024*1024 else {throw Failure.budget}
+        let required=Int64(maximumBytes)+512*1024*1024
+        guard capacity>required else {throw Failure.diskReserve(available:capacity,required:required)}
         let directory=root.appendingPathComponent(renderLease.map{"render-"+$0} ?? UUID().uuidString,isDirectory:true)
         try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         let output=directory.appendingPathComponent("source.mov")
@@ -133,7 +159,7 @@ public enum ManagedAcquisition {
             defer {monitor.cancel();pressure.cancel()}
             let bytes=try await withTaskCancellationHandler(operation:{
                 try await withCheckedThrowingContinuation { (completion:CheckedContinuation<Int,Error>) in
-                    let gate=Gate(file,maximumBytes,completion);box.set(gate)
+                    let gate=Gate(file,maximumBytes,completion,progress);box.set(gate)
                     let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=true
                     let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0)})
                     gate.set(request)

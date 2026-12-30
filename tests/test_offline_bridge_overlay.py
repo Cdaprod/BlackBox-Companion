@@ -40,6 +40,36 @@ class OverlayTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             module.overlay_files(prefix + second)
 
+    def test_footage_profile_and_html_allowlist(self):
+        prefix = b"ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY --chown=10001:10001 "
+        self.assertEqual(module.overlay_files(prefix + b"footage_browser.html /app/"),
+                         ["footage_browser.html"])
+        with self.assertRaises(ValueError):
+            module.overlay_files(prefix + b"other.html /app/")
+        self.assertEqual(module.selected_files("unused", "footage-mcp"),
+                         ["browser_previews.py", "companion.py", "mcp_footage.py", "footage_browser.html"])
+        self.assertEqual(module.selected_files("unused", "owner-mcp"), ["retrieval.py", "companion.py", "mcp_footage.py"])
+        with self.assertRaises(ValueError):
+            module.selected_files("unused", "unknown")
+        with self.assertRaises(ValueError):
+            module.verify_footage_base("unused", "short")
+        with self.assertRaises(ValueError):
+            module.verify_owner_base("unused", "short")
+
+    def test_docker_commit_may_omit_default_arm64_variant(self):
+        import copy
+        base = {"Os": "linux", "Architecture": "arm64", "Variant": "v8",
+                "RootFS": {"Layers": ["base"]}, "Config": {}}
+        candidate = copy.deepcopy(base)
+        candidate["RootFS"]["Layers"].append("overlay")
+        del candidate["Variant"]
+        module.verify_config(base, candidate)
+        for variant in ("v7", "v9"):
+            with self.subTest(variant=variant), self.assertRaises(ValueError):
+                module.verify_config(base, dict(candidate, Variant=variant))
+        with self.assertRaises(ValueError):
+            module.verify_config(dict(base, Architecture="arm"), dict(candidate, Architecture="arm"))
+
     def test_tar(self):
         with tarfile.open(fileobj=io.BytesIO(module.archive({"a.py": b"hello"}))) as tar:
             m = tar.getmembers()[0]

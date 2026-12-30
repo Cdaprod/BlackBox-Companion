@@ -406,15 +406,15 @@ for tool in (list_submitted_videos, list_workspace, get_video, search_videos, ge
 
 @read_mcp.tool(name='list_assets',annotations=read)
 def read_assets(query: str = '', offset: int = 0) -> dict:
-    """Read only explicitly shared personal/commercial references. Private media stays operator-only."""
+    """Read owner-authorized references, excluding explicit private denials."""
     with assets.db() as db:
-        rows=db.execute("SELECT a.id FROM media_assets a JOIN asset_scopes s ON s.asset_id=a.id WHERE s.visibility IN ('personal','commercial_candidate') AND (a.filename LIKE ? OR a.id IN (SELECT asset_id FROM media_analysis WHERE state='completed' AND result LIKE ?)) ORDER BY a.filename LIMIT 50 OFFSET ?",('%'+query+'%','%'+query+'%',max(0,offset))).fetchall()
+        rows=db.execute("SELECT a.id FROM media_assets a LEFT JOIN asset_scopes s ON s.asset_id=a.id WHERE (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate')) AND (a.filename LIKE ? OR a.id IN (SELECT asset_id FROM media_analysis WHERE state='completed' AND result LIKE ?)) ORDER BY a.filename,a.id LIMIT 50 OFFSET ?",('%'+query+'%','%'+query+'%',max(0,offset))).fetchall()
     values=[assets.get(r[0]) for r in rows]
     return {'assets':[{k:v for k,v in a.items() if k!='locator'} for a in values]}
 
 @read_mcp.tool(name='search_segments',annotations=read)
 async def read_segments(query: str, limit: int = 20, level: Literal['L0','L1','L2','L3'] | None = None, orientation: Literal['landscape','portrait','square'] | None = None) -> dict:
-    """Search indexed knowledge explicitly shared with personal ChatGPT. Private assets are excluded."""
+    """Search owner-authorized indexed knowledge, excluding explicit denials."""
     import asyncio
     return await asyncio.to_thread(native.search,query,limit,level,None,None,'personal_mcp',orientation=orientation)
 
@@ -441,6 +441,11 @@ def shared_editorial_plan(relationship_id: str, profile: str | None = None) -> d
     return native.production.shared_editorial_proposal(relationship_id,profile)
 
 
+try:from .mcp_footage import register as register_footage
+except ImportError:from mcp_footage import register as register_footage
+footage_browser = register_footage(read_mcp, lambda: assets)
+
+
 def require_read_token(req):
     import hmac
     token = os.getenv('MCP_READ_TOKEN', '')
@@ -463,6 +468,20 @@ class AuthenticatedMCP:
 
 
 def install(app, require_auth):
+    class SourceAvailabilityRequest(BaseModel):
+        model_config = ConfigDict(extra='forbid')
+        asset_id: str = Field(pattern=r'^(?:[0-9a-f]{32}|[0-9a-f]{64})$')
+        revision: str = Field(min_length=1, max_length=200)
+
+    @app.post('/api/media/source-availability')
+    async def source_availability(req: Request, body: SourceAvailabilityRequest):
+        require_auth(req)
+        try:
+            # The same authorization and network-disabled probe used by MCP.
+            return await footage_browser.check_availability(body.asset_id, body.revision, True)
+        except ValueError:
+            raise HTTPException(404, 'Source unavailable')
+
     try:from .creator_memory import install as install_creator_memory
     except ImportError:from creator_memory import install as install_creator_memory
     install_creator_memory(app,require_auth,creator_memory_service,creator_profiles)
