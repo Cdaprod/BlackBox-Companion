@@ -170,7 +170,7 @@ class BrowserPreviews:
                     try:
                         if s.interactive and s.state!='ready':
                             self.native.acquisition.cancel_interactive(s.agent,s.acquisition['id'])
-                        else:self.native.acquisition.finish(s.agent,s.acquisition['id'],len(s.data),'completed' if s.state=='ready' else 'failed')
+                        else:self.native.acquisition.finish(s.agent,s.acquisition['id'],0,'completed' if s.state=='ready' else 'failed')
                     except ValueError:pass
                 s.data.clear()
                 if s.timer:s.timer.cancel()
