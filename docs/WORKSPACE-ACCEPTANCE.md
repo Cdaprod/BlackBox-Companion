@@ -267,3 +267,15 @@ remains separately authorized.
 
 Workspace regression: 38 passed, 2 skipped. A browser fixture holds the
 provider response while verifying drafts and receipt retry remain usable.
+
+## Home intent and recovery · 2026-12-30
+
+Home's production and stock actions open the shared Assets workspace with
+an explicit intent and an exit control. Stock review continues to require an
+independent interval and separate rights review. Home and Projects share
+the local recovery shelf; recovery checks current references on request,
+offers retry after failure and never saves a production implicitly.
+
+Workspace regression: 43 passed, 2 skipped. Mobile and desktop browser
+fixtures cover intent, review, exit, reload recovery and retry. Six protected
+visual checks passed without updating baselines. Live PhotoKit, physical

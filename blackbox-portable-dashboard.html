@@ -1034,6 +1034,8 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 #view-media-first[data-stage=portfolio] #view-portfolio .row .btn{background:var(--mf-panel);border-color:var(--mf-line);color:inherit}
 @media(min-width:750px){#view-media-first[data-stage=portfolio] #view-portfolio .portfolio-grid{grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:20px 14px}}
 #view-media-first .mf-workspace-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
+#view-media-first .mf-intent-banner{border:1px solid var(--mf-line);border-radius:12px;background:var(--mf-panel);padding:10px 14px;flex-wrap:wrap;margin:10px 0}
+#view-media-first .mf-intent-banner p{margin:3px 0 0}
 #view-media-first .mf-production-title{font:inherit;color:inherit;background:none;border:0;padding:0;text-align:left;cursor:pointer}
 #view-media-first .mf-production-title:hover{text-decoration:underline}
 #view-media-first .mf-tile .mf-object-preview{display:inline-flex!important;position:absolute;right:5px;bottom:5px;z-index:4;border:0;border-radius:8px;padding:5px 9px;background:#17211de8;color:white;opacity:0;pointer-events:none}
@@ -6179,7 +6181,7 @@ const MediaFirst=(()=>{
  const picks=new Map(),reviewRanges=new Map();let reviewQueue=[],queueIndex=0,cardSlots=new Map(),relatedRows=null,pendingReview=false,category='all';
  let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,pendingRevision=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
- let handoffCard=null;
+ let handoffCard=null,homeIntent=null;
  // Session-local editing workspaces retain independent editor state and CAS references.
  // Only explicit saves write a composition revision to the existing service.
  const editorWorkspaces=new Map();
@@ -7425,6 +7427,7 @@ const MediaFirst=(()=>{
   }
  }
  function go(next){
+  if(next==='home'||next==='portfolio'){homeIntent=null;destination='personal_story'}
   if(next==='compose'&&stage!=='compose')composeOrigin=stage==='review'||stage==='discover'?'assets':'projects';
   if(composePanel?.workspaceBusy?.()){return}
   restorePortfolio();
@@ -7470,19 +7473,27 @@ const MediaFirst=(()=>{
  function changeAssets(fn){rememberAssetBrowse();closeAssetOverlay();fn();
   if(assetSurface==='library')librarySession={kind:assetKind,query,page};
   go('discover')}
+ function startHomeIntent(target){
+  homeIntent=target;destination=target==='stock'?'blackbox_stock':'personal_story';
+  assetsActive=true;assetSurface='assets';assetMode='grid';assetKind='recordings';query='';assetSearch='hybrid';page=0;
+  relatedRows=null;go('discover')
+ }
  function launchAssets(){
+  if(homeIntent){homeIntent=null;destination='personal_story';if(assetsActive&&assetSurface==='assets'&&stage==='discover'){go('discover');return}}
   if(assetsActive&&assetSurface==='assets'&&stage==='discover')return;
   const state=assetSession||{mode:'spatial',kind:'all',query:'',search:'hybrid',page:0};
   assetsActive=true;assetSurface='assets';assetMode=state.mode;assetKind=state.kind;query=state.query;assetSearch=state.search;page=state.page;
   relatedRows=null;go('discover')
  }
  function launchProjects(){
+  homeIntent=null;destination='personal_story';
   if(assetsActive&&assetSurface==='assets'&&stage==='discover'){
    rememberAssetBrowse();assetSession={mode:assetMode,kind:assetKind,query,search:assetSearch,page}
   }
   assetsActive=true;assetSurface='projects';assetMode='grid';assetKind='compilations';query='';page=0;relatedRows=null;go('discover')
  }
  function launchLibrary(){
+  homeIntent=null;destination='personal_story';
   if(assetsActive&&assetSurface==='assets'&&stage==='discover'){
    rememberAssetBrowse();assetSession={mode:assetMode,kind:assetKind,query,search:assetSearch,page}
   }
@@ -7558,6 +7569,22 @@ const MediaFirst=(()=>{
    if(!disposed&&restoreTop)requestAnimationFrame(()=>scrollWorkspaceTo({top:restoreTop,behavior:'instant'}))
   })()
  }
+ function recoveryShelf(){
+  const openIds=new Set([...editorWorkspaces.values()].map(p=>p.recoveryId));
+  const entries=readEditorRecovery().filter(e=>e&&e.id&&!openIds.has(e.id)&&Array.isArray(e.clips));
+  if(!entries.length)return null;
+  const shelf=el('div','mf-studio-sessions');shelf.append(el('h2','','Recover local edits'));
+  for(const entry of entries){
+   const row=el('div','mf-session-object'),message=el('small','mf-muted');message.setAttribute('role','status');
+   const recover=button('Recover · '+(entry.name||'Untitled timeline'),async()=>{
+    recover.disabled=discard.disabled=true;try{await recoverWorkspace(entry,message)}finally{recover.disabled=discard.disabled=false}
+   },'mf-link');
+   const discard=button('Discard recovery',()=>{if(confirm('Discard this local recovery?')){
+    writeEditorRecovery(entry.id,null);row.remove();if(!shelf.querySelector('.mf-session-object'))shelf.remove()
+   }},'mf-link');row.append(recover,discard,message);shelf.append(row)
+  }
+  return shelf
+ }
  function projectWorkspace(){
   const section=el('section','mf-studio');content.append(section);
   const head=el('div','mf-workspace-heading');head.append(el('div','mf-kicker','Production studio'),
@@ -7572,17 +7599,7 @@ const MediaFirst=(()=>{
     session.append(el('strong','',name),el('small','mf-muted','Open editing session'));resume.append(session)
    }section.append(resume)
   }
-  const recoveredIds=new Set([...editorWorkspaces.values()].map(p=>p.recoveryId));
-  const recovery=readEditorRecovery().filter(e=>e.id&&!recoveredIds.has(e.id)&&Array.isArray(e.clips));
-  if(recovery.length){
-   const sectionRecovery=el('div','mf-studio-sessions');sectionRecovery.append(el('h2','','Recover local edits'));
-   for(const entry of recovery){
-    const row=el('div','mf-session-object'),message=el('small','mf-muted');message.setAttribute('role','status');
-    row.append(button('Recover · '+(entry.name||'Untitled timeline'),()=>void recoverWorkspace(entry,message),'mf-link'),
-     button('Discard recovery',()=>{if(confirm('Discard this local recovery?')){writeEditorRecovery(entry.id,null);row.remove()}},'mf-link'),message);
-    sectionRecovery.append(row)
-   }section.append(sectionRecovery)
-  }
+  const recovery=recoveryShelf();if(recovery)section.append(recovery)
   section.append(el('h2','','Saved productions'));
   const host=el('div','mf-studio-list');section.append(host);
   progressiveWorkspace(host,'projects',i=>assetPage('compilations',i,8),rows=>rows.map(a=>{
@@ -7684,6 +7701,12 @@ const MediaFirst=(()=>{
   workspaceToolbar.toggleAttribute('data-contextual',contextual);
   if(assetSurface==='library'&&libraryDetail)content.append(button('← Collection shelf',()=>{libraryDetail=false;query='';page=0;go('discover')},'mf-link'));
   const g=epoch,key=assetPositionKey(),browser=el('section','mf-asset-browser');
+  if(assetSurface==='assets'&&homeIntent){
+   const banner=el('section','mf-workspace-heading mf-intent-banner'),copy=el('div');
+   copy.append(el('strong','',homeIntent==='stock'?'Prepare stock footage':'Create a production'),
+    el('p','mf-muted',homeIntent==='stock'?'Review an independent interval before commercial rights and delivery.':'Open a recording to review an interval and add it to a project.'));
+   banner.append(copy,button('Exit workflow',()=>{homeIntent=null;destination='personal_story';go('discover')},'mf-link'));content.append(banner)
+  }
   browser.classList.toggle('mf-catalog-artwork',assetSurface==='assets');content.append(browser);
   const form=el('form','mf-search'),input=el('input');input.type='search';input.value=query;
   input.placeholder=contextual?'Search footage':'Search footage and productions';input.setAttribute('aria-label',contextual?'Search footage':'Search assets');
@@ -8051,14 +8074,15 @@ const MediaFirst=(()=>{
   content.append(el('h1','','What are we making?'));
   const actions=el('div','mf-home-actions');
   const action=(title,desc,mark,fn,primary=false)=>{const b=button('',fn,'mf-action'+(primary?' mf-action-primary':'')),i=el('span','mf-action-icon');i.append(icon(mark));b.append(i,el('strong','',title),el('small','',desc));return b};
-  actions.append(action('Create a production','Find recordings and build a video.','production',()=>{destination='personal_story';category='all';query='';page=0;relatedRows=null;go('discover')},true),
-   action('Monetize footage','Prepare stock clips','stock',()=>{destination='blackbox_stock';category='all';query='';page=0;relatedRows=null;go('discover')}),
+  actions.append(action('Create a production','Find recordings and build a video.','production',()=>startHomeIntent('production'),true),
+   action('Monetize footage','Prepare stock clips','stock',()=>startHomeIntent('stock')),
    action('Explore library','Rediscover media','library',launchLibrary));
   const hero=el('div','mf-home-hero mf-catalog-artwork');hero.setAttribute('role','region');hero.setAttribute('aria-label','Productions and footage');hero.tabIndex=0;
   const feature=el('section','mf-home-feature mf-catalog-artwork');feature.hidden=true;
   const controls=el('div','mf-home-controls');content.append(feature,controls);controls.append(actions);
   const links=el('nav','mf-home-links');links.setAttribute('aria-label','More workspace destinations');
   links.append(button('Kept intervals',()=>go('keeps'),'mf-link'),button('All projects',launchProjects,'mf-link'));controls.append(links);
+  const recovery=recoveryShelf();if(recovery)controls.append(recovery)
   const recentHeading=el('h2','mf-home-recent-heading','Recent footage');content.append(recentHeading,hero);
   const local=[...editorWorkspaces].filter(([,panel])=>panel.hasWorkspaceContent?.());
   if(local.length){

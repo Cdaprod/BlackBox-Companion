@@ -214,6 +214,31 @@ def test_workspace_objects_and_contextual_inspection(photo_playback):
     assert not errors
 
 
+@pytest.mark.parametrize('size', [(390, 844), (1440, 900)])
+@pytest.mark.parametrize('action,banner', [('Create a production', 'Create a production'),
+                                          ('Monetize footage', 'Prepare stock footage')])
+def test_home_intent_uses_shared_assets(photo_playback, size, action, banner):
+    page, errors = photo_playback
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    page.get_by_role('button', name=action).click()
+    expect(page.locator('.mf-app-nav [data-primary="assets"]')).to_have_attribute('aria-current', 'page')
+    expect(page.locator('.mf-intent-banner').get_by_text(banner, exact=True)).to_be_visible()
+    tile = page.locator('.mf-catalog-artwork .mf-tile').first
+    tile.locator('.media-visual').click()
+    page.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
+    expect(page.get_by_role('heading', name='Review footage')).to_be_visible()
+    if action == 'Monetize footage':
+        expect(page.get_by_text('Stock requires an independent interval', exact=False)).to_be_visible()
+    page.get_by_role('button', name='Go back').click()
+    page.get_by_role('button', name='Exit workflow').click()
+    expect(page.locator('.mf-intent-banner')).to_have_count(0)
+    assert not errors
+
+
 def test_home_resumes_unsaved_session(photo_playback):
     page, errors = photo_playback
     project_fixture(page, review=True)
@@ -383,7 +408,8 @@ def test_independent_project_timeline_restoration(photo_playback):
     assert not errors
 
 
-def test_project_reload_recovery_is_explicit_and_revision_bound(photo_playback):
+@pytest.mark.parametrize('entry_workspace', ['Home', 'Projects'])
+def test_project_reload_recovery_is_explicit_and_revision_bound(photo_playback, entry_workspace):
     page, errors = photo_playback
     project_fixture(page, review=True)
     writes = []
@@ -405,8 +431,18 @@ def test_project_reload_recovery_is_explicit_and_revision_bound(photo_playback):
     page.reload()
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
-    primary(page, 'Projects')
+    primary(page, entry_workspace)
     expect(panel).to_have_count(0)
+    attempts = []
+    def fail_first(route):
+        attempts.append(1)
+        if len(attempts) == 1:
+            route.fulfill(status=503, json={'detail': 'Temporary failure'})
+        else:
+            route.fallback()
+    page.route('**/api/media/clips', fail_first)
+    page.get_by_role('button', name='Recover · Local studio edit').click()
+    expect(page.get_by_text('Recovery unavailable', exact=False)).to_be_visible()
     page.get_by_role('button', name='Recover · Local studio edit').click()
     expect(panel).to_be_visible()
     expect(panel.locator('.edit-project-name')).to_have_value('Local studio edit')
