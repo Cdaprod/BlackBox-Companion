@@ -1,18 +1,23 @@
 """Explicit-open temporary previews; network retrieval only after scoped owner approval."""
 import base64
+import json
+import os
 import re
 import secrets
+import stat
+import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 try:
-    from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key
+    from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, PROXY_WINDOW
 except ImportError:
-    from media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key
+    from media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, PROXY_WINDOW
 
 MAX_BYTES=24*1024*1024
 CHUNK_BYTES=512*1024
@@ -21,11 +26,17 @@ HEADERS={'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}
 
 class OpenPreview(BaseModel):
     model_config=ConfigDict(extra='forbid',allow_inf_nan=False)
-    asset_id:str=Field(pattern=r'^[0-9a-f]{64}$')
+    asset_id:str=Field(pattern=r'^(?:[0-9a-f]{32}|[0-9a-f]{64})$')
     revision:str=Field(min_length=1,max_length=200)
     start:float=Field(default=0,ge=0,strict=True)
     end:float|None=Field(default=None,gt=0,strict=True)
     profile:Literal['economy','standard','expanded']|None=None
+
+class NativePreviewOpen(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    local_identifier:str=Field(min_length=1,max_length=500)
+    revision:str=Field(min_length=1,max_length=200)
+    start:float=Field(default=0,ge=0,strict=True,allow_inf_nan=False)
 
 class Chunk(BaseModel):
     model_config=ConfigDict(extra='forbid',hide_input_in_errors=True)
@@ -76,6 +87,8 @@ class Session:
     policy_managed:bool=False
     local_only:bool=False
     interactive:bool=False
+    web_approval:bool=False
+    native_client:bool=False
     max_bytes:int=MAX_BYTES
     next_policy_attempt:float=0
     phase:str="resolving_source"
@@ -84,6 +97,8 @@ class Session:
     source_bytes:int=0
     preview_size:int=0
     profile:str|None=None
+    file_stamp:str|None=None
+    file_path:object=None
     cache_key:tuple|None=None
     flight_key:tuple|None=None
     cancel:object=field(default_factory=threading.Event)
@@ -99,6 +114,7 @@ class BrowserPreviews:
         self.probes={}
         self.cache=PreviewCache()
         self.encoder=ProxyEncoder()
+        self.file_probes=threading.BoundedSemaphore(2)
         self.flights={}
     def remove(self,key):
         with self.lock:
@@ -125,15 +141,86 @@ class BrowserPreviews:
         WHERE n.asset_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.revision')=?
         AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'"""
         args=[revision,asset,revision]
-        if agent is not None:sql+=' AND n.agent_id=? AND n.local_id=?';args.extend([agent,local])
+        if agent is not None:
+            sql+=' AND n.agent_id=?';args.append(agent)
+            if local is not None:sql+=' AND n.local_id=?';args.append(local)
         else:sql+=' AND g.last_seen>?';args.append(time.time()-120)
         with self.r.db() as db:return db.execute(sql+' ORDER BY g.last_seen DESC LIMIT 1',args).fetchone()
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
-        if (s.interactive and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not self.source(s.asset_id,s.revision,s.agent,s.local_id):
+        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id)
+        if (s.interactive and not s.web_approval and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not valid_source:
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
         return s
+
+    def file_current(self,s):
+        try:
+            try:from .assets import stat_revision
+            except ImportError:from assets import stat_revision
+            item=self.r.get(s.asset_id)
+            path=self.r.path(item['source'],item['locator'])
+            return (item['revision']==s.revision and path==s.file_path
+                    and stat_revision(path.stat())==s.file_stamp)
+        except (ValueError,OSError):return False
+
+    @contextmanager
+    def verified_file(self,path,stamp):
+        try:from .assets import stat_revision
+        except ImportError:from assets import stat_revision
+        fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        try:
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or stat_revision(info)!=stamp:
+                raise ValueError('Source changed')
+            yield fd
+        finally:os.close(fd)
+
+    def file_duration(self,path,stamp):
+        if not self.file_probes.acquire(blocking=False):raise HTTPException(429,'Source inspection capacity reached')
+        try:
+            with self.verified_file(path,stamp) as fd:
+                probe=subprocess.run(['ffprobe','-v','error','-protocol_whitelist','file,pipe',
+                    '-show_entries','format=duration','-of','json',f'/dev/fd/{fd}'],
+                    pass_fds=(fd,),capture_output=True,check=True,timeout=8)
+            return float(json.loads(probe.stdout)['format']['duration'])
+        finally:self.file_probes.release()
+
+    def open_file(self,b,*,interactive=False):
+        """Use the same bounded proxy cache for configured filesystem sources."""
+        try:from .assets import stat_revision
+        except ImportError:from assets import stat_revision
+        item,path=self.r.resolve(b.asset_id)
+        if item['revision']!=b.revision:raise HTTPException(409,'Source revision changed')
+        try:
+            stamp=stat_revision(path.stat())
+            if item['source']!='productions' and stamp!=b.revision:
+                raise HTTPException(409,'Source changed')
+            duration=self.file_duration(path,stamp)
+        except (OSError,ValueError,KeyError,subprocess.SubprocessError):
+            raise HTTPException(422,'Video duration unavailable')
+        if not 0<=b.start<duration or not duration<float('inf'):
+            raise HTTPException(422,'Invalid preview interval')
+        requested=duration if b.end is None else b.end
+        if requested<=b.start or requested>duration+.001:raise HTTPException(422,'Invalid preview interval')
+        end=min(duration,requested,b.start+PROXY_WINDOW)
+        with self.lock:
+            if len(self.sessions)>=4:raise HTTPException(429,'Preview capacity reached')
+            key=secrets.token_hex(24)
+            s=Session(key,b.asset_id,b.revision,'','',b.start,end,duration,time.monotonic()+TTL)
+            s.profile=b.profile;s.interactive=interactive;s.file_path=path;s.file_stamp=stamp
+            if not self.file_current(s):raise HTTPException(409,'Source changed')
+            ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
+            hit=self.cache.acquire(ck)
+            if hit:s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready'
+            elif ck in self.flights:s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
+            else:
+                s.flight_key=ck;self.flights[ck]=key;s.state='preparing_proxy';s.phase='preparing_preview'
+            self.sessions[key]=s
+            s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
+            if s.state=='preparing_proxy':
+                threading.Thread(target=self.prepare_proxy,args=(key,None,path),daemon=True).start()
+            return self.view(s)
     def view(self,s):
         return {'session_id':s.key,'asset_id':s.asset_id,'revision':s.revision,'state':s.state,
                 'start':s.start,'end':s.end,'source_duration':s.duration,
@@ -141,12 +228,12 @@ class BrowserPreviews:
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
                 'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason,'admission':s.admission,'profile':s.profile,
                 'preview_bytes':self.size(s) if s.state=='ready' else 0,'cache_state':'server_cached' if s.cache_key else 'uncached'}
-    def open(self,b,*,local_only=False,interactive=False,max_bytes=MAX_BYTES):
+    def open(self,b,*,local_only=False,interactive=False,web_approval=False,native_agent=None,max_bytes=MAX_BYTES):
         if type(max_bytes) is not int or not 0<max_bytes<=MAX_BYTES:
             raise ValueError('Invalid preview byte limit')
         if local_only and interactive:raise ValueError('Conflicting preview policies')
         with self.lock:
-            source=self.source(b.asset_id,b.revision)
+            source=self.source(b.asset_id,b.revision,native_agent)
             if not source:raise HTTPException(409,'No current local native source is available')
             agent,local,duration=source
             if time.monotonic()-self.workers.get(agent,float('-inf'))>120:
@@ -154,12 +241,14 @@ class BrowserPreviews:
             if not isinstance(duration,(float,int)) or not 0<=b.start<duration:raise HTTPException(422,'Invalid preview interval')
             requested=duration if b.end is None else b.end
             if requested<=b.start or requested>duration+0.001:raise HTTPException(422,'Invalid preview interval')
-            end=min(duration,requested,b.start+30)
+            end=min(duration,requested,b.start+(PROXY_WINDOW if b.profile else 30))
             if len(self.sessions)>=4 or sum(s.agent==agent for s in self.sessions.values())>=2:raise HTTPException(429,'Preview capacity reached; close another preview')
             key=secrets.token_hex(24)
             s=Session(key,b.asset_id,b.revision,agent,local,b.start,end,duration,time.monotonic()+TTL)
             s.local_only=local_only
             s.interactive=interactive
+            s.web_approval=web_approval
+            s.native_client=native_agent is not None
             s.max_bytes=max_bytes
             s.profile=b.profile
             if s.profile:
@@ -173,7 +262,7 @@ class BrowserPreviews:
                     s.flight_key=ck;self.flights[ck]=key
             service=getattr(self.native,'acquisition',None)
             if interactive:s.policy_managed=True
-            elif service and not local_only:
+            elif service and not local_only and not web_approval:
                 with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
@@ -285,14 +374,19 @@ class BrowserPreviews:
     def read(self,s,offset,length):
         if s.cache_key:return self.cache.read_range(s.cache_key,offset,length)
         return bytes(s.data[offset:offset+length]),len(s.data)
-    def prepare_proxy(self,key,raw):
+    def prepare_proxy(self,key,raw,file_path=None):
         with self.lock:
             s=self.sessions.get(key)
             if not s or not s.flight_key:return
             ck=s.flight_key;profile=s.profile;cancel=s.cancel;duration=s.end-s.start
         data=None;reason=''
         try:
-            data=self.encoder.encode(raw,profile,0,duration,cancel)
+            if file_path is not None:
+                with self.verified_file(file_path,s.file_stamp) as fd:
+                    data=self.encoder.encode(fd,profile,s.start,duration,cancel)
+            else:data=self.encoder.encode(raw,profile,0,duration,cancel)
+            if file_path is not None and not self.file_current(s):
+                data=None;reason='source_changed'
         except ProxyFailure as exc:reason=str(exc)
         except (OSError,ValueError):reason='encoder_failed'
         with self.lock:
@@ -349,6 +443,12 @@ class BrowserPreviews:
     def approve_network(self,key):
         with self.lock:
             s=self.get(key)
+            if s.web_approval:
+                if s.state!='network_required' or s.network_allowed:
+                    raise HTTPException(409,'No pending network approval')
+                s.interactive=True;s.policy_managed=True
+                self.admit_policy(s)
+                return self.view(s)
             if s.policy_managed:raise HTTPException(409,'Policy-managed acquisition awaits budget or resume')
             if s.state!='network_required' or s.network_allowed:
                 raise HTTPException(409,'No pending network approval')
@@ -392,9 +492,39 @@ class BrowserPreviews:
 def install(app,native,require_auth):
     broker=BrowserPreviews(native.r,native)
     native.browser_previews=broker
+    def native_session(req,key):
+        agent=native.authenticate(req)
+        s=broker.get(key,agent)
+        if not s.native_client:raise HTTPException(404,'Preview unavailable')
+        return s
+    @app.post('/api/media/agent/shared-previews/open')
+    def native_open(req:Request,b:NativePreviewOpen):
+        agent=native.authenticate(req)
+        with native.r.db() as db:
+            row=db.execute('SELECT asset_id FROM native_assets WHERE agent_id=? AND local_id=? AND json_extract(payload,\'$.revision\')=?',
+                           (agent,b.local_identifier,b.revision)).fetchone()
+        if not row:raise HTTPException(404,'Native source unavailable')
+        return broker.open(OpenPreview(asset_id=row[0],revision=b.revision,start=b.start,profile='standard'),
+                           web_approval=True,native_agent=agent)
+    @app.post('/api/media/agent/shared-previews/{key}/status')
+    def native_status(req:Request,key:str):return broker.view(native_session(req,key))
+    @app.post('/api/media/agent/shared-previews/{key}/allow-network')
+    def native_network(req:Request,key:str):
+        native_session(req,key);return broker.approve_network(key)
+    @app.get('/api/media/agent/shared-previews/{key}/video')
+    def native_video(req:Request,key:str):
+        native_session(req,key);return broker.video(key,req)
+    @app.post('/api/media/agent/shared-previews/{key}/close')
+    def native_close(req:Request,key:str):
+        native_session(req,key);broker.remove(key);return {'closed':True}
     @app.post('/api/media/browser-previews')
     def open_preview(req:Request,b:OpenPreview):
-        require_auth(req);return broker.open(b)
+        require_auth(req)
+        try:
+            if b.profile and native.r.get(b.asset_id)['source']!='apple_photos':
+                return broker.open_file(b)
+        except (ValueError,OSError):raise HTTPException(409,'Source disconnected or unavailable')
+        return broker.open(b,web_approval=bool(b.profile))
     @app.get('/api/media/browser-previews/{key}')
     def status(req:Request,key:str):
         require_auth(req)

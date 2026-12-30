@@ -14,10 +14,10 @@ from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 try:
     from .browser_previews import OpenPreview
-    from .media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES
+    from .media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES, PROXY_WINDOW
 except ImportError:
     from browser_previews import OpenPreview
-    from media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES
+    from media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES, PROXY_WINDOW
 
 LEGACY_URI = "ui://blackbox/footage-browser.html"
 RECOVERY_URI = "ui://blackbox/footage-browser-recovery-1.html"
@@ -28,7 +28,7 @@ MAX_SESSIONS = 2
 PREVIEW_BUDGET = MAX_SESSIONS * MAX_BYTES
 POSTER_BYTES = 256 * 1024
 MEDIA_META = "blackbox/media"
-WINDOW = 20
+WINDOW = PROXY_WINDOW
 TTL = 180
 
 @dataclass
@@ -301,11 +301,17 @@ class FootageBrowser:
         else:
             current,path=await asyncio.to_thread(r.resolve,asset)
             if current["revision"]!=revision:raise ValueError("Source changed")
-            import json
-            async with self.encoders:
-                probe=await r.pipe(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
-                    "-show_entries","format=duration","-of","json",str(path)],4096,timeout=10)
-            duration=float(json.loads(probe)["format"]["duration"])
+            if profile:
+                try:from .assets import stat_revision
+                except ImportError:from assets import stat_revision
+                stamp=stat_revision(path.stat())
+                duration=await asyncio.to_thread(r.native.browser_previews.file_duration,path,stamp)
+            else:
+                import json
+                async with self.encoders:
+                    probe=await r.pipe(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
+                        "-show_entries","format=duration","-of","json",str(path)],4096,timeout=10)
+                duration=float(json.loads(probe)["format"]["duration"])
         if not isinstance(duration,(int,float)) or not math.isfinite(duration) or not 0<=start<duration:
             raise ValueError("Invalid preview interval")
         self.authorized(asset,revision)
@@ -327,8 +333,16 @@ class FootageBrowser:
                 except HTTPException as exc:
                     raise ValueError("Source unavailable or preview capacity reached") from exc
                 p.photo=view["session_id"]
+            elif profile:
+                try:
+                    view=await asyncio.to_thread(r.native.browser_previews.open_file,
+                        OpenPreview(asset_id=asset,revision=revision,start=float(start),end=float(end),profile=profile),
+                        interactive=True)
+                except HTTPException as exc:
+                    raise ValueError("Source unavailable or preview capacity reached") from exc
+                p.photo=view["session_id"]
             else:
-                p.task=asyncio.create_task(self.encode_profile(p,path) if profile else self.encode(p))
+                p.task=asyncio.create_task(self.encode(p))
         self.sessions[key] = p
         self.record_trace(key, p)
         asyncio.get_running_loop().call_later(TTL, self.close, key)
@@ -376,6 +390,9 @@ class FootageBrowser:
                     if state == "unavailable":
                         admission = s.admission
                         reason = {"source_network_required":"local_source_requires_network",
+                                  "source_locality_unverified":"source_locality_unverified",
+                                  "unavailable":"local_source_unavailable",
+                                  "export":"native_export_failed",
                                   "cloud_admission_denied":"cloud_admission_denied",
                                   "policy_paused":"policy_paused", "concurrency_limit":"concurrency_limit",
                                   "hourly_limit":"hourly_limit", "temporary_budget":"temporary_budget",

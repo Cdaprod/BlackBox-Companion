@@ -15,6 +15,7 @@ from collections import OrderedDict
 
 CHUNK = 196608
 MAX_BYTES = 8 * 1024 * 1024
+PROXY_WINDOW = 20  # Shared window for Companion and MCP cache identities.
 ENCODER_VERSION = "h264-proxy-v1"
 # edge, fps, video target/max kbps, audio kbps, maximum output bytes
 PROFILES = {
@@ -138,6 +139,7 @@ class ProxyEncoder:
             if cancel.is_set():
                 raise ProxyFailure("cancelled")
             raw = source if isinstance(source,bytes) else None
+            source_fd = source if type(source) is int else None
             if shutil.disk_usage(tempfile.gettempdir()).free < DISK_RESERVE+limit+(len(raw) if raw else 0):
                 raise ProxyFailure("filesystem_reserve")
             with tempfile.TemporaryDirectory(prefix="companion-proxy-") as folder:
@@ -145,7 +147,8 @@ class ProxyEncoder:
                 if raw is not None:
                     inp=root/"input.mp4";inp.write_bytes(raw);seek=[]
                 else:
-                    inp=Path(source);seek=["-ss",str(start)]
+                    inp=Path(f"/dev/fd/{source_fd}") if source_fd is not None else Path(source)
+                    seek=["-ss",str(start)]
                 out=root/"proxy.mp4"
                 scale=f"scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
                 args=["ffmpeg","-nostdin","-v","error","-threads","1","-filter_threads","1",
@@ -156,7 +159,8 @@ class ProxyEncoder:
                       "-fpsmax",str(fps),"-pix_fmt","yuv420p","-c:a","aac","-b:a",f"{audio}k",
                       "-movflags","+faststart","-fs",str(limit),str(out)]
                 try:
-                    proc=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                    proc=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                                          pass_fds=() if source_fd is None else (source_fd,))
                 except OSError as exc:
                     raise ProxyFailure("encoder_unavailable") from exc
                 try:

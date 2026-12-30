@@ -73,6 +73,17 @@ public enum MediaAccess {
         return (nil,reply.1)
     }
 
+    /// Resolve the same network-disabled representation for probes and playback.
+    @MainActor public static func localVideoRepresentation(_ asset:PHAsset) async -> (AVAsset?,Bool) {
+        let (fast,fastCloud)=await localCurrentVideo(asset,timeout:8)
+        if let fast {return (fast,false)}
+        let (item,info)=await requestVideo(asset,network:false,original:false,timeout:8)
+        if let item,await verifiedLocalRepresentation(item.asset) {return (item.asset,false)}
+        let (full,fullCloud)=await localCurrentVideo(asset,timeout:12,highQuality:true)
+        if let full {return (full,false)}
+        return (nil,fastCloud || fullCloud || networkRequired(info))
+    }
+
     /// Match the visual worker's local-only acquisition fallbacks. Neither a
     /// PhotoKit callback nor a player item alone establishes local residency.
     @MainActor public static func localAudioSource(_ asset:PHAsset, permitted:() -> Bool) async -> (AVAsset?,Bool) {

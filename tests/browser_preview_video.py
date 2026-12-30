@@ -42,6 +42,8 @@ try:
                     reply=c.request(r.request.method,path,**kwargs)
                     if path=='/api/media/browser-previews' and r.request.method=='POST' and reply.status_code==200:
                         key=reply.json()['session_id'];sessions.append(key)
+                        if reply.json()['state']=='ready':
+                            return r.fulfill(status=reply.status_code,headers=dict(reply.headers),body=reply.content)
                         job=c.post('/api/media/agent/browser-previews/claim',headers=auth).json()['job']
                         assert job['session_id']==key
                         assert not job['network_allowed']

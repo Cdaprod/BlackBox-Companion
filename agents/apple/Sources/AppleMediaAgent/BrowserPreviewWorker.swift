@@ -5,7 +5,10 @@ import AppleMediaCore
 
 /// A user-opened, bounded preview derivative; cloud retrieval requires a scoped approval; no original-quality export grant.
 @MainActor enum BrowserPreviewWorker {
-    enum Failure: Error { case invalid, unavailable, inactive, export }
+    enum Failure: String, Error {
+        case invalid, unavailable, inactive, export
+        case sourceLocalityUnverified = "source_locality_unverified"
+    }
     static func process(_ job:[String:Any], client:CompanionClient) async throws {
         if job["probe_only"] as? Bool == true {
             guard let key=job["session_id"] as? String,key.count==48,
@@ -16,7 +19,7 @@ import AppleMediaCore
                   AssetDiscovery.revision(asset)==revision else {return}
             // A current local representation is evidence of fast access, not original residency.
             // PhotoKit network access stays disabled for this check.
-            let (source,cloud)=await MediaAccess.localCurrentVideo(asset,timeout:4)
+            let (source,cloud)=await MediaAccess.localVideoRepresentation(asset)
             let state=source != nil ? "local" : cloud ? "cloud" : "unknown"
             _=try? await client.post("api/media/agent/browser-previews/"+key+"/availability",["state":state],timeout:5)
             return
@@ -73,19 +76,22 @@ import AppleMediaCore
             await report("preparing_preview",bytes:acquired.bytes)
             _=try await client.post("api/media/agent/acquisition/"+acquisitionID+"/receipt",["actual_bytes":acquired.bytes,"state":"active"],timeout:5)
         } else {
-        let (item,info)=await MediaAccess.requestVideo(asset,network:networkAllowed,original:false,highQuality:true)
-        if item == nil && !networkAllowed {
-            let error=info?[PHImageErrorKey] as? NSError
-            if info?[PHImageResultIsInCloudKey] as? Bool == true ||
-                (error?.domain == PHPhotosErrorDomain && error?.code == PHPhotosError.Code.networkAccessRequired.rawValue) {
+        if networkAllowed {
+            guard job["representation_profile"] as? String == nil else {throw Failure.inactive}
+            let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false,highQuality:true)
+            guard let item,await MediaAccess.verifiedLocalRepresentation(item.asset) else {throw Failure.unavailable}
+            source=item.asset
+        } else {
+            let (localSource,cloud)=await MediaAccess.localVideoRepresentation(asset)
+            if localSource == nil && cloud {
                 try await active()
                 let result=try await client.post(route+"/network-required",timeout:5)
                 guard let state=result["state"] as? String,["network_required","queued","policy_deferred"].contains(state) else {throw Failure.inactive}
                 return
             }
+            guard let localSource else {throw Failure.sourceLocalityUnverified}
+            source=localSource
         }
-        guard let item,await MediaAccess.verifiedLocalRepresentation(item.asset) else {throw Failure.unavailable}
-        source=item.asset
         await report("preparing_preview")
         }
         try await active()

@@ -217,8 +217,10 @@ def test_filesystem_preview_decodes_and_rechecks_revision(native, monkeypatch, t
     async def run():
         p = await browser.open(item["asset_id"], item["revision"], 0, "standard")
         key = p["session_id"]
-        await browser.sessions[key].task
-        state = browser.status(key)
+        deadline=time.monotonic()+30
+        while (state:=browser.status(key))["state"]!="ready" and time.monotonic()<deadline:
+            assert state["state"]!="unavailable",state
+            await asyncio.sleep(.05)
         assert state["state"] == "ready"
         data = b"".join(browser.chunk(key, i)[1]
                         for i in range(0, state["size"], CHUNK))

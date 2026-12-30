@@ -907,7 +907,15 @@ async function photoPoster(assetId,revision){
  if(cached&&Date.now()-cached.at<(cached.quality==='limited'?45000:12*60*1000))return {state:'ready',jpeg:cached.jpeg,width:cached.width,height:cached.height,quality:cached.quality};
  if(photoPosterInflight.has(key))return photoPosterInflight.get(key);
  const task=(async()=>{
-  const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),10000);let response;try{response=await requestBridge('/api/assets/'+assetId+'/thumbnail?revision='+encodeURIComponent(revision),{signal:controller.signal})}finally{clearTimeout(timeout)};
+  const controller=new AbortController();const timeout=setTimeout(()=>controller.abort(),10000);let response;try{
+   if(/^[0-9a-f]{32}$/.test(assetId)){
+    const r=await fetch(bridgeConfig().url+'/api/media/library/thumbnail/'+assetId+'?revision='+encodeURIComponent(revision),{credentials:'same-origin',signal:controller.signal});
+    if(r.status!==200)response={state:r.headers.get('X-Thumbnail-State')||'unavailable',retry_after:8};
+    else {const blob=await r.blob();if(blob.size>500000)throw Error('Poster exceeds size limit');
+     const data=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(blob)});
+     response={state:'ready',jpeg:String(data).split(',')[1],width:Number(r.headers.get('X-Thumbnail-Width')),height:Number(r.headers.get('X-Thumbnail-Height')),quality:'limited'};}
+   }else response=await requestBridge('/api/assets/'+assetId+'/thumbnail?revision='+encodeURIComponent(revision),{signal:controller.signal});
+  }finally{clearTimeout(timeout)};
   if(response.state==='ready'&&typeof response.jpeg==='string'){
    photoPosterCache.delete(key);photoPosterCache.set(key,{jpeg:response.jpeg,width:response.width,height:response.height,quality:response.quality,at:Date.now()});
    while(photoPosterCache.size>64)photoPosterCache.delete(photoPosterCache.keys().next().value)
@@ -2385,7 +2393,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null){
  const release=()=>{if(key){const id=key;key=null;void requestBridge('/api/media/browser-previews/'+id,{method:'DELETE',keepalive:true}).catch(()=>{})}};
  const close=()=>{closed=true;release()};
  const ready=(async()=>{
-  if(!/^[0-9a-f]{64}$/.test(asset)||!revision){failure='Source identity or revision unavailable';return null}
+  if(!/^(?:[0-9a-f]{32}|[0-9a-f]{64})$/.test(asset)||!revision){failure='Source identity or revision unavailable';return null}
   try{
    let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end,profile:'standard'})});
    if(!/^[0-9a-f]{48}$/.test(state.session_id))return null;
@@ -3047,13 +3055,7 @@ function openCompositionSource(asset,interval,poster=null){
    img.addEventListener('load',()=>empty.hidden=true);visual.append(empty,img);card.append(visual);surface.append(card);viewer=card;
    const a=x.asset,b=bounds(x);position=x.start;
    attachImmersiveMedia(card,visual,img,{editorSurface:true,label:x.name,source:{asset_id:a.asset_id,revision:a.revision},bounds:b,
-    openStream:a.source==='apple_photos'?(ask,at)=>nativeBrowserPreview(a.asset_id,a.revision,at??x.start,Math.min(x.end,(at??x.start)+30),ask):null,
-    resolveStream:a.source!=='apple_photos'&&a.media_type==='video'?async()=>{
-     const id=String(a.asset_id),revision=String(a.revision),data=await requestBridge('/api/assets/'+encodeURIComponent(id)+'/playback');
-     const expected='/api/assets/'+id+'/stream?revision='+revision;
-     if(data.asset_id!==id||data.revision!==revision||data.url!==expected||data.requires_operator_session!==true||!data.capabilities?.includes('stream'))throw Error('Authorized stream unavailable');
-     return {url:expected,temporary:false,duration:a.duration}
-    }:null
+    openStream:a.media_type==='video'||a.source==='apple_photos'?(ask,at)=>nativeBrowserPreview(a.asset_id,a.revision,at??x.start,Math.min(x.end,(at??x.start)+30),ask):null
    });
    card.addEventListener('companion:playback',e=>{
     const d=e.detail;if(e.target!==card||viewer!==card||!d||d.schema_version!==1||d.asset_id!==a.asset_id||d.revision!==a.revision)return;
@@ -3254,17 +3256,10 @@ function mediaAssetCard(asset,selection=null,presentation='browse'){
   }
   card.contextLongText.textContent=desc;card.contextDetails.hidden=false
  }else if(card.contextDetails)card.contextDetails.hidden=true;concepts.textContent=data.context?.keywords?.length?'Generated descriptive keywords · '+data.context.keywords.join(' · '):data.context?.concept_candidates?.length?'Inferred candidates · '+data.context.concept_candidates.slice(0,6).join(' · ')+' · not publication keywords':'';concepts.hidden=!concepts.textContent;coverage.textContent=asset.coverage_label||(data.context?.description?'Semantic context available':data.context?.concept_candidates?.length?'Visual concepts available':data.perception_state==='completed'?'Visual indexed · concepts inconclusive':'Visual: '+(data.perception_state||'metadata available')+' · deeper context not yet requested');if(card.semanticEvidence)card.semanticEvidence.remove();if(review||historical){const evidence=document.createElement('details');evidence.className='media-evidence';const label=document.createElement('summary');label.textContent=review?'Sampled description · alternatives require review':'Previous revision · not verified against current video';evidence.append(label);if(review){for(const candidate of data.context.description_candidates||[]){const p=document.createElement('p');p.textContent=candidate.value;evidence.append(p)}}if(historical){const p=document.createElement('p');p.textContent=historical.description;const k=document.createElement('p');k.textContent='Historical keywords · '+(historical.keywords||[]).join(' · ');evidence.append(p,k);if(!desc)evidence.open=true}body.append(evidence);card.semanticEvidence=evidence;if(review)coverage.textContent='Sampled context · review competing descriptions';if(historical&&!desc)coverage.textContent='Prior description retained · current revision awaiting hydration'} };card.updateContext(asset);if(asset.media_type!=='image'){const total=Number(asset.duration);if(Number.isFinite(total)&&total>0){const timeline=makeStoryTimeline({start:interval?.start??0,end:interval?.end??total,duration:total,full_source:!interval});body.insertBefore(timeline,description);card.sourceTimeline=timeline}}card.append(visual,body);card.mediaBody=body;attachImmersiveMedia(card,visual,image,{variant:asset.media_type==='image'?'image':'asset',label:asset.filename,bounds:interval||(asset.duration>0?{start:0,end:asset.duration}:null),source:{asset_id:asset.asset_id,revision:asset.revision},semanticTitle:()=>title.textContent,
-  openStream:asset.source==='apple_photos'&&asset.media_type!=='image'?(ask,at)=>{const start=at??interval?.start??0,end=interval?.end??(Number(asset.duration)>0?Number(asset.duration):null);return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
+  openStream:asset.media_type!=='image'?(ask,at)=>{const start=at??interval?.start??0,end=interval?.end??(Number(asset.duration)>0?Number(asset.duration):null);return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
   acquireFrames:asset.source==='apple_photos'&&asset.media_type!=='image'?async()=>{
    const data=await sharedPreviewFrames(mediaPreviewKey('asset',asset.asset_id,asset.revision),'/api/assets/'+asset.asset_id+'/preview-frames?revision='+encodeURIComponent(asset.revision));
    if(card.isConnected&&data.frames?.length)card.setPreviewFrames(selectedFrames(data.frames))
-  }:null,
-  resolveStream:!interval&&asset.source!=='apple_photos'&&asset.media_type==='video'?async()=>{
-   const id=String(asset.asset_id),revision=String(asset.revision);
-   const data=await requestBridge('/api/assets/'+encodeURIComponent(id)+'/playback');
-   const expected='/api/assets/'+id+'/stream?revision='+revision;
-   if(data.asset_id!==id||data.revision!==revision||data.url!==expected||data.requires_operator_session!==true||!Array.isArray(data.capabilities)||!data.capabilities.includes('stream'))throw Error('Source stream could not be verified');
-   return {url:expected}
   }:null});
  if(asset.media_type==='video'&&Number.isFinite(Number(asset.duration))&&Number(asset.duration)>0){
   const speechButton=document.createElement('button');speechButton.type='button';speechButton.className='btn small';speechButton.textContent='Show timed speech';
@@ -3347,7 +3342,14 @@ function mediaAssetCard(asset,selection=null,presentation='browse'){
   card.clearMedia=()=>{card.clearImmersive?.();image.removeAttribute('src');image.hidden=true;state.hidden=false;card.mediaLoaded=false;card.dataset.frameState=card.sourceStale?'stale':'pending'};
   card.loadMedia=async()=>{
    if(card.sourceStale)return;
-   if(asset.source!=='apple_photos'){state.textContent='Source preview unavailable';card.mediaLoaded=true;return}
+   if(asset.source!=='apple_photos'){
+    state.textContent='Loading local poster…';state.hidden=false;
+    try{const result=await photoPoster(asset.asset_id,asset.revision);if(!card.isConnected)return;
+     if(result.state==='ready'&&result.jpeg){card.setPreviewFrames([{seconds:0,jpeg:result.jpeg}]);image.hidden=false;state.hidden=true;card.dataset.frameState='ready'}
+     else{state.textContent='Local poster '+result.state;card.dataset.frameState='pending';pollPhotoPoster(card,result.retry_after||8)}
+    }catch(e){state.textContent='Poster unavailable';retryMedia.hidden=false}
+    card.mediaLoaded=true;return
+   }
    state.textContent=interval?'Looking for sampled frames inside selected interval…':'Requesting PhotoKit poster…';state.hidden=false;retryMedia.hidden=true;
    try{
     if(interval){

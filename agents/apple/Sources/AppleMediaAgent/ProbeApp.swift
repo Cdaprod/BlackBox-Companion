@@ -85,6 +85,12 @@ import Darwin
     private var contextTask: Task<Void,Never>?
     private var contextGeneration = UUID()
     private var previewGeneration = UUID()
+    private var nativeProxyWaiting = false
+    private var nativeProxyFile: URL?
+    @Published private(set) var nativePreviewEnd:Double = 0
+    private func releaseNativeProxy() {
+        if let file=nativeProxyFile {try? FileManager.default.removeItem(at:file);nativeProxyFile=nil}
+    }
     @Published var selected: String = ""
     @Published var report = ""
     @Published var busy = false
@@ -151,6 +157,7 @@ import Darwin
             guard self.updateRequested, self.updateGeneration == generation else { return }
             self.player?.pause()
             self.player = nil
+            self.releaseNativeProxy()
             if NSWorkspace.shared.open(helper) {
                 self.updateStatus = "Updater opened · native intake paused until relaunch"
                 let lock = self.support.appendingPathComponent(".agent-upgrade-lock")
@@ -246,7 +253,9 @@ import Darwin
                     guard let self else {return}
                     var delay = idleDelay
                     do {
-                        if !self.updateRequested && !self.busy && !self.previewLoading {
+                        if self.nativeProxyWaiting && !self.updateRequested && !self.busy {
+                            _=await self.pollBrowserPreview(client,selectedPreview:true)
+                        } else if !self.updateRequested && !self.busy && !self.previewLoading {
                             let playbackHandled = await self.pollPlayback(client)
                             let renderHandled = playbackHandled || Task.isCancelled || self.updateRequested ? true : await self.pollRenderSource(client)
                             let browserHandled = renderHandled || Task.isCancelled || self.updateRequested ? true : await self.pollBrowserPreview(client)
@@ -534,8 +543,8 @@ import Darwin
             return false
         }
     }
-    private func pollBrowserPreview(_ client: CompanionClient) async -> Bool {
-        guard photosAuthorized, !updateRequested, !busy, !previewLoading else {return false}
+    private func pollBrowserPreview(_ client: CompanionClient,selectedPreview:Bool=false) async -> Bool {
+        guard photosAuthorized, !updateRequested, !busy, !previewLoading || selectedPreview else {return false}
         busy=true;defer {busy=false}
         do {
             let reply=try await client.post("api/media/agent/browser-previews/claim",timeout:5)
@@ -543,7 +552,8 @@ import Darwin
             do {try await BrowserPreviewWorker.process(job,client:client)}
             catch {
                 if let key=job["session_id"] as? String,key.count==48,key.allSatisfy({ "0123456789abcdef".contains($0) }) {
-                    _=try? await client.post("api/media/agent/browser-previews/"+key+"/fail",["reason":ManagedAcquisition.failureCode(error),"details":ManagedAcquisition.failureDetails(error)],timeout:5)
+                    let reason=(error as? BrowserPreviewWorker.Failure)?.rawValue ?? ManagedAcquisition.failureCode(error)
+                    _=try? await client.post("api/media/agent/browser-previews/"+key+"/fail",["reason":reason,"details":ManagedAcquisition.failureDetails(error)],timeout:5)
                 }
             }
             return true
@@ -586,7 +596,7 @@ import Darwin
         if compositionPlayback {
             player?.pause(); playbackWorker?.cancel()
         } else if !busy && !previewLoading {
-            previewGeneration=UUID();player?.pause();player=nil
+            previewGeneration=UUID();player?.pause();player=nil;releaseNativeProxy()
         }
     }
 
@@ -1031,7 +1041,7 @@ import Darwin
                 let (item,_)=await MediaAccess.requestVideo(asset,network:true,original:false)
                 guard let item,let current=AssetDiscovery.asset(localIdentifier:local),AssetDiscovery.revision(current)==revision else {throw MediaAccess.AccessError.noFrame}
                 item.forwardPlaybackEndTime=CMTime(seconds:end,preferredTimescale:600)
-                self.previewGeneration=UUID();self.player?.pause();self.selected=local;self.player=AVPlayer(playerItem:item)
+                self.previewGeneration=UUID();self.player?.pause();self.releaseNativeProxy();self.selected=local;self.player=AVPlayer(playerItem:item)
                 await self.player?.seek(to:CMTime(seconds:start,preferredTimescale:600),toleranceBefore:.zero,toleranceAfter:.zero)
                 self.player?.play()
                 _=try await client.post("api/media/agent/previews/"+key,["ready":true])
@@ -1283,7 +1293,8 @@ import Darwin
     func select(_ id: String) {
         guard !compositionPlayback, selected != id else { return }
         previewGeneration = UUID()
-        player?.pause(); player = nil
+        player?.pause(); player = nil;releaseNativeProxy()
+        nativePreviewEnd=0
         selected = id
     }
 
@@ -1311,19 +1322,61 @@ import Darwin
         }
     }
 
-    func preview() {
-        guard !updateRequested, photosAuthorized, !busy, !previewLoading, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
+    func preview() {startPreview(at:0)}
+    func nextPreviewWindow() {startPreview(at:nativePreviewEnd)}
+    private func startPreview(at start:Double) {
+        guard !updateRequested, photosAuthorized, !busy, !previewLoading,let client, let asset=videos.first(where:{$0.localIdentifier==selected}), asset.mediaType == .video else {return}
+        guard start.isFinite,start>=0,start<asset.duration else {return}
         signalInterest("play", asset: asset)
         previewLoading = true
         let generation = UUID()
         previewGeneration = generation
+        let local=asset.localIdentifier,revision=AssetDiscovery.revision(asset)
         Task {
-            defer { self.previewLoading = false }
-            let (item,_)=await self.item(asset,network:true,original:false)
-            guard self.previewGeneration == generation, self.selected == asset.localIdentifier else { return }
-            self.player?.pause();self.player = item.map {AVPlayer(playerItem:$0)}
-            if self.player == nil { self.status = "Fast-format preview unavailable." }
-            self.player?.play()
+            defer { self.previewLoading=false;self.nativeProxyWaiting=false }
+            var key:String?
+            var failureReason:String?
+            defer {if let key {Task {_=try? await client.post("api/media/agent/shared-previews/"+key+"/close",timeout:5)}}}
+            do {
+                var state=try await client.post("api/media/agent/shared-previews/open",["local_identifier":local,"revision":revision,"start":start],timeout:8)
+                guard let id=state["session_id"] as? String,id.count==48 else {throw MediaAccess.AccessError.noFrame}
+                key=id;self.nativeProxyWaiting=true
+                let route="api/media/agent/shared-previews/"+id
+                let deadline=ContinuousClock.now.advanced(by:.seconds(120))
+                var approved=false
+                while state["state"] as? String != "ready" {
+                    guard self.previewGeneration==generation,self.selected==local,!self.updateRequested,ContinuousClock.now<deadline else {throw CancellationError()}
+                    let phase=state["state"] as? String ?? ""
+                    if phase=="network_required" && !approved {
+                        // This action follows the owner's explicit Preview click.
+                        state=try await client.post(route+"/allow-network",timeout:8);approved=true;continue
+                    }
+                    guard ["queued","claimed","policy_deferred","waiting_shared","preparing_proxy"].contains(phase) else {
+                        failureReason=state["failure_reason"] as? String
+                        throw MediaAccess.AccessError.noFrame
+                    }
+                    try await Task.sleep(nanoseconds:750_000_000)
+                    state=try await client.post(route+"/status",timeout:5)
+                }
+                let data=try await client.sharedPreview(id)
+                guard self.previewGeneration==generation,self.selected==local,!self.updateRequested else {throw CancellationError()}
+                let folder=FileManager.default.temporaryDirectory.appendingPathComponent("companion-native-proxies",isDirectory:true)
+                try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+                let capacity=try folder.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage
+                guard let capacity,capacity>Int64(data.count)+128*1024*1024 else {throw MediaAccess.AccessError.noFrame}
+                let file=folder.appendingPathComponent(UUID().uuidString+".mp4")
+                try data.write(to:file,options:.atomic)
+                do {try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)}
+                catch {try? FileManager.default.removeItem(at:file);throw error}
+                self.player?.pause();self.player=nil;self.releaseNativeProxy();self.nativeProxyFile=file
+                self.player=AVPlayer(url:file);self.player?.play()
+                self.nativePreviewEnd=state["end"] as? Double ?? start
+                self.status="Playing Standard preview · up to 20 seconds"
+            } catch {
+                if self.previewGeneration==generation {
+                    self.status="Shared preview unavailable"+(failureReason.map {" · "+$0.replacingOccurrences(of:"_",with:" ")} ?? " · check the source or retry")
+                }
+            }
         }
     }
 
@@ -1828,6 +1881,9 @@ struct LibraryBrowser: View {
                             if asset.mediaType == .video {
                                 HStack {
                                     Button("Play preview", action: probe.preview).disabled(probe.busy)
+                                    if probe.nativePreviewEnd>0 && probe.nativePreviewEnd<asset.duration {
+                                        Button("Next window",action:probe.nextPreviewWindow).disabled(probe.busy)
+                                    }
                                     Button("Stop preview", action: probe.stopPlayback).disabled(probe.busy)
                                     Button("Probe fast preview", action: probe.run).disabled(probe.busy)
                                 }
