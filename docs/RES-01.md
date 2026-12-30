@@ -36,3 +36,37 @@ this fixture. Investigate reuse or batching of equivalent decoded samples
 under the existing source revision and authorization checks. Preserve every
 fidelity check and test assertion; no renderer change or memory exhaustion
 claim follows from this observation.
+
+## Render-local picture sample reuse candidate
+
+The incremental renderer reuses decoded picture samples keyed by verified
+content SHA-256, sample time and canvas dimensions. Source resolution,
+authorization and cancellation checks still run for each source and on cache
+access. The cache is render-local, bounded to 2 MiB of sample payload and
+128 entries; it does not retain originals. Encoded parts are hashed before
+reuse. Audio and final fidelity checks are unchanged.
+
+One matched 60-second synthetic observation per revision, with periodic stack
+dumps enabled, reached 27 picture encodes at 30 seconds on 77205aa and 33
+with the candidate. The candidate recorded 126 cache hits and 72 misses by
+30 seconds. At 45 seconds the respective counts were 40 and 53. Both runs
+timed out at 60 seconds; these are progress observations, not full completion
+or a general production speedup. A separate long run exited with signal 11
+at the first periodic dump (~30 s); causation is unproven. Periodic dumps
+are now opt-in, with fatal traceback diagnostics retained.
+
+The subsequent matched 300-second runs used the same profiler with periodic
+dumps disabled. The candidate completed the full 256-source test in 198.7 s
+(267.1 s child CPU); the 77205aa baseline timed out at 300 s (420.3 s child
+CPU), with 246 picture encodes at its last 285 s snapshot. This is one run
+per revision, not an exact completion-time speedup. The candidate's 195 s
+snapshot recorded 1,458 hits and 72 misses. The synthetic fixture repeats
+three physical sources, so unique-source workloads may not benefit.
+See [raw benchmark](qoe-fidelity-cache-benchmark.json) for conditions,
+per-stage observations and source identities. No production activation.
+
+A separate decode-only check on eight distinct synthetic clips compared 24
+samples byte-for-byte, including timestamps: all matched. With no cache hits,
+the measured decode calls took 1.393 s cached versus 1.395 s uncached. This
+does not measure full-render hashing overhead or establish a general latency
+benefit for unique footage.

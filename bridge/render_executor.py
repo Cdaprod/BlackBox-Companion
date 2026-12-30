@@ -227,15 +227,49 @@ def _pcm_fidelity(a,b,check):
     return {'state':state,'correlation_ppm':corr,'lag_us':delta,'rms_ratio_ppm':ratio,'peak_margin_ppm':margin}
 
 
+class PictureSampleCache:
+    """Bounded, render-local cache of decoded samples of verified content."""
+    def __init__(self, max_bytes=2 * 1024**2, max_entries=128):
+        from collections import OrderedDict
+        self.entries = OrderedDict()
+        self.max_bytes = max_bytes
+        self.max_entries = max_entries
+        self.bytes = self.hits = self.misses = 0
+
+    def sample(self, path, sha, at, width, height, check):
+        # The caller resolves and authorizes each source and verifies its hash
+        # before using this cache. Never use a path or asset ID as content identity.
+        check()
+        key = (sha, at, width, height)
+        if key in self.entries:
+            self.hits += 1
+            self.entries.move_to_end(key)
+            return self.entries[key]
+        self.misses += 1
+        result = _fidelity_picture(path, at, width, height, check)
+        if result is None:
+            return None
+        size = len(result[0])
+        if size > self.max_bytes or self.max_entries <= 0:
+            return result
+        while self.entries and (self.bytes + size > self.max_bytes or len(self.entries) >= self.max_entries):
+            _, old = self.entries.popitem(last=False)
+            self.bytes -= len(old[0])
+        self.entries[key] = result
+        self.bytes += size
+        return result
+
+
 class ScopedTrackFidelity:
     """Bounded private stage samples; only numeric evidence survives cleanup."""
-    def __init__(self,plan,*,spool=None,stage=None,budget=None):
+    def __init__(self,plan,*,spool=None,stage=None,budget=None,picture_cache=None):
         w,h=plan['output']['width'],plan['output']['height']
         scale=96/max(w,h)
         self.width=max(2,round(w*scale/2)*2);self.height=max(2,round(h*scale/2)*2)
         self.expected=len(plan['segments'])+len(plan['dialogue_segments'])
         self.samples={}
         self.spool=spool;self.stage=stage;self.budget=budget
+        self.picture_cache=picture_cache
 
     def _stash(self,sample,role):
         if sample is None or self.spool is None:return sample
@@ -270,7 +304,11 @@ class ScopedTrackFidelity:
              'source_interval':dict(segment['source_interval']),'timeline_start_us':segment['timeline_start'],
              'duration_us':d}
         if role=='picture':
-            samples=[(d*i//4,_fidelity_picture(path,start+d*i//4,self.width,self.height,check)) for i in (1,2,3)] if d>=160000 else []
+            def picture(at):
+                if self.picture_cache is not None:
+                    return self.picture_cache.sample(path,sha,at,self.width,self.height,check)
+                return _fidelity_picture(path,at,self.width,self.height,check)
+            samples=[(d*i//4,picture(start+d*i//4)) for i in (1,2,3)] if d>=160000 else []
         else:
             # Match CompositionFidelity.swift, retaining 20 ms on each side of a cut.
             length=min(1200000,d//2)
@@ -331,7 +369,8 @@ def verify_picture_frames(path, picture_checks, check):
 class IncrementalFidelity:
     """Keep measured evidence, not source samples, after each encoded interval."""
     def __init__(self,plan,rows=None,picture_checks=None):
-        self.collector=ScopedTrackFidelity(plan) if plan.get('kind')=='editorial_multitrack_render' else None
+        self.picture_cache=PictureSampleCache()
+        self.collector=ScopedTrackFidelity(plan,picture_cache=self.picture_cache) if plan.get('kind')=='editorial_multitrack_render' else None
         self.rows=rows or {}
         self.picture_checks=picture_checks if picture_checks is not None else {}
 
@@ -341,8 +380,9 @@ class IncrementalFidelity:
         row,samples=c.samples.pop(index)
         if role=='picture':
             frames=[]
+            encoded_sha=file_digest(encoded,check) if samples else None
             for offset,original in samples:
-                actual=_fidelity_picture(encoded,offset,c.width,c.height,check)
+                actual=self.picture_cache.sample(encoded,encoded_sha,offset,c.width,c.height,check)
                 if actual is not None:actual=(actual[0],actual[1]+row['timeline_start_us'])
                 frames.append(_picture_fidelity(original,actual,row,offset))
             row['frames']=frames

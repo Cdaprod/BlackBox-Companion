@@ -100,3 +100,31 @@ State is GitHub state, not a claim that all acceptance gates passed. Pull reques
 - [#14](https://github.com/Cdaprod/BlackBox-Companion/pull/14) Reuse native HTTP session for JIT source transfer chunks — merged; head b9d0eb9c5f67, base main
 - [#51](https://github.com/Cdaprod/BlackBox-Companion/pull/51) UX: migrate BlackBox Companion toward a visual-first media viewer — open (draft); head ef60f9b0f44f, base main
 - [#62](https://github.com/Cdaprod/BlackBox-Companion/pull/62) Repair recording discovery across UTC year boundaries — open (draft); head 4ea20b96d4bb, base frontend/media-first-product-migration
+
+## Handoff continuation boundary
+
+The Handoff project registration observes the canonical main checkout, not
+the review worktree. At this review main was at 347d88d with an unrelated
+untracked test; the review candidate was 77205aa. Two outstanding objectives
+were stale at generation 3, with completed scoped workers and no current
+acceptance evidence or unfinished native jobs. Their scopes concern
+AUD/DISC/EDIT; do not replan or accept them against a different checkout.
+
+The service reports a workforce generation and prior native jobs, so it is
+more than a checkpoint store. Its observed project execution policy lists
+no configured named checks, and the registered checkout is dirty. The
+existing scheduler can advance approved, guarded check DAGs; it does not
+supply independent engineering reasoning or authorize a different checkout.
+Persistent execution for this review branch requires the operator to
+register/authorize that exact checkout and configure reviewed named checks
+under the local policy. Do not treat runtime-update authorization as
+engineering execution authorization. Preserve main's unrelated work.
+
+### Continuation evidence
+
+A render-local picture sample cache completed the 256-source synthetic
+qualification in 198.7 s; the prior renderer exceeded the 300 s bound. See
+RES-01 and its benchmark for the single-run limitations and unique-sample
+comparison. The cache is not deployed. The remaining persistent execution
+boundary is the registered dirty main checkout and lack of configured named
+checks for this project; Handoff reports automatic dispatch disabled.

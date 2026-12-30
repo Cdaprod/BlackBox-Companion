@@ -5,6 +5,7 @@ import faulthandler
 import json
 import os
 from pathlib import Path
+import re
 import resource
 import signal
 import subprocess
@@ -71,7 +72,7 @@ class StageTimings:
         return dict(commands=counts, stages=stages)
 
 
-def worker(base):
+def worker(base, stack_interval=0):
     import pytest
     import bridge.render_executor as render
     timings=StageTimings();stop=threading.Event();start=time.monotonic()
@@ -95,31 +96,46 @@ def worker(base):
     render.checked_process=instrument('checked',render.checked_process)
     render.capture_file=instrument('capture',render.capture_file)
     render.frame_hashes=instrument_hashes(render.frame_hashes)
+    if hasattr(render, 'PictureSampleCache'):
+        sample_picture = render.PictureSampleCache.sample
+        def observed_sample(cache, *args, **kwargs):
+            hits = cache.hits
+            result = sample_picture(cache, *args, **kwargs)
+            with timings.lock:
+                timings.counts['picture_cache_hit' if cache.hits > hits else 'picture_cache_miss'] += 1
+            return result
+        render.PictureSampleCache.sample = observed_sample
     def sample():
         while not stop.is_set():
             print('QOE_STRESS_PROGRESS '+json.dumps(dict(seconds=round(time.monotonic()-start,1),
                 **timings.snapshot())),flush=True)
             stop.wait(15)
     thread=threading.Thread(target=sample,daemon=True);thread.start()
-    faulthandler.dump_traceback_later(30,repeat=True)
+    faulthandler.enable(all_threads=True)
+    if stack_interval:
+        faulthandler.dump_traceback_later(stack_interval,repeat=True)
     try:
         return pytest.main(['-q','-s','tests/test_photokit_render_sources.py::'
             'test_incremental_variable_source_scale[256]','--basetemp',base])
     finally:
-        stop.set();thread.join(timeout=1);faulthandler.cancel_dump_traceback_later()
+        stop.set();thread.join(timeout=1)
+        if stack_interval:faulthandler.cancel_dump_traceback_later()
 
 
 def main():
     p=argparse.ArgumentParser()
     p.add_argument('--timeout',type=int,choices=range(30,301),default=120)
+    p.add_argument('--stack-interval',type=int,choices=range(0,61),default=0,
+                   help='opt in to periodic stack dumps; zero disables them')
     p.add_argument('--worker',help=argparse.SUPPRESS)
     a=p.parse_args()
-    if a.worker:return worker(a.worker)
+    if a.worker:return worker(a.worker,a.stack_interval)
     root=Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix='bb-qoe-stress-') as td:
         log=Path(td)/'log'
         with log.open('w') as f:
-            proc=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'--worker',td+'/test'],
+            proc=subprocess.Popen([sys.executable,str(Path(__file__).resolve()),'--worker',td+'/test',
+                '--stack-interval',str(a.stack_interval)],
                 cwd=root,env={**os.environ,'PYTHONPATH':str(root)},stdout=f,stderr=subprocess.STDOUT,
                 start_new_session=True)
             t=time.monotonic();timed_out=False
@@ -130,12 +146,17 @@ def main():
                 try:proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:os.killpg(proc.pid,signal.SIGKILL);proc.wait()
                 code=None
-        progress=[]
-        for line in log.read_text(errors='replace').splitlines():
+        progress=[];failure_frames=[]
+        output=log.read_text(errors='replace')
+        if code is not None and code != 0:
+            failure_frames=[dict(file=Path(path).name,line=int(line),function=fn)
+                for path,line,fn in re.findall(r'File "([^"\n]+)", line (\d+), in ([\w<>]+)',output)[:20]]
+        for line in output.splitlines():
             if line.startswith('QOE_STRESS_PROGRESS '):
                 progress.append(json.loads(line.split(' ',1)[1]))
-        print(json.dumps(dict(schema=2,source='synthetic',sources=256,timeout_seconds=a.timeout,
+        print(json.dumps(dict(schema=3,source='synthetic',sources=256,timeout_seconds=a.timeout,
             timed_out=timed_out,exit_code=code,elapsed_seconds=round(time.monotonic()-t,1),
+            stack_interval=a.stack_interval,failure_frames=failure_frames,
             progress=progress,child_cpu_seconds=round(resource.getrusage(resource.RUSAGE_CHILDREN).ru_utime+
             resource.getrusage(resource.RUSAGE_CHILDREN).ru_stime,1)),indent=2))
     return int(timed_out or code!=0)
