@@ -5,6 +5,7 @@ previews are cached; original media is never retained.
 """
 import hashlib
 import json
+import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -40,6 +41,7 @@ class PreviewCache:
         self.entries = OrderedDict()
         self.lock = threading.RLock()
         self.bytes = 0
+        self._timer = None
 
     def _drop(self, key):
         entry = self.entries.pop(key)
@@ -51,6 +53,24 @@ class PreviewCache:
         for key, entry in list(self.entries.items()):
             if (entry["until"] <= now or entry.get("invalid")) and not entry["pins"]:
                 self._drop(key)
+
+    def _schedule_expiry(self):
+        # One timer per cache. Pinned entries are collected on release.
+        if self._timer is not None or not self.entries:
+            return
+        now = self.clock()
+        deadlines = [e["until"] for e in self.entries.values() if e["until"] > now]
+        if not deadlines:
+            return
+        self._timer = threading.Timer(max(.01, min(deadlines)-now), self._expire)
+        self._timer.daemon = True
+        self._timer.start()
+
+    def _expire(self):
+        with self.lock:
+            self._timer = None
+            self._prune()
+            self._schedule_expiry()
 
     def acquire(self, key):
         with self.lock:
@@ -86,18 +106,27 @@ class PreviewCache:
                     return key, hit, entry.get('source_stamp')
         return None
 
-    def put(self, key, data, duration, end, source_stamp=None):
+    def put(self, key, data, duration, end, source_stamp=None, regeneration_ms=None):
         if not data or len(data) > MAX_BYTES or len(data) > self.budget:
             return False
         with self.lock:
             self._prune()
             if key in self.entries:
                 return False
-            while self.bytes + len(data) > self.budget:
-                victim = next((k for k,e in self.entries.items() if not e["pins"]), None)
-                if victim is None:
+            # Plan eviction before touching entries. Keep measured expensive
+            # representations per byte; equal scores use LRU.
+            need = self.bytes + len(data) - self.budget
+            victims = []
+            if need > 0:
+                candidates = [(k,e) for k,e in self.entries.items() if not e["pins"]]
+                candidates.sort(key=lambda pair: pair[1].get("regeneration_ms", 1) / pair[1]["size"])
+                for k,e in candidates:
+                    victims.append(k)
+                    need -= e["size"]
+                    if need <= 0:
+                        break
+                if need > 0:
                     return False
-                self._drop(victim)
             try:
                 if shutil.disk_usage(tempfile.gettempdir()).free < len(data)+DISK_RESERVE:
                     return False
@@ -110,10 +139,14 @@ class PreviewCache:
                     raise
             except OSError:
                 return False
-            self.entries[key] = {"file":f,"size":len(data),"duration":duration,"source_stamp":source_stamp,
+            for victim in victims:
+                self._drop(victim)
+            cost = regeneration_ms if isinstance(regeneration_ms,(int,float)) and math.isfinite(regeneration_ms) and regeneration_ms > 0 else 1
+            self.entries[key] = {"file":f,"size":len(data),"duration":duration,"source_stamp":source_stamp,"regeneration_ms":cost,
                                  "end":end,"until":self.clock()+self.ttl,"pins":0,
                                  "digest":hashlib.sha256(data).digest()}
             self.bytes += len(data)
+            self._schedule_expiry()
             return True
 
     def read_range(self, key, start, length):
@@ -136,6 +169,9 @@ class PreviewCache:
 
     def close(self):
         with self.lock:
+            if self._timer:
+                self._timer.cancel()
+                self._timer = None
             for key in list(self.entries):
                 self._drop(key)
 

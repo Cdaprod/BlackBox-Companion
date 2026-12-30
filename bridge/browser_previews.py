@@ -212,7 +212,7 @@ class BrowserPreviews:
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
-        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id)
+        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id,online=not bool(s.cache_key))
         if (s.interactive and not s.web_approval and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not valid_source:
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
         return s
@@ -562,7 +562,7 @@ class BrowserPreviews:
             if self.flights.get(ck)!=key:return
             self.flights.pop(ck,None)
             publishing=time.monotonic()
-            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp):
+            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp,regeneration_ms=s.timings_ms.get("proxy_encoding_ms")):
                 # A concurrent publisher may already have supplied the same representation.
                 with self.cache.lock:
                     exists=ck in self.cache.entries
