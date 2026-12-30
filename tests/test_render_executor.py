@@ -324,7 +324,7 @@ def test_browser_composition_render_and_continuous_review(studio,temporary):
             return route.fulfill(json={})
         page.route('https://companion.test/**',respond)
         page.goto('https://companion.test/')
-        page.locator('[data-view="assets"]').click()
+        page.locator('#open-media-library').evaluate('(button)=>button.click()')
         # V07 deliberately shows one collection at a time: open Projects.
         page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
         page.locator('#assets-compositions > details > summary').click()
@@ -348,7 +348,7 @@ def test_browser_composition_render_and_continuous_review(studio,temporary):
         # Recovery is authoritative even in a fresh browser context.
         page.evaluate('sessionStorage.clear()')
         page.reload()
-        page.locator('[data-view="assets"]').click()
+        page.locator('#open-media-library').evaluate('(button)=>button.click()')
         page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
         page.locator('#assets-compositions > details > summary').click()
         page.get_by_text('Render & deliver',exact=True).click()

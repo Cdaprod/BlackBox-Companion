@@ -154,14 +154,16 @@ def test_cached_portfolio_navigation_never_requests_provider(remote_state):
         page.route('**/*', respond)
         for _ in range(2):
             page.goto('https://companion.test/')
+            page.locator('[data-primary=portfolio]').click()
             expect(page.locator('#view-portfolio')).to_be_visible()
-            expect(page.locator('#inventory-status')).to_contain_text('of 1')
+            expect(page.locator('#inventory-status')).to_contain_text('1 submitted')
             expect(page.locator('#sync-stage')).not_to_be_visible()
         page.locator('#inventory-query').fill('fixture')
-        page.locator('[data-view="account"]').click()
+        page.locator('.mf-menu summary').click()
+        page.locator('.mf-menu [data-view="account"]').click()
         expect(page.locator('#view-account')).to_be_visible()
         expect(page.locator('#portal-info')).to_contain_text('Manual')
-        page.locator('[data-view="portfolio"]').click()
+        page.locator('[data-view="portfolio"]').first.evaluate('(button)=>button.click()')
         expect(page.locator('#view-portfolio')).to_be_visible()
         assert not [url for method, url in requests if 'portal.blackbox.global' in url]
         assert not [(method, url) for method, url in requests if method == 'POST' and ('/api/portal/sync' in url or '/auth/verify' in url)]

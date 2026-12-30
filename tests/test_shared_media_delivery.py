@@ -11,6 +11,14 @@ from test_media_presentation import MediaPresentationTests
 
 ROOT=Path(__file__).resolve().parents[1]
 
+def assert_preview_request(actual, expected):
+    import re
+    actual=dict(actual)
+    assert actual.pop('profile')=='standard'
+    assert actual.pop('cache_only') is False
+    assert re.fullmatch(r'[0-9a-f]{32}',actual.pop('qoe_session_id'))
+    assert actual==expected
+
 def test_sampled_poster_reused_by_grid_and_atlas():
     fixture=MediaPresentationTests()
     fixture.setUp()
@@ -120,7 +128,7 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
             expect(second_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
             second_card.get_by_role('button',name='Play original video: second.mov').click()
             expect(second_card.get_by_role('status')).to_contain_text('unavailable')
-            assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
+            assert_preview_request(previews[-1],dict(asset_id=second['asset_id'],revision='r1',start=61,end=68))
             page.locator('#view-assets .asset-nav a[href="#asset-workbench"]').click()
             plan=page.locator('#discovery-plans .scene-strip').first
             expect(plan.locator('.scene-preview')).to_have_count(2)
@@ -137,7 +145,7 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
             expect(plan_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
             plan_card.get_by_role('button',name='Play original video: second.mov').click()
             expect(plan_card.get_by_role('status')).to_contain_text('unavailable')
-            assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
+            assert_preview_request(previews[-1],dict(asset_id=second['asset_id'],revision='r1',start=61,end=68))
             page.locator('#view-assets .asset-nav a[href="#asset-discoveries"]').click()
             page.locator('#event-reviews').get_by_role('button',name='Discover events',exact=True).click()
             event_card=page.locator('#event-reviews .scene-preview').first
@@ -145,7 +153,7 @@ def test_cut_cards_show_posters_and_play_controls_without_review_click():
             expect(event_card.locator('.media-visual img')).to_have_attribute('data-source-seconds','63')
             event_card.get_by_role('button',name='Play original video: second.mov').click()
             expect(event_card.get_by_role('status')).to_contain_text('unavailable')
-            assert previews[-1]==dict(asset_id=second['asset_id'],revision='r1',start=61,end=68)
+            assert_preview_request(previews[-1],dict(asset_id=second['asset_id'],revision='r1',start=61,end=68))
             channel=page.locator('#cut-channel')
             channel.get_by_label('Creator destination').select_option('cdaprod_youtube_shorts')
             channel.get_by_role('button',name='My Keeps').click()
@@ -214,7 +222,7 @@ def test_projects_retrieve_and_recall_typed_multimodal_groups():
                 if path=='/api/media/relationships/collections/saved-project/productions':
                     return r.fulfill(json=dict(productions=[dict(title='CNC controller',profile='personal_story',duration_us=10_000_000,scene_count=2,state='saved_draft')]))
                 if path=='/api/media/browser-previews' and r.request.method=='POST':
-                    assert r.request.post_data_json==dict(asset_id=assets[0]['asset_id'],revision='r1',start=61,end=68)
+                    assert_preview_request(r.request.post_data_json,dict(asset_id=assets[0]['asset_id'],revision='r1',start=61,end=68))
                     return r.fulfill(status=409,json=dict(detail='Selected source unavailable in fixture'))
                 if path=='/api/media/acquisition/policy':
                     if r.request.method=='POST':

@@ -146,3 +146,15 @@ sampling bound, not a display presentation timestamp. If no buffer is observed,
 readiness alone does not count as a successful measured first frame.
 
 A subsequent signed build of 41290a5 repeated the isolated local-path check: 4,051 ms to proxy readiness, 34 ms native resolution, 700 ms native export, 858 ms encoding, 57 ms validation, 181 ms upload and 2.4 ms cached reopen. Other tests were running concurrently. A second source required network access and was not downloaded. This does not measure native UI or browser first frame.
+
+### Regression run scope
+
+The broad Python run passed 694 tests before interruption during the unrelated
+256-source render stress case. The remaining collection passed 401, skipped 4,
+and initially failed 10 browser checks. Those checks used obsolete navigation,
+request fields or an extra playback consent step. After reconciling them with
+the current workspace and authorized playback contracts, all 10 passed in
+focused reruns. The 256-source case was not completed; this is not a clean
+single-run full-suite pass. The Swift suite passed 26 tests and the final
+focused QoE/MCP run passed 31. No actual ChatGPT iOS or cloud acquisition
+acceptance was performed.

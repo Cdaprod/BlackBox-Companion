@@ -92,17 +92,13 @@ def test_scene_consent_selection_and_cleanup(tmp_path, nested):
             # Focus via the existing scene chooser, including wrapped panels.
             strip.locator('xpath=..').locator('.scene-choice').nth(i).click()
             expect(card.locator('[aria-label^="Play original video"]')).to_be_visible()
-            card.get_by_role('button', name=f'Play original video: {ASSETS[i]["filename"]}').click()
-            prompt = card.get_by_role('group', name='iCloud preview approval')
-            expect(prompt).to_be_visible()
-            prompt.get_by_role('button', name='Not now').click()
-            expect(prompt).to_have_count(0)
+            # Browsing and selecting scenes must not retrieve originals.
+            assert not approvals
             assert card.evaluate("el => el.closest('.scene-panel').getAttribute('aria-current')") == 'true'
         for i in (1, 2):
             strip.locator('xpath=..').locator('.scene-choice').nth(i).click()
             card = cards.nth(i)
             card.get_by_role('button', name=f'Play original video: {ASSETS[i]["filename"]}').click()
-            card.get_by_role('button', name='Allow once').click()
             video = card.locator('video:not([hidden])')
             expect(video).to_be_visible()
             page.wait_for_function('el => el.readyState >= 2', arg=video.element_handle())
@@ -113,12 +109,11 @@ def test_scene_consent_selection_and_cleanup(tmp_path, nested):
             card.evaluate('el => el.stopImmersive()')
             assert card.evaluate("el => el.closest('.scene-panel').getAttribute('aria-current')") == 'true'
         assert len(approvals) == 2
-        assert len(releases) >= 5
+        assert len(releases) >= 2
         if not nested:
             strip.locator('xpath=..').locator('.scene-choice').nth(1).click()
             playing=cards.nth(1)
             playing.get_by_role('button', name='Play original video: b.mov').click()
-            playing.get_by_role('button', name='Allow once').click()
             video=playing.locator('video:not([hidden])')
             page.wait_for_function('el => el.readyState >= 2', arg=video.element_handle())
             strip.locator('xpath=..').locator('.scene-choice').nth(2).click()
@@ -132,11 +127,10 @@ def test_scene_consent_selection_and_cleanup(tmp_path, nested):
                 }''', [ASSETS[0], mode])
                 fixture=page.locator('#consent-fixture')
                 fixture.get_by_role('button', name='Play original video: a.mov').click()
-                prompt=fixture.get_by_role('group', name='iCloud preview approval')
-                expect(prompt).to_be_visible()
-                prompt.get_by_role('button', name='Not now').click()
-                expect(prompt).to_have_count(0)
-                fixture.evaluate('el => {el.clearImmersive();el.remove()}')
+                video=fixture.locator('video:not([hidden])')
+                expect(video).to_be_visible()
+                page.wait_for_function('el => el.readyState >= 2', arg=video.element_handle())
+                fixture.evaluate('el => {el.stopImmersive();el.clearImmersive();el.remove()}')
         # Revision invalidation must remove actual cached images and reject late frames.
         card = cards.nth(1)
         assert card.evaluate('''el => {
