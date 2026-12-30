@@ -45,8 +45,11 @@ public enum ManagedAcquisition {
         let file:FileHandle
         let maximum:Int
         let completion:CheckedContinuation<Int,Error>
-        init(_ file:FileHandle,_ maximum:Int,_ completion:CheckedContinuation<Int,Error>) {
-            self.file=file;self.maximum=maximum;self.completion=completion
+        let progress:((Int)->Void)?
+        var lastReport=0
+        var lastReportTime=DispatchTime.now().uptimeNanoseconds
+        init(_ file:FileHandle,_ maximum:Int,_ completion:CheckedContinuation<Int,Error>,_ progress:((Int)->Void)?) {
+            self.file=file;self.maximum=maximum;self.completion=completion;self.progress=progress
         }
         func set(_ request:PHAssetResourceDataRequestID) {
             lock.lock();self.request=request;let cancel=done;lock.unlock()
@@ -55,7 +58,15 @@ public enum ManagedAcquisition {
         func append(_ data:Data) {
             lock.lock();guard !done else {lock.unlock();return}
             if data.count>maximum-count {lock.unlock();finish(Failure.budget);return}
-            do {try file.write(contentsOf:data);count+=data.count;lock.unlock()}
+            do {
+                try file.write(contentsOf:data);count+=data.count
+                let now=DispatchTime.now().uptimeNanoseconds
+                let report=count-lastReport>=4*1024*1024 && now-lastReportTime>=1_000_000_000
+                let bytes=count
+                if report {lastReport=count;lastReportTime=now}
+                lock.unlock()
+                if report {progress?(bytes)}
+            }
             catch {lock.unlock();finish(Failure.write)}
         }
         func finish(_ error:Error?=nil) {
@@ -97,7 +108,7 @@ public enum ManagedAcquisition {
                let date=value.contentModificationDate,Date().timeIntervalSince(date)>300 {try? FileManager.default.removeItem(at:old)}
         }
     }
-    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil) async throws -> Source {
+    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil,progress:((Int)->Void)?=nil) async throws -> Source {
         guard maximumBytes>=8*1024*1024,maximumBytes<=1024*1024*1024 else {throw Failure.budget}
         if let renderLease {
             guard renderLease.count==48,renderLease.allSatisfy({"0123456789abcdef".contains($0)}) else {throw Failure.budget}
@@ -133,7 +144,7 @@ public enum ManagedAcquisition {
             defer {monitor.cancel();pressure.cancel()}
             let bytes=try await withTaskCancellationHandler(operation:{
                 try await withCheckedThrowingContinuation { (completion:CheckedContinuation<Int,Error>) in
-                    let gate=Gate(file,maximumBytes,completion);box.set(gate)
+                    let gate=Gate(file,maximumBytes,completion,progress);box.set(gate)
                     let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=true
                     let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0)})
                     gate.set(request)

@@ -1,5 +1,9 @@
 """Read-only MCP Apps surface for shared footage. No public media URLs or source paths."""
 import asyncio
+from collections import OrderedDict
+import shutil
+import tempfile
+import threading
 import base64
 from dataclasses import dataclass
 import math
@@ -36,6 +40,88 @@ class Preview:
     task: object = None
     data: bytes | None = None
     state: str = "queued"
+    cache_key: tuple | None = None
+    created: float = 0
+    marks: dict | None = None
+
+class PreviewCache:
+    """Bounded anonymous temporary files; no original media is retained."""
+    def __init__(self, budget=64*1024*1024, ttl=300, clock=time.monotonic):
+        self.budget, self.ttl, self.clock = budget, ttl, clock
+        self.entries = OrderedDict()
+        self.lock = threading.RLock()
+        self.bytes = 0
+
+    def _drop(self, key):
+        entry = self.entries.pop(key)
+        self.bytes -= entry["size"]
+        entry["file"].close()
+
+    def _prune(self):
+        now = self.clock()
+        for key, entry in list(self.entries.items()):
+            if entry["until"] <= now and not entry["pins"]:
+                self._drop(key)
+
+    def acquire(self, key):
+        with self.lock:
+            self._prune()
+            e = self.entries.get(key)
+            if not e or e["until"] <= self.clock():
+                return None
+            e["pins"] += 1
+            self.entries.move_to_end(key)
+            return (e["size"], e["duration"], e["end"])
+
+    def put(self, key, data, duration, end):
+        if not data or len(data) > MAX_BYTES or len(data) > self.budget:
+            return False
+        with self.lock:
+            self._prune()
+            if key in self.entries:
+                return False
+            while self.bytes + len(data) > self.budget:
+                victim = next((k for k,e in self.entries.items() if not e["pins"]), None)
+                if victim is None:
+                    return False
+                self._drop(victim)
+            try:
+                if shutil.disk_usage(tempfile.gettempdir()).free < len(data)+128*1024*1024:
+                    return False
+                f = tempfile.TemporaryFile()
+                try:
+                    f.write(data)
+                    f.flush()
+                except OSError:
+                    f.close()
+                    raise
+            except OSError:
+                return False
+            self.entries[key] = {"file":f,"size":len(data),"duration":duration,
+                                 "end":end,"until":self.clock()+self.ttl,"pins":0}
+            self.bytes += len(data)
+            return True
+
+    def read(self, key, offset):
+        with self.lock:
+            e = self.entries.get(key)
+            if not e or not e["pins"] or not 0 <= offset < e["size"]:
+                raise ValueError("Cached preview expired")
+            e["file"].seek(offset)
+            return e["file"].read(CHUNK), e["size"]
+
+    def release(self, key):
+        with self.lock:
+            e = self.entries.get(key)
+            if e:
+                e["pins"] = max(0, e["pins"]-1)
+                self._prune()
+
+    def close(self):
+        with self.lock:
+            for key in list(self.entries):
+                self._drop(key)
+
 
 class FootageBrowser:
     def __init__(self, runtime):
@@ -45,6 +131,66 @@ class FootageBrowser:
         self.poster_slots = asyncio.Semaphore(2)
         self.search_slots = asyncio.Semaphore(2)
         self.opening = 0
+        self.cache = PreviewCache()
+        self.observations = OrderedDict()
+        self.traces = OrderedDict()
+        self.poster_cache = OrderedDict()
+        self.poster_bytes = 0
+
+    @staticmethod
+    def preview_key(asset, revision, start):
+        # End is min(source duration, start + WINDOW), bound to the revision.
+        return (asset, revision, float(start), WINDOW, "h264-720p-v1")
+
+    def observe(self, asset, revision, state):
+        key = (asset, revision)
+        self.observations[key] = (state, time.time())
+        self.observations.move_to_end(key)
+        while len(self.observations) > 2048:
+            self.observations.popitem(last=False)
+
+    def availability(self, asset, revision, start):
+        row = self.observations.get((asset, revision))
+        state = row[0] if row and time.time()-row[1] < 300 else "unknown"
+        key = self.preview_key(asset, revision, start)
+        with self.cache.lock:
+            e = self.cache.entries.get(key)
+            ready = bool(e and e["until"] > self.cache.clock())
+        return {"source":state,"observed_at":row[1] if state!="unknown" else None,
+                "preview":"server_cached" if ready else "uncached"}
+
+    def trace(self, p, event, **values):
+        if p.marks is None:
+            p.marks = {}
+        if event not in p.marks:
+            p.marks[event] = round((time.monotonic()-p.created)*1000, 1)
+        p.marks.update(values)
+
+    def metrics(self, key, event, elapsed_ms, byte_count, chunk_count, chunk_latencies_ms=None, assembly_ms=0):
+        trace = self.traces.get(key)
+        if not trace or time.monotonic()-trace["created"] > 600:
+            raise ValueError("Trace expired")
+        self.authorized(trace["asset"], trace["revision"])
+        if event not in ("transfer","metadata","canplay","first_frame","ended","replay"):
+            raise ValueError("Invalid event")
+        if not (0 <= elapsed_ms <= 600000 and 0 <= byte_count <= MAX_BYTES and 0 <= chunk_count <= 43):
+            raise ValueError("Invalid metrics")
+        latencies = chunk_latencies_ms or []
+        if (len(latencies)>43 or any(not math.isfinite(x) or not 0<=x<=90000 for x in latencies)
+                or not math.isfinite(assembly_ms) or not 0<=assembly_ms<=90000):
+            raise ValueError("Invalid timing metrics")
+        trace["client"][event] = {"elapsed_ms":elapsed_ms,"bytes":byte_count,"chunks":chunk_count,
+                                   "chunk_latencies_ms":latencies,"assembly_ms":assembly_ms}
+        return {"recorded":True,"server":trace["server"],"client":trace["client"]}
+
+    def record_trace(self, key, p):
+        if key in self.traces:
+            self.traces[key]["server"].update(p.marks or {})
+            return
+        self.traces[key] = {"asset":p.asset,"revision":p.revision,"created":p.created,
+                            "server":dict(p.marks or {}),"client":{}}
+        while len(self.traces)>128:
+            self.traces.popitem(last=False)
 
     def authorized(self, asset, revision=None):
         r = self.runtime()
@@ -64,26 +210,37 @@ class FootageBrowser:
         async with self.search_slots:
             reply = await asyncio.to_thread(r.native.search, query, min(50, limit * 4),
                                              audience="personal_mcp", media_type="video")
-        results, seen = [], set()
-        for hit in reply.get("matches", []):
+        # Preserve semantic rank and use observed words to resolve nearby ranks.
+        import re
+        terms = set(re.findall(r"\w+", query.casefold())) - {
+            "the", "a", "an", "of", "in", "and", "video", "videos", "footage", "find", "show"}
+        candidates = []
+        for rank, hit in enumerate(reply.get("matches", [])):
             aid, rev = hit["asset_id"], hit["revision"]
-            if aid in seen:
-                continue
             try:
                 asset = self.authorized(aid, rev)
             except (ValueError, KeyError):
                 continue
             obs = hit.get("observation") or {}
-            start = obs.get("start_seconds", 0)
-            end = obs.get("end_seconds", start)
+            start, end = obs.get("start_seconds", 0), obs.get("end_seconds", 0)
             if not all(isinstance(t, (int, float)) and math.isfinite(t) for t in (start, end)):
                 continue
-            seen.add(aid)
-            results.append({"asset_id": aid, "revision": rev, "filename": asset["filename"],
-                            "description": str(obs.get("value", ""))[:600],
-                            "start_seconds": max(0, start), "end_seconds": max(start, end),
-                            "duration_seconds": hit.get("duration"),
-                            "rank": len(results) + 1})
+            words = set(re.findall(r"\w+", str(obs.get("value", "")).casefold()))
+            overlap = len(terms & words)/len(terms) if terms else 0
+            score = (1+0.12*overlap)/(61+rank)
+            result = {"asset_id":aid,"revision":rev,"filename":asset["filename"],
+                      "description":str(obs.get("value", ""))[:600],
+                      "start_seconds":max(0,start),"end_seconds":max(start,end),
+                      "duration_seconds":hit.get("duration"),"geometry":hit.get("geometry") or {},
+                      "availability":self.availability(aid,rev,max(0,start))}
+            candidates.append((score, rank, result))
+        results, seen = [], set()
+        for _, _, result in sorted(candidates, key=lambda row:(-row[0],row[1])):
+            if result["asset_id"] in seen:
+                continue
+            seen.add(result["asset_id"])
+            result["rank"] = len(results)+1
+            results.append(result)
             if len(results) == limit:
                 break
         return {"query": query, "results": results, "ranking": reply.get("ranking"),
@@ -97,6 +254,8 @@ class FootageBrowser:
             p.task.cancel()
         if p.photo:
             self.runtime().native.browser_previews.remove(p.photo)
+        if p.cache_key:
+            self.cache.release(p.cache_key)
         p.data = None
 
     def prune(self):
@@ -155,78 +314,118 @@ class FootageBrowser:
         if not math.isfinite(start) or start < 0:
             raise ValueError("Invalid preview start")
         r = self.runtime()
-
         key = secrets.token_urlsafe(32)
-        if item["source"] == "apple_photos":
-            # The broker independently validates the native duration and revision.
-            source = r.native.browser_previews.source(asset, revision)
-            if not source:
-                raise ValueError("Local source unavailable")
-            duration = source[2]
+        cache_key = self.preview_key(asset, revision, start)
+        cached = self.cache.acquire(cache_key)
+        if cached:
+            size, duration, end = cached
+            p = Preview(asset, revision, start, end, time.monotonic()+TTL, duration,
+                        state="ready", cache_key=cache_key, created=time.monotonic(), marks={})
+            self.trace(p, "cache_hit_ms", preview_bytes=size)
         else:
-            current, path = await asyncio.to_thread(r.resolve, asset)
-            if current["revision"] != revision:
-                raise ValueError("Source changed")
-            import json
-            async with self.encoders:
-                probe = await r.pipe(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
-                    "-show_entries", "format=duration", "-of", "json", str(path)], 4096, timeout=10)
-            duration = float(json.loads(probe)["format"]["duration"])
-        if not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 <= start < duration:
-            raise ValueError("Invalid preview interval")
-        self.authorized(asset, revision)  # Recheck after source probing.
-        end = min(duration, start + WINDOW)
-        p = Preview(asset, revision, start, end, time.monotonic()+TTL, duration)
-        if item["source"] == "apple_photos":
-            try:
-                view = r.native.browser_previews.open(OpenPreview(asset_id=asset, revision=revision,
-                    start=float(start), end=float(end)), interactive=True, max_bytes=MAX_BYTES)
-            except HTTPException as exc:
-                raise ValueError("Local preview unavailable") from exc
-            p.photo = view["session_id"]
-        else:
-            p.task = asyncio.create_task(self.encode(p))
+            if item["source"] == "apple_photos":
+                source = r.native.browser_previews.source(asset, revision)
+                if not source:
+                    raise ValueError("Source unavailable")
+                duration = source[2]
+            else:
+                current, path = await asyncio.to_thread(r.resolve, asset)
+                if current["revision"] != revision:
+                    raise ValueError("Source changed")
+                import json
+                async with self.encoders:
+                    probe = await r.pipe(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe",
+                        "-show_entries", "format=duration", "-of", "json", str(path)], 4096, timeout=10)
+                duration = float(json.loads(probe)["format"]["duration"])
+            if not isinstance(duration, (int, float)) or not math.isfinite(duration) or not 0 <= start < duration:
+                raise ValueError("Invalid preview interval")
+            self.authorized(asset, revision)
+            end = min(duration, start + WINDOW)
+            p = Preview(asset, revision, start, end, time.monotonic()+TTL, duration,
+                        created=time.monotonic(), marks={})
+            self.trace(p, "opened_ms")
+            if item["source"] == "apple_photos":
+                try:
+                    view = r.native.browser_previews.open(OpenPreview(asset_id=asset, revision=revision,
+                        start=float(start), end=float(end)), interactive=True, max_bytes=MAX_BYTES)
+                except HTTPException as exc:
+                    raise ValueError("Source unavailable or preview capacity reached") from exc
+                p.photo = view["session_id"]
+            else:
+                p.task = asyncio.create_task(self.encode(p))
         self.sessions[key] = p
+        self.record_trace(key, p)
         asyncio.get_running_loop().call_later(TTL, self.close, key)
         return self.status(key)
 
     def status(self, key):
         p = self.get(key)
-        size = len(p.data or b"")
-        state = p.state
-        reason = None
-        phase = "preparing_preview"
-        if p.photo:
+        size, state, reason, phase = len(p.data or b""), p.state, None, "preparing_preview"
+        if p.cache_key:
+            with self.cache.lock:
+                size = self.cache.entries[p.cache_key]["size"]
+        elif p.photo:
             broker = self.runtime().native.browser_previews
             try:
                 with broker.lock:
                     s = broker.get(p.photo)
                     state = s.state
                     size = len(s.data) if state == "ready" else 0
-                    phase = "resolving_source"
-                    if s.acquisition:
-                        with broker.r.db() as db:
-                            receipt = db.execute("SELECT actual FROM acquisition_leases WHERE id=?", (s.acquisition["id"],)).fetchone()
-                        phase = "preparing_preview" if receipt and receipt[0] > 0 else "retrieving_cloud"
+                    phase = getattr(s, "phase", "resolving_source")
+                    for stage, ms in getattr(s, "phase_times", {}).items():
+                        p.marks["native_"+stage+"_ms"] = ms
+                    source_bytes = getattr(s, "source_bytes", 0)
+                    preview_size = getattr(s, "preview_size", 0)
+                    if s.acquisition and phase == "resolving_source":
+                        phase = "retrieving_cloud"
+                    if phase == "retrieving_cloud" and s.acquisition:
+                        prior = self.observations.get((p.asset, p.revision))
+                        if not prior or prior[0] != "cloud" or time.time()-prior[1] > 300:
+                            self.observe(p.asset, p.revision, "cloud")
+                    elif phase == "preparing_preview" and not s.acquisition:
+                        self.observe(p.asset, p.revision, "local")
+                    self.trace(p, phase)
+                    if state == "ready":
+                        self.observe(p.asset, p.revision, "cloud" if s.acquisition else "local")
+                        self.trace(p, "preview_ready_ms", preview_bytes=size)
+                        cache_key = self.preview_key(p.asset, p.revision, p.start)
+                        if self.cache.put(cache_key, bytes(s.data), p.duration, p.end) and self.cache.acquire(cache_key):
+                            p.cache_key = cache_key
+                            broker.remove(p.photo)
+                            p.photo = None
+                            p.state = "ready"
+                        self.record_trace(key, p)
                     if state == "unavailable":
                         reason = {"source_network_required":"local_source_requires_network",
                                   "cloud_admission_denied":"cloud_admission_denied",
                                   "networkpolicy":"network_policy", "budget":"source_budget",
                                   "cancelled":"cancelled", "write":"storage_unavailable"}.get(s.failure_reason,"local_source_unavailable")
             except HTTPException:
-                state = "unavailable"
-                reason = "local_source_unavailable"
+                state, reason = "unavailable", "local_source_unavailable"
+        elif state == "ready" and p.data is not None:
+            self.observe(p.asset, p.revision, "local")
+            self.trace(p, "preview_ready_ms", preview_bytes=size)
+            cache_key = self.preview_key(p.asset, p.revision, p.start)
+            if self.cache.put(cache_key, p.data, p.duration, p.end) and self.cache.acquire(cache_key):
+                p.cache_key, p.data = cache_key, None
+            self.record_trace(key, p)
         if state in ("network_required", "policy_deferred", "unavailable", "source_or_manifest_changed"):
             state = "unavailable"
+        if key in self.traces:
+            self.traces[key]["server"].update(p.marks or {})
         return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
-                "unavailable_reason": reason, "phase": phase,
-                "start_seconds": p.start, "end_seconds": p.end, "duration_seconds": p.duration}
+                "source_bytes": locals().get("source_bytes", 0), "preview_size": locals().get("preview_size", 0),
+                "cache_state": "server_cached" if p.cache_key else "uncached",
+                "unavailable_reason": reason, "phase": phase, "start_seconds": p.start,
+                "end_seconds": p.end, "duration_seconds": p.duration}
 
     def chunk(self, key, offset):
         p = self.get(key)
         if offset < 0 or offset % CHUNK:
             raise ValueError("Invalid preview offset")
-        if p.photo:
+        if p.cache_key:
+            data, size = self.cache.read(p.cache_key, offset)
+        elif p.photo:
             broker = self.runtime().native.browser_previews
             with broker.lock:
                 try:
@@ -235,18 +434,27 @@ class FootageBrowser:
                     raise ValueError("Preview unavailable") from exc
                 if s.state != "ready":
                     raise ValueError("Preview not ready")
-                data = bytes(s.data[offset:offset+CHUNK])
-                size = len(s.data)
+                data, size = bytes(s.data[offset:offset+CHUNK]), len(s.data)
         else:
             if p.state != "ready" or p.data is None:
                 raise ValueError("Preview not ready")
             data, size = p.data[offset:offset+CHUNK], len(p.data)
         if not data or size > MAX_BYTES:
             raise ValueError("Invalid preview range")
+        self.trace(p, "first_chunk_ms", preview_bytes=size)
+        if key in self.traces:
+            self.traces[key]["server"].update(p.marks or {})
         return {"offset": offset, "size": size}, data
 
     async def poster(self, asset, revision):
         self.authorized(asset, revision)
+        key = (asset, revision)
+        cached = self.poster_cache.get(key)
+        if cached and time.monotonic()-cached[0] < 900:
+            self.poster_cache.move_to_end(key)
+            return {"state":"ready"}, cached[1]
+        if cached:
+            self.poster_bytes -= len(self.poster_cache.pop(key)[1])
         if self.poster_slots.locked():
             return {"state": "capacity"}, None
         async with self.poster_slots:
@@ -262,6 +470,15 @@ class FootageBrowser:
                 data = out.getvalue()
             if len(data) > POSTER_BYTES:
                 data, state = None, "unavailable"
+        if data:
+            old = self.poster_cache.pop(key, None)
+            if old:
+                self.poster_bytes -= len(old[1])
+            self.poster_cache[key] = (time.monotonic(), data)
+            self.poster_bytes += len(data)
+            while self.poster_bytes > 12*1024*1024 or len(self.poster_cache)>256:
+                _, old = self.poster_cache.popitem(last=False)
+                self.poster_bytes -= len(old[1])
         return {"state": state}, data
 
 def media_result(summary, kind, data):
@@ -313,6 +530,13 @@ def register(server, runtime):
         """Read a bounded chunk of an authorized preview for the player."""
         summary, data = browser.chunk(session_id, offset)
         return media_result(summary, "video/mp4", data)
+
+    @server.tool(name="footage_preview_metrics", meta=app_only, annotations=read)
+    async def footage_preview_metrics(session_id: str, event: str, elapsed_ms: float,
+                                      byte_count: int = 0, chunk_count: int = 0,
+                                      chunk_latencies_ms: list[float] | None = None, assembly_ms: float = 0) -> dict[str, object]:
+        """Record bounded player timing evidence for an authorized preview."""
+        return browser.metrics(session_id, event, elapsed_ms, byte_count, chunk_count, chunk_latencies_ms, assembly_ms)
 
     @server.tool(name="footage_preview_close", meta=app_only, annotations=read)
     async def footage_preview_close(session_id: str) -> dict[str, object]:

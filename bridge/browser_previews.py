@@ -27,6 +27,12 @@ class Chunk(BaseModel):
     data:str=Field(min_length=1,max_length=699052)
     final:bool=Field(strict=True)
 
+class PhaseReceipt(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    phase:str
+    source_bytes:int=Field(default=0,ge=0,strict=True)
+    preview_size:int=Field(default=0,ge=0,strict=True)
+
 class FailureReceipt(BaseModel):
     model_config=ConfigDict(extra='forbid')
     reason:str=Field(default='unavailable',max_length=100,pattern=r'^[a-z0-9_:-]+$')
@@ -53,6 +59,11 @@ class Session:
     interactive:bool=False
     max_bytes:int=MAX_BYTES
     next_policy_attempt:float=0
+    phase:str="resolving_source"
+    phase_times:dict=field(default_factory=dict)
+    created:float=field(default_factory=time.monotonic)
+    source_bytes:int=0
+    preview_size:int=0
 
 class BrowserPreviews:
     def __init__(self,runtime,native=None):
@@ -122,6 +133,23 @@ class BrowserPreviews:
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
             return self.view(s)
+    def phase(self,agent,key,phase,source_bytes=0,preview_size=0):
+        with self.lock:
+            s=self.get(key,agent)
+            order={"resolving_source":0,"retrieving_cloud":1,"preparing_preview":2,"uploading_preview":3}
+            if s.state!="claimed" or phase not in order or source_bytes<0 or preview_size<0 or preview_size>MAX_BYTES:
+                raise HTTPException(409,"Invalid preview phase")
+            if phase=="retrieving_cloud" and not s.acquisition:
+                raise HTTPException(409,"Cloud grant required")
+            maximum=s.acquisition["max_source_bytes"] if s.acquisition else 0
+            if source_bytes>maximum:raise HTTPException(413,"Source budget exceeded")
+            if order[phase]>=order[s.phase]:
+                s.phase=phase
+                s.phase_times.setdefault(phase,round((time.monotonic()-s.created)*1000,1))
+                s.source_bytes=max(s.source_bytes,source_bytes)
+                s.preview_size=max(s.preview_size,preview_size)
+            return {"accepted":True}
+
     def claim(self,agent):
         with self.lock:
             self.workers={a:t for a,t in self.workers.items() if time.monotonic()-t<=120}
@@ -133,7 +161,7 @@ class BrowserPreviews:
                 if s.state!='queued':continue
                 s.state='claimed'
                 return {'job':{'session_id':key,'asset_id':s.asset_id,'revision':s.revision,'local_identifier':s.local_id,
-                        'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'network_allowed':s.network_allowed,'acquisition':s.acquisition}}
+                        'start':s.start,'end':s.end,'max_bytes':MAX_BYTES,'preview_limit':s.max_bytes,'network_allowed':s.network_allowed,'acquisition':s.acquisition}}
             return {'job':None}
     def receive(self,agent,key,b):
         with self.lock:
@@ -144,10 +172,13 @@ class BrowserPreviews:
             if not raw or len(raw)>CHUNK_BYTES or len(s.data)+len(raw)>s.max_bytes:
                 self.remove(key);raise HTTPException(413,'Preview exceeds bounded size')
             s.data.extend(raw)
+            s.phase='uploading_preview'
             if b.final:
                 if len(s.data)<24 or s.data[4:8]!=b'ftyp':
                     self.remove(key);raise HTTPException(422,'Invalid MP4 preview')
                 s.state='ready'
+                s.phase='ready'
+                s.phase_times['ready']=round((time.monotonic()-s.created)*1000,1)
             return {'state':s.state,'offset':len(s.data)}
     def revoke(self,agent):
         with self.lock:
@@ -239,6 +270,9 @@ def install(app,native,require_auth):
     def active(req:Request,key:str):
         agent=native.authenticate(req)
         with broker.lock:return {'active':broker.get(key,agent).state=='claimed'}
+    @app.post('/api/media/agent/browser-previews/{key}/phase')
+    def phase(req:Request,key:str,b:PhaseReceipt):
+        return broker.phase(native.authenticate(req),key,b.phase,b.source_bytes,b.preview_size)
     @app.post('/api/media/agent/browser-previews/{key}/chunk')
     def chunk(req:Request,key:str,b:Chunk):
         return broker.receive(native.authenticate(req),key,b)

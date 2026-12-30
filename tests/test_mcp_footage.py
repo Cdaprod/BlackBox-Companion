@@ -1,6 +1,8 @@
 """MCP discovery, shared scope and local preview transport for the footage browser."""
 import asyncio
 import base64
+import secrets
+import os
 from contextlib import asynccontextmanager
 import time
 
@@ -105,6 +107,7 @@ def test_photo_preview_uses_scoped_cloud_grant_and_rechecks_scope(native):
         assert native.acquisition.active(agent, grant)
         assert not native.acquisition.active("other-agent", grant)
         native.acquisition.finish(agent, grant, 1024, "active")
+        broker.phase(agent, cloud["session_id"], "preparing_preview", source_bytes=1024)
         assert browser.status(key)["phase"] == "preparing_preview"
         browser.close(key)
         assert not native.acquisition.active(agent, grant)
@@ -327,9 +330,9 @@ def test_read_connection_revocation_rejects_subsequent_requests(monkeypatch):
         return {"ok": True}
     app = FastAPI(lifespan=life)
     app.mount("/mcp-read", companion.AuthenticatedMCP(server.streamable_http_app(), companion.require_read_token))
-    token = "a" * 32
-    monkeypatch.setenv("MCP_READ_TOKEN", token)
-    headers = {"authorization": "Bearer " + token, "Accept": "application/json, text/event-stream"}
+    monkeypatch.setenv("MCP_READ_TOKEN", secrets.token_hex(16))
+    headers = {"Accept": "application/json, text/event-stream"}
+    headers["Authorization"] = f"Bearer {os.environ['MCP_READ_TOKEN']}"
     body = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"owner_data","arguments":{}}}
     with TestClient(app, base_url="http://localhost:8795") as client:
         assert client.post("/mcp-read/", headers=headers, json=body).status_code == 200
@@ -420,21 +423,67 @@ def test_widget_sandbox_playback_and_release(tmp_path, width):
             assert video.evaluate("(v)=>v.readyState>=2 && v.videoWidth===320 && Math.abs(v.currentTime-1.5)<0.2")
             video.evaluate("(v)=>{v.currentTime=v.duration-0.02;v.play()}")
             frame.get_by_role("button", name="Replay", exact=True).wait_for()
-            assert video.count() == 0 and not errors
+            assert video.count() == 1 and not errors
+            opens = page.evaluate("window.calls.filter(x=>x==='footage_preview_open').length")
+            frame.get_by_role("button", name="Replay", exact=True).click()
+            assert page.evaluate("window.calls.filter(x=>x==='footage_preview_open').length") == opens
+            video.evaluate("v=>v.pause()")
             frame.locator("body").evaluate("""b=>{Object.defineProperty(window,'visualViewport',
               {value:{height:100,addEventListener(){}},configurable:true});window.dispatchEvent(new Event('resize'))}""")
             assert frame.locator("html").get_attribute("data-tight") == "true"
             assert frame.locator("#stage").evaluate("e=>e.getBoundingClientRect().height") <= 110
             page.evaluate("window.deferOpen=true")
-            frame.get_by_role("button", name="Replay", exact=True).click()
-            page.wait_for_function("typeof window.finishOpen==='function'")
             frame.get_by_role("button", name="Select Second clip").click()
+            frame.get_by_role("button", name="▶ Play").click()
+            page.wait_for_function("typeof window.finishOpen==='function'")
+            frame.get_by_role("button", name="Select Workshop clip").click()
             page.evaluate("window.finishOpen()")
             page.wait_for_function("window.calls.includes('footage_preview_close')")
-            assert video.count() == 0 and frame.locator("#filename").inner_text() == "Second clip"
+            assert video.count() == 0 and frame.locator("#filename").inner_text() == "Workshop clip"
             page.evaluate("""()=>document.querySelector('iframe').contentWindow.postMessage({jsonrpc:'2.0',
                 id:99999,method:'ui/resource-teardown',params:{reason:'test'}},'*')""")
             page.wait_for_function("window.teardowns.length===1")
             assert page.evaluate("window.teardowns[0].result !== undefined")
         finally:
             browser.close()
+
+def test_preview_cache_limits_expiry_pins_and_lru():
+    from bridge.mcp_footage import PreviewCache
+    now = [0.0]
+    cache = PreviewCache(budget=12, ttl=10, clock=lambda: now[0])
+    assert cache.put(("a",), b"aaaaaa", 5, 5)
+    assert cache.acquire(("a",)) == (6, 5, 5)
+    assert cache.put(("b",), b"bbbbbb", 5, 5)
+    assert cache.put(("c",), b"cccccc", 5, 5)
+    assert cache.acquire(("b",)) is None
+    assert cache.read(("a",), 0) == (b"aaaaaa", 6)
+    now[0] = 11
+    assert cache.acquire(("a",)) is None
+    assert cache.read(("a",), 0)[0] == b"aaaaaa"
+    cache.release(("a",))
+    assert cache.bytes == 0
+    cache.close()
+
+
+def test_preview_phase_is_scoped_and_monotonic(native):
+    from bridge.acquisition_policy import AcquisitionPolicy
+    from bridge.browser_previews import OpenPreview
+    asset, agent = shared_asset(native)
+    native.acquisition = AcquisitionPolicy(native)
+    broker = native.browser_previews
+    key = broker.open(OpenPreview(asset_id=asset, revision="r1", start=0.0), interactive=True)["session_id"]
+    broker.claim(agent)
+    with pytest.raises(HTTPException):
+        broker.phase("other", key, "resolving_source")
+    with pytest.raises(HTTPException):
+        broker.phase(agent, key, "retrieving_cloud", 1)
+    broker.network_required(agent, key)
+    broker.claim(agent)
+    broker.phase(agent, key, "retrieving_cloud", 1024)
+    broker.phase(agent, key, "preparing_preview", 2048)
+    broker.phase(agent, key, "retrieving_cloud", 512)
+    assert broker.get(key).phase == "preparing_preview"
+    assert broker.get(key).source_bytes == 2048
+    with pytest.raises(HTTPException):
+        broker.phase(agent, key, "preparing_preview", 2**40)
+    broker.remove(key)
