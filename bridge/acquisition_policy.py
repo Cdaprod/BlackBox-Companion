@@ -275,6 +275,17 @@ class AcquisitionPolicy:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT reserved,state,actual,purpose FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
             if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
+            if row[3]=='interactive_preview' and state=='unused' and measurement!='pre_transfer':
+                raise ValueError('Unused preview requires confirmed pre-transfer measurement')
+            # A cancellation revokes authority immediately, but its native receipt
+            # may arrive after the lease was retained or expired. Accept only
+            # terminal measurements; never restore an active lease.
+            late_interactive=(row[3]=='interactive_preview' and row[1] in ('retained','expired','failed','cancelled')
+                and measurement is not None and state in ('failed','cancelled','unused'))
+            if late_interactive:
+                prior=db.execute('SELECT kind,observed FROM acquisition_measurements WHERE acquisition=?',(key,)).fetchone()
+                if prior:
+                    return {'recorded':tuple(prior)==(measurement,actual),'state':row[1]}
             if measurement is not None:
                 if measurement not in ('pre_transfer','partial','unknown') or state not in ('failed','cancelled','unused'):
                     raise ValueError('Invalid acquisition measurement')
@@ -282,7 +293,7 @@ class AcquisitionPolicy:
                     raise ValueError('Unused requires confirmed pre-transfer measurement')
                 if measurement=='pre_transfer' and (actual!=0 or row[2]!=0):
                     raise ValueError('Pre-transfer receipt conflicts with observed bytes')
-                if row[1]=='active' or (row[1]=='retained' and row[3]=='native_render'):
+                if row[1]=='active' or (row[1]=='retained' and row[3]=='native_render') or late_interactive:
                     db.execute('INSERT OR IGNORE INTO acquisition_measurements VALUES(?,?,?,?)',
                                (key,measurement,actual,time.time()))
             if row[3]=='native_render' and state in ('completed','failed','cancelled','unused'):
@@ -303,7 +314,7 @@ class AcquisitionPolicy:
             if row[1]=='active' and state=='retained':
                 db.execute("UPDATE acquisition_leases SET actual=?,state='retained',expires=? WHERE id=?",
                            (max(actual,row[2]),time.time()+600,key))
-            elif row[1]=='active' or (row[1]=='retained' and row[3]=='native_render' and state in ('completed','failed','cancelled')):
+            elif row[1]=='active' or late_interactive or (row[1]=='retained' and row[3]=='native_render' and state in ('completed','failed','cancelled')):
                 db.execute('UPDATE acquisition_leases SET actual=?,state=? WHERE id=?',(max(actual,row[2]),state,key))
         return {'recorded':True}
     def shared_windows(self,owner,parent_key,*,reserve=False):
