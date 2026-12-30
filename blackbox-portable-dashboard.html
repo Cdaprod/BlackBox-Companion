@@ -7376,39 +7376,51 @@ const MediaFirst=(()=>{
    const body=el('div');lifecycle.append(body);portfolioView.append(lifecycle);
    const dataTools=el('div','mf-portfolio-data-tools');dataTools.append($('inventory-export'),$('inventory-import'));lifecycle.append(dataTools);
    let ticket=0;
-   lifecycle.addEventListener('toggle',async()=>{
+   lifecycle.addEventListener('toggle',()=>{
+    const n=++ticket;
     if(!lifecycle.open)return;
-    const n=++ticket;body.replaceChildren();status(body,'Loading local lifecycle…');
-    const results=await Promise.allSettled([
-     requestBridge('/api/media/compositions'),requestBridge('/api/media/destination-receipts?limit=20'),
-     requestBridge('/api/media/destination-delivery')]);
-    if(n!==ticket||!lifecycle.open)return;
     body.replaceChildren();
-    const [projects,receipts,provider]=results;
-    body.append(el('h3','','Saved drafts'));
-    if(projects.status==='fulfilled'){
-     const rows=projects.value.compositions||[];
-     if(!rows.length)status(body,'No saved productions.');
+    // Each source can finish or retry independently of the other two.
+    function section(title,path,render){
+     const panel=el('section');panel.append(el('h3','',title));
+     const results=el('div');panel.append(results);body.append(panel);
+     async function load(){
+      results.replaceChildren();status(results,'Loading '+title.toLowerCase()+'…');
+      try{
+       const value=await requestBridge(path);
+       if(n!==ticket||!lifecycle.open)return;
+       results.replaceChildren();render(results,value)
+      }catch{
+       if(n!==ticket||!lifecycle.open)return;
+       results.replaceChildren();status(results,title+' unavailable. ');
+       results.append(button('Retry '+title,()=>void load(),'mf-link'))
+      }
+     }
+     void load()
+    }
+    section('Saved drafts','/api/media/compositions',(target,value)=>{
+     const rows=value.compositions||[];
+     if(!rows.length)status(target,'No saved productions.');
      for(const c of rows.slice(0,20))if(assetHex(c.revision_id)){
       const row=el('p');row.append(el('span','',c.name+' · draft '),
        button('Open project',()=>openProject(c.revision_id),'mf-link'),
-       button('Prepare delivery',()=>{savedRevision=c.revision_id;go('deliver')},'mf-link'));body.append(row)
+       button('Prepare delivery',()=>{savedRevision=c.revision_id;go('deliver')},'mf-link'));target.append(row)
      }
-     if(rows.length>20)status(body,'Additional drafts are available in Projects.')
-    }else status(body,'Saved drafts unavailable.')
-    body.append(el('h3','','Local destination receipts'));
-    if(receipts.status==='fulfilled'){
-     const rows=receipts.value.receipts||[];
-     if(!rows.length)status(body,'No local destination receipts.')
+     if(rows.length>20)status(target,'Additional drafts are available in Projects.')
+    });
+    section('Local destination receipts','/api/media/destination-receipts?limit=20',(target,value)=>{
+     const rows=value.receipts||[];
+     if(!rows.length)status(target,'No local destination receipts.');
      for(const r of rows){
       const hash=r.output_validation?.sha256;
       if(!assetHex(hash)||!r.review?.profile)continue;
       const row=el('p','',r.review.profile+' · '+(r.state==='response_sent'?'response sent':r.state==='validated'?'validated':r.state)+' · '+hash.slice(0,12));
-      row.append(el('small','',' · local receipt; publication unverified'));body.append(row)
+      row.append(el('small','',' · local receipt; publication unverified'));target.append(row)
      }
-    }else status(body,'Local receipts unavailable.')
-    const state=provider.status==='fulfilled'?provider.value.youtube?.state:null;
-    status(body,'YouTube: '+(state||'unavailable')+' · upload and publication require separate authorization.')
+    });
+    section('Destination status','/api/media/destination-delivery',(target,value)=>{
+     status(target,'YouTube: '+(value.youtube?.state||'unavailable')+' · upload and publication require separate authorization.')
+    })
    })
   }
  }

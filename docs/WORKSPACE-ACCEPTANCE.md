@@ -257,3 +257,13 @@ with 37 passed and 2 skipped; the six-size visual gate passed 6 tests.
 Screenshots produced by the new browser cases use offline photographs.
 Live library coverage, actual device rendering, native parity and owner
 acceptance remain open under #29 and #59. No baseline was refreshed.
+
+## Portfolio lifecycle recovery · 2026-12-30
+
+Saved drafts, local destination receipts and provider status now load
+independently. A failed section offers its own retry without blocking the
+others. Closing the panel invalidates outstanding responses. Publication
+remains separately authorized.
+
+Workspace regression: 38 passed, 2 skipped. A browser fixture holds the
+provider response while verifying drafts and receipt retry remain usable.

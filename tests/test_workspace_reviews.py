@@ -255,6 +255,34 @@ def test_library_collection_failure_can_retry(photo_playback):
     assert not errors
 
 
+def test_portfolio_lifecycle_recovers_sections_independently(photo_playback):
+    page, errors = photo_playback
+    attempts = []
+    held = []
+    def receipts(route):
+        attempts.append(1)
+        if len(attempts) == 1:
+            route.fulfill(status=503, json={'detail': 'Unavailable'})
+        else:
+            route.fulfill(json={'receipts': []})
+    page.route('**/api/media/destination-receipts?*', receipts)
+    page.route('**/api/media/destination-delivery', lambda route: held.append(route))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Portfolio')
+    page.get_by_text('Publication & destination activity').click()
+    expect(page.get_by_role('button', name='Prepare delivery').first).to_be_visible()
+    expect(page.get_by_role('button', name='Retry Local destination receipts')).to_be_visible()
+    assert held
+    page.get_by_role('button', name='Retry Local destination receipts').click()
+    expect(page.get_by_text('No local destination receipts.')).to_be_visible()
+    assert len(attempts) == 2
+    held[0].fulfill(json={'youtube': {'state': 'not_connected'}})
+    expect(page.get_by_text('YouTube: not_connected', exact=False)).to_be_visible()
+    assert not errors
+
+
 def test_portfolio_ignores_late_search_status(photo_playback):
     from urllib.parse import parse_qs, urlsplit
     page, errors = photo_playback
