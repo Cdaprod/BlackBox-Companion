@@ -197,3 +197,46 @@ Comparing fresh captures of `9eee7c6` and this candidate after scoping the
 toolbar showed zero changed pixels for Review, Composition and Delivery at
 both sizes with both fixtures; Discovery differed by at most 0.04% of pixels
 at a per-channel threshold of 24. This does not replace the protected gates.
+
+
+## Product audit: Library shelf recovery · d826d03 follow-up
+
+The five workspace views were inspected in Chromium at 390 × 844 and
+1440 × 900 using the existing offline photographic fixtures. The responsive
+matrix also exercised 320 × 568, 844 × 390, 768 × 1024 and 1920 × 1080.
+Home presents creative actions and recent footage; Assets retains independent
+rails and shared playback; Projects exposes saved revisions and the editor;
+Portfolio shows scoped inventory and destination activity. These observations
+do not establish live source availability or device acceptance.
+
+The Library shelf had a concrete gap: a failed Kept intervals or Media index
+lookup removed its card silently, indistinguishable from an empty collection.
+Each card now retains its entry, reports a failure with an independent retry,
+and distinguishes an empty result. Opening an empty collection explains the
+empty state. Successful collections and the existing evidence collection retry
+remain independent. No media acquisition or writes are triggered.
+
+Qualification: the new browser regression covers both cards at mobile and
+desktop sizes, including failure, retry, empty result and navigation. It failed
+before the change and passed afterward. The existing six-size workspace matrix
+passed on the starting revision. Protected visual baselines were not rewritten.
+Physical Mac/iPhone acceptance, live authenticated data and native parity
+remain open under #29 and #59. #52–58 retain their existing acceptance gates.
+
+
+
+## Progressive artwork and discovery
+
+The workspace menu no longer advertises the legacy asset tools page. The
+source library manager and other administrative destinations remain available.
+Artwork is revealed only after the image decodes, with a short fade that
+respects reduced-motion preferences. Existing bounded poster requests and
+retries remain in use. Discovery can reorder ranked rails after supplementary
+evidence arrives, preserving the scroll anchor and deferring moves while a
+player or focused control is active. This changes presentation, not ranking
+scores or media permissions.
+
+The browser regression uses offline photographic fixtures at mobile and
+desktop sizes with both motion preferences. Live PhotoKit coverage remains
+unverified: the documented Companion web origin did not finish loading in the
+available browser session. No claim is made that every source has artwork.

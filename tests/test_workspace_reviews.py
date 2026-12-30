@@ -722,3 +722,71 @@ def test_responsive_workspaces_keep_chrome_and_horizontal_bounds(photo_playback,
         assert shell.evaluate('(n) => getComputedStyle(n).overflowY === "auto"')
         assert shell.evaluate('(n) => n.scrollWidth <= n.clientWidth + 1')
     assert not errors
+
+
+@pytest.mark.parametrize('size', [(390, 844), (1440, 900)])
+@pytest.mark.parametrize('kind,title,path', [
+    ('kept', 'Kept intervals', '**/api/media/clips'),
+    ('library', 'Media index', '**/api/media/library/index?*'),
+])
+def test_library_shelf_card_recovers_independently(photo_playback, size, kind, title, path):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    attempts = []
+    def unavailable_once(route):
+        from urllib.parse import parse_qs, urlsplit
+        if kind == 'library' and parse_qs(urlsplit(route.request.url).query).get('media_type') != ['all']:
+            route.fallback()
+            return
+        attempts.append(route.request.url)
+        if len(attempts) == 1:
+            route.fulfill(status=503, json={'error': 'Unavailable'})
+        else:
+            route.fulfill(json={'clips': []} if kind == 'kept' else {'items': [], 'total': 0})
+    page.route(path, unavailable_once)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Library')
+    shelf = page.locator('.mf-collection-shelf')
+    entry = shelf.locator('.mf-collection-entry').filter(has_text=title)
+    expect(entry.get_by_role('button', name='Retry '+title)).to_be_visible()
+    other = 'Media index' if kind == 'kept' else 'Kept intervals'
+    expect(shelf.get_by_role('button', name=other)).to_be_visible()
+    if output := os.getenv('VIS_LIBRARY_RECOVERY_CAPTURE'):
+        folder = Path(output) / f'{size[0]}x{size[1]}'
+        folder.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(folder / (kind+'-failed.png')), animations='disabled')
+    entry.get_by_role('button', name='Retry '+title).click()
+    expect(entry).to_contain_text('No saved intervals yet' if kind == 'kept' else 'No indexed media yet')
+    assert len(attempts) == 2
+    if output := os.getenv('VIS_LIBRARY_RECOVERY_CAPTURE'):
+        page.screenshot(path=str(Path(output) / f'{size[0]}x{size[1]}' / (kind+'-recovered.png')), animations='disabled')
+    entry.locator('.mf-collection-cover').click()
+    expect(page.locator('.mf-collection-workspace')).to_be_visible()
+    expect(page.get_by_text('No available items in this collection.')).to_be_visible()
+    assert not errors
+
+
+
+@pytest.mark.parametrize('size', [(390, 844), (1440, 900)])
+@pytest.mark.parametrize('motion', ['reduce', 'no-preference'])
+def test_workspace_artwork_reveals_after_decode_without_legacy_menu(photo_playback, size, motion):
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.emulate_media(reduced_motion=motion)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Assets')
+    image = page.locator('#view-media-first img.mf-poster-ready:visible').first
+    expect(image).to_be_visible()
+    assert image.evaluate('(img) => img.complete && img.naturalWidth > 0')
+    animation = image.evaluate('(img) => getComputedStyle(img).animationName')
+    assert animation == ('none' if motion == 'reduce' else 'mf-artwork-in')
+    page.get_by_label('Open workspace menu').click()
+    expect(page.get_by_role('button', name='Source library manager')).to_be_visible()
+    assert page.get_by_role('button', name='Legacy asset tools').count() == 0
+    assert not errors
