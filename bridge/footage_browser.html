@@ -722,7 +722,14 @@ class DurableWindowPlayer {
       const end=Math.min(x+5,this.duration),pad=Math.min(.15,(end-x)/2);
       return !this.covers(x+pad)||!this.covers(end-pad)
     });
-    if(next===undefined)return;
+    if(next===undefined){
+      // Seeking and buffer removal can reopen an ended MediaSource.
+      if(this.ms.readyState==='open'&&!this.sb.updating&&
+         this.covers(Math.max(0,this.duration-.15))){
+        this.ms.endOfStream()
+      }
+      return;
+    }
     const failed=this.failures.get(next)||0;
     if(failed>=3&&next!==base)return;
     if(failed>=3){this.onFailure(Error('Window preparation failed'));return}
