@@ -9,6 +9,62 @@ import AppleMediaCore
         case invalid, unavailable, inactive, export
         case sourceLocalityUnverified = "source_locality_unverified"
     }
+    // Shared bounded export for interactive previews and already acquired indexing sources.
+    private static func export(_ source:AVAsset,to output:URL,start:Double,end:Double,
+                               profile:String?,maxBytes:Int,seconds:Int=60,
+                               active:@escaping @MainActor () async throws -> Void) async throws {
+        // Reduce intermediate transfer for compact proxies; the bridge enforces the final profile.
+        let preset=(profile=="economy" || profile=="standard") ? AVAssetExportPreset640x480 : AVAssetExportPreset1280x720
+        guard let exporter=AVAssetExportSession(asset:source,presetName:preset),
+              exporter.supportedFileTypes.contains(.mp4) else {throw Failure.export}
+        exporter.outputURL=output;exporter.outputFileType = .mp4
+        exporter.timeRange=CMTimeRange(start:CMTime(seconds:start,preferredTimescale:600),
+                                       end:CMTime(seconds:end,preferredTimescale:600))
+        exporter.shouldOptimizeForNetworkUse=true
+        exporter.fileLengthLimit=Int64(maxBytes)
+        let watchdog=Task {
+            for _ in 0..<max(1,seconds/2) {
+                do {try await Task.sleep(nanoseconds:2_000_000_000);try await active()}
+                catch {if !Task.isCancelled {exporter.cancelExport()};return}
+            }
+            if !Task.isCancelled {exporter.cancelExport()}
+        }
+        defer {watchdog.cancel()}
+        await withTaskCancellationHandler(operation:{
+            await withCheckedContinuation { (done:CheckedContinuation<Void,Never>) in
+                exporter.exportAsynchronously {done.resume()}
+            }
+        },onCancel:{exporter.cancelExport()})
+        watchdog.cancel()
+        guard exporter.status == .completed else {throw Failure.export}
+    }
+
+    static func cacheIndexedVideo(source:AVAsset,duration:Double,key:String,acquisitionID:String,
+                                  client:CompanionClient,current:@escaping @MainActor () -> Bool) async {
+        guard duration.isFinite,duration>0,duration<=20,!Task.isCancelled,
+              (try? await client.post("api/media/agent/jobs/"+key+"/preview-offer",timeout:3))?["needed"] as? Bool == true else {return}
+        func active() async throws {
+            try Task.checkCancellation()
+            guard current(),
+                  (try await client.post("api/media/agent/acquisition/"+acquisitionID+"/active",timeout:3))["active"] as? Bool == true
+            else {throw Failure.inactive}
+        }
+        do {
+            try await active()
+            let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionIndexedProxy-"+UUID().uuidString,isDirectory:true)
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+            defer {try? FileManager.default.removeItem(at:dir)}
+            let output=dir.appendingPathComponent("preview.mp4")
+            try await export(source,to:output,start:0,end:duration,profile:"standard",maxBytes:3_000_000,seconds:16,active:active)
+            try await active()
+            let size=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+            guard size>24,size<=3_000_000 else {return}
+            let data=try Data(contentsOf:output)
+            _=try await client.post("api/media/agent/jobs/"+key+"/preview-cache",["data":data.base64EncodedString()],timeout:15)
+        } catch {
+            // Optional preparation must never fail the indexing job.
+        }
+    }
     static func process(_ job:[String:Any], client:CompanionClient) async throws {
         if job["probe_only"] as? Bool == true {
             guard let key=job["session_id"] as? String,key.count==48,
@@ -116,31 +172,8 @@ import AppleMediaCore
         let output=dir.appendingPathComponent("preview.mp4")
         let profile=job["representation_profile"] as? String
         guard profile == nil || ["economy","standard","expanded"].contains(profile!) else {throw Failure.invalid}
-        // Reduce intermediate transfer for compact proxies; the bridge enforces the final profile.
-        let preset=(profile=="economy" || profile=="standard") ? AVAssetExportPreset640x480 : AVAssetExportPreset1280x720
-        guard let exporter=AVAssetExportSession(asset:source,presetName:preset),
-              exporter.supportedFileTypes.contains(.mp4) else {throw Failure.export}
-        exporter.outputURL=output;exporter.outputFileType = .mp4
-        exporter.timeRange=CMTimeRange(start:CMTime(seconds:start,preferredTimescale:600),
-                                       end:CMTime(seconds:end,preferredTimescale:600))
-        exporter.shouldOptimizeForNetworkUse=true
-        exporter.fileLengthLimit=Int64(maxBytes)
         let exportStart=clock.systemUptime
-        let watchdog=Task {
-            for _ in 0..<30 {
-                do {try await Task.sleep(nanoseconds:2_000_000_000);try await active()}
-                catch {if !Task.isCancelled {exporter.cancelExport()};return}
-            }
-            if !Task.isCancelled {exporter.cancelExport()}
-        }
-        defer {watchdog.cancel()}
-        await withTaskCancellationHandler(operation:{
-            await withCheckedContinuation { (done:CheckedContinuation<Void,Never>) in
-                exporter.exportAsynchronously {done.resume()}
-            }
-        },onCancel:{exporter.cancelExport()})
-        watchdog.cancel()
-        guard exporter.status == .completed else {throw Failure.export}
+        try await export(source,to:output,start:start,end:end,profile:profile,maxBytes:maxBytes,active:active)
         try await active()
         let size=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
         guard size>24,size<=maxBytes else {throw Failure.export}

@@ -6,6 +6,10 @@ previews are cached; original media is never retained.
 import hashlib
 import json
 import math
+import os
+import re
+import stat
+import struct
 from pathlib import Path
 import shutil
 import subprocess
@@ -25,6 +29,7 @@ PROFILES = {
     "expanded": (960, 30, 1400, 1700, 96, MAX_BYTES),
 }
 DISK_RESERVE = 128 * 1024 * 1024
+MAX_CACHE_ENTRIES = 128
 
 def representation_key(asset, revision, start, end, profile):
     if profile not in PROFILES:
@@ -36,17 +41,99 @@ class ProxyFailure(ValueError):
 
 class PreviewCache:
     """Bounded anonymous files, pinned during reads and verified on acquisition."""
-    def __init__(self, budget=64*1024*1024, ttl=300, clock=time.monotonic):
+    def __init__(self, budget=64*1024*1024, ttl=300, clock=time.monotonic, directory=None):
         self.budget, self.ttl, self.clock = budget, ttl, clock
         self.entries = OrderedDict()
         self.lock = threading.RLock()
         self.bytes = 0
         self._timer = None
+        self.directory = None
+        if directory is not None:
+            try:
+                directory=Path(directory)
+                directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+                info=directory.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+                    raise OSError("Preview directory must be private")
+                self.directory=directory
+                self._restore()
+            except OSError:
+                # Playback remains available with the bounded temporary cache.
+                self.directory=None
+
+    @staticmethod
+    def _name(key):
+        return hashlib.sha256(json.dumps(key,separators=(',',':')).encode()).hexdigest()+".proxy"
+
+    def _restore(self):
+        # One self-contained file per representation; incomplete publications
+        # never have a .proxy name. Only our private files are eligible.
+        paths=sorted(self.directory.glob("*.proxy"),key=lambda p:p.name)
+        for path in paths:
+            if not re.fullmatch(r"[0-9a-f]{64}\.proxy",path.name):continue
+            f=None
+            try:
+                fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+                f=os.fdopen(fd,"rb")
+                info=os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+                    f.close();continue
+                header=f.read(4)
+                if len(header)!=4:raise ValueError()
+                length=struct.unpack(">I",header)[0]
+                if not 0<length<=4096:raise ValueError()
+                meta=json.loads(f.read(length))
+                key=tuple(meta["key"]); offset=4+length; size=info.st_size-offset
+                if (len(key)!=6 or not isinstance(key[0],str) or not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{64})",key[0])
+                    or key[4] not in PROFILES or key[5]!=ENCODER_VERSION or self._name(key)!=path.name
+                    or not 24<size<=min(MAX_BYTES,self.budget) or not math.isfinite(meta["expires"])
+                    or meta["expires"]<=time.time() or not math.isfinite(meta["duration"])
+                    or not 0<=key[2]<key[3]<=meta["duration"]+0.001):
+                    raise ValueError()
+                digest=bytes.fromhex(meta["digest"])
+                if hashlib.sha256(f.read(size)).digest()!=digest:raise ValueError()
+                self.entries[key]={"file":f,"offset":offset,"path":path,"size":size,
+                    "duration":meta["duration"],"end":key[3],"source_stamp":meta.get("source_stamp"),
+                    "regeneration_ms":meta.get("regeneration_ms",1),"digest":digest,
+                    "until":self.clock()+min(self.ttl,meta["expires"]-time.time()),"pins":0}
+                self.bytes+=size
+                while self.bytes>self.budget or len(self.entries)>MAX_CACHE_ENTRIES:
+                    victim=min(self.entries,key=lambda k:self.entries[k]["until"])
+                    self._drop(victim)
+            except (OSError,ValueError,KeyError,TypeError,OverflowError):
+                if f:f.close()
+                # Never follow links or delete files owned by another user.
+                try:
+                    info=path.lstat()
+                    if stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid():path.unlink()
+                except OSError:pass
+        self._schedule_expiry()
+
+    def _persist(self,key,data,duration,end,source_stamp,cost):
+        meta={"key":key,"duration":duration,"source_stamp":source_stamp,"regeneration_ms":cost,
+              "digest":hashlib.sha256(data).hexdigest(),"expires":time.time()+self.ttl}
+        header=json.dumps(meta,separators=(',',':')).encode()
+        if len(header)>4096:raise ValueError("Invalid preview metadata")
+        path=self.directory/self._name(key)
+        tmp=None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.directory,prefix=".writing-",delete=False) as f:
+                tmp=Path(f.name)
+                f.write(struct.pack(">I",len(header)));f.write(header);f.write(data);f.flush()
+            os.replace(tmp,path)
+            return path.open("rb"),4+len(header),path
+        finally:
+            if tmp is not None:
+                try:tmp.unlink(missing_ok=True)
+                except OSError:pass
 
     def _drop(self, key):
         entry = self.entries.pop(key)
         self.bytes -= entry["size"]
         entry["file"].close()
+        if entry.get("path"):
+            try:entry["path"].unlink(missing_ok=True)
+            except OSError:pass
 
     def _prune(self):
         now = self.clock()
@@ -78,7 +165,7 @@ class PreviewCache:
             e = self.entries.get(key)
             if not e or e.get("invalid") or e["until"] <= self.clock():
                 return None
-            e["file"].seek(0)
+            e["file"].seek(e.get("offset",0))
             digest = hashlib.sha256(e["file"].read(e["size"])).digest()
             if digest != e["digest"]:
                 e["invalid"] = True
@@ -117,32 +204,36 @@ class PreviewCache:
             # representations per byte; equal scores use LRU.
             need = self.bytes + len(data) - self.budget
             victims = []
-            if need > 0:
+            if need > 0 or len(self.entries)>=MAX_CACHE_ENTRIES:
                 candidates = [(k,e) for k,e in self.entries.items() if not e["pins"]]
                 candidates.sort(key=lambda pair: pair[1].get("regeneration_ms", 1) / pair[1]["size"])
                 for k,e in candidates:
                     victims.append(k)
                     need -= e["size"]
-                    if need <= 0:
+                    if need <= 0 and len(self.entries)-len(victims)<MAX_CACHE_ENTRIES:
                         break
-                if need > 0:
+                if need > 0 or len(self.entries)-len(victims)>=MAX_CACHE_ENTRIES:
                     return False
+            cost = regeneration_ms if isinstance(regeneration_ms,(int,float)) and math.isfinite(regeneration_ms) and regeneration_ms > 0 else 1
+            path=None;offset=0
             try:
-                if shutil.disk_usage(tempfile.gettempdir()).free < len(data)+DISK_RESERVE:
+                if shutil.disk_usage(self.directory or tempfile.gettempdir()).free < len(data)+DISK_RESERVE+4096:
                     return False
-                f = tempfile.TemporaryFile()
-                try:
-                    f.write(data)
-                    f.flush()
-                except OSError:
-                    f.close()
-                    raise
-            except OSError:
+                if self.directory:
+                    f,offset,path=self._persist(key,data,duration,end,source_stamp,cost)
+                else:
+                    f = tempfile.TemporaryFile()
+                    try:
+                        f.write(data)
+                        f.flush()
+                    except OSError:
+                        f.close()
+                        raise
+            except (OSError,ValueError):
                 return False
             for victim in victims:
                 self._drop(victim)
-            cost = regeneration_ms if isinstance(regeneration_ms,(int,float)) and math.isfinite(regeneration_ms) and regeneration_ms > 0 else 1
-            self.entries[key] = {"file":f,"size":len(data),"duration":duration,"source_stamp":source_stamp,"regeneration_ms":cost,
+            self.entries[key] = {"file":f,"offset":offset,"path":path,"size":len(data),"duration":duration,"source_stamp":source_stamp,"regeneration_ms":cost,
                                  "end":end,"until":self.clock()+self.ttl,"pins":0,
                                  "digest":hashlib.sha256(data).digest()}
             self.bytes += len(data)
@@ -154,7 +245,7 @@ class PreviewCache:
             e = self.entries.get(key)
             if not e or e.get("invalid") or not e["pins"] or not 0 <= start < e["size"] or length<=0:
                 raise ValueError("Cached preview expired")
-            e["file"].seek(start)
+            e["file"].seek(e.get("offset",0)+start)
             return e["file"].read(min(length,e["size"]-start)), e["size"]
 
     def read(self, key, offset):
@@ -172,25 +263,32 @@ class PreviewCache:
             if self._timer:
                 self._timer.cancel()
                 self._timer = None
-            for key in list(self.entries):
-                self._drop(key)
+            for key,entry in list(self.entries.items()):
+                if self.directory:
+                    entry["file"].close()
+                    self.entries.pop(key)
+                else:self._drop(key)
+            self.bytes=0
 
 class ProxyEncoder:
     """One encoder at a time across all surfaces; cancellation stops its process."""
     def __init__(self):
         self.slot = threading.BoundedSemaphore(1)
 
-    def encode(self, source, profile, start, duration, cancel, timing=None):
+    def encode(self, source, profile, start, duration, cancel, timing=None, *, background=False):
         if profile not in PROFILES or not 0 < duration <= 30.001 or start < 0:
             raise ProxyFailure("invalid_profile")
         edge,fps,video,peak,audio,limit = PROFILES[profile]
         began=time.monotonic()
         def mark(name, start):
             if timing:timing(name,round((time.monotonic()-start)*1000,1))
-        deadline = began+60
-        while not self.slot.acquire(timeout=.1):
-            if cancel.is_set() or time.monotonic()>=deadline:
-                raise ProxyFailure("cancelled" if cancel.is_set() else "encoder_busy")
+        deadline = began+(12 if background else 60)
+        if background:
+            if not self.slot.acquire(blocking=False):raise ProxyFailure("encoder_busy")
+        else:
+            while not self.slot.acquire(timeout=.1):
+                if cancel.is_set() or time.monotonic()>=deadline:
+                    raise ProxyFailure("cancelled" if cancel.is_set() else "encoder_busy")
         try:
             mark('encoder_queue_ms',began)
             if cancel.is_set():
@@ -203,7 +301,7 @@ class ProxyEncoder:
                 root=Path(folder)
                 if raw is not None:
                     staging=time.monotonic()
-                    inp=root/"input.mp4";inp.write_bytes(raw);seek=[]
+                    inp=root/"input.mp4";inp.write_bytes(raw);seek=["-ss",str(start)] if start else []
                     mark('temporary_staging_ms',staging)
                 else:
                     inp=Path(f"/dev/fd/{source_fd}") if source_fd is not None else Path(source)

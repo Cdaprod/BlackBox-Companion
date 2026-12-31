@@ -1265,6 +1265,16 @@ import Darwin
             failure="frame_delivery_transport"
             _=try await client.post("api/media/agent/jobs/"+key+"/frames",payload,timeout:try budget(20,reserve:0))
             frames.removeAll()
+            // Borrow only the source already acquired for this authorized job.
+            // Never request a second original or delay the normal receipt deadline.
+            if let source=managedVisual,let acquisitionID=visualAcquisitionID,
+               asset.duration<=20,deadline>ContinuousClock.now.advanced(by:.seconds(40)) {
+                await BrowserPreviewWorker.cacheIndexedVideo(source:AVURLAsset(url:source.url),duration:asset.duration,
+                    key:key,acquisitionID:acquisitionID,client:client,current:{
+                        guard let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+                        return AssetDiscovery.revision(current)==revision
+                    })
+            }
             // Complete the original byte receipt only after parent frame
             // acceptance and cleanup. Never publish a child on an active receipt.
             if !children.isEmpty,let source=managedVisual,let visualAcquisitionID {
@@ -1288,7 +1298,7 @@ import Darwin
                 }
                 children.removeAll()
             }
-            agentStatus="Frames delivered to local inference · no media files exported"
+            agentStatus="Frames delivered to local inference"
         } catch {
             if error is CancellationError {failure="cancelled"}
             else if failure=="frame_delivery_transport", case CompanionClient.ClientError.response(let code)=error, code>=400 && code<500 {failure="frame_delivery_rejected"}

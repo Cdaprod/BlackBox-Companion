@@ -1,4 +1,5 @@
 """Explicit-open temporary previews; network retrieval only after scoped owner approval."""
+import asyncio
 import base64
 import json
 import os
@@ -100,6 +101,7 @@ class Session:
     interactive:bool=False
     web_approval:bool=False
     native_client:bool=False
+    from_cached_source:bool=False
     max_bytes:int=MAX_BYTES
     next_policy_attempt:float=0
     phase:str="resolving_source"
@@ -127,8 +129,10 @@ class BrowserPreviews:
         self.workers={}
         self.probes={}
         self.observations=OrderedDict()
-        self.cache=PreviewCache()
+        # Only derived proxies are persisted, within the existing 64 MiB budget.
+        self.cache=PreviewCache(ttl=86400,directory=self.r.inventory.path.parent/'playback-proxies-v1')
         self.encoder=ProxyEncoder()
+        self.indexed_preview_slot=threading.BoundedSemaphore(1)
         self.file_probes=threading.BoundedSemaphore(2)
         self.file_resolutions=OrderedDict()
         self.resolving_files={}
@@ -212,7 +216,7 @@ class BrowserPreviews:
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
-        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id,online=not bool(s.cache_key))
+        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id,online=not (s.cache_key or s.from_cached_source))
         if (s.interactive and not s.web_approval and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not valid_source:
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
         return s
@@ -398,6 +402,7 @@ class BrowserPreviews:
             s.native_client=native_agent is not None
             s.max_bytes=max_bytes
             s.profile=b.profile
+            cached_raw=None
             if s.profile:
                 ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
                 hit=self.cache.acquire(ck)
@@ -409,8 +414,16 @@ class BrowserPreviews:
                     s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
                 else:
                     s.flight_key=ck;self.flights[ck]=key
+                    # A short indexed video may already have a complete proxy.
+                    # Derive a requested window from it without reopening Photos.
+                    whole=representation_key(s.asset_id,s.revision,0,duration,s.profile)
+                    hit=self.cache.acquire(whole)
+                    if hit:
+                        try:cached_raw=self.cache.read_range(whole,0,hit[0])[0]
+                        finally:self.cache.release(whole)
+                        s.from_cached_source=True;s.state='preparing_proxy';s.phase='preparing_preview'
             s.timings_ms['source_catalog_and_cache_ms']=round((time.monotonic()-began)*1000,1)
-            if s.state!='ready' and s.state!='waiting_shared' and (
+            if s.state not in ('ready','waiting_shared','preparing_proxy') and (
                     time.monotonic()-self.workers.get(agent,float('-inf'))>120 or
                     not self.source(b.asset_id,b.revision,agent,local)):
                 if s.flight_key:self.flights.pop(s.flight_key,None)
@@ -422,7 +435,60 @@ class BrowserPreviews:
                 with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
+            if s.state=='preparing_proxy' and s.from_cached_source:
+                threading.Thread(target=self.prepare_proxy,args=(key,cached_raw),
+                                 kwargs={'raw_start':s.start},daemon=True).start()
             return self.view(s)
+    def indexed_context(self,agent,key):
+        """Only reuse a live, already acquired visual source for its own short video."""
+        with self.r.db() as db:
+            row=db.execute("""SELECT j.payload,m.state,m.asset_id,m.revision,j.lease_until
+                FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                WHERE j.key=? AND j.agent_id=?""",(key,agent)).fetchone()
+            if not row or row[1] not in ('running','completed') or row[4]<=time.time():return None
+            p=json.loads(row[0]); grant=p.get('acquisition') or {}
+            duration=p.get('duration')
+            if (p.get('purpose')!='perception' or p.get('asset_id')!=row[2] or p.get('revision')!=row[3] or
+                not isinstance(duration,(int,float)) or not 0<duration<=PROXY_WINDOW or
+                not p.get('sampling',{}).get('network_access') or not grant.get('id')):
+                return None
+            lease=db.execute("SELECT purpose,asset,revision FROM acquisition_leases WHERE id=? AND owner=?",
+                             (grant['id'],agent)).fetchone()
+            if (not lease or tuple(lease)!=("visual",row[2],row[3]) or
+                not self.native.acquisition.active_in(db,agent,grant['id'])):
+                return None
+        if not self.native.retrieval.can_access(row[2],'personal_mcp'):return None
+        return row[2],row[3],float(duration)
+
+    def indexed_offer(self,agent,key):
+        context=self.indexed_context(agent,key)
+        if not context:return False
+        asset,revision,duration=context
+        ck=representation_key(asset,revision,0,duration,'standard')
+        with self.lock:
+            if ck in self.flights:return False
+            hit=self.cache.acquire(ck)
+            if hit:self.cache.release(ck);return False
+        return True
+
+    def publish_indexed(self,agent,key,raw):
+        if not 24<len(raw)<=3_000_000 or raw[4:8]!=b'ftyp':return False
+        if not self.indexed_preview_slot.acquire(blocking=False):return False
+        try:
+            context=self.indexed_context(agent,key)
+            if not context:return False
+            asset,revision,duration=context
+            ck=representation_key(asset,revision,0,duration,'standard')
+            hit=self.cache.acquire(ck)
+            if hit:self.cache.release(ck);return True
+            began=time.monotonic()
+            try:data=self.encoder.encode(raw,'standard',0,duration,threading.Event(),background=True)
+            except (ProxyFailure,OSError,ValueError):return False
+            # Revocation or a changed revision during encoding must prevent publication.
+            if self.indexed_context(agent,key)!=context:return False
+            return self.cache.put(ck,data,duration,duration,regeneration_ms=(time.monotonic()-began)*1000)
+        finally:self.indexed_preview_slot.release()
+
     def phase(self,agent,key,phase,source_bytes=0,preview_size=0,timings_ms=None):
         with self.lock:
             s=self.get(key,agent)
@@ -541,7 +607,7 @@ class BrowserPreviews:
     def read(self,s,offset,length):
         if s.cache_key:return self.cache.read_range(s.cache_key,offset,length)
         return bytes(s.data[offset:offset+length]),len(s.data)
-    def prepare_proxy(self,key,raw,file_path=None):
+    def prepare_proxy(self,key,raw,file_path=None,raw_start=0):
         with self.lock:
             s=self.sessions.get(key)
             if not s or not s.flight_key:return
@@ -553,16 +619,21 @@ class BrowserPreviews:
             if file_path is not None:
                 with self.verified_file(file_path,s.file_stamp) as fd:
                     data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
-            else:data=self.encoder.encode(raw,profile,0,duration,cancel,timing)
+            else:data=self.encoder.encode(raw,profile,raw_start,duration,cancel,timing)
             if file_path is not None and not self.file_current(s):
                 data=None;reason='source_changed'
         except ProxyFailure as exc:reason=str(exc)
         except (OSError,ValueError):reason='encoder_failed'
         with self.lock:
             if self.flights.get(ck)!=key:return
+            if data and not cancel.is_set():
+                try:self.get(key)
+                except HTTPException:return
             self.flights.pop(ck,None)
             publishing=time.monotonic()
-            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp,regeneration_ms=s.timings_ms.get("proxy_encoding_ms")):
+            regeneration_ms=sum(s.timings_ms.get(stage,0) for stage in
+                                ('proxy_encoding_ms','cloud_acquisition_ms','native_source_ms'))
+            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp,regeneration_ms=regeneration_ms):
                 # A concurrent publisher may already have supplied the same representation.
                 with self.cache.lock:
                     exists=ck in self.cache.entries
@@ -741,6 +812,28 @@ def install(app,native,require_auth):
     @app.api_route('/api/media/browser-previews/{key}/video',methods=['GET','HEAD'])
     def video(req:Request,key:str):
         require_auth(req);return broker.video(key,req)
+    @app.post('/api/media/agent/jobs/{key}/preview-offer')
+    def indexed_offer(req:Request,key:str):
+        agent=native.authenticate(req)
+        return {'needed':broker.indexed_offer(agent,key)}
+
+    @app.post('/api/media/agent/jobs/{key}/preview-cache')
+    async def indexed_cache(req:Request,key:str):
+        agent=await asyncio.to_thread(native.authenticate,req)
+        if not await asyncio.to_thread(broker.indexed_offer,agent,key):
+            return {'cached':False}
+        body=bytearray()
+        async for chunk in req.stream():
+            if len(body)+len(chunk)>4_100_000:raise HTTPException(413,'Preview exceeds policy limit')
+            body.extend(chunk)
+        try:
+            value=json.loads(body)
+            if not isinstance(value,dict) or set(value)!={'data'} or not isinstance(value['data'],str):
+                raise ValueError()
+            raw=base64.b64decode(value['data'],validate=True)
+        except (ValueError,TypeError):raise HTTPException(422,'Invalid preview')
+        return {'cached':await asyncio.to_thread(broker.publish_indexed,agent,key,raw)}
+
     @app.post('/api/media/agent/browser-previews/claim')
     def claim(req:Request):
         return broker.claim(native.authenticate(req))

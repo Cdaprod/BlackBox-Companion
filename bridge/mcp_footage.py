@@ -339,7 +339,7 @@ class FootageBrowser:
             asyncio.get_running_loop().call_later(TTL,self.close,key)
             return self.status(key)
         if item["source"]=="apple_photos":
-            source=r.native.browser_previews.source(asset,revision)
+            source=r.native.browser_previews.source(asset,revision,online=False)
             if not source:raise ValueError("Source unavailable")
             duration=source[2]
         else:
