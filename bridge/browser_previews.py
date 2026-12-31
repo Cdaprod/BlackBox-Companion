@@ -216,10 +216,61 @@ class BrowserPreviews:
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
-        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id,online=not (s.cache_key or s.from_cached_source))
+        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id,online=not (s.cache_key or s.from_cached_source or s.state in ('waiting_indexed','waiting_shared')))
         if (s.interactive and not s.web_approval and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not valid_source:
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
+        with self.lock:
+            if s.state=='waiting_indexed':
+                self.resume_indexed(s)
+            elif s.state=='waiting_shared':
+                hit=self.cache.acquire(s.flight_key) if s.flight_key else None
+                if hit:
+                    s.cache_key=s.flight_key;s.flight_key=None;s.ready_size=hit[0]
+                    s.state=s.phase='ready';s.phase_times['cache_hit_ms']=0
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                elif s.flight_key not in self.flights:
+                    s.flight_key=None;s.state=s.phase='unavailable';s.failure_reason='cancelled'
         return s
+
+    def active_indexed(self,s):
+        if s.profile!='standard' or not 0<s.duration<=PROXY_WINDOW:return False
+        service=getattr(self.native,'acquisition',None)
+        if not service:return False
+        with self.r.db() as db:
+            row=db.execute("""SELECT l.id FROM acquisition_leases l
+                JOIN native_jobs j ON j.agent_id=l.owner AND json_extract(j.payload,'$.acquisition.id')=l.id
+                JOIN media_analysis m ON m.key=j.key AND m.asset_id=l.asset AND m.revision=l.revision
+                WHERE l.owner=? AND l.asset=? AND l.revision=? AND l.purpose='visual'
+                AND l.state='active' AND l.expires>? AND m.state IN ('sampling','running','completed')
+                AND json_extract(j.payload,'$.purpose')='perception' LIMIT 1""",
+                (s.agent,s.asset_id,s.revision,time.time())).fetchone()
+            return bool(row and service.active_in(db,s.agent,row[0]))
+
+    def resume_indexed(self,s):
+        # A pending indexing acquisition can publish a proxy without a second
+        # download. Polling never grants a new acquisition while it is active.
+        ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
+        hit=self.cache.acquire(ck)
+        if hit:
+            if self.flights.get(ck)==s.key:self.flights.pop(ck,None)
+            s.flight_key=None;s.cache_key=ck;s.ready_size=hit[0]
+            s.state=s.phase='ready'
+            s.phase_times['cache_hit_ms']=0
+            s.phase_times['source_acquisition_avoided_ms']=0
+            return
+        whole=representation_key(s.asset_id,s.revision,0,s.duration,s.profile)
+        hit=self.cache.acquire(whole) if whole!=ck else None
+        if hit:
+            try:raw=self.cache.read_range(whole,0,hit[0])[0]
+            finally:self.cache.release(whole)
+            s.from_cached_source=True;s.state='preparing_proxy';s.phase='preparing_preview'
+            s.phase_times['source_acquisition_avoided_ms']=0
+            threading.Thread(target=self.prepare_proxy,args=(s.key,raw),
+                             kwargs={'raw_start':s.start},daemon=True).start()
+            return
+        if self.active_indexed(s):return
+        s.state='network_required';s.phase='resolving_source'
+        if s.policy_managed and not s.web_approval:self.admit_policy(s)
 
     def file_current(self,s):
         try:
@@ -370,7 +421,8 @@ class BrowserPreviews:
                 except ImportError:from qoe_routes import server_stages
                 try:
                     source='cloud' if s.acquisition else 'local' if s.file_path else self.availability(s.asset_id,s.revision)['source']
-                    server_stages(store,s.qoe_id,s.asset_id,{**s.phase_times,**s.timings_ms},
+                    server_stages(store,s.qoe_id,s.asset_id,{**s.phase_times,**s.timings_ms,
+                                  **({'source_acquired_bytes':s.source_bytes} if s.source_bytes else {})},
                                   s.profile or 'standard','server' if 'cache_hit_ms' in s.phase_times else 'miss',source)
                 except Exception:pass
         return {'session_id':s.key,'asset_id':s.asset_id,'revision':s.revision,'state':s.state,
@@ -408,6 +460,8 @@ class BrowserPreviews:
                 hit=self.cache.acquire(ck)
                 if hit:
                     s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready'
+                    s.phase_times['cache_hit_ms']=0
+                    s.phase_times['source_acquisition_avoided_ms']=0
                 elif b.cache_only:
                     raise HTTPException(409,'Preview is not cached')
                 elif ck in self.flights:
@@ -466,7 +520,6 @@ class BrowserPreviews:
         asset,revision,duration=context
         ck=representation_key(asset,revision,0,duration,'standard')
         with self.lock:
-            if ck in self.flights:return False
             hit=self.cache.acquire(ck)
             if hit:self.cache.release(ck);return False
         return True
@@ -486,7 +539,8 @@ class BrowserPreviews:
             except (ProxyFailure,OSError,ValueError):return False
             # Revocation or a changed revision during encoding must prevent publication.
             if self.indexed_context(agent,key)!=context:return False
-            return self.cache.put(ck,data,duration,duration,regeneration_ms=(time.monotonic()-began)*1000)
+            return self.cache.put(ck,data,duration,duration,regeneration_ms=(time.monotonic()-began)*1000,
+                                  source_availability='acquired')
         finally:self.indexed_preview_slot.release()
 
     def phase(self,agent,key,phase,source_bytes=0,preview_size=0,timings_ms=None):
@@ -633,7 +687,10 @@ class BrowserPreviews:
             publishing=time.monotonic()
             regeneration_ms=sum(s.timings_ms.get(stage,0) for stage in
                                 ('proxy_encoding_ms','cloud_acquisition_ms','native_source_ms'))
-            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp,regeneration_ms=regeneration_ms):
+            source_class=('acquired' if s.acquisition else
+                          'local' if s.file_path else self.availability(s.asset_id,s.revision,s.start)['source'])
+            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp,
+                    regeneration_ms=regeneration_ms,source_availability=source_class):
                 # A concurrent publisher may already have supplied the same representation.
                 with self.cache.lock:
                     exists=ck in self.cache.entries
@@ -679,6 +736,9 @@ class BrowserPreviews:
                 raise HTTPException(409,'Network approval not applicable')
             if s.local_only:
                 s.state='unavailable';s.failure_reason='source_network_required'
+                return self.view(s)
+            if self.active_indexed(s):
+                s.state='waiting_indexed';s.phase='preparing_preview'
                 return self.view(s)
             s.state='network_required'
             if s.policy_managed:self.admit_policy(s)

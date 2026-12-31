@@ -46,6 +46,7 @@ def install(app, require_auth, runtime, native, store):
 
 def server_stages(store, session, asset, timings, profile='standard', cache='unknown', source='unknown'):
     if not session:return
+    if cache=='server':timings={**timings,'source_acquisition_avoided_ms':0}
     import time,hashlib
     mapping={'authorization_ms':'authorization','cache_lookup_ms':'cache_lookup',
              'native_source_ms':'photokit_resolution','cloud_acquisition_ms':'icloud_retrieval',
@@ -54,7 +55,8 @@ def server_stages(store, session, asset, timings, profile='standard', cache='unk
              'temporary_staging_ms':'source_staging','encoder_queue_ms':'encoder_queue',
              'ffmpeg_start_ms':'encoder_admission','proxy_encoding_ms':'encoding',
              'proxy_validation_ms':'proxy_validation','cache_publication_ms':'cache_publication',
-             'native_export_ms':'source_staging','http_response_prepare_ms':'http_response'}
+             'native_export_ms':'source_staging','http_response_prepare_ms':'http_response',
+             'source_acquisition_avoided_ms':'source_acquisition_avoided'}
     events=[]
     for i,(key,stage) in enumerate(mapping.items()):
         value=timings.get(key)
@@ -62,5 +64,8 @@ def server_stages(store, session, asset, timings, profile='standard', cache='unk
         span=hashlib.sha256((session+key).encode()).hexdigest()[:16]
         events.append(Event(session_id=session,trace_id=session[:32],span_id=span,sequence=50000+i,
             platform='proxy',asset_id=asset,profile=profile,cache=cache,source=source,kind='stage',
-            clock_domain='server',monotonic_ms=time.monotonic()*1000,elapsed_ms=value,stage=stage))
+            clock_domain='server',monotonic_ms=time.monotonic()*1000,elapsed_ms=value,stage=stage,
+            **({'source_bytes':timings['source_acquired_bytes']} if key=='cloud_acquisition_ms'
+               and type(timings.get('source_acquired_bytes')) is int
+               and 0<timings['source_acquired_bytes']<=2**40 else {})))
     if events:store.submit(events)

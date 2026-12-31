@@ -400,6 +400,7 @@ class FootageBrowser:
                     for stage, ms in getattr(s, "phase_times", {}).items():
                         p.marks["native_"+stage+"_ms"] = ms
                     source_bytes = getattr(s, "source_bytes", 0)
+                    if source_bytes:p.marks['source_acquired_bytes']=source_bytes
                     preview_size = getattr(s, "preview_size", 0)
                     if s.acquisition and phase == "resolving_source":
                         phase = "retrieving_cloud"
@@ -407,11 +408,11 @@ class FootageBrowser:
                         prior = self.observations.get((p.asset, p.revision))
                         if not prior or prior[0] != "cloud" or time.time()-prior[1] > 300:
                             self.observe(p.asset, p.revision, "cloud")
-                    elif phase == "preparing_preview" and not s.acquisition:
+                    elif phase == "preparing_preview" and not s.acquisition and not s.from_cached_source and s.state!='waiting_indexed' and not s.cache_key:
                         self.observe(p.asset, p.revision, "local")
                     self.trace(p, phase)
                     if state == "ready":
-                        self.observe(p.asset, p.revision, "cloud" if s.acquisition else "local")
+                        if not s.cache_key:self.observe(p.asset, p.revision, "cloud" if s.acquisition else "local")
                         self.trace(p, "preview_ready_ms", preview_bytes=size)
                         if s.cache_key:
                             cached=True;p.state="ready"

@@ -3451,7 +3451,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
      opened=true;
      return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true,sessionId:key,startedAt:began,qoe};
     }
-    if(!['queued','claimed','policy_deferred','waiting_shared','preparing_proxy'].includes(state.state)){
+    if(!['queued','claimed','policy_deferred','waiting_shared','waiting_indexed','preparing_proxy'].includes(state.state)){
      qoe?.fail(state.failure_reason);
      if(state.failure_reason==='hourly_limit'){
       const retry=Number(state.admission?.retry_at);

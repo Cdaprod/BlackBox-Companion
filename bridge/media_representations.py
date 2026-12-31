@@ -30,6 +30,7 @@ PROFILES = {
 }
 DISK_RESERVE = 128 * 1024 * 1024
 MAX_CACHE_ENTRIES = 128
+CACHE_HEADER_RESERVE = 4100
 
 def representation_key(asset, revision, start, end, profile):
     if profile not in PROFILES:
@@ -90,13 +91,19 @@ class PreviewCache:
                     or meta["expires"]<=time.time() or not math.isfinite(meta["duration"])
                     or not 0<=key[2]<key[3]<=meta["duration"]+0.001):
                     raise ValueError()
+                cost=meta.get("regeneration_ms",1)
+                if (type(cost) not in (int,float) or not math.isfinite(cost) or cost<=0
+                    or meta.get("source_availability","unknown") not in ("local","cloud","unknown","acquired","unavailable")):
+                    raise ValueError()
                 digest=bytes.fromhex(meta["digest"])
                 if hashlib.sha256(f.read(size)).digest()!=digest:raise ValueError()
                 self.entries[key]={"file":f,"offset":offset,"path":path,"size":size,
                     "duration":meta["duration"],"end":key[3],"source_stamp":meta.get("source_stamp"),
                     "regeneration_ms":meta.get("regeneration_ms",1),"digest":digest,
+                    "weight":size+CACHE_HEADER_RESERVE,"hits":0,"last_used":self.clock(),
+                    "source_availability":meta.get("source_availability","unknown"),
                     "until":self.clock()+min(self.ttl,meta["expires"]-time.time()),"pins":0}
-                self.bytes+=size
+                self.bytes+=size+CACHE_HEADER_RESERVE
                 while self.bytes>self.budget or len(self.entries)>MAX_CACHE_ENTRIES:
                     victim=min(self.entries,key=lambda k:self.entries[k]["until"])
                     self._drop(victim)
@@ -109,9 +116,10 @@ class PreviewCache:
                 except OSError:pass
         self._schedule_expiry()
 
-    def _persist(self,key,data,duration,end,source_stamp,cost):
+    def _persist(self,key,data,duration,end,source_stamp,cost,source_availability):
         meta={"key":key,"duration":duration,"source_stamp":source_stamp,"regeneration_ms":cost,
-              "digest":hashlib.sha256(data).hexdigest(),"expires":time.time()+self.ttl}
+              "digest":hashlib.sha256(data).hexdigest(),"expires":time.time()+self.ttl,
+              "source_availability":source_availability}
         header=json.dumps(meta,separators=(',',':')).encode()
         if len(header)>4096:raise ValueError("Invalid preview metadata")
         path=self.directory/self._name(key)
@@ -129,7 +137,7 @@ class PreviewCache:
 
     def _drop(self, key):
         entry = self.entries.pop(key)
-        self.bytes -= entry["size"]
+        self.bytes -= entry.get("weight",entry["size"])
         entry["file"].close()
         if entry.get("path"):
             try:entry["path"].unlink(missing_ok=True)
@@ -173,6 +181,8 @@ class PreviewCache:
                     self._drop(key)
                 return None
             e["pins"] += 1
+            e["hits"]=min(100000,e.get("hits",0)+1)
+            e["last_used"]=self.clock()
             self.entries.move_to_end(key)
             return (e["size"], e["duration"], e["end"])
 
@@ -193,8 +203,12 @@ class PreviewCache:
                     return key, hit, entry.get('source_stamp')
         return None
 
-    def put(self, key, data, duration, end, source_stamp=None, regeneration_ms=None):
-        if not data or len(data) > MAX_BYTES or len(data) > self.budget:
+    def put(self, key, data, duration, end, source_stamp=None, regeneration_ms=None, source_availability="unknown"):
+        if source_availability not in ("local","cloud","unknown","acquired","unavailable"):
+            raise ValueError("Invalid source availability")
+        if not data:return False
+        weight=len(data)+(CACHE_HEADER_RESERVE if self.directory else 0)
+        if not data or len(data) > MAX_BYTES or weight > self.budget:
             return False
         with self.lock:
             self._prune()
@@ -202,14 +216,23 @@ class PreviewCache:
                 return False
             # Plan eviction before touching entries. Keep measured expensive
             # representations per byte; equal scores use LRU.
-            need = self.bytes + len(data) - self.budget
+            need = self.bytes + weight - self.budget
             victims = []
             if need > 0 or len(self.entries)>=MAX_CACHE_ENTRIES:
                 candidates = [(k,e) for k,e in self.entries.items() if not e["pins"]]
-                candidates.sort(key=lambda pair: pair[1].get("regeneration_ms", 1) / pair[1]["size"])
+                now=self.clock()
+                def retention(pair):
+                    e=pair[1]
+                    age=max(0,now-e.get("last_used",now))
+                    recency=1/(1+age/max(1,self.ttl/4))
+                    frequency=1+math.log1p(e.get("hits",0))
+                    # Preserve representations whose sources are costly to reacquire.
+                    source_cost=2 if e.get("source_availability") in ("cloud","acquired") else 1
+                    return e.get("regeneration_ms",1)*source_cost*frequency*recency/e["size"]
+                candidates.sort(key=retention)
                 for k,e in candidates:
                     victims.append(k)
-                    need -= e["size"]
+                    need -= e.get("weight",e["size"])
                     if need <= 0 and len(self.entries)-len(victims)<MAX_CACHE_ENTRIES:
                         break
                 if need > 0 or len(self.entries)-len(victims)>=MAX_CACHE_ENTRIES:
@@ -220,7 +243,7 @@ class PreviewCache:
                 if shutil.disk_usage(self.directory or tempfile.gettempdir()).free < len(data)+DISK_RESERVE+4096:
                     return False
                 if self.directory:
-                    f,offset,path=self._persist(key,data,duration,end,source_stamp,cost)
+                    f,offset,path=self._persist(key,data,duration,end,source_stamp,cost,source_availability)
                 else:
                     f = tempfile.TemporaryFile()
                     try:
@@ -234,9 +257,10 @@ class PreviewCache:
             for victim in victims:
                 self._drop(victim)
             self.entries[key] = {"file":f,"offset":offset,"path":path,"size":len(data),"duration":duration,"source_stamp":source_stamp,"regeneration_ms":cost,
-                                 "end":end,"until":self.clock()+self.ttl,"pins":0,
+                                 "end":end,"until":self.clock()+self.ttl,"pins":0,"weight":weight,
+                                 "hits":0,"last_used":self.clock(),"source_availability":source_availability,
                                  "digest":hashlib.sha256(data).digest()}
-            self.bytes += len(data)
+            self.bytes += weight
             self._schedule_expiry()
             return True
 
