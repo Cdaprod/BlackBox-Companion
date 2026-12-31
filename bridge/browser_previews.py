@@ -735,7 +735,50 @@ class BrowserPreviews:
             finally:os.close(fd)
         if s.cache_key:return self.cache.read_range(s.cache_key,offset,length)
         return bytes(s.data[offset:offset+length]),len(s.data)
-    def prepare_proxy(self,key,raw,file_path=None,raw_start=0,durable_path=None):
+    def schedule_durable_prefix(self,asset,revision):
+        """Prepare a bounded MCP window from durable bytes, never an original.
+
+        Share the existing background encoder admission, flight registry and
+        hot cache. A busy system skips this optional work.
+        """
+        if not self.indexed_preview_slot.acquire(blocking=False):return False
+        def run():
+            key=None
+            try:
+                with self.lock:
+                    found=self.durable.lookup(asset,revision) if self.durable else None
+                    if not found or not self.native.retrieval.can_access(asset,'personal_mcp'):return
+                    path,meta=found
+                    duration=meta['source_duration']
+                    if duration<=PROXY_WINDOW and meta['size']<=8*1024*1024:return
+                    source=self.source(asset,revision,online=False)
+                    if not source or len(self.sessions)>=4:return
+                    agent,local,_=source
+                    end=min(duration,PROXY_WINDOW)
+                    ck=representation_key(asset,revision,0,end,'standard')
+                    hit=self.cache.acquire(ck)
+                    if hit:self.cache.release(ck);return
+                    if ck in self.flights:return
+                    key=secrets.token_hex(24)
+                    s=Session(key,asset,revision,agent,local,0,end,duration,time.monotonic()+TTL)
+                    s.profile='standard';s.interactive=True;s.from_cached_source=True
+                    s.durable_path=path;s.flight_key=ck;s.state='preparing_proxy';s.phase='preparing_preview'
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                    self.sessions[key]=s;self.flights[ck]=key
+                self.prepare_proxy(key,None,durable_path=path,background=True)
+            except (HTTPException, OSError, ValueError):
+                # Optional preparation must not affect the durable asset.
+                pass
+            finally:
+                try:
+                    if key:self.remove(key)
+                finally:self.indexed_preview_slot.release()
+        try:threading.Thread(target=run,daemon=True).start()
+        except RuntimeError:
+            self.indexed_preview_slot.release();return False
+        return True
+
+    def prepare_proxy(self,key,raw,file_path=None,raw_start=0,durable_path=None,*,background=False):
         with self.lock:
             s=self.sessions.get(key)
             if not s or not s.flight_key:return
@@ -746,7 +789,9 @@ class BrowserPreviews:
         try:
             if durable_path is not None:
                 fd=os.open(durable_path,os.O_RDONLY|os.O_NOFOLLOW)
-                try:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
+                try:
+                    if background:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=True)
+                    else:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
                 finally:os.close(fd)
             elif file_path is not None:
                 with self.verified_file(file_path,s.file_stamp) as fd:

@@ -192,3 +192,40 @@ def test_mcp_can_read_complete_durable_without_prior_window(native,pilot,movie,m
     browser.close(key);native.browser_previews.cache.close()
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==before
+
+
+def test_durable_prefix_background_reuses_source_without_acquisition(native,pilot,movie,monkeypatch):
+    import bridge.browser_previews as previews
+    store,agent,asset,root=pilot
+    monkeypatch.setattr(native.r,'native',native,raising=False)
+    native.retrieval.set_scope(asset,'personal')
+    broker=previews.BrowserPreviews(native.r,native)
+    native.browser_previews=broker;broker.durable=store
+    monkeypatch.setattr(previews,'PROXY_WINDOW',5)
+    calls=[]
+    def encode(fd,profile,start,duration,cancel,timing=None,*,background=False):
+        calls.append((type(fd) is int,profile,start,duration,background))
+        return movie
+    monkeypatch.setattr(broker.encoder,'encode',encode)
+    publish(store,agent,asset,movie)
+    key=previews.representation_key(asset,'r1',0,5,'standard')
+    for _ in range(200):
+        hit=broker.cache.acquire(key)
+        if hit:break
+        time.sleep(.01)
+    assert hit
+    broker.cache.release(key)
+    assert calls==[(True,'standard',0,5,True)]
+    for _ in range(200):
+        if broker.indexed_preview_slot.acquire(blocking=False):
+            broker.indexed_preview_slot.release();break
+        time.sleep(.01)
+    assert broker.schedule_durable_prefix(asset,'r1')
+    for _ in range(200):
+        if broker.indexed_preview_slot.acquire(blocking=False):
+            broker.indexed_preview_slot.release();break
+        time.sleep(.01)
+    assert len(calls)==1
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+    broker.cache.close()

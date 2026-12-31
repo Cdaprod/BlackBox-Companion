@@ -384,6 +384,12 @@ class DurableRepresentations:
                     db.execute("UPDATE durable_pilot SET state='complete' WHERE token=?",(token,))
                     db.execute("""UPDATE durable_policy SET forward_enabled=1 WHERE id=1 AND EXISTS
                         (SELECT 1 FROM durable_pilot WHERE token=? AND kind='pilot' AND state='complete')""",(token,))
+                # Optional preparation uses only the published durable file.
+                # It never delays or invalidates durable publication.
+                broker=getattr(getattr(self.r,'native',None),'browser_previews',None)
+                if broker:
+                    try:broker.schedule_durable_prefix(asset,rev)
+                    except (RuntimeError,AttributeError):pass
                 return {"complete":True,"bytes":meta["size"]}
             except (ValueError,OSError,TypeError) as exc:
                 self.abort(agent,token,"failed")
@@ -434,6 +440,13 @@ def install(app,native,require_auth):
     @app.post("/api/media/durable/pilot")
     def nominate(req:Request,body:PilotRequest):
         require_auth(req);return store.nominate(body.asset_id,body.revision)
+    @app.post("/api/media/durable/prepare-prefix")
+    def prepare_prefix(req:Request,body:PilotRequest):
+        require_auth(req)
+        if not store.lookup(body.asset_id,body.revision):
+            raise HTTPException(404,"Durable representation unavailable")
+        broker=native.browser_previews
+        return {"scheduled":broker.schedule_durable_prefix(body.asset_id,body.revision)}
     @app.post("/api/media/durable/local-pilot")
     def local_pilot(req:Request,body:dict):
         require_auth(req)

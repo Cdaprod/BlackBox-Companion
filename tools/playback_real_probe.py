@@ -193,18 +193,96 @@ async def probe(catalog, root, samples):
         broker.cache.close()
 
 
+async def probe_prefix(catalog, root, window):
+    """Exercise one real durable prefix in the isolated candidate cache."""
+    # A shorter test window can exercise the same encoder on a short source.
+    # This override is confined to the probe process.
+    import bridge.browser_previews as previews
+    import bridge.media_representations as representations
+    previews.PROXY_WINDOW = window
+    representations.PROXY_WINDOW = window
+    retrieval = Retrieval.__new__(Retrieval)
+    retrieval.r = catalog
+    native = SimpleNamespace(retrieval=retrieval)
+    catalog.native = native
+    broker = BrowserPreviews(catalog, native)
+    native.browser_previews = broker
+    durable = DurableRepresentations.__new__(DurableRepresentations)
+    durable.r, durable.root = catalog, Path(root)
+    durable.lock, durable.verified = threading.RLock(), {}
+    broker.durable = durable
+    try:
+        selected = None
+        with os.scandir(root) as entries:
+            for _, entry in zip(range(1000), entries):
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    meta = json.loads((Path(entry.path) / "manifest.json").read_text())
+                    asset, rev = meta["asset"], meta["revision"]
+                    if (meta["source_duration"] > window and retrieval.can_access(asset, "personal_mcp")
+                            and durable.lookup(asset, rev)):
+                        selected = asset, rev
+                        break
+                except (OSError, ValueError, KeyError):
+                    continue
+        if not selected:
+            return {"eligible_assets_sampled": 0}
+        asset, revision = selected
+        began = time.perf_counter()
+        if not broker.schedule_durable_prefix(asset, revision):
+            raise ValueError("Background admission busy")
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            ready = broker.cached_window(catalog.get(asset), revision, 0, None, "standard")
+            if ready:
+                broker.cache.release(ready[0])
+                break
+            await asyncio.sleep(.05)
+        else:
+            raise TimeoutError("Background prefix did not publish")
+        preparation_ms = round((time.perf_counter() - began) * 1000, 2)
+        browser = FootageBrowser(lambda: catalog)
+        began = time.perf_counter()
+        result = await browser.open(asset, revision, 0, "standard", cache_only=True)
+        key = result["session_id"]
+        try:
+            data = b"".join(browser.chunk(key, offset)[1] for offset in range(0, result["size"], CHUNK))
+            assembled_ms = round((time.perf_counter() - began) * 1000, 2)
+            proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0",
+                "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
+                input=data, capture_output=True, timeout=20, check=True)
+            if not proc.stdout:
+                raise ValueError("No decoded frame")
+            return {"eligible_assets_sampled": 1, "prefix_preparation_ms": preparation_ms,
+                    "cached_assembly_ms": assembled_ms, "bytes": len(data), "decoded_frames": 1,
+                    "window_seconds": window,
+                    "source_acquisition_requested": False, "scope": "isolated candidate; no presented frame"}
+        finally:
+            browser.close(key)
+    finally:
+        broker.cache.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--durable-root", required=True)
     parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--prepare-prefix", action="store_true",
+                        help="Prepare and decode one long durable asset in the isolated cache")
+    parser.add_argument("--prefix-test-seconds", type=int, default=20,
+                        help="Isolated probe window length, 1–20 seconds")
     args = parser.parse_args()
+    if not 1 <= args.prefix_test_seconds <= 20:
+        parser.error("prefix-test-seconds must be between 1 and 20")
     if not 1 <= args.samples <= 10:
         parser.error("samples must be between 1 and 10")
     with tempfile.TemporaryDirectory() as scratch:
         catalog = ReadOnlyCatalog(args.catalog, scratch)
         result = {"inventory": inventory(catalog, args.durable_root),
-                  "playback": asyncio.run(probe(catalog, args.durable_root, args.samples))}
+                  "playback": asyncio.run(probe_prefix(catalog, args.durable_root, args.prefix_test_seconds) if args.prepare_prefix
+                                          else probe(catalog, args.durable_root, args.samples))}
         usage = resource.getrusage(resource.RUSAGE_SELF)
         children = resource.getrusage(resource.RUSAGE_CHILDREN)
         result["resources"] = {"process_cpu_ms": round((usage.ru_utime + usage.ru_stime) * 1000, 1),
