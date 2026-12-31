@@ -308,9 +308,9 @@ def recover(db, state, root):
                     put(state, "reason", "")
             # Stop if exports repeatedly fail without any verified progress.
             recent = state.execute("""SELECT state,reason FROM attempts WHERE finished IS NOT NULL
-              AND reason IN ('local_export_unclassified','eligibility_changed','prior_attempt')
-              OR state IN ('verified','reused') ORDER BY finished DESC LIMIT 20""").fetchall()
-            if len(recent) == 20 and all(r["reason"] == "local_export_unclassified" for r in recent):
+              AND (reason='local_export_unclassified' OR state IN ('verified','reused'))
+              ORDER BY finished DESC LIMIT 100""").fetchall()
+            if len(recent) == 100 and all(r["reason"] == "local_export_unclassified" for r in recent):
                 pause(state, "sustained_local_export_failure")
                 return
         elif time.time() - a["queued"] > 1800:
@@ -332,7 +332,7 @@ def tick(db, state, root):
         verified = state.execute("SELECT count(*) FROM attempts WHERE state='verified'").fetchone()[0]
         examined = state.execute("SELECT count(*) FROM attempts WHERE state IN ('verified','reused','deferred')").fetchone()[0]
         stage = int(get(state, "stage"))
-        if stage < len(STAGES) and verified >= STAGES[stage]:
+        if stage < len(STAGES) and examined >= STAGES[stage] and verified > 0:
             if not verified:
                 pause(state, "no_verified_outputs")
                 return
