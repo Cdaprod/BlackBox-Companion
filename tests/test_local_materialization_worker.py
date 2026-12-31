@@ -29,6 +29,7 @@ def setup(tmp_path, monkeypatch):
         db.execute("INSERT INTO source_local_observations VALUES(?,'r1','agent',0)", (asset,))
     db.commit()
     state = w.state_db(tmp_path / "state")
+    w.put(state, "qualification_since", 1)
     root = tmp_path / "durable"
     root.mkdir()
     def manifest(root, asset, revision, decode=False):
@@ -169,3 +170,53 @@ def test_recent_local_observation_precedes_old_cursor(setup):
     db.commit()
     w.tick(db, state, root)
     assert db.execute("SELECT asset FROM durable_pilot").fetchone()[0] == asset
+
+
+def test_deferred_attempts_cannot_pass_qualification(setup):
+    db, state, root = setup
+    now = time.time()
+    with state:
+        w.put(state, "qualification_since", now - 10)
+        for i in range(30):
+            state.execute("INSERT INTO attempts VALUES(?,?,?,'deferred',?,?,0,'local_export_unclassified')",
+                          (f"deferred{i}", "r1", "agent", now - 5, now - 1))
+        state.execute("INSERT INTO attempts VALUES(?,?,?,'verified',?,?,1,NULL)",
+                      ("verified", "r1", "agent", now - 5, now - 1))
+    w.tick(db, state, root)
+    assert w.get(state, "stage") == "0"
+    assert w.get(state, "reason") == "qualification_failure_rate"
+    assert state.execute("SELECT count(*) FROM gates").fetchone()[0] == 0
+
+
+def test_requalification_is_bounded_and_preserves_previous_attempt(setup):
+    db, state, root = setup
+    asset = f"{1:032x}"
+    now = time.time()
+    db.execute("UPDATE source_local_observations SET observed=? WHERE asset_id=?", (now, asset))
+    db.execute("INSERT INTO durable_pilot VALUES(?,'r1','failed','agent','old',NULL,NULL,'local_queue')", (asset,))
+    db.commit()
+    with state:
+        w.put(state, "qualification_since", now - 10)
+        state.execute("INSERT INTO attempts VALUES(?,?,'agent','deferred',?,?,0,'local_export_unclassified')",
+                      (asset, "r1", now - 100, now - 90))
+    assert w.requalify_one(db, state, root)
+    assert db.execute("SELECT state FROM durable_pilot").fetchone()[0] == "pending"
+    assert state.execute("SELECT count(*) FROM attempt_history").fetchone()[0] == 1
+    assert not w.requalify_one(db, state, root)
+    assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+
+
+def test_requalification_refuses_source_lease(setup):
+    db, state, root = setup
+    asset = f"{1:032x}"
+    now = time.time()
+    db.execute("UPDATE source_local_observations SET observed=? WHERE asset_id=?", (now, asset))
+    db.execute("INSERT INTO durable_pilot VALUES(?,'r1','failed','agent','old',NULL,NULL,'local_queue')", (asset,))
+    db.execute("INSERT INTO acquisition_leases VALUES(?,?)", (asset, now))
+    db.commit()
+    with state:
+        w.put(state, "qualification_since", now - 10)
+        state.execute("INSERT INTO attempts VALUES(?,?,'agent','deferred',?,?,0,'local_export_unclassified')",
+                      (asset, "r1", now - 100, now - 90))
+    assert not w.requalify_one(db, state, root)
+    assert db.execute("SELECT state FROM durable_pilot").fetchone()[0] == "failed"

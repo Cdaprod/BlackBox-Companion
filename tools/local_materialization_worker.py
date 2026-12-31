@@ -58,6 +58,9 @@ def state_db(root):
         PRIMARY KEY(asset,revision));
       CREATE TABLE IF NOT EXISTS readiness(asset TEXT,revision TEXT,direct INTEGER,
         PRIMARY KEY(asset,revision));
+      CREATE TABLE IF NOT EXISTS attempt_history(asset TEXT,revision TEXT,queued REAL,finished REAL,
+        state TEXT,reason TEXT,bytes INTEGER,retried_at REAL,PRIMARY KEY(asset,revision,queued));
+      INSERT OR IGNORE INTO control VALUES('qualification_since','0');
       CREATE TABLE IF NOT EXISTS gates(stage INTEGER PRIMARY KEY,observed REAL,verified INTEGER,
         examined INTEGER,used_bytes INTEGER);
     """)
@@ -337,6 +340,71 @@ def recover(db, state, root):
             return
 
 
+def requalify_one(db, state, root):
+    """Retry at most ten prior local failures, with fresh local hints and no leases."""
+    since = float(get(state, "qualification_since"))
+    if not since:
+        return False
+    count = state.execute("SELECT count(*) FROM attempt_history WHERE retried_at>=?", (since,)).fetchone()[0]
+    if count >= 10:
+        return False
+    last = state.execute("SELECT value FROM control WHERE key='recheck_empty_at'").fetchone()
+    if last and time.time()-float(last[0]) < 300:
+        return False
+    rows = state.execute("""SELECT * FROM attempts WHERE state='deferred'
+      AND reason='local_export_unclassified' AND finished<?
+      ORDER BY finished DESC LIMIT 256""", (since,)).fetchall()
+    for a in rows:
+        asset, rev, agent = a["asset"], a["revision"], a["agent"]
+        if not eligible(db, asset, rev, agent):
+            continue
+        retry = state.execute("SELECT count FROM retries WHERE asset=? AND revision=?", (asset, rev)).fetchone()
+        if retry and retry[0] >= 2:
+            continue
+        if not db.execute("""SELECT 1 FROM source_local_observations WHERE asset_id=? AND revision=?
+          AND agent_id=? AND observed>?""", (asset, rev, agent, time.time()-86400)).fetchone():
+            continue
+        p = db.execute("""SELECT state,kind,token FROM durable_pilot WHERE asset=? AND revision=?""",
+                       (asset, rev)).fetchone()
+        if not p or p["state"] != "failed" or p["kind"] != "local_queue":
+            continue
+        if (p["token"] and db.execute("SELECT 1 FROM render_source_buffers WHERE id=?", (p["token"],)).fetchone()
+            or db.execute("SELECT 1 FROM acquisition_leases WHERE asset=? AND created>=?",
+                          (asset, a["queued"])).fetchone()
+            or (root / identity(asset, rev)).exists()):
+            continue
+        if storage(root, state)[2] < MAX_ITEM:
+            pause(state, "storage_reserve")
+            return True
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM durable_pilot WHERE state IN ('pending','claimed') LIMIT 1").fetchone():
+                db.rollback()
+                return False
+            now = time.time()
+            with state:
+                state.execute("INSERT OR IGNORE INTO attempt_history VALUES(?,?,?,?,?,?,?,?)",
+                              (asset, rev, a["queued"], a["finished"], a["state"], a["reason"], a["bytes"], now))
+                state.execute("INSERT INTO retries VALUES(?,?,1) ON CONFLICT(asset,revision) DO UPDATE SET count=count+1",
+                              (asset, rev))
+                state.execute("""UPDATE attempts SET state='nominated',queued=?,finished=NULL,reason=NULL,bytes=0
+                  WHERE asset=? AND revision=?""", (now, asset, rev))
+            changed = db.execute("""UPDATE durable_pilot SET state='pending',token=NULL,expires=NULL
+              WHERE asset=? AND revision=? AND kind='local_queue' AND state='failed'""", (asset, rev)).rowcount
+            if changed != 1:
+                raise ValueError("retry_ownership_changed")
+            db.commit()
+            with state:
+                state.execute("UPDATE attempts SET state='queued' WHERE asset=? AND revision=?", (asset, rev))
+            return True
+        except Exception:
+            db.rollback()
+            raise
+    with state:
+        put(state, "recheck_empty_at", time.time())
+    return False
+
+
 def tick(db, state, root):
     check_schema(db)
     recover(db, state, root)
@@ -348,21 +416,31 @@ def tick(db, state, root):
         if not a:
             return
     else:
-        verified = state.execute("SELECT count(*) FROM attempts WHERE state='verified'").fetchone()[0]
-        examined = state.execute("SELECT count(*) FROM attempts WHERE state IN ('verified','reused','deferred')").fetchone()[0]
+        since = float(get(state, "qualification_since"))
+        if not since:
+            pause(state, "qualification_required")
+            return
+        verified = state.execute("""SELECT count(*) FROM attempts
+          WHERE state='verified' AND finished>=?""", (since,)).fetchone()[0]
+        examined = state.execute("""SELECT count(*) FROM attempts
+          WHERE state IN ('verified','deferred') AND finished>=?""", (since,)).fetchone()[0]
         stage = int(get(state, "stage"))
-        if stage < len(STAGES) and examined >= STAGES[stage] and verified > 0:
-            if not verified:
-                pause(state, "no_verified_outputs")
+        if stage < len(STAGES):
+            target = STAGES[stage]
+            if examined >= max(20, 3*target) and (verified < target or verified/max(1, examined) < .9):
+                pause(state, "qualification_failure_rate")
                 return
-            with state:
-                used, _, _ = storage(root, state)
-                state.execute("INSERT OR REPLACE INTO gates VALUES(?,?,?,?,?)",
-                              (STAGES[stage], time.time(), verified, examined, used))
-                put(state, "stage", stage + 1)
+            if verified >= target and verified/max(1, examined) >= .9:
+                with state:
+                    used, _, _ = storage(root, state)
+                    state.execute("INSERT OR REPLACE INTO gates VALUES(?,?,?,?,?)",
+                                  (target, time.time(), verified, examined, used))
+                    put(state, "stage", stage + 1)
         if db.execute("SELECT 1 FROM durable_pilot WHERE state IN ('pending','claimed') LIMIT 1").fetchone():
             return
         if db.execute("SELECT 1 FROM render_source_buffers WHERE owner LIKE 'durable:%' LIMIT 1").fetchone():
+            return
+        if requalify_one(db, state, root):
             return
         item = candidate(db, state)
         if item is None:
@@ -457,7 +535,11 @@ def report(state):
     counts = dict(state.execute("SELECT state,count(*) FROM attempts GROUP BY state").fetchall())
     started = float(get(state, "started"))
     total = state.execute("SELECT coalesce(sum(bytes),0) FROM attempts WHERE state='verified'").fetchone()[0]
-    return {"paused": get(state, "paused") == "1", "reason": get(state, "reason") if
+    return {"qualification_since": float(get(state, "qualification_since")),
+            "qualified_verified": (state.execute("SELECT count(*) FROM attempts WHERE state='verified' AND finished>=?",
+                                                (float(get(state, "qualification_since")),)).fetchone()[0]
+                                   if float(get(state, "qualification_since")) else 0),
+            "paused": get(state, "paused") == "1", "reason": get(state, "reason") if
             state.execute("SELECT 1 FROM control WHERE key='reason'").fetchone() else None,
             "qualified_stages": list(STAGES[:int(get(state, "stage"))]), "counts": counts,
             "direct_mcp_eligible": state.execute("SELECT coalesce(sum(direct),0) FROM readiness").fetchone()[0],
@@ -468,7 +550,7 @@ def report(state):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("check", "run", "status", "pause", "resume"))
+    parser.add_argument("action", choices=("check", "run", "status", "pause", "resume", "qualify"))
     parser.add_argument("--catalog", type=Path, default=Path("/catalog/inventory.sqlite3"))
     parser.add_argument("--root", type=Path, default=Path("/durable"))
     parser.add_argument("--state", type=Path, default=Path("/state"))
@@ -494,6 +576,24 @@ def main():
         return
     if args.action == "pause":
         pause(state, "owner_pause")
+        return
+    if args.action == "qualify":
+        # Start one new qualification epoch without erasing earlier attempts or gates.
+        if (get(state, "paused") != "1" or get(state, "reason") != "owner_pause"
+            or float(get(state, "qualification_since")) or int(get(state, "stage"))
+            or state.execute("SELECT 1 FROM gates LIMIT 1").fetchone()):
+            raise SystemExit("Qualification already started or controller is not safely paused")
+        db = connect(args.catalog, readonly=True)
+        check_schema(db)
+        if (db.execute("SELECT 1 FROM durable_pilot WHERE state IN ('pending','claimed') LIMIT 1").fetchone()
+            or db.execute("SELECT 1 FROM render_source_buffers WHERE owner LIKE 'durable:%' LIMIT 1").fetchone()
+            or storage(args.root, state)[2] < MAX_ITEM):
+            raise SystemExit("Qualification admission blocked")
+        db.close()
+        with state:
+            put(state, "qualification_since", time.time())
+            put(state, "paused", 0)
+            put(state, "reason", "")
         return
     if args.action == "resume":
         if get(state, "paused") == "1" and report(state)["reason"] != "owner_pause":
