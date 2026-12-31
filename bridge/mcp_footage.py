@@ -22,7 +22,8 @@ except ImportError:
 LEGACY_URI = "ui://blackbox/footage-browser.html"
 RECOVERY_URI = "ui://blackbox/footage-browser-recovery-1.html"
 PREVIOUS_URI = "ui://blackbox/footage-browser-proxy-2.html"
-URI = "ui://blackbox/footage-browser-qoe-1.html"
+QOE_URI = "ui://blackbox/footage-browser-qoe-1.html"
+URI = "ui://blackbox/footage-browser-playback-1.html"
 CACHE_URI = "ui://blackbox/footage-browser-cache-3.html"
 CHUNK = 196608  # 256 KiB encoded; divisible by three
 MAX_BYTES = 8 * 1024 * 1024
@@ -290,17 +291,17 @@ class FootageBrowser:
         except (ValueError, OSError, TimeoutError):
             p.state = "unavailable"
 
-    async def open(self, asset, revision, start=0, profile=None, qoe_id=None):
+    async def open(self, asset, revision, start=0, profile=None, qoe_id=None, cache_only=False):
         self.prune()
         if ((len(self.sessions) + self.opening + 1) * MAX_BYTES > PREVIEW_BUDGET):
             raise ValueError("Preview capacity reached; close another preview")
         self.opening += 1
         try:
-            return await self._open(asset, revision, start, profile, qoe_id)
+            return await self._open(asset, revision, start, profile, qoe_id, cache_only)
         finally:
             self.opening -= 1
 
-    async def _open(self, asset, revision, start, profile=None, qoe_id=None):
+    async def _open(self, asset, revision, start, profile=None, qoe_id=None, cache_only=False):
         began=time.monotonic()
         item=self.authorized(asset,revision)
         authorization_ms=round((time.monotonic()-began)*1000,1)
@@ -319,6 +320,7 @@ class FootageBrowser:
             p.qoe_id=qoe_id;self.sessions[key]=p;self.record_trace(key,p)
             asyncio.get_running_loop().call_later(TTL,self.close,key)
             return self.status(key)
+        if cache_only:raise ValueError("Preview is not cached")
         # The shared broker owns file validation, duration probing and generation.
         # Resolving here as well hashes production originals twice on a cold open.
         if item['source']!='apple_photos' and profile:
@@ -547,6 +549,11 @@ def register(server, runtime):
     def footage_ui() -> str:
         return Path(__file__).with_name("footage_browser.html").read_text(encoding="utf-8")
 
+    @server.resource(QOE_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
+                     meta={"ui":{"prefersBorder":True}})
+    def qoe_footage_ui() -> str:
+        return footage_ui()
+
     @server.resource(CACHE_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
                      meta={"ui":{"prefersBorder":True}})
     def cache_footage_ui() -> str:
@@ -592,11 +599,11 @@ def register(server, runtime):
     @server.tool(name="footage_preview_open", meta=app_only, annotations=read)
     async def footage_preview_open(asset_id: str, revision: str, start: float = 0,
                                    profile: Literal["economy","standard","expanded"] = "standard",
-                                   qoe_session_id: str | None = None) -> dict[str, object]:
+                                   qoe_session_id: str | None = None, cache_only: bool = False) -> dict[str, object]:
         """Open an authorized bounded video representation."""
         if qoe_session_id is not None and (len(qoe_session_id)!=32 or any(c not in '0123456789abcdef' for c in qoe_session_id)):
             raise ValueError('Invalid QoE session')
-        return await browser.open(asset_id, revision, start, profile, qoe_session_id)
+        return await browser.open(asset_id, revision, start, profile, qoe_session_id, cache_only)
 
     @server.tool(name="footage_preview_status", meta=app_only, annotations=read)
     async def footage_preview_status(session_id: str) -> dict[str, object]:

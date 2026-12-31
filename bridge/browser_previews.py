@@ -1,6 +1,7 @@
 """Explicit-open temporary previews; network retrieval only after scoped owner approval."""
 import asyncio
 import base64
+import hashlib
 import json
 import math
 import os
@@ -171,8 +172,27 @@ class BrowserPreviews:
             preview='durable' if durable else 'server_cached' if ready else 'generating' if preparing else 'uncached'
             state=('proxy_ready' if durable or ready else 'preparing' if preparing else
                    {'local':'local_source','cloud':'icloud_required','unavailable':'temporarily_unavailable'}.get(source,'unknown'))
+            # Lightweight catalog information only: never probe PhotoKit here.
+            representation=None
+            if durable:
+                meta=durable[1]
+                representation={'id':meta.get('digest'),'revision':meta.get('encoder'),
+                    'profile':meta.get('profile'),'container':'mp4','codec':'h264',
+                    'duration_ms':round(meta['source_duration']*1000),'bytes':meta.get('size'),
+                    'complete':True}
+            elif best:
+                key,entry=best
+                representation={'id':hashlib.sha256(json.dumps(key,separators=(',',':')).encode()).hexdigest(),
+                    'revision':key[5],'profile':key[4],'container':'mp4','codec':'h264',
+                    'duration_ms':round((key[3]-key[2])*1000),'bytes':entry['size'],
+                    'complete':window['complete_source']}
+            readiness={'schema_version':1,'asset_id':asset,'source_revision':revision,
+                'source_availability':source,'artwork':'unknown',
+                'playback':'FULL_READY' if representation and representation['complete'] else
+                           'PREVIEW_READY' if representation else 'PREPARING' if preparing else 'UNKNOWN',
+                'representation':representation,'startup_bytes':None,'estimated_startup_ms':None}
             return {'source':source,'observed_at':row[1] if row and source!='unknown' else None,
-                    'preview':preview,'playback_state':state,'cached_window':window}
+                    'preview':preview,'playback_state':state,'cached_window':window,'readiness':readiness}
     def remove(self,key):
         with self.lock:
             s=self.sessions.pop(key,None)

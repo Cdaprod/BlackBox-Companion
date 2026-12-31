@@ -235,6 +235,46 @@
       "default": null,
       "title": "Bytes"
     },
+    "prefetch_hit": {
+      "anyOf": [
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Prefetch Hit"
+    },
+    "prefetch_bytes": {
+      "anyOf": [
+        {
+          "maximum": 1099511627776,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Prefetch Bytes"
+    },
+    "prefetch_waste_bytes": {
+      "anyOf": [
+        {
+          "maximum": 1099511627776,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Prefetch Waste Bytes"
+    },
     "source_bytes": {
       "anyOf": [
         {

@@ -64,6 +64,9 @@ class Event(BaseModel):
     duration_ms: float|None=Field(default=None,ge=0,le=86400000)
     position_ms: float|None=Field(default=None,ge=0,le=86400000)
     bytes: int|None=Field(default=None,ge=0,le=2**40)
+    prefetch_hit: bool|None=None
+    prefetch_bytes: int|None=Field(default=None,ge=0,le=2**40)
+    prefetch_waste_bytes: int|None=Field(default=None,ge=0,le=2**40)
     # PhotoKit resource bytes staged, distinct from proxy transport bytes.
     source_bytes: int|None=Field(default=None,ge=0,le=2**40)
     requests: int|None=Field(default=None,ge=0,le=100000)
@@ -128,7 +131,11 @@ def aggregate(rows):
     posters=[r['poster'] for r in rows if r.get('poster') in ('success','failure')]
     fullscreen=[r['fullscreen'] for r in rows if r.get('fullscreen') in ('success','failure')]
     bitrates=[8*r['bytes']*1000/r['duration_ms'] for r in rows if r.get('bytes') is not None and r.get('duration_ms',0)>0]
+    prefetch=[r['prefetch_hit'] for r in rows if r.get('prefetch_hit') is not None]
     return {'sessions':n,'outcomes':dict(outcomes),'eligible':eligible,
+            'prefetch_samples':len(prefetch),'prefetch_hit_rate':rate(sum(prefetch),len(prefetch)),
+            'prefetch_bytes':sum(r.get('prefetch_bytes',0) for r in rows),
+            'prefetch_waste_bytes':sum(r.get('prefetch_waste_bytes',0) for r in rows),
             'visual_vmaf':distribution(visual),'effective_bitrate_bps':distribution(bitrates),
             'poster_available':rate(posters.count('success'),len(posters)),'poster_samples':len(posters),
             'fullscreen_success':rate(fullscreen.count('success'),len(fullscreen)),'fullscreen_samples':len(fullscreen),
@@ -252,7 +259,7 @@ def reduce_events(events):
         if kind in ('poster','fullscreen') and e.get('outcome') is not None:row[kind]=e['outcome']
         if kind=='visual' and e.get('quality_model')=='vmaf_v0_6_1':row['visual_vmaf']=e.get('quality_score')
         if kind=='resources':
-            for k in ('cpu_ms','peak_rss_bytes','temporary_bytes'):
+            for k in ('cpu_ms','peak_rss_bytes','temporary_bytes','prefetch_hit','prefetch_bytes','prefetch_waste_bytes'):
                 if e.get(k) is not None:row[k]=e[k]
         if kind=='transfer':
             if ms is not None:row['transfer_ms']=ms

@@ -87,10 +87,12 @@ import Darwin
     private var previewGeneration = UUID()
     private var nativeProxyWaiting = false
     private var nativeProxyFile: URL?
+    private var nativeProxyIdentity: (local:String, revision:String, start:Double)?
     @Published private(set) var nativePreviewEnd:Double = 0
     @Published private(set) var sourcePlaybackAvailability="Availability unknown"
     private func releaseNativeProxy() {
         if let file=nativeProxyFile {try? FileManager.default.removeItem(at:file);nativeProxyFile=nil}
+        nativeProxyIdentity=nil
     }
     @Published var selected: String = ""
     @Published var report = ""
@@ -1357,6 +1359,7 @@ import Darwin
     func select(_ id: String) {
         guard !compositionPlayback, selected != id else { return }
         previewGeneration = UUID()
+        previewLoading=false;nativeProxyWaiting=false
         player?.pause(); player = nil;releaseNativeProxy()
         nativePreviewEnd=0
         selected = id
@@ -1414,11 +1417,28 @@ import Darwin
         let knownAsset=identities[local]?["asset_id"] as? String
         Task {
             var qoe=knownAsset.map {NativePlaybackQoE(asset:$0,client:client,began:intent)}
-            defer { self.previewLoading=false;self.nativeProxyWaiting=false }
+            defer { if self.previewGeneration==generation {self.previewLoading=false;self.nativeProxyWaiting=false} }
             var key:String?
             var failureReason:String?
             defer {if let key {Task {_=try? await client.post("api/media/agent/shared-previews/"+key+"/close",timeout:5)}}}
             do {
+                // Reuse this exact prepared window only after checking the current
+                // agent identity and revision with the bridge. No PhotoKit read.
+                if let identity=self.nativeProxyIdentity,identity.local==local,identity.revision==revision,
+                   identity.start==start,let file=self.nativeProxyFile,let player=self.player,
+                   FileManager.default.fileExists(atPath:file.path) {
+                    _=try await client.post("api/media/agent/shared-previews/availability",
+                                            ["local_identifier":local,"revision":revision,"start":start],timeout:5)
+                    guard self.previewGeneration==generation,self.selected==local,self.player===player,
+                          self.nativeProxyFile==file,!self.updateRequested else {throw CancellationError()}
+                    await player.seek(to:.zero,toleranceBefore:.zero,toleranceAfter:.zero)
+                    guard self.previewGeneration==generation,self.selected==local,self.player===player,
+                          !self.updateRequested else {throw CancellationError()}
+                    self.nativeQoE?.finish("cancelled");self.nativeQoE=qoe;qoe?.bind(player)
+                    player.play();self.sourcePlaybackAvailability="Proxy ready"
+                    self.status="Replaying prepared preview"
+                    return
+                }
                 var body:[String:Any]=["local_identifier":local,"revision":revision,"start":start]
                 if let qoe {body["qoe_session_id"]=qoe.session}
                 var state=try await client.post("api/media/agent/shared-previews/open",body,timeout:8)
@@ -1426,7 +1446,9 @@ import Darwin
                     qoe=NativePlaybackQoE(asset:id,client:client,began:intent)
                 }
                 guard let id=state["session_id"] as? String,id.count==48 else {throw MediaAccess.AccessError.noFrame}
-                key=id;self.nativeProxyWaiting=true
+                key=id
+                guard self.previewGeneration==generation,self.selected==local,!self.updateRequested else {throw CancellationError()}
+                self.nativeProxyWaiting=true
                 self.sourcePlaybackAvailability=state["state"] as? String == "ready" ? "Proxy ready" : "Preparing proxy"
                 let route="api/media/agent/shared-previews/"+id
                 let deadline=ContinuousClock.now.advanced(by:.seconds(120))
@@ -1457,6 +1479,7 @@ import Darwin
                 do {try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)}
                 catch {try? FileManager.default.removeItem(at:file);throw error}
                 self.player?.pause();self.player=nil;self.releaseNativeProxy();self.nativeProxyFile=file
+                self.nativeProxyIdentity=(local,revision,start)
                 let player=AVPlayer(url:file);self.player=player
                 self.nativeQoE=qoe;qoe?.bind(player);player.play()
                 self.sourcePlaybackAvailability="Proxy ready"
