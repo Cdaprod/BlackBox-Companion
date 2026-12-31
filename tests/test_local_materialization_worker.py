@@ -1,0 +1,129 @@
+import json
+import sqlite3
+import time
+import pytest
+from tools import local_materialization_worker as w
+
+
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    db = sqlite3.connect(tmp_path / "catalog.sqlite3")
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+      CREATE TABLE media_assets(id TEXT,source TEXT,revision TEXT);
+      CREATE TABLE native_assets(asset_id TEXT,agent_id TEXT,payload TEXT);
+      CREATE TABLE media_agents(id TEXT,revoked INTEGER);
+      CREATE TABLE asset_scopes(asset_id TEXT,visibility TEXT);
+      CREATE TABLE source_local_observations(asset_id TEXT,revision TEXT,agent_id TEXT);
+      CREATE TABLE acquisition_leases(asset TEXT,created REAL);
+      CREATE TABLE render_source_buffers(id TEXT,owner TEXT);
+      CREATE TABLE durable_pilot(asset TEXT,revision TEXT,state TEXT,agent TEXT,token TEXT,
+        expires REAL,source_job TEXT,kind TEXT,PRIMARY KEY(asset,revision));
+      INSERT INTO media_agents VALUES('agent',0);
+    """)
+    for i in range(1, 13):
+        asset = f"{i:032x}"
+        db.execute("INSERT INTO media_assets VALUES(?,'apple_photos','r1')", (asset,))
+        db.execute("INSERT INTO native_assets VALUES(?,'agent',?)",
+                   (asset, json.dumps({"revision":"r1","media_type":"video","duration":12})))
+        db.execute("INSERT INTO source_local_observations VALUES(?,'r1','agent')", (asset,))
+    db.commit()
+    state = w.state_db(tmp_path / "state")
+    root = tmp_path / "durable"
+    root.mkdir()
+    def manifest(root, asset, revision, decode=False):
+        if decode:
+            return 1000
+        raise FileNotFoundError
+    monkeypatch.setattr(w, "manifest", manifest)
+    monkeypatch.setattr(w, "storage", lambda *args: (0, 100*w.GIB, 15*w.GIB))
+    monkeypatch.setattr(w, "record_readiness", lambda *args: None)
+    return db, state, root
+
+
+def test_single_flight_and_crash_recovery(setup):
+    db, state, root = setup
+    w.install_scope_guards(db)
+    w.tick(db, state, root)
+    assert db.execute("SELECT count(*) FROM durable_pilot WHERE state='pending'").fetchone()[0] == 1
+    with state:
+        state.execute("UPDATE attempts SET state='nominated'")
+    w.tick(db, state, root)
+    assert state.execute("SELECT state FROM attempts").fetchone()[0] == "queued"
+    db.execute("UPDATE durable_pilot SET state='complete'")
+    db.commit()
+    w.tick(db, state, root)
+    assert state.execute("SELECT count(*) FROM attempts WHERE state='verified'").fetchone()[0] == 1
+    assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+
+
+def test_scope_revocation(setup):
+    db, state, root = setup
+    w.install_scope_guards(db)
+    w.tick(db, state, root)
+    asset = db.execute("SELECT asset FROM durable_pilot").fetchone()[0]
+    db.execute("INSERT INTO asset_scopes VALUES(?,'private')", (asset,))
+    db.commit()
+    assert db.execute("SELECT state FROM durable_pilot").fetchone()[0] == "interrupted"
+    with pytest.raises(sqlite3.IntegrityError):
+        db.execute("UPDATE durable_pilot SET state='claimed'")
+    db.rollback()
+
+
+def test_unexpected_source_lease_pauses(setup):
+    db, state, root = setup
+    w.tick(db, state, root)
+    asset = db.execute("SELECT asset FROM durable_pilot").fetchone()[0]
+    db.execute("INSERT INTO acquisition_leases VALUES(?,?)", (asset, time.time()))
+    db.commit()
+    w.tick(db, state, root)
+    assert w.get(state, "reason") == "source_acquisition_observed"
+
+
+def test_stage_gate_and_failure(setup):
+    db, state, root = setup
+    for _ in range(10):
+        w.tick(db, state, root)
+        db.execute("UPDATE durable_pilot SET state='complete' WHERE state='pending'")
+        db.commit()
+        w.recover(db, state, root)
+    w.tick(db, state, root)
+    assert w.get(state, "stage") == "1"
+    db.execute("UPDATE durable_pilot SET state='failed' WHERE state='pending'")
+    db.commit()
+    w.tick(db, state, root)
+    assert w.get(state, "reason") == "unclassified_worker_failure"
+
+
+def test_private_and_revoked_not_queued(setup):
+    db, state, root = setup
+    db.execute("INSERT INTO asset_scopes SELECT id,'private' FROM media_assets")
+    db.commit()
+    w.tick(db, state, root)
+    assert db.execute("SELECT count(*) FROM durable_pilot").fetchone()[0] == 0
+    db.execute("DELETE FROM asset_scopes")
+    db.execute("UPDATE media_agents SET revoked=1")
+    db.commit()
+    w.tick(db, state, root)
+    assert db.execute("SELECT count(*) FROM durable_pilot").fetchone()[0] == 0
+
+
+def test_interrupted_claim_retries_only_after_cleanup_and_is_bounded(setup):
+    db, state, root = setup
+    w.tick(db, state, root)
+    db.execute("UPDATE durable_pilot SET state='interrupted',token='lease'")
+    db.execute("INSERT INTO render_source_buffers VALUES('lease','durable:agent')")
+    db.commit()
+    w.recover(db, state, root)
+    assert db.execute("SELECT state FROM durable_pilot").fetchone()[0] == "interrupted"
+    db.execute("DELETE FROM render_source_buffers")
+    db.commit()
+    w.recover(db, state, root)
+    assert db.execute("SELECT state FROM durable_pilot").fetchone()[0] == "pending"
+    db.execute("UPDATE durable_pilot SET state='interrupted'")
+    db.commit()
+    w.recover(db, state, root)
+    db.execute("UPDATE durable_pilot SET state='interrupted'")
+    db.commit()
+    w.recover(db, state, root)
+    assert w.get(state, "reason") == "restart_retry_limit"

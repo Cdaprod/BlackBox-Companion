@@ -1,0 +1,483 @@
+"""Isolated local-only queue controller for the existing durable claim API.
+
+The signed Photos agent remains the only exporter. This process has no network
+access in its supported deployment and never opens Photos or issues a lease.
+It writes only local_queue entries to the existing durable_pilot table.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+import subprocess
+import time
+
+GIB = 1024 ** 3
+MAX_ITEM = 256 * 1024 ** 2
+ENCODER = "native-640x480-v1"
+STAGES = (10, 50, 100, 500)
+ID = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
+
+
+def identity(asset, revision):
+    raw = json.dumps([asset, revision, "standard", ENCODER], separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def connect(path, readonly=False):
+    db = sqlite3.connect(path.resolve().as_uri() + ("?mode=ro" if readonly else "?mode=rw"),
+                         uri=True, timeout=2)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def state_db(root):
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if root.is_symlink() or root.stat().st_uid != os.getuid():
+        raise ValueError("unsafe_state_directory")
+    os.chmod(root, 0o700)
+    db = sqlite3.connect(root / "progress.sqlite3", timeout=5)
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+      CREATE TABLE IF NOT EXISTS control(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS attempts(
+        asset TEXT, revision TEXT, agent TEXT, state TEXT NOT NULL, queued REAL,
+        finished REAL, bytes INTEGER NOT NULL DEFAULT 0, reason TEXT,
+        PRIMARY KEY(asset,revision));
+      INSERT OR IGNORE INTO control VALUES('paused','0');
+      INSERT OR IGNORE INTO control VALUES('stage','0');
+      INSERT OR IGNORE INTO control VALUES('phase','0');
+      INSERT OR IGNORE INTO control VALUES('cursor','0');
+      INSERT OR IGNORE INTO control VALUES('audit_at','0');
+      INSERT OR IGNORE INTO control VALUES('started','0');
+      CREATE TABLE IF NOT EXISTS retries(asset TEXT,revision TEXT,count INTEGER NOT NULL,
+        PRIMARY KEY(asset,revision));
+      CREATE TABLE IF NOT EXISTS readiness(asset TEXT,revision TEXT,direct INTEGER,
+        PRIMARY KEY(asset,revision));
+      CREATE TABLE IF NOT EXISTS gates(stage INTEGER PRIMARY KEY,observed REAL,verified INTEGER,
+        examined INTEGER,used_bytes INTEGER);
+    """)
+    return db
+
+
+def get(db, key):
+    return db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()[0]
+
+
+def put(db, key, value):
+    db.execute("INSERT OR REPLACE INTO control VALUES(?,?)", (key, str(value)))
+
+
+def pause(db, reason):
+    with db:
+        put(db, "paused", "1")
+        put(db, "reason", reason)
+
+
+def manifest(root, asset, revision, decode=False):
+    folder = root / identity(asset, revision)
+    video, meta = folder / "video.mp4", folder / "manifest.json"
+    if folder.is_symlink() or video.is_symlink() or meta.is_symlink():
+        raise ValueError("unsafe_path")
+    data = json.loads(meta.read_bytes())
+    if (data["asset"] != asset or data["revision"] != revision or
+        data["encoder"] != ENCODER or data["size"] != video.stat().st_size):
+        raise ValueError("manifest_mismatch")
+    digest = hashlib.sha256()
+    with video.open("rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    if digest.hexdigest() != data["digest"]:
+        raise ValueError("checksum")
+    if decode:
+        duration = float(data["duration"])
+        if not 0 < duration < 10**7:
+            raise ValueError("duration")
+        for position in (0, max(0, duration - 1)):
+            result = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist",
+                            "file,pipe", "-ss", str(position), "-i", str(video),
+                            "-map", "0:v:0", "-frames:v", "1", "-f", "framemd5", "-"],
+                           check=True, timeout=30, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+            if not any(line and not line.startswith(b"#") for line in result.stdout.splitlines()):
+                raise ValueError("no_decoded_frame")
+    return int(data["size"])
+
+
+STORE_SAMPLE = None
+
+
+def storage(root, state):
+    if not root.is_dir() or root.is_symlink():
+        raise ValueError("store_unavailable")
+    global STORE_SAMPLE
+    now = time.time()
+    if STORE_SAMPLE is None or now - STORE_SAMPLE[0] >= 60:
+        used = 0
+        for p in root.iterdir():
+            if re.fullmatch(r"[0-9a-f]{64}", p.name) and p.is_dir() and not p.is_symlink():
+                used += sum(f.stat().st_size for f in p.iterdir() if f.is_file() and not f.is_symlink())
+        STORE_SAMPLE = (now, used)
+    sampled, used = STORE_SAMPLE
+    used += state.execute("SELECT coalesce(sum(bytes),0) FROM attempts WHERE state='verified' AND finished>?",
+                          (sampled,)).fetchone()[0]
+    free = shutil.disk_usage(root).free
+    return used, free, max(0, min(20 * GIB - used, free - 5 * GIB))
+
+
+def check_schema(db):
+    required = {
+        "durable_pilot": {"asset", "revision", "state", "agent", "token", "expires", "source_job", "kind"},
+        "media_assets": {"id", "source", "revision"},
+        "native_assets": {"asset_id", "agent_id", "payload"},
+        "media_agents": {"id", "revoked"},
+        "asset_scopes": {"asset_id", "visibility"},
+        "source_local_observations": {"asset_id", "revision", "agent_id"},
+        "acquisition_leases": {"asset", "created"},
+        "render_source_buffers": {"owner"},
+    }
+    for table, columns in required.items():
+        actual = {r[1] for r in db.execute("PRAGMA table_info(" + table + ")")}
+        if not columns <= actual:
+            raise ValueError("incompatible_schema")
+    if db.execute("SELECT 1 FROM sqlite_master WHERE name='durable_local_control'").fetchone():
+        if db.execute("SELECT 1 FROM durable_local_control WHERE enabled=1").fetchone():
+            raise ValueError("another_local_worker")
+
+
+def install_scope_guards(db):
+    # These guards affect only this worker's queue. The existing agent checks
+    # active grants throughout export, so a scope change cancels its lease.
+    for event, suffix in (("INSERT", "insert"), ("UPDATE OF visibility", "update")):
+        db.execute(f"""CREATE TRIGGER IF NOT EXISTS bb_local_queue_scope_{suffix}
+          AFTER {event} ON asset_scopes
+          WHEN NEW.visibility NOT IN ('personal','commercial_candidate')
+          BEGIN UPDATE durable_pilot SET state='interrupted'
+            WHERE asset=NEW.asset_id AND kind='local_queue'
+              AND state IN ('pending','claimed'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS bb_local_queue_claim_guard
+      BEFORE UPDATE OF state ON durable_pilot
+      WHEN NEW.kind='local_queue' AND NEW.state='claimed'
+       AND EXISTS (SELECT 1 FROM asset_scopes s WHERE s.asset_id=NEW.asset
+                   AND s.visibility NOT IN ('personal','commercial_candidate'))
+      BEGIN SELECT RAISE(ABORT,'local scope denied'); END""")
+
+
+def eligible(db, asset, rev, agent):
+    return db.execute("""
+      SELECT 1 FROM media_assets a
+      JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=?
+      JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+      LEFT JOIN asset_scopes s ON s.asset_id=a.id
+      WHERE a.id=? AND a.revision=? AND a.source='apple_photos'
+      AND json_extract(n.payload,'$.revision')=a.revision
+      AND json_extract(n.payload,'$.media_type')='video'
+      AND json_type(n.payload,'$.duration') IN ('integer','real')
+      AND json_extract(n.payload,'$.duration')>0
+      AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+    """, (agent, asset, rev)).fetchone() is not None
+
+
+def candidate(db, state):
+    phase, cursor = int(get(state, "phase")), int(get(state, "cursor"))
+    rows = db.execute("""
+      SELECT a.rowid,a.id,a.revision,n.agent_id FROM media_assets a
+      JOIN native_assets n ON n.asset_id=a.id
+      JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+      LEFT JOIN asset_scopes s ON s.asset_id=a.id
+      WHERE a.rowid>? AND a.source='apple_photos'
+      AND json_extract(n.payload,'$.media_type')='video'
+      AND json_extract(n.payload,'$.revision')=a.revision
+      AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+      AND (?=1 OR EXISTS (SELECT 1 FROM source_local_observations o
+        WHERE o.asset_id=a.id AND o.revision=a.revision AND o.agent_id=n.agent_id))
+      ORDER BY a.rowid LIMIT 64
+    """, (cursor, phase)).fetchall()
+    for row in rows:
+        if not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?",
+                             (row[1], row[2])).fetchone():
+            return row[0], row[1], row[2], row[3]
+        with state:
+            put(state, "cursor", row[0])
+    if not rows:
+        with state:
+            if phase == 0:
+                put(state, "phase", 1)
+                put(state, "cursor", 0)
+            else:
+                # New rowids are discovered on subsequent passes; a slow audit
+                # catches revisions changed behind the cursor.
+                last = float(get(state, "audit_at"))
+                if time.time() - last >= 7 * 86400:
+                    put(state, "cursor", 0)
+                    put(state, "audit_at", time.time())
+    return None
+
+
+def record_readiness(state, root, asset, revision, size):
+    meta = json.loads((root / identity(asset, revision) / "manifest.json").read_bytes())
+    direct = int(float(meta["duration"]) <= 20 and size <= 8 * 1024 ** 2)
+    state.execute("INSERT OR REPLACE INTO readiness VALUES(?,?,?)", (asset, revision, direct))
+
+
+def recover(db, state, root):
+    rows = state.execute("SELECT * FROM attempts WHERE state IN ('nominated','queued')").fetchall()
+    for a in rows:
+        p = db.execute("SELECT state,kind,token FROM durable_pilot WHERE asset=? AND revision=?",
+                       (a["asset"], a["revision"])).fetchone()
+        if p is None:
+            if a["state"] == "queued":
+                pause(state, "queue_record_missing")
+                return
+            continue  # Crash before the production insert; retry admission below.
+        if p["kind"] != "local_queue":
+            pause(state, "queue_ownership_conflict")
+            return
+        if db.execute("SELECT 1 FROM acquisition_leases WHERE asset=? AND created>=? LIMIT 1",
+                      (a["asset"], a["queued"])).fetchone():
+            pause(state, "source_acquisition_observed")
+            return
+        if p["state"] in ("pending", "claimed") and a["state"] == "nominated":
+            with state:
+                state.execute("UPDATE attempts SET state='queued' WHERE asset=? AND revision=?",
+                              (a["asset"], a["revision"]))
+        if p["state"] == "complete":
+            try:
+                size = manifest(root, a["asset"], a["revision"], decode=True)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                pause(state, "integrity_or_decode_failure")
+                return
+            with state:
+                state.execute("UPDATE attempts SET state='verified',bytes=?,finished=? WHERE asset=? AND revision=?",
+                              (size, time.time(), a["asset"], a["revision"]))
+                record_readiness(state, root, a["asset"], a["revision"], size)
+        elif p["state"] in ("interrupted", "expired"):
+            if not eligible(db, a["asset"], a["revision"], a["agent"]):
+                with state:
+                    state.execute("UPDATE attempts SET state='deferred',reason='eligibility_changed',finished=? WHERE asset=? AND revision=?",
+                                  (time.time(), a["asset"], a["revision"]))
+                continue
+            if p["token"] and db.execute("SELECT 1 FROM render_source_buffers WHERE id=?",
+                                         (p["token"],)).fetchone():
+                if time.time() - a["queued"] > 3600:
+                    pause(state, "cleanup_timeout")
+                continue
+            prior = state.execute("SELECT count FROM retries WHERE asset=? AND revision=?",
+                                  (a["asset"], a["revision"])).fetchone()
+            if prior and prior[0] >= 2:
+                pause(state, "restart_retry_limit")
+                return
+            with state:
+                state.execute("INSERT INTO retries VALUES(?,?,1) ON CONFLICT(asset,revision) DO UPDATE SET count=count+1",
+                              (a["asset"], a["revision"]))
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("""UPDATE durable_pilot SET state='pending',token=NULL,expires=NULL
+                  WHERE asset=? AND revision=? AND kind='local_queue' AND state IN ('interrupted','expired')""",
+                           (a["asset"], a["revision"]))
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        elif p["state"] not in ("pending", "claimed"):
+            pause(state, "unclassified_worker_failure")
+            return
+        elif time.time() - a["queued"] > 1800:
+            pause(state, "worker_timeout")
+            return
+
+
+def tick(db, state, root):
+    check_schema(db)
+    recover(db, state, root)
+    if get(state, "paused") == "1":
+        return
+    if state.execute("SELECT 1 FROM attempts WHERE state IN ('nominated','queued')").fetchone():
+        # Recover a crash between the local nomination and production insertion.
+        a = state.execute("SELECT * FROM attempts WHERE state='nominated' LIMIT 1").fetchone()
+        if not a:
+            return
+    else:
+        verified = state.execute("SELECT count(*) FROM attempts WHERE state='verified'").fetchone()[0]
+        examined = state.execute("SELECT count(*) FROM attempts WHERE state IN ('verified','reused','deferred')").fetchone()[0]
+        stage = int(get(state, "stage"))
+        if stage < len(STAGES) and examined >= STAGES[stage]:
+            if not verified:
+                pause(state, "no_verified_outputs")
+                return
+            with state:
+                used, _, _ = storage(root, state)
+                state.execute("INSERT OR REPLACE INTO gates VALUES(?,?,?,?,?)",
+                              (STAGES[stage], time.time(), verified, examined, used))
+                put(state, "stage", stage + 1)
+        if db.execute("SELECT 1 FROM durable_pilot WHERE state IN ('pending','claimed') LIMIT 1").fetchone():
+            return
+        if db.execute("SELECT 1 FROM render_source_buffers WHERE owner LIKE 'durable:%' LIMIT 1").fetchone():
+            return
+        item = candidate(db, state)
+        if item is None:
+            return
+        rowid, asset, revision, agent = item
+        if not ID.fullmatch(asset):
+            return
+        try:
+            size = manifest(root, asset, revision)
+        except FileNotFoundError:
+            size = None
+        except (OSError, ValueError, KeyError):
+            pause(state, "existing_integrity_failure")
+            return
+        if size is not None:
+            with state:
+                state.execute("INSERT OR IGNORE INTO attempts VALUES(?,?,?,'reused',?,?,?,NULL)",
+                              (asset, revision, agent, time.time(), time.time(), size))
+                record_readiness(state, root, asset, revision, size)
+                put(state, "cursor", rowid)
+            return
+        prior = db.execute("SELECT state FROM durable_pilot WHERE asset=? AND revision=?",
+                           (asset, revision)).fetchone()
+        if prior:
+            with state:
+                state.execute("INSERT OR IGNORE INTO attempts VALUES(?,?,?,'deferred',?,?,0,'prior_attempt')",
+                              (asset, revision, agent, time.time(), time.time()))
+                put(state, "cursor", rowid)
+            return
+        used, free, available = storage(root, state)
+        if available < MAX_ITEM:
+            pause(state, "storage_reserve")
+            return
+        with state:
+            state.execute("INSERT OR IGNORE INTO attempts VALUES(?,?,?,'nominated',?,NULL,0,NULL)",
+                          (asset, revision, agent, time.time()))
+            put(state, "cursor", rowid)
+        a = state.execute("SELECT * FROM attempts WHERE asset=? AND revision=?", (asset, revision)).fetchone()
+    asset, revision, agent = a["asset"], a["revision"], a["agent"]
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        if not eligible(db, asset, revision, agent):
+            db.rollback()
+            with state:
+                state.execute("UPDATE attempts SET state='deferred',reason='eligibility_changed',finished=? WHERE asset=? AND revision=?",
+                              (time.time(), asset, revision))
+            return
+        if db.execute("SELECT 1 FROM durable_pilot WHERE state IN ('pending','claimed') LIMIT 1").fetchone():
+            db.rollback()
+            return
+        if db.execute("SELECT 1 FROM acquisition_leases WHERE asset=? AND created>=? LIMIT 1",
+                      (asset, a["queued"])).fetchone():
+            db.rollback()
+            pause(state, "source_acquisition_observed")
+            return
+        db.execute("INSERT OR IGNORE INTO durable_pilot(asset,revision,state,agent,kind) VALUES(?,?,'pending',?,'local_queue')",
+                   (asset, revision, agent))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    with state:
+        state.execute("UPDATE attempts SET state='queued' WHERE asset=? AND revision=?", (asset, revision))
+
+
+def budget_scenarios(db, now=None):
+    """Conservative read-only scenarios; never issue or change a lease."""
+    now = time.time() if now is None else now
+    row = db.execute("SELECT payload FROM acquisition_policy WHERE id=1").fetchone()
+    if not row:
+        return {"available": False}
+    policy = json.loads(row[0])
+    ceiling = policy["daily_source_bytes"]
+    rows = db.execute("""SELECT purpose,
+      CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
+      WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
+      WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END
+      FROM acquisition_leases WHERE created>?""", (now-86400,)).fetchall()
+    total = sum(r[1] for r in rows)
+    background = sum(r[1] for r in rows if r[0] not in ("interactive_preview", "native_render"))
+    protected, safety = ceiling * 4 // 10, ceiling // 10
+    maximum = max(0, ceiling-protected-safety)
+    return {"available": True, "rolling_seconds": 86400, "ceiling_bytes": ceiling,
+            "accounted_bytes": total, "background_accounted_bytes": background,
+            "interactive_protected_bytes": protected, "safety_bytes": safety,
+            "scenarios": [{"requested_gib": n, "policy_feasible": n*GIB <= maximum,
+              "remaining_bytes": max(0, min(n*GIB-background, ceiling-total-protected-safety))}
+              for n in (2, 5, 10, 15)], "acquisition_enabled_by_probe": False}
+
+
+def report(state):
+    counts = dict(state.execute("SELECT state,count(*) FROM attempts GROUP BY state").fetchall())
+    started = float(get(state, "started"))
+    total = state.execute("SELECT coalesce(sum(bytes),0) FROM attempts WHERE state='verified'").fetchone()[0]
+    return {"paused": get(state, "paused") == "1", "reason": get(state, "reason") if
+            state.execute("SELECT 1 FROM control WHERE key='reason'").fetchone() else None,
+            "qualified_stages": list(STAGES[:int(get(state, "stage"))]), "counts": counts,
+            "direct_mcp_eligible": state.execute("SELECT coalesce(sum(direct),0) FROM readiness").fetchone()[0],
+            "gate_evidence": [dict(r) for r in state.execute("SELECT * FROM gates ORDER BY stage")],
+            "verified_bytes": total, "elapsed_seconds": round(time.time()-started, 1) if started else 0,
+            "verified_per_hour": round(counts.get("verified", 0)*3600/max(1,time.time()-started), 2) if started else 0}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("check", "run", "status", "pause", "resume"))
+    parser.add_argument("--catalog", type=Path, default=Path("/catalog/inventory.sqlite3"))
+    parser.add_argument("--root", type=Path, default=Path("/durable"))
+    parser.add_argument("--state", type=Path, default=Path("/state"))
+    args = parser.parse_args()
+    state = state_db(args.state)
+    if args.action == "check":
+        db = connect(args.catalog, readonly=True)
+        check_schema(db)
+        used, free, available = storage(args.root, state)
+        hints = db.execute("""SELECT count(DISTINCT o.asset_id) FROM source_local_observations o
+          JOIN native_assets n ON n.asset_id=o.asset_id AND n.agent_id=o.agent_id
+          WHERE json_extract(n.payload,'$.media_type')='video'""").fetchone()[0]
+        print(json.dumps({"schema_compatible": True, "local_video_hints": hints,
+          "active_agents": db.execute("SELECT count(*) FROM media_agents WHERE revoked=0").fetchone()[0],
+          "other_active_jobs": db.execute("SELECT count(*) FROM durable_pilot WHERE state IN ('pending','claimed')").fetchone()[0],
+          "durable_used_bytes": used, "free_bytes": free, "available_bytes": available,
+          "ffmpeg_available": bool(shutil.which("ffmpeg")),
+          "budget_simulation": budget_scenarios(db)}, sort_keys=True))
+        db.close()
+        return
+    if args.action == "status":
+        print(json.dumps(report(state), sort_keys=True))
+        return
+    if args.action == "pause":
+        pause(state, "owner_pause")
+        return
+    if args.action == "resume":
+        if get(state, "paused") == "1" and report(state)["reason"] != "owner_pause":
+            raise SystemExit("Resolve the recorded fault before resuming")
+        with state:
+            put(state, "paused", 0)
+            put(state, "reason", "")
+        return
+    lock = (args.state / "owner.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    db = connect(args.catalog)
+    check_schema(db)
+    for row in db.execute("SELECT asset,revision FROM durable_pilot WHERE kind='local_queue'"):
+        if not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?", tuple(row)).fetchone():
+            raise SystemExit("Existing local queue has a different owner")
+    with db:
+        install_scope_guards(db)
+    with state:
+        if float(get(state, "started")) == 0:
+            put(state, "started", time.time())
+        if float(get(state, "audit_at")) == 0:
+            put(state, "audit_at", time.time())
+    while True:
+        try:
+            tick(db, state, args.root)
+        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+            db.rollback()
+            pause(state, "controller_fault")
+        time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

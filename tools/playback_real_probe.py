@@ -331,6 +331,8 @@ def main():
     parser.add_argument("--durable-root", required=True)
     parser.add_argument("--samples", type=int, default=3)
     parser.add_argument("--windows", action="store_true", help="Decode adjacent durable MCP windows")
+    parser.add_argument("--prefix-matrix", action="store_true",
+                        help="Compare isolated 1, 2, 3 and 5 second real durable prefixes")
     parser.add_argument("--prepare-prefix", action="store_true",
                         help="Prepare and decode one long durable asset in the isolated cache")
     parser.add_argument("--prefix-test-seconds", type=int, default=20,
@@ -342,10 +344,14 @@ def main():
         parser.error("samples must be between 1 and 10")
     with tempfile.TemporaryDirectory() as scratch:
         catalog = ReadOnlyCatalog(args.catalog, scratch)
-        result = {"inventory": inventory(catalog, args.durable_root),
-                  "playback": asyncio.run(probe_windows(catalog, args.durable_root) if args.windows else
-                                          probe_prefix(catalog, args.durable_root, args.prefix_test_seconds) if args.prepare_prefix
-                                          else probe(catalog, args.durable_root, args.samples))}
+        result = {"inventory": inventory(catalog, args.durable_root)}
+        if args.prefix_matrix:
+            result["prefix_matrix"] = [asyncio.run(probe_prefix(catalog, args.durable_root, seconds))
+                                       for seconds in (1, 2, 3, 5)]
+        else:
+            result["playback"] = asyncio.run(probe_windows(catalog, args.durable_root) if args.windows else
+                probe_prefix(catalog, args.durable_root, args.prefix_test_seconds) if args.prepare_prefix else
+                probe(catalog, args.durable_root, args.samples))
         usage = resource.getrusage(resource.RUSAGE_SELF)
         children = resource.getrusage(resource.RUSAGE_CHILDREN)
         result["resources"] = {"process_cpu_ms": round((usage.ru_utime + usage.ru_stime) * 1000, 1),
