@@ -81,3 +81,47 @@ Use the existing guarded release procedure to restore the preceding bridge
 and matching signed agent if a deployed release fails health or playback
 checks. Preserve the durable directory and retrieval ledger. The probe and
 response-header changes do not migrate stored media.
+
+## Commissioning receipt (2026-12-31)
+
+The matching bridge, dashboard and signed Photos agent are active at
+`8009954c4b684ae8d7a2afa3c9e982d66be4f096`. The previous verified release was
+`3690873d0301f976176f1c3318e78804f24700fc`. The initial `9b67498` cutover
+was rolled back when the image lacked the contract JSON. The successor
+packages that directory and checks image contents before switching. The
+previous signed app, image tags and Compose configuration remain available
+in the private rollback receipt. No budgets or storage policies changed.
+
+Image identities:
+
+- Bridge: `sha256:9ba867c3157077be24c633f33d27c869ab3184aa6ca932139b6ddc71e7cc7564`
+- Dashboard: `sha256:3774d3aebae080240f24d04c46eff703be76742516b85bea33cc0a4f73ae27b3`
+
+One authorized, previously durable real proxy was probed after activation:
+
+| Stage | Loopback | Caddy HTTPS |
+| --- | ---: | ---: |
+| Open | 43.7 ms | 43.0 ms |
+| First response byte | 11.5 ms | 14.9 ms |
+| Full response, 4,505,337 bytes | 46.6 ms | 57.3 ms |
+| Start range, 1,024 bytes | 17.1 ms | 16.9 ms |
+| End range, 1,024 bytes | 10.1 ms | 15.6 ms |
+
+Both paths returned matching range bytes, valid 416 responses, correlated
+headers and anonymous rejection. The cutover probe added zero source leases.
+A separate full MCP transport check assembled 839,065 bytes in five chunks,
+decoded a frame and added zero source leases; ready time was 59.8 ms.
+A full HTTP decode check also passed. A Chromium component check over
+verified HTTPS presented its first frame in 268 ms, sought in 41.1 ms and
+presented replay in 65 ms, with no additional preview open. This used an
+authorized service identity and the shipped media card; it did not exercise
+an interactive operator sign-in. These are single local observations, not
+percentile, remote tunnel or iPhone results.
+
+The previous 65.22-second observation has no correlated trace and cannot be
+attributed retroactively. Capture a fresh client trace before claiming its
+cause. The remaining device gate is to open a durable video in the signed-in
+iPhone workspace and ChatGPT widget, seek and replay, then compare the client
+QoE trace and source ledger. Actual external tunnel connectivity, native UI
+presentation, interrupted transfers and cold cloud acquisition remain
+unqualified in this increment.
