@@ -177,7 +177,15 @@ class VirtualClip(Strict):
     revision:str
     start:float=Field(ge=0)
     end:float=Field(gt=0)
+    purpose:Literal['stock_candidate']|None=None
+    stock_batch:str|None=Field(default=None,min_length=1,max_length=100)
     name:str=Field(min_length=1,max_length=100)
+
+    @model_validator(mode='after')
+    def stock_scope(self):
+        if self.stock_batch is not None and (self.purpose!='stock_candidate' or not self.stock_batch.strip()):
+            raise ValueError('A stock batch requires a stock candidate and a name')
+        return self
 
 class PreviewResult(Strict):
     ready:bool
@@ -1719,7 +1727,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
         a=self.r.get(b.asset_id)
         with self.r.db() as db:row=db.execute('SELECT payload FROM native_assets WHERE asset_id=? LIMIT 1',(b.asset_id,)).fetchone()
         if a['revision']!=b.revision or not row or b.end<=b.start or b.end>json.loads(row[0])['duration']:raise ValueError('Invalid virtual clip interval or revision')
-        payload=b.model_dump();key=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
+        # Preserve identities of existing selections when optional intent is absent.
+        payload=b.model_dump(exclude_none=True);key=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
         with self.r.db() as db:db.execute('INSERT OR IGNORE INTO virtual_clips VALUES(?,?)',(key,json.dumps(payload)))
         return {'clip_id':key,**payload,'media_written':False,'production_approved':False,'privacy':self.retrieval.scope(b.asset_id),'eligible_for_publication':False}
 
@@ -2017,9 +2026,14 @@ def install(app,native,require_auth):
             return Response(body,media_type='application/json',headers={'Cache-Control':'private, no-store','Server-Timing':f'serialization;dur={serialization_ms:.3f}'})
         except ValueError:raise HTTPException(422,'Semantic index unavailable or invalid query')
     @app.get('/api/media/clips')
-    def clips(req:Request):
+    def clips(req:Request,purpose:Literal['stock_candidate']|None=None):
         require_auth(req)
-        with native.r.db() as db:rows=db.execute('SELECT id,payload FROM virtual_clips LIMIT 200').fetchall()
+        with native.r.db() as db:
+            if purpose:
+                rows=db.execute("""SELECT id,payload FROM virtual_clips WHERE json_valid(payload)
+                    AND json_extract(payload,'$.purpose')=? ORDER BY rowid DESC LIMIT 200""",(purpose,)).fetchall()
+            else:
+                rows=db.execute('SELECT id,payload FROM virtual_clips LIMIT 200').fetchall()
         return {'clips':[{'clip_id':row[0],**json.loads(row[1])} for row in rows]}
     @app.post('/api/media/clips')
     def clip(req:Request,b:VirtualClip):

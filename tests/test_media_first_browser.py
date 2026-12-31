@@ -146,6 +146,81 @@ def surface(media, request):
         browser.close()
 
 
+@pytest.mark.parametrize('width', [390, 1440])
+def test_stock_review_saves_single_interval_without_composition(surface, width):
+    page, requests, errors = surface
+    page.set_viewport_size({'width': width, 'height': 844})
+    saved = []
+    def clips(route):
+        if route.request.method != 'POST':
+            return route.fulfill(json={'clips': [{**c, 'clip_id': 'e'*64} for c in saved]})
+        saved.append(route.request.post_data_json)
+        return route.fulfill(json={**saved[-1], 'clip_id': 'e'*64})
+    page.route('**/api/media/clips*', clips)
+    page.get_by_role('button', name='Monetize footage').click()
+    page.get_by_role('button', name='Open Workshop footage', exact=True).click()
+    page.get_by_role('button', name='Media actions').click()
+    menu = page.locator('.mf-preview-menu:popover-open')
+    item = menu.get_by_role('button', name='Save as stock candidate')
+    assert item.bounding_box()['height'] <= 70
+    item.click()
+    expect(page.get_by_role('button', name='Save stock candidate')).to_be_visible()
+    if width == 390 and os.getenv('STOCK_REVIEW_SCREENSHOT_DIR'):
+        folder = Path(os.environ['STOCK_REVIEW_SCREENSHOT_DIR'])
+        folder.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(folder/'stock-review-mobile.png'))
+    page.get_by_label('Stock batch name (optional)').fill('Landscape batch')
+    page.get_by_text('Precise times', exact=True).click()
+    page.get_by_label('In (seconds)').fill('1')
+    page.get_by_label('Out (seconds)').fill('3')
+    page.get_by_role('button', name='Save stock candidate').click()
+    expect(page.get_by_role('status').filter(has_text='Stock candidate saved')).to_be_visible()
+    assert len(saved)==1 and saved[0]['purpose']=='stock_candidate'
+    assert saved[0]['stock_batch']=='Landscape batch'
+    assert saved[0]['start']==1 and saved[0]['end']==3
+    assert not any(method=='POST' and path=='/api/media/compositions' for method,path in requests)
+    expect(page.get_by_role('button', name='Save stock candidate')).to_be_disabled()
+    navigate(page, 'Projects')
+    expect(page.get_by_role('heading', name='Stock candidates')).to_be_visible()
+    expect(page.get_by_role('button', name='Review stock candidate')).to_be_visible()
+    page.get_by_role('button', name='Review stock candidate').click()
+    expect(page.get_by_label('Stock batch name (optional)')).to_have_value('Landscape batch')
+    expect(page.get_by_role('button', name='Save stock candidate')).to_be_disabled()
+    navigate(page, 'Library')
+    page.get_by_role('button', name='Stock candidates').click()
+    expect(page.get_by_role('heading', name='Stock candidates')).to_be_visible()
+    assert not errors
+
+
+def test_stock_batch_reviews_each_source_independently(surface):
+    page, requests, errors = surface
+    saved = []
+    assets = [dict(asset_id=key, revision=REV, filename=name, source='apple_photos',
+                   media_type='video', duration=4, context={'description': name})
+              for key, name in [(ASSET, 'Workshop footage'), ('d'*64, 'Other angle')]]
+    page.route('**/api/media/library/index?*', lambda r: r.fulfill(json={'items': assets, 'total': 2}))
+    def clips(route):
+        if route.request.method == 'POST':
+            saved.append(route.request.post_data_json)
+            return route.fulfill(json={'clip_id': f'{len(saved):064x}', **saved[-1]})
+        return route.fulfill(json={'clips': saved})
+    page.route('**/api/media/clips', clips)
+    page.get_by_role('button', name='Monetize footage').click()
+    for name in ('Workshop footage', 'Other angle'):
+        page.get_by_role('button', name='Open '+name, exact=True).click()
+        preview_action(page, 'Select for stock batch')
+    page.get_by_role('button', name='Review as stock batch').click()
+    page.get_by_label('Stock batch name (optional)').fill('Two views')
+    page.get_by_role('button', name='Save stock candidate').click()
+    expect(page.get_by_text('Stock candidate saved in Projects and Library.', exact=False)).to_be_visible()
+    page.get_by_role('button', name='Next', exact=True).click()
+    page.get_by_role('button', name='Save stock candidate').click()
+    assert len(saved)==2 and len({x['asset_id'] for x in saved})==2
+    assert all(x['purpose']=='stock_candidate' and x['stock_batch']=='Two views' for x in saved)
+    assert not any(method=='POST' and path=='/api/media/compositions' for method,path in requests)
+    assert not errors
+
+
 def test_media_first_responsive_and_legacy_navigation(surface):
     page, requests, errors = surface
     for width in (320, 390, 430, 768, 1440):

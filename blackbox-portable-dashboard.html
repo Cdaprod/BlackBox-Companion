@@ -885,6 +885,16 @@ body:has(#view-media-first[data-stage=compose]:not(.hidden):not([hidden])){overf
 :is(#view-media-first,#mf-session-layer) .mf-tile[data-preview=true] .mf-preview-action{display:grid!important;place-items:center;border:0;border-radius:50%;background:#17211ddb;color:white;width:30px;height:30px;padding:0;font-size:18px}
 :is(#view-media-first,#mf-session-layer) .mf-preview-menu{position:fixed;inset:auto 12px 12px auto;margin:0;border:1px solid var(--mf-line);border-radius:12px;background:var(--mf-panel);color:inherit;padding:8px;max-width:min(90vw,300px)}
 :is(#view-media-first,#mf-session-layer) .mf-preview-menu:popover-open{display:grid;gap:5px}
+:is(#view-media-first,#mf-session-layer) .mf-preview-menu button{height:auto!important;min-height:44px!important;width:100%!important;padding:8px 12px!important;line-height:1.3!important;white-space:normal!important;box-sizing:border-box}
+#view-media-first .mf-review-media,#view-media-first .mf-review-context{min-width:0}
+#view-media-first .mf-stock-batch{display:grid;gap:5px;color:var(--mf-muted);font-size:.9rem}
+#view-media-first .mf-review-actions .mf-button{min-height:44px;line-height:1.3}
+@media(max-width:750px){
+ #view-media-first .mf-review{display:flex;flex-direction:column;gap:12px}
+ #view-media-first .mf-review-media,#view-media-first .mf-review-context{width:100%}
+ #view-media-first .mf-review-actions{width:100%;display:grid;grid-template-columns:1fr;margin:6px 0}
+ #view-media-first .mf-review-context{gap:8px}
+}
 :is(#view-media-first,#mf-session-layer) .mf-tile[data-preview=true] .mf-preview-menu button{display:block!important;text-align:left}
 :is(#view-media-first,#mf-session-layer) .mf-tile:not([data-preview=true]) :is(.inline-playback-status,.inline-playback-next){display:none!important}
 :is(#view-media-first,#mf-session-layer) .mf-tile[data-preview=true] .inline-playback-status{position:absolute;top:0;left:0;z-index:20;max-width:65%;font-size:10px;background:#101715dc;padding:3px}
@@ -6192,7 +6202,7 @@ const MediaFirst=(()=>{
  const picks=new Map(),reviewRanges=new Map();let reviewQueue=[],queueIndex=0,cardSlots=new Map(),relatedRows=null,pendingReview=false,category='all';
  let stage='home',active=false,epoch=0,query='',orientation='',page=0,items=[],selected=null,
      origin=null,reviewCard=null,selection=null,draftPanel=null,draftHome=null,savedRevision=null,composePanel=null,pendingAdd=false,pendingSaved=null,pendingRevision=null,discoveryScroll=0,discoveryNodes=[],selectedPoster=null,destination='personal_story',draftEpoch=0,reviewEvents=null;
- let handoffCard=null,homeIntent=null;
+ let handoffCard=null,homeIntent=null,reviewIntent='review',stockBatchName='';
  // Session-local editing workspaces retain independent editor state and CAS references.
  // Only explicit saves write a composition revision to the existing service.
  const editorWorkspaces=new Map();
@@ -6595,8 +6605,8 @@ const MediaFirst=(()=>{
    });
    return {rows,more:entries.length>(index+1)*size}
   }
-  if(kind==='kept'||kind.startsWith('topic:')){
-   const r=await assetCatalog('/api/media/clips','clips'),topic=kind.startsWith('topic:')?kind.slice(6):null;
+  if(kind==='kept'||kind==='stock'||kind.startsWith('topic:')){
+   const r=await assetCatalog(kind==='stock'?'/api/media/clips?purpose=stock_candidate':'/api/media/clips',kind==='stock'?'stock':'clips'),topic=kind.startsWith('topic:')?kind.slice(6):null;
    const all=(r.clips||[]).filter(c=>match(c.name)&&(!topic||(c.stale===false&&String(c.review_topic||'').trim().toLowerCase()===topic)));
    const batch=all.slice(index*size,(index+1)*size),ids=[...new Set(batch.map(c=>c.asset_id).filter(assetId))];
    const ctx=await cardContexts(ids);
@@ -7005,7 +7015,7 @@ const MediaFirst=(()=>{
   card.companionTransport?.refresh();
   if(tile.dataset.sessionDetached)tile.remove();else focus.focus({preventScroll:true})
  }
- function handoffReview(a,card){
+ function handoffReview(a,card,intent=null){
   const detached=!!assetOverlay?.tile.dataset.sessionDetached;
   let host=card.closest('.mf-card-host');
   if(detached){
@@ -7016,7 +7026,7 @@ const MediaFirst=(()=>{
    if(!active)switchView('media-first');
    content.append(host)
   }
-  openReview(a,card,host)
+  openReview(a,card,host,false,intent)
  }
  function growAsset(card,a,focus,actions=[]){
   if(assetOverlay?.card===card)return;
@@ -7038,7 +7048,12 @@ const MediaFirst=(()=>{
   actionsButton.setAttribute('aria-label','Media actions');actionsButton.title='Media actions';
   actionsButton.setAttribute('aria-expanded','false');
   menu.addEventListener('toggle',e=>actionsButton.setAttribute('aria-expanded',String(e.newState==='open')));
-  for(const [label,fn] of actions)menu.append(button(label,()=>{if(label==='Review interval'||label==='Add to project'){handoffReview(a,card);return}closeAssetOverlay();fn()},'mf-button'));
+  for(const [label,fn] of actions)menu.append(button(label,()=>{
+   if(['Review interval','Add to project','Save as stock candidate'].includes(label)){
+    handoffReview(a,card,label==='Save as stock candidate'?'stock':label==='Add to project'?'project':null);return
+   }
+   closeAssetOverlay();fn()
+  },'mf-button'));
   if(tile.closest('.mf-catalog-artwork')){
    if(assetId(a.asset_id)&&assetRevision(a.revision))
     menu.append(button('Find related footage',()=>{closeAssetOverlay();launchRelatedAssets(a)},'mf-button'));
@@ -7263,8 +7278,9 @@ const MediaFirst=(()=>{
     ['Prepare delivery',()=>{savedRevision=a.revision_id;go('deliver')}],
     [picks.has(assetKey(a))?'Deselect for composition':'Select for composition',toggle]]:
    a.kind==='photo'?[[picks.has(assetKey(a))?'Deselect for composition':'Select for composition',toggle]]:
-   [['Review interval',()=>openReview(a,card,host)],['Add to project',()=>openReview(a,card,host)],
-    [picks.has(assetKey(a))?'Deselect for composition':'Select for composition',toggle]]);
+   [['Review interval',()=>openReview(a,card,host)],['Add to project',()=>openReview(a,card,host,false,'project')],
+    ['Save as stock candidate',()=>openReview(a,card,host,false,'stock')],
+    [homeIntent==='stock'?(picks.has(assetKey(a))?'Deselect from batch':'Select for stock batch'):(picks.has(assetKey(a))?'Deselect for composition':'Select for composition'),toggle]]);
   visual.setAttribute('role','button');visual.tabIndex=0;visual.setAttribute('aria-label','Open '+title);
   visual.addEventListener('keydown',e=>{if(e.target===visual&&(e.key==='Enter'||e.key===' ')){e.preventDefault();open()}});
   if(production)visual.addEventListener('click',e=>{if(!e.target.closest('button,video,input,.mf-transport'))open()});
@@ -7272,7 +7288,7 @@ const MediaFirst=(()=>{
   visual.querySelectorAll('.mf-tile-select').forEach(n=>n.remove());
   tile.dataset.selected=String(picks.has(assetKey(a)));
   tile.append(el('div','mf-tile-title',title));
-  const type=production?(a.kind==='rendered'?'Rendered':'Compilation'):a.kind==='photo'?'Photo':a.kind==='kept'?'Kept interval':a.kind==='moment'?'Indexed moment':'Recording';
+  const type=production?(a.kind==='rendered'?'Rendered':'Compilation'):a.kind==='photo'?'Photo':a.kind==='kept'?(a.kept?.purpose==='stock_candidate'?'Stock candidate':'Kept interval'):a.kind==='moment'?'Indexed moment':'Recording';
   const intervalDuration=Number(a.observation?.end_seconds)-Number(a.observation?.start_seconds);
   const dur=assetSurface==='assets'?(!production&&Number.isFinite(intervalDuration)&&intervalDuration>0?intervalDuration:a.duration):
    production?a.duration:a.observation?Number(a.observation.end_seconds)-Number(a.observation.start_seconds):a.duration;
@@ -7485,7 +7501,7 @@ const MediaFirst=(()=>{
   if(assetSurface==='library')librarySession={kind:assetKind,query,page};
   go('discover')}
  function startHomeIntent(target){
-  homeIntent=target;destination=target==='stock'?'blackbox_stock':'personal_story';
+  homeIntent=target;if(target==='stock')stockBatchName='';destination=target==='stock'?'blackbox_stock':'personal_story';
   assetsActive=true;assetSurface='assets';assetMode='grid';assetKind='recordings';query='';assetSearch='hybrid';page=0;
   relatedRows=null;go('discover')
  }
@@ -7611,6 +7627,30 @@ const MediaFirst=(()=>{
    }section.append(resume)
   }
   const recovery=recoveryShelf();if(recovery)section.append(recovery)
+  // Stock candidates are independent source intervals, not compositions.
+  const stockShelf=el('section','mf-stock-shelf');section.append(stockShelf);
+  const g=epoch;
+  void (async()=>{
+   try{
+    const r=await requestBridge('/api/media/clips?purpose=stock_candidate');if(g!==epoch)return;
+    const clips=(r.clips||[]).filter(c=>c.purpose==='stock_candidate'&&assetId(c.asset_id)&&assetRevision(c.revision)&&
+     Number.isFinite(c.start)&&c.end>c.start).slice(0,12);
+    if(!clips.length)return;
+    const ctx=await cardContexts(clips.map(c=>c.asset_id));if(g!==epoch)return;
+    const grid=el('div','mf-grid');stockShelf.append(el('h2','','Stock candidates'),grid);
+    for(const clip of clips){
+     const source=(ctx.assets||[]).find(a=>a.asset_id===clip.asset_id&&a.revision===clip.revision);
+     if(!source){grid.append(el('p','mf-muted',clip.name+' · source unavailable'));continue}
+     const a=sourceObject({...source,kind:'kept',kept:clip,observation:{coverage:'evidence_interval',
+      start_seconds:clip.start,end_seconds:clip.end,value:clip.name}});
+     const surface=assetTile(a,{onOpen:()=>openReview(a,surface.card,surface.host,false,'stock')});
+     const item=el('article','mf-stock-item');
+     item.append(surface.tile,el('small','mf-muted',clip.stock_batch||'Independent interval'),
+      button('Review stock candidate',()=>openReview(a,surface.card,surface.host,false,'stock'),'mf-link'));
+     grid.append(item)
+    }
+   }catch(e){if(g===epoch)status(stockShelf,'Stock candidates unavailable · '+e.message)}
+  })();
   section.append(el('h2','','Saved productions'));
   const host=el('div','mf-studio-list');section.append(host);
   progressiveWorkspace(host,'projects',i=>assetPage('compilations',i,8),rows=>rows.map(a=>{
@@ -7651,7 +7691,7 @@ const MediaFirst=(()=>{
     stack.append(art);art.assetPoster={img,a};assetPosterObserver.observe(art)
    }
   }
-  for(const [kind,title,desc,empty] of [['kept','Kept intervals','Saved during review','No saved intervals yet'],
+  for(const [kind,title,desc,empty] of [['kept','Kept intervals','Saved during review','No saved intervals yet'],['stock','Stock candidates','Independent stock intervals','No stock candidates yet'],
    ['library','Media index','Browse organized source references','No indexed media yet']]){
    const entry=el('div','mf-collection-entry'),card=button('',()=>open(kind,title),'mf-collection-cover');
    const stack=el('div','mf-cover-stack'),caption=el('small','mf-muted',desc);
@@ -8057,11 +8097,12 @@ const MediaFirst=(()=>{
   }
   if(!alive())return;
   const bar=el('div','mf-pager mf-pick-bar');bar.hidden=!picks.size;
-  const review=button('Review selected footage',()=>{reviewQueue=[...picks.values()].filter(a=>a.asset_id&&a.media_type!=='image');if(reviewQueue.length)openQueue(0)},'mf-button mf-primary');
+  const review=button('Review selected footage',()=>{reviewIntent=homeIntent==='stock'?'stock':'review';reviewQueue=[...picks.values()].filter(a=>a.asset_id&&a.media_type!=='image');if(reviewQueue.length)openQueue(0)},'mf-button mf-primary');
+  const stockReview=button('Review as stock batch',()=>{reviewIntent='stock';reviewQueue=[...picks.values()].filter(a=>a.asset_id&&a.media_type!=='image');if(reviewQueue.length)openQueue(0)});
   const open=button('Open selected production',()=>{const a=[...picks.values()].find(a=>a.revision_id);if(a)openProject(a.revision_id)});
   const sync=()=>{bar.hidden=!picks.size;bar.querySelector('strong').textContent=picks.size+' selected';
-   review.hidden=![...picks.values()].some(a=>a.asset_id&&a.media_type!=='image');open.hidden=![...picks.values()].some(a=>a.revision_id)};
-  bar.append(el('strong'),button('Clear selection',()=>{picks.clear();paintPicks();sync()}),review,open);
+   review.hidden=stockReview.hidden=![...picks.values()].some(a=>a.asset_id&&a.media_type!=='image');open.hidden=![...picks.values()].some(a=>a.revision_id)};
+  bar.append(el('strong'),button('Clear selection',()=>{picks.clear();paintPicks();sync()}),review,stockReview,open);
   browser.append(bar);browser.addEventListener('assets:selection',sync);sync();restore()
   if(contextual&&pendingReview){pendingReview=false;reviewQueue=picks.size?[...picks.values()].filter(a=>a.asset_id):selected?[selected]:[];if(reviewQueue.length)openQueue(0)}
  }
@@ -8202,13 +8243,15 @@ const MediaFirst=(()=>{
     const row=el('div','mf-keep-row');row.append(el('strong','',clip.name),
      el('small','mf-muted',Number(clip.start).toFixed(2)+'–'+Number(clip.end).toFixed(2)+'s'),
      button('Add to project',()=>{pendingSaved=clip;go('compose')}));
+    if(clip.purpose==='stock_candidate')row.append(el('small','mf-muted','Stock candidate'+(clip.stock_batch?' · '+clip.stock_batch:'')));
     row.append(editRecipeEditor(clip));list.append(row)
    }
   }catch(e){if(g===epoch){list.replaceChildren();status(list,e.message)}}
  }
  async function discover(){await renderAssets()}
- function openReview(a,card,host,queued=false){
-  if(!queued){reviewQueue=[a];queueIndex=0}
+ function openReview(a,card,host,queued=false,intent=null){
+  if(!queued){reviewQueue=[a];queueIndex=0;reviewIntent=intent||(a.kept?.purpose==='stock_candidate'||homeIntent==='stock'?'stock':'review');
+   if(a.kept?.purpose==='stock_candidate')stockBatchName=a.kept.stock_batch||''}
   discoveryScroll=workspaceScrollTop();selected=a;reviewCard=card;selectedPoster=card.querySelector('.media-visual img')?.getAttribute('src')||null;origin=document.createComment('Return to discovery slot');card.before(origin);
   const o=a.observation,total=Number(a.duration);
   const temporal=timedCoverage(o)&&o.end_seconds<=total;
@@ -8236,7 +8279,7 @@ const MediaFirst=(()=>{
   const title=semanticMediaTitle(selected.context,selected.filename);
   const context=el('div','mf-review-context');shell.append(context);
   context.append(el('h2','',title),el('p','mf-muted','Source preview · playback requires source permission'));
-  if(destination==='blackbox_stock')context.append(el('p','mf-muted','Stock requires an independent interval and separate commercial rights review.'));
+  if(reviewIntent==='stock')context.append(el('p','mf-muted','Stock requires an independent interval and separate commercial rights review. Each interval is saved independently.'));
   const fields=el('div','mf-interval'),note=el('p','mf-muted');
   const inputs=[];
   for(const [key,label] of [['start','In (seconds)'],['end','Out (seconds)']]){
@@ -8261,10 +8304,33 @@ const MediaFirst=(()=>{
    try{await requestBridge('/api/media/clips',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:selected.asset_id,revision:selected.revision,start:selection.start,end:selection.end,name:title.slice(0,100)})});message.textContent='Interval kept in saved selections.'}
    catch(e){message.textContent=e.message}finally{keep.disabled=!valid()}
   });
-  const add=button('Add to project',()=>{if(valid()){pendingAdd=true;go('compose')}},'mf-button mf-primary');
+  const add=button('Add to project',()=>{if(valid()){pendingAdd=true;go('compose')}},'mf-button'+(reviewIntent==='stock'?'':' mf-primary'));
+  let savingStock=false,savedStock='';
+  const batch=el('label','mf-stock-batch','Stock batch name (optional)'),batchInput=el('input');
+  batchInput.type='text';batchInput.maxLength=100;batchInput.value=stockBatchName;
+  batchInput.oninput=()=>{stockBatchName=batchInput.value;update()};
+  batch.append(batchInput);
+  const stock=button('Save stock candidate',async()=>{
+   if(!valid()||savingStock)return;
+   const body={asset_id:selected.asset_id,revision:selected.revision,start:selection.start,end:selection.end,
+    name:(selected.kept?.name||title).slice(0,100)||'Stock interval',purpose:'stock_candidate',
+    ...(stockBatchName.trim()?{stock_batch:stockBatchName.trim()}:{})};
+   const signature=JSON.stringify(body);savingStock=true;update();
+   try{
+    const clip=await requestBridge('/api/media/clips',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    if(!clip.clip_id)throw Error('Selection identity unavailable');
+    assetCache.delete(readKey('/api/media/clips'));assetCache.delete(readKey('/api/media/clips?purpose=stock_candidate'));
+    savedStock=signature;message.textContent='Stock candidate saved in Projects and Library. Rights and export remain unapproved.';
+   }catch(e){message.textContent='Could not save stock candidate: '+e.message}
+   finally{savingStock=false;update()}
+  },'mf-button mf-primary');
+  function stockSignature(){return JSON.stringify({asset_id:selected.asset_id,revision:selected.revision,start:selection.start,end:selection.end,
+   name:(selected.kept?.name||title).slice(0,100)||'Stock interval',purpose:'stock_candidate',...(stockBatchName.trim()?{stock_batch:stockBatchName.trim()}:{})})}
+  if(selected.kept?.purpose==='stock_candidate')savedStock=stockSignature();
   function valid(){return Number.isFinite(total)&&Number.isFinite(selection.start)&&Number.isFinite(selection.end)&&selection.start>=0&&selection.end>selection.start&&selection.end<=total&&!reviewCard?.sourceStale}
   function update(){
-   keep.disabled=add.disabled=!valid();note.textContent=valid()?(selection.end-selection.start).toFixed(2)+' seconds selected':'Choose a valid source interval';
+   keep.disabled=add.disabled=!valid();stock.disabled=!valid()||savingStock||savedStock===stockSignature();
+   note.textContent=valid()?(selection.end-selection.start).toFixed(2)+' seconds selected':'Choose a valid source interval';
    handles[0].value=String(selection.start||0);handles[1].value=String(selection.end||0);
    range.style.setProperty('--in',(total>0?Math.max(0,Math.min(100,selection.start/total*100)):0)+'%');
    range.style.setProperty('--out',(total>0?Math.max(0,Math.min(100,selection.end/total*100)):0)+'%')
@@ -8278,7 +8344,13 @@ const MediaFirst=(()=>{
   // Remove this view's listener when leaving; the shared card keeps its own owner.
   const precision=el('details','mf-precision');precision.append(el('summary','','Precise times'),fields);
   slot.append(range,rangeLabels);
-  context.append(note,actions,message,precision);actions.append(add,keep);update()
+  if(reviewIntent==='stock')context.append(batch);
+  context.append(note,actions,message,precision);
+  if(reviewIntent==='stock')actions.append(stock,add);
+  else actions.append(add,keep,button('Review as stock candidate',()=>{
+   reviewIntent='stock';reviewEvents?.abort();review();shell.remove()
+  }));
+  update()
   const details=el('details','mf-precision'),related=button('Find related footage',()=>void findRelated(message));
   details.append(el('summary','','Source details & evidence'),el('p','mf-muted',selected.filename),
    el('p','mf-muted','Revision '+selected.revision),el('p','mf-muted',selected.observation?.coverage==='poster_only'?'Poster evidence only; no timestamp.':'Related results are candidates, not verified events.'));
