@@ -67,7 +67,7 @@ header{grid-area:header}form{grid-area:search}#searchStatus{grid-area:status}#fi
   <div id="selected" class="row"><span id="filename"></span><small id="match"></small>
     <button id="replay" aria-label="Replay" hidden>↻ Replay</button><button id="infoButton" aria-label="Show footage information" aria-expanded="false">ⓘ</button></div>
 </section>
-<div id="details" hidden><small>Player build: d1203a9bfabb</small><small id="qoeSession"></small><div id="detailText"></div>
+<div id="details" hidden><small>Player build: <span id="playerBuild"></span></small><small id="qoeSession"></small><div id="detailText"></div>
 <label>Preview quality <select id="quality"><option value="standard">Standard</option><option value="economy">Economy</option><option value="expanded">High quality</option></select></label>
 <div id="legend">⚡ Cached · ▣ Local · ☁ iCloud · ? Unknown</div><small id="timings"></small><button id="nextClip" hidden>Next 20 seconds</button></div>
 <section id="grid" aria-label="Footage filmstrip"></section>
@@ -87,6 +87,32 @@ header{grid-area:header}form{grid-area:search}#searchStatus{grid-area:status}#fi
     return clamp(c.likelihood)*Math.max(0,Number(c.savings)||0)*
       clamp(c.reuse??1)*clamp(c.deadline??1)/
       (Math.max(16384,Number(c.bytes)||0)*(1+Math.max(0,Number(c.contention)||0)+Math.max(0,Number(c.waste)||0)));
+  }
+  class PlaybackError extends Error{
+    constructor(code,message){super(message);this.name='PlaybackError';this.code=code}
+  }
+  function failureClass(error){
+    if(error?.code==='TRANSPORT_TIMEOUT')return 'timeout';
+    if(error?.code==='USER_CANCELLED'||error?.name==='AbortError')return 'cancelled';
+    if(error?.status===401||error?.status===403)return 'authorization';
+    if(error?.status===410)return 'expired';
+    if(error?.status===429)return 'admission_denied';
+    if(error?.status===404||error?.status===409)return 'source_unavailable';
+    return 'transport'
+  }
+  function withDeadline(work,ms,signal){
+    if(!Number.isSafeInteger(ms)||ms<=0)throw Error('Invalid playback deadline');
+    const controller=new AbortController();
+    const cancelled=()=>new PlaybackError('USER_CANCELLED','Playback cancelled');
+    if(signal?.aborted)return Promise.reject(cancelled());
+    let timer,abort;
+    const limit=new Promise((_,reject)=>{
+      abort=()=>{reject(cancelled());controller.abort()};
+      signal?.addEventListener('abort',abort,{once:true});
+      timer=setTimeout(()=>{reject(new PlaybackError('TRANSPORT_TIMEOUT','Playback request timed out'));controller.abort()},ms)
+    });
+    return Promise.race([Promise.resolve().then(()=>work(controller.signal)),limit])
+      .finally(()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort)})
   }
   class Generation{
     constructor(){this.value=0}
@@ -199,7 +225,7 @@ header{grid-area:header}form{grid-area:search}#searchStatus{grid-area:status}#fi
     snapshot(){return {...this.metrics,spent:this.spent,reserved:this.reserved,cacheBytes:this.cacheBytes,
       flights:this.flights.size,entries:this.entries.size}}
   }
-  return {Scheduler,Generation,score,defaults};
+  return {Scheduler,Generation,PlaybackError,withDeadline,failureClass,score,defaults};
 });
 /* PLAYBACK_CORE_END */
 /* QOE_ADAPTER_BEGIN */
@@ -332,6 +358,8 @@ function duration(n){if(!Number.isFinite(n)||n<0)return '';n=Math.round(n);retur
 function key(item){return item.asset_id+'|'+item.revision}
 // Prefetch only a server-cached derivative. The cache-only tool cannot acquire
 // originals or start an encoder. Count base64 transport bytes against the budget.
+const widgetRevision=/^[0-9a-f]{12}$/.test('__BLACKBOX_WIDGET_REVISION__')?'__BLACKBOX_WIDGET_REVISION__':'unknown';
+$('playerBuild').textContent=widgetRevision;
 const playbackPrep=new BlackBoxPlayback.Scheduler();
 let playbackPrepKey=null,playbackPrepFrame=0;
 async function prepareMcpPlayback(item,ctx){
@@ -497,8 +525,9 @@ function select(item){
 }
 function badge(item){
   const a=item.availability||{},source=a.source||'unknown';
-  if(cachedPreview(previewKey(item)))return ['⚡','Preview cached in this browser'];
+  if(cachedPreview(previewKey(item))||playbackPrep.entries.has(previewKey(item)))return ['⚡','Preview prepared in this browser'];
   if(a.preview==='server_cached')return ['⚡','Preview cached on server'];
+  if(a.preview==='durable')return ['▣','Durable proxy available · preview may need preparation'];
   if(a.preview==='generating')return ['◌','Preview preparing'];
   if(source==='local')return ['▣','Local source observed'];
   if(source==='cloud')return ['☁','iCloud required at last check'];
@@ -508,7 +537,7 @@ function badge(item){
 function renderGrid(){
   const grid=$('grid');intersection?.disconnect();intersection=null;grid.replaceChildren();
   const filter=$('filter').value;
-  const visible=results.filter(x=>filter==='all'||(filter==='ready'?(!!cachedPreview(previewKey(x))||x.availability?.preview==='server_cached'):x.availability?.source===filter));
+  const visible=results.filter(x=>filter==='all'||(filter==='ready'?(!!cachedPreview(previewKey(x))||playbackPrep.entries.has(previewKey(x))||['server_cached','durable'].includes(x.availability?.preview)):x.availability?.source===filter));
   $('count').textContent=visible.length+' matches';
   if(typeof IntersectionObserver!=='undefined'){
     intersection=new IntersectionObserver(entries=>{
@@ -571,7 +600,7 @@ function replay(){
 async function play(item,start,position=0){
   if(video&&selected===item&&preparedStart===start){replay();return}
   stopChecks();release();const g=playback,began=performance.now();let key=null;
-  const qoe=window.BlackBoxQoE?.begin({asset:item.asset_id,platform:'mcp',profile:quality,build:'d1203a9bfabb',widget:'d1203a9bfabb',
+  const qoe=window.BlackBoxQoE?.begin({asset:item.asset_id,platform:'mcp',profile:quality,build:'unknown',widget:widgetRevision,
     send:events=>call('footage_qoe',{asset_id:item.asset_id,revision:item.revision,events})});
   activeQoE=qoe;
   if(cachedPoster(item.asset_id+'|'+item.revision))qoe?.emit('poster',{outcome:'success'});
@@ -586,13 +615,13 @@ async function play(item,start,position=0){
     const hit=lease?.value||cachedPreview(cacheKey);lease?.release();
     if(hit){
       busy('resolving_source','Checking preview access…');
-      await call('footage_availability',{asset_id:item.asset_id,revision:item.revision,check_local:false,start});
+      await call('footage_availability',{asset_id:item.asset_id,revision:item.revision,check_local:false,start},10000);
       if(g!==playback||disposed)return;
       ({p,uri,stats}=hit);transferStats=stats;qoe?.emit('stage',{stage:'cache_lookup',elapsed_ms:0,cache:'browser'});
       qoe?.emit('resources',playbackPrep.report(!!lease))
     }else{
     qoe?.emit('resources',playbackPrep.report(false));
-    p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start,profile:quality,qoe_session_id:qoe?.session});key=p.session_id;
+    p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start,profile:quality,qoe_session_id:qoe?.session},20000);key=p.session_id;
     if(g!==playback||disposed){closeSession(key);return}session=key;traceId=key;
     const deadline=performance.now()+170000;
     while(p.state!=='ready'&&performance.now()<deadline){
@@ -601,7 +630,7 @@ async function play(item,start,position=0){
       else if(p.phase==='preparing_preview')busy('preparing_preview','Preparing preview…');
       else if(p.phase==='uploading_preview')busy('transferring_preview','Preparing transfer · '+Math.round(p.preview_size/1024)+' KiB');
       await new Promise(r=>setTimeout(r,performance.now()-began<5000?500:1000));if(g!==playback||disposed)return;
-      p=await call('footage_preview_status',{session_id:key});if(g!==playback||disposed)return;
+      p=await call('footage_preview_status',{session_id:key},10000);if(g!==playback||disposed)return;
     }
     if(p.state!=='ready'||!Number.isSafeInteger(p.size)||p.size<=0||p.size>8*1048576)throw Error('Preview timed out or exceeds the size limit.');
     if(selected===item&&p.cache_state==='server_cached'){item.availability={...item.availability,preview:'server_cached'};

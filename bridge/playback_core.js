@@ -13,6 +13,32 @@
       clamp(c.reuse??1)*clamp(c.deadline??1)/
       (Math.max(16384,Number(c.bytes)||0)*(1+Math.max(0,Number(c.contention)||0)+Math.max(0,Number(c.waste)||0)));
   }
+  class PlaybackError extends Error{
+    constructor(code,message){super(message);this.name='PlaybackError';this.code=code}
+  }
+  function failureClass(error){
+    if(error?.code==='TRANSPORT_TIMEOUT')return 'timeout';
+    if(error?.code==='USER_CANCELLED'||error?.name==='AbortError')return 'cancelled';
+    if(error?.status===401||error?.status===403)return 'authorization';
+    if(error?.status===410)return 'expired';
+    if(error?.status===429)return 'admission_denied';
+    if(error?.status===404||error?.status===409)return 'source_unavailable';
+    return 'transport'
+  }
+  function withDeadline(work,ms,signal){
+    if(!Number.isSafeInteger(ms)||ms<=0)throw Error('Invalid playback deadline');
+    const controller=new AbortController();
+    const cancelled=()=>new PlaybackError('USER_CANCELLED','Playback cancelled');
+    if(signal?.aborted)return Promise.reject(cancelled());
+    let timer,abort;
+    const limit=new Promise((_,reject)=>{
+      abort=()=>{reject(cancelled());controller.abort()};
+      signal?.addEventListener('abort',abort,{once:true});
+      timer=setTimeout(()=>{reject(new PlaybackError('TRANSPORT_TIMEOUT','Playback request timed out'));controller.abort()},ms)
+    });
+    return Promise.race([Promise.resolve().then(()=>work(controller.signal)),limit])
+      .finally(()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort)})
+  }
   class Generation{
     constructor(){this.value=0}
     next(){return ++this.value}
@@ -124,5 +150,5 @@
     snapshot(){return {...this.metrics,spent:this.spent,reserved:this.reserved,cacheBytes:this.cacheBytes,
       flights:this.flights.size,entries:this.entries.size}}
   }
-  return {Scheduler,Generation,score,defaults};
+  return {Scheduler,Generation,PlaybackError,withDeadline,failureClass,score,defaults};
 });

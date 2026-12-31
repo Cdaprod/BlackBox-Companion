@@ -13,7 +13,9 @@ reproduced as a comparable baseline. No production settings or budgets changed.
 The existing browser and MCP widget embed the same portable
 `bridge/playback_core.js`; a regression test checks byte equality. The existing
 preview broker, durable store, authorization checks and QoE store remain the
-sources of truth. A versioned readiness view is returned with existing availability
+sources of truth. The MCP player displays a hash of the widget template as its
+build identifier; the application build remains unknown unless supplied by the
+host. A versioned readiness view is returned with existing availability
 responses; unknown source status does not trigger PhotoKit. It distinguishes
 complete durable media from a cached window. Startup bytes and estimated latency
 remain unknown until measured.
@@ -31,7 +33,9 @@ older asynchronous work.
 
 Limits: three candidates, one speculative transfer, 512 KiB cumulative
 speculative payload per scheduler lifetime, 2 MiB / three entries in client
-cache, 100 ms scheduling delay, five-second abort deadline. Active playback and
+cache, 100 ms scheduling delay, five-second speculative abort deadline. Web
+requests have a 15-second deadline and an overall 180-second preparation bound;
+MCP open/status/availability requests have bounded deadlines. Active playback and
 hidden pages suspend speculation. Web counts media bytes; MCP counts encoded
 chunk characters. These are not network wire-byte measurements. Oversized
 representations remain available via the normal explicit path. A feature switch
@@ -77,7 +81,7 @@ python tools/playback_browser_benchmark.py --samples 12
 The browser benchmark uses a generated 23,114-byte H.264 MP4, real Chromium
 presented-frame callbacks, alternating cold and prefetched trials, and simulated
 10 ms authorization / 60 ms media response. In one run (12 per group), cold
-p50 99.75 ms / p95 158.7 ms and prefetched p50 29.8 ms / p95 37.5 ms.
+p50 97.5 ms / p95 131.6 ms and prefetched p50 27.95 ms / p95 36.1 ms.
 With 12 observations p99 is the maximum, not a stable tail estimate. Each
 trial transferred the media once; prefetch moves that transfer before intent.
 The benchmark also superseded 100 intents: zero obsolete resolutions and zero
@@ -95,8 +99,8 @@ observed client data.
 ## Qualification and rollback
 
 The existing regression suites cover authorization, preview and QoE contracts;
-new tests cover cancellation, budget limits, stale ownership, cache pinning,
-readiness and telemetry. The native target builds and runs its Swift tests.
+new tests cover cancellation, deadlines, budget limits, stale ownership, cache
+pinning, readiness, telemetry and simulated MCP prefetch with a presented frame. The native target builds and runs its Swift tests.
 The simulated browser is not the ChatGPT iOS host.
 
 Still required before release: representative authorized real media and measured

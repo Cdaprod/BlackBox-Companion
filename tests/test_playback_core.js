@@ -1,9 +1,21 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {Scheduler,Generation,score}=require('../bridge/playback_core.js');
+const {Scheduler,Generation,score,withDeadline,failureClass}=require('../bridge/playback_core.js');
 const candidate=(key,prepare,extra={})=>({key,ready:true,likelihood:.8,savings:200,bytes:32768,prepare,...extra});
 const tick=()=>new Promise(r=>setTimeout(r,0));
 
+test('requests time out and propagate cancellation to their transport',async()=>{
+ let aborted=false;
+ await assert.rejects(withDeadline(signal=>new Promise(()=>signal.addEventListener('abort',()=>{aborted=true})),10),
+  e=>e.code==='TRANSPORT_TIMEOUT');
+ assert.equal(aborted,true);
+ assert.equal(failureClass({status:401}),'authorization');
+ assert.equal(failureClass({status:429}),'admission_denied');
+ assert.equal(failureClass({status:410}),'expired');
+ const controller=new AbortController();
+ const pending=withDeadline(()=>new Promise(()=>{}),1000,controller.signal);
+ controller.abort();await assert.rejects(pending,e=>e.code==='USER_CANCELLED');
+});
 test('utility favors likely, useful, inexpensive ready media',()=>{
  const c=candidate('a',()=>{});
  assert.ok(score(c)>score({...c,likelihood:.1}));

@@ -3,6 +3,7 @@ import asyncio
 from collections import OrderedDict
 import threading
 import base64
+import hashlib
 from dataclasses import dataclass
 import math
 import secrets
@@ -539,6 +540,13 @@ def media_result(summary, kind, data):
     return CallToolResult(content=[TextContent(type="text", text="Preview transport response")],
                           structuredContent=summary, _meta=meta)
 
+def render_footage_widget():
+    """Identify the exact template before replacing its revision marker."""
+    template=Path(__file__).with_name("footage_browser.html").read_text(encoding="utf-8")
+    revision=hashlib.sha256(template.encode("utf-8")).hexdigest()[:12]
+    return template.replace("__BLACKBOX_WIDGET_REVISION__",revision)
+
+
 def register(server, runtime):
     browser = FootageBrowser(runtime)
     app_only = {"ui": {"visibility": ["app"]}}
@@ -547,7 +555,7 @@ def register(server, runtime):
     @server.resource(URI, name="BlackBox footage browser", mime_type="text/html;profile=mcp-app",
                      meta={"ui": {"prefersBorder": True}})
     def footage_ui() -> str:
-        return Path(__file__).with_name("footage_browser.html").read_text(encoding="utf-8")
+        return render_footage_widget()
 
     @server.resource(QOE_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
                      meta={"ui":{"prefersBorder":True}})
