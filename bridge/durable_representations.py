@@ -128,6 +128,9 @@ class DurableRepresentations:
             db.execute("""CREATE TABLE IF NOT EXISTS durable_pilot(
                 asset TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL,
                 agent TEXT, token TEXT, expires REAL, source_job TEXT, kind TEXT NOT NULL DEFAULT 'pilot', PRIMARY KEY(asset,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS durable_local_outcomes(
+                token TEXT PRIMARY KEY, agent TEXT NOT NULL, asset TEXT NOT NULL,
+                revision TEXT NOT NULL, reason TEXT NOT NULL, observed REAL NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS durable_policy(
                 id INTEGER PRIMARY KEY CHECK(id=1), discovery_cutoff INTEGER NOT NULL,
                 forward_enabled INTEGER NOT NULL DEFAULT 0)""")
@@ -533,12 +536,19 @@ class DurableRepresentations:
                 self.abort(agent,token,"failed")
                 raise HTTPException(422,"Durable proxy validation failed") from exc
 
-    def abort(self,agent,token,state="failed"):
+    def abort(self,agent,token,state="failed",cloud_only=False):
         with self.lock:
             up=self.uploads.get(token)
             if up and up["agent"]==agent:
                 shutil.rmtree(up["stage"],ignore_errors=True);self.uploads.pop(token,None)
             with self.r.db() as db:
+                if cloud_only and state=="failed":
+                    # Only the authenticated owner of an active local-only job may
+                    # report a network-disabled PhotoKit cloud requirement.
+                    db.execute("""INSERT OR REPLACE INTO durable_local_outcomes
+                        SELECT token,agent,asset,revision,'cloud_only',? FROM durable_pilot
+                        WHERE agent=? AND token=? AND state='claimed' AND kind='local_queue'
+                        AND expires>?""",(time.time(),agent,token,time.time()))
                 db.execute("""UPDATE durable_pilot SET state=? WHERE agent=? AND token=? AND state='claimed'""",
                            (state,agent,token))
         return {"closed":True}
@@ -550,6 +560,11 @@ class DurableRepresentations:
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path);sync_dir(self.root)
             return {"deleted":True}
+
+
+class DurableAbort(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    reason:str=Field(pattern=r"^cloud_only$")
 
 
 class PilotRequest(BaseModel):
@@ -644,8 +659,8 @@ def install(app,native,require_auth):
     def finish(req:Request,token:str):
         return store.finish(agent_token(req,token),token)
     @app.post("/api/media/agent/durable/{token}/abort")
-    def abort(req:Request,token:str):
-        return store.abort(agent_token(req,token),token)
+    def abort(req:Request,token:str,body:DurableAbort|None=None):
+        return store.abort(agent_token(req,token),token,cloud_only=bool(body and body.reason=="cloud_only"))
     @app.get("/api/media/durable/{asset}/video")
     def video(req:Request,asset:str,revision:str):
         require_auth(req)

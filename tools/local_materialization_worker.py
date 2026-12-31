@@ -141,6 +141,7 @@ def check_schema(db):
         "asset_scopes": {"asset_id", "visibility"},
         "source_local_observations": {"asset_id", "revision", "agent_id"},
         "acquisition_leases": {"asset", "created"},
+        "durable_local_outcomes": {"token", "agent", "asset", "revision", "reason", "observed"},
         "render_source_buffers": {"owner"},
     }
     for table, columns in required.items():
@@ -309,9 +310,8 @@ def recover(db, state, root):
             if p["state"] != "failed":
                 pause(state, "unclassified_worker_failure")
                 return
-            # A network-disabled export may fail for a cloud-only source.
-            # Defer without claiming a cause only after ruling out an active
-            # source lease, unfinished cleanup and any published output.
+            # Only the authenticated native worker can attest a cloud requirement.
+            # Unclassified export failures still count against qualification.
             if p["token"] and db.execute("SELECT 1 FROM render_source_buffers WHERE id=?",
                                          (p["token"],)).fetchone():
                 if time.time() - a["queued"] > 3600:
@@ -321,10 +321,14 @@ def recover(db, state, root):
             if (root / identity(a["asset"], a["revision"])).exists():
                 pause(state, "unexpected_failed_output")
                 return
+            cloud = db.execute("""SELECT 1 FROM durable_local_outcomes
+              WHERE token=? AND agent=? AND asset=? AND revision=? AND reason='cloud_only'
+              AND observed>=?""", (p["token"], a["agent"], a["asset"], a["revision"], a["queued"])).fetchone()
             with state:
-                state.execute("""UPDATE attempts SET state='deferred',reason='local_export_unclassified',
+                state.execute("""UPDATE attempts SET state='deferred',reason=?,
                   finished=? WHERE asset=? AND revision=?""",
-                              (time.time(), a["asset"], a["revision"]))
+                              ("cloud_only_verified" if cloud else "local_export_unclassified",
+                               time.time(), a["asset"], a["revision"]))
                 if get(state, "paused") == "1" and get(state, "reason") == "unclassified_worker_failure":
                     put(state, "paused", 0)
                     put(state, "reason", "")
@@ -341,19 +345,19 @@ def recover(db, state, root):
 
 
 def requalify_one(db, state, root):
-    """Retry at most ten prior local failures, with fresh local hints and no leases."""
+    """Recheck at most 512 legacy unclassified exports once through the local-only worker."""
     since = float(get(state, "qualification_since"))
     if not since:
         return False
     count = state.execute("SELECT count(*) FROM attempt_history WHERE retried_at>=?", (since,)).fetchone()[0]
-    if count >= 10:
+    if count >= 512:
         return False
     last = state.execute("SELECT value FROM control WHERE key='recheck_empty_at'").fetchone()
     if last and time.time()-float(last[0]) < 300:
         return False
     rows = state.execute("""SELECT * FROM attempts WHERE state='deferred'
-      AND reason='local_export_unclassified' AND finished<?
-      ORDER BY finished DESC LIMIT 256""", (since,)).fetchall()
+      AND reason='local_export_unclassified'
+      ORDER BY finished DESC LIMIT 256""").fetchall()
     for a in rows:
         asset, rev, agent = a["asset"], a["revision"], a["agent"]
         if not eligible(db, asset, rev, agent):
@@ -361,9 +365,8 @@ def requalify_one(db, state, root):
         retry = state.execute("SELECT count FROM retries WHERE asset=? AND revision=?", (asset, rev)).fetchone()
         if retry and retry[0] >= 2:
             continue
-        if not db.execute("""SELECT 1 FROM source_local_observations WHERE asset_id=? AND revision=?
-          AND agent_id=? AND observed>?""", (asset, rev, agent, time.time()-86400)).fetchone():
-            continue
+        # The signed worker rechecks local availability with networking disabled.
+        # A prior unclassified failure is not evidence of cloud-only residency.
         p = db.execute("""SELECT state,kind,token FROM durable_pilot WHERE asset=? AND revision=?""",
                        (asset, rev)).fetchone()
         if not p or p["state"] != "failed" or p["kind"] != "local_queue":
@@ -423,7 +426,8 @@ def tick(db, state, root):
         verified = state.execute("""SELECT count(*) FROM attempts
           WHERE state='verified' AND finished>=?""", (since,)).fetchone()[0]
         examined = state.execute("""SELECT count(*) FROM attempts
-          WHERE state IN ('verified','deferred') AND finished>=?""", (since,)).fetchone()[0]
+          WHERE state IN ('verified','deferred') AND finished>=?
+          AND coalesce(reason,'')!='cloud_only_verified'""", (since,)).fetchone()[0]
         stage = int(get(state, "stage"))
         if stage < len(STAGES):
             target = STAGES[stage]

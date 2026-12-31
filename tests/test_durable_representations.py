@@ -286,3 +286,23 @@ def test_queue_consumer_does_not_enable_automatic_scan(native,pilot,monkeypatch)
         assert db.execute('SELECT enabled FROM durable_local_control WHERE id=1').fetchone()[0]==0
         assert db.execute('SELECT count(*) FROM durable_local_scan').fetchone()[0]==0
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+
+
+def test_cloud_outcome_requires_matching_active_local_queue(native,pilot,monkeypatch):
+    store,agent,asset,root=pilot
+    native.retrieval.set_scope(asset,'personal')
+    with native.r.db() as db:
+        db.execute("INSERT INTO durable_pilot(asset,revision,state,agent,kind) VALUES(?,?,'pending',?,'local_queue')",
+                   (asset,'r1',agent))
+    monkeypatch.setenv('BLACKBOX_LOCAL_QUEUE_CONSUMER','1')
+    job=store.claim(agent)
+    token=job['token']
+    store.abort('other-agent',token,cloud_only=True)
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM durable_local_outcomes').fetchone()[0]==0
+    store.abort(agent,token,cloud_only=True)
+    with native.r.db() as db:
+        row=db.execute('SELECT agent,asset,revision,reason FROM durable_local_outcomes WHERE token=?',(token,)).fetchone()
+        assert tuple(row)==(agent,asset,'r1','cloud_only')
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+

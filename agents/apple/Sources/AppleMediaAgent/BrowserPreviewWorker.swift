@@ -152,8 +152,15 @@ import AppleMediaCore
         }
         do {
             guard current(),let asset=AssetDiscovery.asset(localIdentifier:local) else {throw Failure.inactive}
-            let (source,_)=await MediaAccess.localVideoRepresentation(asset)
-            guard let source,current() else {throw Failure.sourceLocalityUnverified}
+            let (source,cloud)=await MediaAccess.localVideoRepresentation(asset)
+            guard current() else {throw Failure.inactive}
+            guard let source else {
+                if cloud {
+                    _=try await client.post("api/media/agent/durable/"+token+"/abort",["reason":"cloud_only"],timeout:5)
+                    return
+                }
+                throw Failure.sourceLocalityUnverified
+            }
             try await durable(source:source,duration:duration,token:token,client:client,current:current)
         } catch {
             _=try? await client.post("api/media/agent/durable/"+token+"/abort",timeout:5)

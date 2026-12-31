@@ -15,6 +15,7 @@ def setup(tmp_path, monkeypatch):
       CREATE TABLE media_agents(id TEXT,revoked INTEGER);
       CREATE TABLE asset_scopes(asset_id TEXT,visibility TEXT);
       CREATE TABLE source_local_observations(asset_id TEXT,revision TEXT,agent_id TEXT,observed REAL);
+      CREATE TABLE durable_local_outcomes(token TEXT PRIMARY KEY,agent TEXT,asset TEXT,revision TEXT,reason TEXT,observed REAL);
       CREATE TABLE acquisition_leases(asset TEXT,created REAL);
       CREATE TABLE render_source_buffers(id TEXT,owner TEXT);
       CREATE TABLE durable_pilot(asset TEXT,revision TEXT,state TEXT,agent TEXT,token TEXT,
@@ -220,3 +221,28 @@ def test_requalification_refuses_source_lease(setup):
                       (asset, "r1", now - 100, now - 90))
     assert not w.requalify_one(db, state, root)
     assert db.execute("SELECT state FROM durable_pilot").fetchone()[0] == "failed"
+
+
+def test_verified_cloud_is_deferred_without_counting_as_export_failure(setup):
+    db, state, root = setup
+    w.tick(db, state, root)
+    asset, revision = db.execute("SELECT asset,revision FROM durable_pilot").fetchone()
+    db.execute("UPDATE durable_pilot SET state='failed',token='signed' WHERE asset=?", (asset,))
+    db.execute("INSERT INTO durable_local_outcomes VALUES('signed','agent',?,?,'cloud_only',?)",
+               (asset, revision, time.time()))
+    db.commit()
+    w.recover(db, state, root)
+    assert state.execute("SELECT reason FROM attempts").fetchone()[0] == "cloud_only_verified"
+    assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+
+
+def test_cloud_report_for_other_revision_is_not_trusted(setup):
+    db, state, root = setup
+    w.tick(db, state, root)
+    asset = db.execute("SELECT asset FROM durable_pilot").fetchone()[0]
+    db.execute("UPDATE durable_pilot SET state='failed',token='signed' WHERE asset=?", (asset,))
+    db.execute("INSERT INTO durable_local_outcomes VALUES('signed','agent',?,'other','cloud_only',?)",
+               (asset, time.time()))
+    db.commit()
+    w.recover(db, state, root)
+    assert state.execute("SELECT reason FROM attempts").fetchone()[0] == "local_export_unclassified"
