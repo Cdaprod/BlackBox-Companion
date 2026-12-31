@@ -17,6 +17,10 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+try:
+    from .scratch_space import scratch_directory
+except ImportError:
+    from scratch_space import scratch_directory
 
 CHUNK = 196608
 MAX_BYTES = 8 * 1024 * 1024
@@ -36,6 +40,25 @@ def representation_key(asset, revision, start, end, profile):
     if profile not in PROFILES:
         raise ValueError("Unknown representation profile")
     return (asset, revision, float(start), float(end), profile, ENCODER_VERSION)
+
+FRAGMENT_VERSION = "h264-proxy-fmp4-v1"
+
+
+def fragment_key(asset, revision, start, end, profile="standard"):
+    return (*representation_key(asset, revision, start, end, profile)[:-1], FRAGMENT_VERSION)
+
+
+def fragment_mime(data):
+    """Read the AVC configuration emitted by our encoder, not a guessed codec."""
+    if b"moof" not in data or b"moov" not in data:
+        raise ValueError("invalid_fragment")
+    i = data.find(b"avcC")
+    if i < 0 or len(data) < i+8 or data[i+4] != 1:
+        raise ValueError("invalid_fragment")
+    codec = "avc1." + data[i+5:i+8].hex()
+    audio = ",mp4a.40.2" if b"mp4a" in data else ""
+    return 'video/mp4; codecs="' + codec + audio + '"'
+
 
 class ProxyFailure(ValueError):
     pass
@@ -299,7 +322,7 @@ class ProxyEncoder:
     def __init__(self):
         self.slot = threading.BoundedSemaphore(1)
 
-    def encode(self, source, profile, start, duration, cancel, timing=None, *, background=False):
+    def encode(self, source, profile, start, duration, cancel, timing=None, *, background=False, fragmented=False):
         if profile not in PROFILES or not 0 < duration <= 30.001 or start < 0:
             raise ProxyFailure("invalid_profile")
         edge,fps,video,peak,audio,limit = PROFILES[profile]
@@ -319,9 +342,7 @@ class ProxyEncoder:
                 raise ProxyFailure("cancelled")
             raw = source if isinstance(source,bytes) else None
             source_fd = source if type(source) is int else None
-            if shutil.disk_usage(tempfile.gettempdir()).free < DISK_RESERVE+limit+(len(raw) if raw else 0):
-                raise ProxyFailure("filesystem_reserve")
-            with tempfile.TemporaryDirectory(prefix="companion-proxy-") as folder:
+            with scratch_directory(limit+(len(raw) if raw else 0)) as folder:
                 root=Path(folder)
                 if raw is not None:
                     staging=time.monotonic()
@@ -338,7 +359,11 @@ class ProxyEncoder:
                       "-c:v","libx264","-threads","2","-preset","veryfast",
                       "-b:v",f"{video}k","-maxrate",f"{peak}k","-bufsize",f"{peak*2}k",
                       "-fpsmax",str(fps),"-pix_fmt","yuv420p","-c:a","aac","-b:a",f"{audio}k",
-                      "-movflags","+faststart","-fs",str(limit),str(out)]
+                      "-movflags",("+empty_moov+default_base_moof+frag_keyframe" if fragmented else "+faststart"),
+                      "-fs",str(limit),str(out)]
+                if fragmented:
+                    args[args.index("-movflags"):args.index("-movflags")] = [
+                        "-profile:v","main","-level:v","3.1","-profile:a","aac_low"]
                 try:
                     spawning=time.monotonic()
                     proc=subprocess.Popen(args,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,

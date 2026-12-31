@@ -114,6 +114,46 @@ class AcquisitionPolicy:
         hourly_limit=p['max_per_hour'] if purpose in ('interactive_preview','native_render') else p['max_per_hour']-reserve_hourly
         return used+maximum<=p['daily_source_bytes']-protected and hourly<hourly_limit
 
+    def background_preview(self,db,maximum,now=None):
+        """Dry-run a proposed background budget; never create or alter a lease."""
+        now=time.time() if now is None else now
+        p=self.read(db)['policy']
+        if type(maximum) is not int or not 8*1024**2<=maximum<=p['max_source_bytes']:
+            raise ValueError('Invalid source estimate')
+        ceiling=p['daily_source_bytes']
+        # Scale the proposed 10/8/2 GiB split down for a smaller configured cap.
+        background_cap=ceiling//2
+        interactive=ceiling*4//10
+        safety=ceiling-background_cap-interactive
+        rows=db.execute("""SELECT created,purpose,
+            CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
+                 WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
+                 WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END
+            FROM acquisition_leases WHERE created>? ORDER BY created""",(now-86400,)).fetchall()
+        total=sum(r[2] for r in rows)
+        # Unclassified historical work counts against background conservatively.
+        bg=sum(r[2] for r in rows if r[1] not in ('interactive_preview','native_render'))
+        bg_hour=sum(r[2] for r in rows if r[0]>now-3600 and r[1] not in ('interactive_preview','native_render'))
+        hourly_cap=max(p['max_source_bytes'],background_cap//24)
+        reasons=[]
+        if not p['enabled'] or p['paused'] or self.n.maintenance:reasons.append('policy_disabled')
+        if total+maximum>ceiling-interactive-safety:reasons.append('protected_headroom')
+        if bg+maximum>background_cap:reasons.append('background_rolling_limit')
+        if bg_hour+maximum>hourly_cap:reasons.append('background_smoothing')
+        if not self.has_capacity(db,now,purpose='background_materialization',maximum_bytes=maximum):
+            reasons.append('existing_admission')
+        # This is a recheck hint, not a promise of admission at that instant.
+        retry=None
+        if reasons and 'policy_disabled' not in reasons:
+            boundaries=[r[0]+86400 for r in rows if r[0]+86400>now]
+            boundaries.extend(r[0]+3600 for r in rows if r[0]+3600>now)
+            retry=min(boundaries,default=None)
+        return {'dry_run':True,'eligible':not reasons,'reasons':reasons,'estimated_bytes':maximum,
+                'rolling_seconds':86400,'ceiling_bytes':ceiling,'background_cap_bytes':background_cap,
+                'interactive_headroom_bytes':interactive,'safety_bytes':safety,'accounted_bytes':total,
+                'background_accounted_bytes':bg,'background_hourly_cap_bytes':hourly_cap,
+                'next_quota_check_at':retry,'reservation_created':False}
+
     def interactive_capacity(self,db,now=None):
         """Bound an explicit preview to remaining quota without spending protected headroom."""
         now=time.time() if now is None else now
@@ -490,6 +530,12 @@ def install(app,native,require_auth):
         except ValueError as e:raise HTTPException(409,str(e))
     @app.get('/api/media/acquisition/policy')
     def policy(req:Request):require_auth(req);return response(broker.status)
+    @app.get('/api/media/acquisition/background-preview')
+    def background_preview(req:Request,maximum_bytes:int):
+        require_auth(req)
+        def preview():
+            with native.r.db() as db:return broker.background_preview(db,maximum_bytes)
+        return response(preview)
     @app.post('/api/media/acquisition/policy')
     def update(req:Request,b:Update):require_auth(req);return response(lambda:broker.configure(b))
     @app.get('/api/media/agent/acquisition/policy')

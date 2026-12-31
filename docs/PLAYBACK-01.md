@@ -212,3 +212,71 @@ Focused durable, MCP and browser regression suites: 47 passed. No production
 release was activated; the production runtime remained at 8009954. The hot
 window remains subject to the existing cache retention policy. Long-source
 and physical client qualification remain open.
+
+
+### Sliding windows and local preparation candidate (2026-12-31)
+
+The MCP widget can use a bounded MediaSource player for Standard durable
+videos over 20 seconds when the host supports the codec and MediaSource.
+The existing MCP chunk transport delivers independently encoded fMP4 windows
+from durable bytes. Windows share the existing encoder, hot cache and flight
+coordination; their representation identity includes the fragmented format.
+The player keeps a bounded buffer, adjusts lookahead from recent preparation
+times and playback rate, prioritizes seeks and cancels obsolete work. It
+removes whole windows to avoid leaving a partially buffered window after a
+seek. Unsupported or failed continuous playback offers the existing limited
+preview. Host capability and actual continuity still need qualification.
+
+A network-disabled read-only real-media probe decoded windows at 0, 5 and 0
+seconds from one authorized durable asset. Window sizes were 355,725,
+298,473 and 355,725 bytes; intent through FFmpeg decoded frame was 786.35,
+791.50 and 95.58 ms. Codec identifiers matched. No source acquisition was
+requested. The first two include preparation; the last reuses the window.
+This is decoded-frame evidence, not a presented frame or a live MCP session.
+The read-only inventory found 17,188 videos, two durable manifests totaling
+7,468,387 bytes; no original byte sizes were available. Other playback
+histories are unknown.
+
+A Chromium test with synthetic audio/video and simulated MCP transport
+presented 124 frames, crossed a window boundary, sought backward and
+forward, completed and replayed. It does not qualify real ChatGPT, iOS,
+network variation or long real media. Run
+`python -m tools.playback_window_benchmark` in the project environment
+with Playwright Chromium and FFmpeg installed. Run
+`python -m pytest -q tests/test_playback_windows.py tests/test_durable_representations.py tests/test_mcp_footage.py tests/test_browser_previews.py tests/test_acquisition_policy.py`
+for the focused regression suite. Use
+`python -m tools.playback_real_probe --help` for the isolated read-only probe.
+
+The local materialization queue is opt-in (`BLACKBOX_LOCAL_MATERIALIZATION=1`,
+off by default). It uses the existing durable worker and network-disabled
+PhotoKit claim, a bounded scan cursor, revision triggers and persistent
+state. Failed or unavailable assets are not automatically retried. Claims
+recheck access; existing valid derivatives are reused. The authenticated
+`/api/media/durable/local-status` reports queue states and storage. This
+candidate has not been enabled in production or run across the library.
+The existing bounded pilot and production policies remain unchanged.
+
+`/api/media/acquisition/background-preview` is a read-only budget simulation.
+It evaluates a proposed 50% background, 40% interactive, 10% safety allocation
+against the current ledger and hourly smoothing; it does not reserve bytes,
+grant acquisition, change policy or run a cloud queue. A persistent cloud
+queue and authorized acquisition policy remain uncommissioned.
+
+Scratch allocation can use pre-existing private directories configured by
+`BLACKBOX_SCRATCH_DIRS`; otherwise the existing temporary location is used.
+Per-volume process reservations account for the encoder reserve and cleanup
+headroom. This does not format, mount or migrate a volume. Read-only host
+discovery found internal free space above the existing reserve; the removable
+SSD was not mounted. The desktop hostname resolved on the LAN, but storage
+capacity, authentication, transfer performance and availability were not
+qualified. No distributed storage adapter or production migration was
+activated. Do not infer negotiated link speed from the cable rating.
+
+Remaining gates: representative real long-video continuity and failure
+tests, actual ChatGPT, authenticated web and native presentation, physical
+iPhone acceptance, durable coverage and throughput measurement after an
+authorized local pilot, persistent cloud queue qualification, and secure
+desktop storage discovery. No cloud downloads or production activation were
+performed. Roll back by restoring the previous matching release; disable
+local materialization before a future rollback and retain durable objects
+and the retrieval ledger.

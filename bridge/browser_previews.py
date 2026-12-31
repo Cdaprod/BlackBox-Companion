@@ -20,7 +20,7 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 try:
-    from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, PROXY_WINDOW
+    from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, fragment_key, PROXY_WINDOW
 except ImportError:
     from media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, PROXY_WINDOW
 
@@ -114,6 +114,7 @@ class Session:
     profile:str|None=None
     durable_path:object=None
     full_durable:bool=False
+    fragmented:bool=False
     file_stamp:str|None=None
     file_path:object=None
     cache_key:tuple|None=None
@@ -474,7 +475,8 @@ class BrowserPreviews:
                 'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason,'admission':s.admission,'profile':s.profile,
                 'durable_full':s.full_durable,'durable_duration':s.duration if s.full_durable else None,'preview_bytes':self.size(s) if s.state=='ready' else 0,'cache_state':'durable' if s.durable_path else 'server_cached' if s.cache_key else 'uncached',
                 'timings_ms':{**s.phase_times,**s.timings_ms}}
-    def open(self,b,*,local_only=False,interactive=False,web_approval=False,native_agent=None,max_bytes=MAX_BYTES):
+    def open(self,b,*,local_only=False,interactive=False,web_approval=False,native_agent=None,max_bytes=MAX_BYTES,
+             durable_window=False,background=False):
         began=time.monotonic()
         if type(max_bytes) is not int or not 0<max_bytes<=MAX_BYTES:
             raise ValueError('Invalid preview byte limit')
@@ -496,15 +498,20 @@ class BrowserPreviews:
             s.native_client=native_agent is not None
             s.max_bytes=max_bytes
             s.profile=b.profile
+            s.fragmented=durable_window
             cached_raw=None
             if s.profile:
                 ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
                 lookup_started=time.monotonic()
                 durable=self.durable.lookup(s.asset_id,s.revision) if self.durable else None
                 lookup_ms=round((time.monotonic()-lookup_started)*1000,1)
+                if durable_window:
+                    if not durable or b.profile!='standard' or b.end is None:
+                        raise HTTPException(409,'Durable window unavailable')
+                    ck=fragment_key(s.asset_id,s.revision,s.start,s.end,s.profile)
                 # A complete, compatible durable MP4 can be transported directly.
                 # Never expose a whole file as a bounded window unless it fits.
-                full=bool(durable and b.profile=='standard' and b.start==0
+                full=bool(not durable_window and durable and b.profile=='standard' and b.start==0
                           and (b.end is None or b.end>=duration-.001)
                           and (web_approval and not interactive and native_agent is None
                                or interactive and end>=duration-.001 and durable[1]['size']<=max_bytes))
@@ -553,7 +560,7 @@ class BrowserPreviews:
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
             if s.state=='preparing_proxy' and s.durable_path:
                 threading.Thread(target=self.prepare_proxy,args=(key,None),
-                                 kwargs={'durable_path':s.durable_path},daemon=True).start()
+                                 kwargs={'durable_path':s.durable_path,'background':background,'fragmented':durable_window},daemon=True).start()
             elif s.state=='preparing_proxy' and s.from_cached_source:
                 threading.Thread(target=self.prepare_proxy,args=(key,cached_raw),
                                  kwargs={'raw_start':s.start},daemon=True).start()
@@ -778,7 +785,7 @@ class BrowserPreviews:
             self.indexed_preview_slot.release();return False
         return True
 
-    def prepare_proxy(self,key,raw,file_path=None,raw_start=0,durable_path=None,*,background=False):
+    def prepare_proxy(self,key,raw,file_path=None,raw_start=0,durable_path=None,*,background=False,fragmented=False):
         with self.lock:
             s=self.sessions.get(key)
             if not s or not s.flight_key:return
@@ -790,7 +797,9 @@ class BrowserPreviews:
             if durable_path is not None:
                 fd=os.open(durable_path,os.O_RDONLY|os.O_NOFOLLOW)
                 try:
-                    if background:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=True)
+                    if fragmented:
+                        data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=background,fragmented=True)
+                    elif background:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=True)
                     else:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
                 finally:os.close(fd)
             elif file_path is not None:

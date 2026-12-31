@@ -15,7 +15,7 @@ from fastapi import HTTPException
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 try:
     from .browser_previews import OpenPreview
-    from .media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES, PROXY_WINDOW
+    from .media_representations import PreviewCache, ProxyFailure, representation_key, fragment_mime, PROFILES, PROXY_WINDOW
 except ImportError:
     from browser_previews import OpenPreview
     from media_representations import PreviewCache, ProxyFailure, representation_key, PROFILES, PROXY_WINDOW
@@ -24,7 +24,8 @@ LEGACY_URI = "ui://blackbox/footage-browser.html"
 RECOVERY_URI = "ui://blackbox/footage-browser-recovery-1.html"
 PREVIOUS_URI = "ui://blackbox/footage-browser-proxy-2.html"
 QOE_URI = "ui://blackbox/footage-browser-qoe-1.html"
-URI = "ui://blackbox/footage-browser-playback-1.html"
+PLAYBACK_URI = "ui://blackbox/footage-browser-playback-1.html"
+URI = "ui://blackbox/footage-browser-windows-1.html"
 CACHE_URI = "ui://blackbox/footage-browser-cache-3.html"
 CHUNK = 196608  # 256 KiB encoded; divisible by three
 MAX_BYTES = 8 * 1024 * 1024
@@ -54,6 +55,7 @@ class Preview:
     failure_reason: str = ""
     qoe_id: str | None = None
     qoe_reported: bool = False
+    fragmented: bool = False
 
 class FootageBrowser:
     def __init__(self, runtime):
@@ -302,6 +304,45 @@ class FootageBrowser:
         finally:
             self.opening -= 1
 
+    async def open_window(self, asset, revision, position, background=False):
+        """Open a five-second fragment from durable bytes only; never acquire Photos."""
+        self.prune()
+        if not math.isfinite(position) or position < 0:
+            raise ValueError("Invalid window position")
+        if (len(self.sessions) + self.opening + 1) * MAX_BYTES > PREVIEW_BUDGET:
+            raise ValueError("Preview capacity reached")
+        self.opening += 1
+        try:
+            self.authorized(asset, revision)
+            broker = self.runtime().native.browser_previews
+            durable = await asyncio.to_thread(broker.durable.lookup, asset, revision) if broker.durable else None
+            if not durable:
+                raise ValueError("Durable representation unavailable")
+            duration = float(durable[1]["source_duration"])
+            start = math.floor(position / 5) * 5.0
+            if not 0 <= start < duration:
+                raise ValueError("Invalid window position")
+            end = min(start + 5, duration)
+            try:
+                view = await asyncio.to_thread(broker.open,
+                    OpenPreview(asset_id=asset, revision=revision, start=start, end=end, profile="standard"),
+                    interactive=True, max_bytes=MAX_BYTES, durable_window=True, background=background)
+            except HTTPException as exc:
+                raise ValueError("Durable window unavailable") from exc
+            try:
+                self.authorized(asset, revision)
+            except ValueError:
+                broker.remove(view["session_id"])
+                raise
+            key = secrets.token_urlsafe(32)
+            p = Preview(asset, revision, start, end, time.monotonic()+TTL, duration,
+                        photo=view["session_id"], created=time.monotonic(), profile="standard", fragmented=True)
+            self.sessions[key] = p
+            asyncio.get_running_loop().call_later(TTL, self.close, key)
+            return self.status(key)
+        finally:
+            self.opening -= 1
+
     async def _open(self, asset, revision, start, profile=None, qoe_id=None, cache_only=False):
         began=time.monotonic()
         item=self.authorized(asset,revision)
@@ -491,7 +532,16 @@ class FootageBrowser:
                     server_stages(store,p.qoe_id,p.asset,p.marks or {},p.profile or 'standard',
                                   'server' if 'cache_hit_ms' in (p.marks or {}) else 'miss',source)
                 except Exception:pass
-        return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
+        mime = "video/mp4"
+        if p.fragmented and state == "ready":
+            try:
+                broker = self.runtime().native.browser_previews
+                sample, _ = broker.read(broker.get(p.photo), 0, min(size, 65536))
+                mime = fragment_mime(sample)
+            except (ValueError, HTTPException, OSError):
+                state, reason = "unavailable", "invalid_fragment"
+        return {"session_id": key, "state": state, "size": size, "mime_type": mime,
+                "fragmented": p.fragmented,
                 "source_bytes": locals().get("source_bytes", 0), "preview_size": locals().get("preview_size", 0),
                 "cache_state": "durable" if durable else "server_cached" if cached or p.cache_key else "uncached",
                 "unavailable_reason": reason, "unavailable_details": admission, "phase": phase, "start_seconds": p.start,
@@ -584,6 +634,11 @@ def register(server, runtime):
     def footage_ui() -> str:
         return render_footage_widget()
 
+    @server.resource(PLAYBACK_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
+                     meta={"ui":{"prefersBorder":True}})
+    def playback_footage_ui() -> str:
+        return footage_ui()
+
     @server.resource(QOE_URI, name="BlackBox footage browser compatibility", mime_type="text/html;profile=mcp-app",
                      meta={"ui":{"prefersBorder":True}})
     def qoe_footage_ui() -> str:
@@ -639,6 +694,12 @@ def register(server, runtime):
         if qoe_session_id is not None and (len(qoe_session_id)!=32 or any(c not in '0123456789abcdef' for c in qoe_session_id)):
             raise ValueError('Invalid QoE session')
         return await browser.open(asset_id, revision, start, profile, qoe_session_id, cache_only)
+
+    @server.tool(name="footage_window_open", meta=app_only, annotations=read)
+    async def footage_window_open(asset_id: str, revision: str, position: float = 0,
+                                  background: bool = False) -> dict[str, object]:
+        """Open an independently decodable window from an authorized durable representation."""
+        return await browser.open_window(asset_id, revision, position, background)
 
     @server.tool(name="footage_preview_status", meta=app_only, annotations=read)
     async def footage_preview_status(session_id: str) -> dict[str, object]:

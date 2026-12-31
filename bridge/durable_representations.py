@@ -90,6 +90,39 @@ class DurableRepresentations:
             db.execute("""CREATE TABLE IF NOT EXISTS durable_policy(
                 id INTEGER PRIMARY KEY CHECK(id=1), discovery_cutoff INTEGER NOT NULL,
                 forward_enabled INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS durable_local_scan(
+                agent TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS durable_local_control(
+                id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0)""")
+            enabled=bool(self.root and os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")=="1")
+            prior=db.execute("SELECT enabled FROM durable_local_control WHERE id=1").fetchone()
+            if enabled and prior and not prior[0]:
+                db.execute("UPDATE durable_local_scan SET cursor=0")
+            db.execute("INSERT OR REPLACE INTO durable_local_control VALUES(1,?)",(int(enabled),))
+            db.execute("""CREATE TRIGGER IF NOT EXISTS durable_local_revision
+                AFTER UPDATE OF revision ON media_assets
+                WHEN OLD.revision!=NEW.revision AND NEW.source='apple_photos'
+                AND (SELECT enabled FROM durable_local_control WHERE id=1)=1
+                AND EXISTS (SELECT 1 FROM native_assets n WHERE n.asset_id=NEW.id
+                    AND json_extract(n.payload,'$.media_type')='video')
+                BEGIN
+                  INSERT OR IGNORE INTO durable_pilot(asset,revision,state,kind)
+                    VALUES(NEW.id,NEW.revision,'pending','local_queue');
+                END""")
+            # Inventory arriving behind the scan cursor is also eligible after
+            # the native agent has registered the current video revision.
+            for operation in ("INSERT","UPDATE OF payload"):
+                name="insert" if operation=="INSERT" else "update"
+                db.execute(f"""CREATE TRIGGER IF NOT EXISTS durable_local_native_{name}
+                    AFTER {operation} ON native_assets
+                    WHEN (SELECT enabled FROM durable_local_control WHERE id=1)=1
+                    AND json_extract(NEW.payload,'$.media_type')='video'
+                    BEGIN
+                      INSERT OR IGNORE INTO durable_pilot(asset,revision,state,kind)
+                        SELECT a.id,a.revision,'pending','local_queue' FROM media_assets a
+                        WHERE a.id=NEW.asset_id AND a.source='apple_photos'
+                        AND a.revision=json_extract(NEW.payload,'$.revision');
+                    END""")
             if self.root:
                 db.execute("""INSERT OR IGNORE INTO durable_policy
                     SELECT 1,coalesce(max(rowid),0),0 FROM media_assets""")
@@ -212,23 +245,72 @@ class DurableRepresentations:
                 if queued>=remaining:break
             return {"queued":queued,"remaining":remaining-queued}
 
-    def claim(self,agent):
+    def queue_next_local(self,agent):
+        """Advance a bounded cursor; the native worker must still prove locality.
+
+        This opt-in queue uses the existing network-disabled durable claim.
+        It never reserves source retrieval capacity or retries failed assets.
+        """
+        if not self.root or os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")!="1":return 0
+        if self.usage()["available_bytes"]<MAX_ITEM:return 0
+        with self.lock,self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT enabled FROM durable_local_control WHERE id=1").fetchone()[0]:return 0
+            db.execute("INSERT OR IGNORE INTO durable_local_scan VALUES(?,0)",(agent,))
+            cursor=db.execute("SELECT cursor FROM durable_local_scan WHERE agent=?",(agent,)).fetchone()[0]
+            rows=db.execute("""SELECT a.rowid,a.id,a.revision FROM media_assets a
+                JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=?
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                LEFT JOIN asset_scopes s ON s.asset_id=a.id
+                WHERE a.rowid>? AND a.source='apple_photos'
+                AND json_extract(n.payload,'$.media_type')='video'
+                AND json_extract(n.payload,'$.revision')=a.revision
+                AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+                ORDER BY a.rowid LIMIT 64""",(agent,cursor)).fetchall()
+            for rowid,asset,rev in rows:
+                db.execute("UPDATE durable_local_scan SET cursor=? WHERE agent=?",(rowid,agent))
+                if db.execute("SELECT 1 FROM durable_pilot WHERE asset=? AND revision=?",(asset,rev)).fetchone():
+                    continue
+                if self.lookup(asset,rev):continue
+                db.execute("""INSERT OR IGNORE INTO durable_pilot(asset,revision,state,agent,kind)
+                              VALUES(?,?,'pending',?,'local_queue')""",(asset,rev,agent))
+                return 1
+        return 0
+
+    def claim(self,agent,*,scan_local=True):
         self.reap()
         if not self.root:return None
         with self.lock,self.r.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE durable_pilot SET state='expired' WHERE state='claimed' AND expires<=?",(time.time(),))
-            rows=db.execute("SELECT asset,revision FROM durable_pilot WHERE state='pending' LIMIT 3").fetchall()
-            for asset,rev in rows:
+            rows=db.execute("""SELECT p.asset,p.revision,p.kind FROM durable_pilot p
+                JOIN native_assets n ON n.asset_id=p.asset AND n.agent_id=?
+                WHERE p.state='pending' AND (p.agent IS NULL OR p.agent=?)
+                AND json_extract(n.payload,'$.revision')=p.revision
+                AND (p.kind!='local_queue' OR (?=1
+                  AND (SELECT enabled FROM durable_local_control WHERE id=1)=1 AND NOT EXISTS (
+                    SELECT 1 FROM asset_scopes s WHERE s.asset_id=p.asset
+                    AND s.visibility NOT IN ('personal','commercial_candidate'))))
+                ORDER BY CASE WHEN p.kind='local_queue' THEN 1 ELSE 0 END,p.rowid LIMIT 3""",
+                (agent,agent,int(os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")=="1"))).fetchall()
+            for asset,rev,kind in rows:
                 if not self.current(asset,rev,agent):continue
+                if kind=="local_queue" and (os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")!="1" or
+                        not self.r.native.retrieval.can_access(asset,"personal_mcp")):continue
+                if kind=="local_queue" and self.lookup(asset,rev):
+                    db.execute("UPDATE durable_pilot SET state='complete' WHERE asset=? AND revision=?",(asset,rev))
+                    continue
                 row=db.execute("""SELECT n.local_id,json_extract(n.payload,'$.duration') FROM native_assets n
                                   WHERE n.asset_id=? AND n.agent_id=?""",(asset,agent)).fetchone()
                 if not row or not isinstance(row[1],(float,int)) or not math.isfinite(row[1]) or row[1]<=0:continue
-                token=secrets.token_hex(24);expires=time.time()+LEASE_SECONDS
+                token=secrets.token_hex(24)
+                expires=time.time()+LEASE_SECONDS
                 db.execute("UPDATE durable_pilot SET state='claimed',agent=?,token=?,expires=? WHERE asset=? AND revision=?",
                            (agent,token,expires,asset,rev))
                 return {"token":token,"local_identifier":row[0],"revision":rev,"duration":row[1],
                         "max_bytes":MAX_ITEM,"network_allowed":False}
+        if scan_local and self.queue_next_local(agent):
+            return self.claim(agent,scan_local=False)
         return None
 
     def indexed_source(self,agent,key):
@@ -256,7 +338,7 @@ class DurableRepresentations:
         with self.lock,self.r.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT state,kind FROM durable_pilot WHERE asset=? AND revision=?",(asset,rev)).fetchone()
-            if row and row[1]=='local':return None  # local pilot must use network-disabled worker
+            if row and row[1] in ('local','local_queue'):return None  # local pilot must use network-disabled worker
             if not self.current(asset,rev,agent):return None
             token=secrets.token_hex(24)
             if not row:
@@ -276,9 +358,11 @@ class DurableRepresentations:
 
     def grant(self,agent,token):
         with self.r.db() as db:
-            row=db.execute("""SELECT asset,revision,source_job FROM durable_pilot WHERE token=? AND agent=?
+            row=db.execute("""SELECT asset,revision,source_job,kind FROM durable_pilot WHERE token=? AND agent=?
                               AND state='claimed' AND expires>?""",(token,agent,time.time())).fetchone()
         if not row or not self.current(row[0],row[1],agent):raise HTTPException(410,"Pilot grant expired or revoked")
+        if row[3]=="local_queue" and not self.r.native.retrieval.can_access(row[0],"personal_mcp"):
+            raise HTTPException(410,"Local preparation access revoked")
         if row[2]:
             context=self.indexed_source(agent,row[2])
             if not context or context[:2]!=(row[0],row[1]):
@@ -447,6 +531,16 @@ def install(app,native,require_auth):
             raise HTTPException(404,"Durable representation unavailable")
         broker=native.browser_previews
         return {"scheduled":broker.schedule_durable_prefix(body.asset_id,body.revision)}
+    @app.get("/api/media/durable/local-status")
+    def local_status(req:Request):
+        require_auth(req)
+        with native.r.db() as db:
+            counts=dict(db.execute("""SELECT state,count(*) FROM durable_pilot
+                WHERE kind='local_queue' GROUP BY state"""))
+            scans=db.execute("SELECT count(*) FROM durable_local_scan").fetchone()[0]
+        return {"enabled":os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")=="1",
+                "network_allowed":False,"queue_states":counts,"scan_agents":scans,
+                "storage":store.usage()}
     @app.post("/api/media/durable/local-pilot")
     def local_pilot(req:Request,body:dict):
         require_auth(req)

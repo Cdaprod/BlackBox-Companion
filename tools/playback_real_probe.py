@@ -193,6 +193,67 @@ async def probe(catalog, root, samples):
         broker.cache.close()
 
 
+async def probe_windows(catalog, root):
+    """Decode two adjacent durable windows through the real MCP adapter."""
+    retrieval = Retrieval.__new__(Retrieval)
+    retrieval.r = catalog
+    native = SimpleNamespace(retrieval=retrieval)
+    catalog.native = native
+    broker = BrowserPreviews(catalog, native)
+    native.browser_previews = broker
+    durable = DurableRepresentations.__new__(DurableRepresentations)
+    durable.r, durable.root = catalog, Path(root)
+    durable.lock, durable.verified = threading.RLock(), {}
+    broker.durable = durable
+    try:
+        selected = None
+        with os.scandir(root) as entries:
+            for _, entry in zip(range(1000), entries):
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                try:
+                    meta = json.loads((Path(entry.path) / "manifest.json").read_text())
+                    asset, rev = meta["asset"], meta["revision"]
+                    if (meta["source_duration"] > 5 and retrieval.can_access(asset, "personal_mcp")
+                            and durable.lookup(asset, rev)):
+                        selected = asset, rev
+                        break
+                except (OSError, ValueError, KeyError):
+                    continue
+        if not selected:
+            return {"eligible_assets_sampled": 0}
+        browser = FootageBrowser(lambda: catalog)
+        timings, sizes, codecs = [], [], []
+        for position in (0, 5, 0):
+            began = time.perf_counter()
+            result = await browser.open_window(*selected, position)
+            key = result["session_id"]
+            try:
+                deadline = time.monotonic()+45
+                while result["state"] not in ("ready", "unavailable") and time.monotonic()<deadline:
+                    await asyncio.sleep(.05)
+                    result = browser.status(key)
+                if result["state"]!="ready":
+                    raise ValueError("Durable window unavailable")
+                data = b"".join(browser.chunk(key, offset)[1] for offset in range(0, result["size"], CHUNK))
+                proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", "pipe:0",
+                    "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1"],
+                    input=data, capture_output=True, timeout=20, check=True)
+                if not proc.stdout:
+                    raise ValueError("No decoded frame")
+                timings.append(round((time.perf_counter()-began)*1000, 2))
+                sizes.append(len(data))
+                codecs.append(result["mime_type"])
+            finally:
+                browser.close(key)
+        return {"eligible_assets_sampled": 1, "windows_decoded": 3,
+                "intent_to_decoded_ms": timings, "window_bytes": sizes,
+                "matching_codecs": len(set(codecs))==1, "source_acquisition_requested": False,
+                "scope": "isolated real durable bytes; no presented frame"}
+    finally:
+        broker.cache.close()
+
+
 async def probe_prefix(catalog, root, window):
     """Exercise one real durable prefix in the isolated candidate cache."""
     # A shorter test window can exercise the same encoder on a short source.
@@ -269,6 +330,7 @@ def main():
     parser.add_argument("--catalog", required=True)
     parser.add_argument("--durable-root", required=True)
     parser.add_argument("--samples", type=int, default=3)
+    parser.add_argument("--windows", action="store_true", help="Decode adjacent durable MCP windows")
     parser.add_argument("--prepare-prefix", action="store_true",
                         help="Prepare and decode one long durable asset in the isolated cache")
     parser.add_argument("--prefix-test-seconds", type=int, default=20,
@@ -281,7 +343,8 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         catalog = ReadOnlyCatalog(args.catalog, scratch)
         result = {"inventory": inventory(catalog, args.durable_root),
-                  "playback": asyncio.run(probe_prefix(catalog, args.durable_root, args.prefix_test_seconds) if args.prepare_prefix
+                  "playback": asyncio.run(probe_windows(catalog, args.durable_root) if args.windows else
+                                          probe_prefix(catalog, args.durable_root, args.prefix_test_seconds) if args.prepare_prefix
                                           else probe(catalog, args.durable_root, args.samples))}
         usage = resource.getrusage(resource.RUSAGE_SELF)
         children = resource.getrusage(resource.RUSAGE_CHILDREN)

@@ -461,7 +461,7 @@ function release(){
   if(playbackPrepKey){playbackPrep.finish(playbackPrepKey.key,playbackPrepKey.intent);playbackPrepKey=null}
   activeQoE?.finish('cancelled','cancelled','switch');activeQoE=null;
   ++playback;const k=session;session=null;transferBusy=false;
-  if(video){const v=video;video=null;v.onerror=v.onended=v.ontimeupdate=v.onloadedmetadata=v.onplay=v.onpause=v.oncanplay=v.onplaying=null;
+  if(video){const v=video;video=null;v._windowPlayback?.dispose();v.onerror=v.onended=v.ontimeupdate=v.onloadedmetadata=v.onplay=v.onpause=v.oncanplay=v.onplaying=null;
     v._qoe?.controller.abort();v._qoe?.qoe?.finish('cancelled','cancelled','switch');
     v.pause();v.removeAttribute('src');v.load();v.remove()}
   $('replay').hidden=true;traceId=null;state('idle');pump();return closeSession(k);
@@ -597,7 +597,162 @@ function replay(){
   v.currentTime=0;v.play().then(()=>diagnostic('replay',performance.now()-t,stats,id)).catch(()=>{});
   $('replay').hidden=true;
 }
-async function play(item,start,position=0){
+
+/* Progressive windows use the same authorized MCP chunk transport. Each
+   fragment carries its own initialization segment; timestamps are placed on
+   the source timeline. Unsupported hosts retain the bounded preview path. */
+class DurableWindowPlayer {
+  constructor(element,item,g,onFailure) {
+    this.v=element;this.item=item;this.g=g;this.onFailure=onFailure;
+    this.epoch=0;this.dead=false;this.busy=false;this.mime=null;this.sb=null;
+    this.windowTimes=[];this.lookahead=2;
+    this.ms=new MediaSource();this.url=URL.createObjectURL(this.ms);
+    this.v.src=this.url;
+  }
+  alive(e=this.epoch){return !this.dead&&e===this.epoch&&video===this.v&&playback===this.g}
+  wait(target,event,ms=15000){
+    return new Promise((resolve,reject)=>{
+      const done=()=>{clearTimeout(timer);target.removeEventListener(event,ok);target.removeEventListener('error',bad)};
+      const ok=()=>{done();resolve()},bad=()=>{done();reject(Error('Media buffer failed'))};
+      const timer=setTimeout(bad,ms);
+      target.addEventListener(event,ok,{once:true});target.addEventListener('error',bad,{once:true});
+    })
+  }
+  async fetchWindow(pos,background,e){
+    let id=null;
+    try {
+      let p=await call('footage_window_open',{asset_id:this.item.asset_id,revision:this.item.revision,
+        position:pos,background},15000);id=p.session_id;
+      const until=performance.now()+65000;
+      while(this.alive(e)&&p.state!=='ready'&&p.state!=='unavailable'&&performance.now()<until){
+        await new Promise(r=>setTimeout(r,200));
+        if(!this.alive(e))throw Error('Superseded');
+        p=await call('footage_preview_status',{session_id:id},10000)
+      }
+      if(!this.alive(e)||p.state!=='ready'||!p.fragmented||!Number.isSafeInteger(p.size)||p.size<=0||p.size>8388608)
+        throw Error('Window unavailable');
+      if(!MediaSource.isTypeSupported(p.mime_type))throw Error('Unsupported window codec');
+      const bytes=new Uint8Array(p.size);
+      for(let off=0;off<p.size;off+=196608){
+        if(!this.alive(e))throw Error('Superseded');
+        const part=await call('footage_preview_chunk',{session_id:id,offset:off},15000);
+        const n=Math.min(196608,p.size-off);
+        if(part.offset!==off||part.size!==p.size||!part.media||part.media.length!==4*Math.ceil(n/3))
+          throw Error('Invalid window transfer');
+        const raw=atob(part.media);
+        if(raw.length!==n)throw Error('Invalid window size');
+        for(let j=0;j<n;j++)bytes[off+j]=raw.charCodeAt(j)
+      }
+      return {p,bytes}
+    } finally {if(id)void closeSession(id)}
+  }
+  covers(t){
+    if(!this.sb)return false;
+    const b=this.sb.buffered;
+    for(let i=0;i<b.length;i++)if(b.start(i)<=t+.08&&b.end(i)>t+.08)return true;
+    return false
+  }
+  async mutate(action){
+    const done=this.wait(this.sb,'updateend');
+    try{action()}catch(err){
+      // SourceBuffer can reject synchronously (quota or invalid state).
+      void done.catch(()=>{});throw err
+    }
+    await done
+  }
+  async appendAt(pos,background,e){
+    const began=performance.now();
+    const {p,bytes}=await this.fetchWindow(pos,background,e);
+    if(!this.alive(e))return;
+    if(!this.sb){
+      this.mime=p.mime_type;
+      if(this.ms.readyState!=='open')throw Error('Media source closed');
+      this.sb=this.ms.addSourceBuffer(this.mime);
+      this.ms.duration=p.duration_seconds;
+    }else if(this.mime!==p.mime_type)throw Error('Window codec changed');
+    const sb=this.sb;
+    if(sb.updating)await this.wait(sb,'updateend');
+    if(!this.alive(e))return;
+    sb.timestampOffset=p.start_seconds;
+    await this.mutate(()=>sb.appendBuffer(bytes));
+    if(!this.alive(e))return;
+    this.duration=p.duration_seconds;
+    this.windowTimes.push(performance.now()-began);
+    if(this.windowTimes.length>8)this.windowTimes.shift();
+    // Bound lookahead even when observed preparation becomes slow.
+    const tail=Math.max(...this.windowTimes,0);
+    const rate=Math.max(1,Math.abs(this.v.playbackRate||1));
+    const wanted=Math.min(4,Math.max(1,Math.ceil((tail+1000)*rate/5000)));
+    this.lookahead=wanted>this.lookahead?wanted:
+      Math.max(wanted,this.lookahead-1);
+    if(!this.started)return;
+    // Remove whole windows only: cutting a window at an arbitrary time
+    // can leave its start buffered while its tail is no longer playable.
+    const anchor=this.v.currentTime,before=Math.max(0,Math.floor((anchor-5)/5)*5),
+      after=Math.ceil(anchor/5)*5+5*this.lookahead;
+    if(before>0&&sb.buffered.length&&sb.buffered.start(0)<before)
+      await this.mutate(()=>sb.remove(0,before));
+    if(sb.buffered.length&&sb.buffered.end(sb.buffered.length-1)>after)
+      await this.mutate(()=>sb.remove(after,Infinity));
+    if(p.end_seconds>=p.duration_seconds-.001&&this.ms.readyState==='open'&&!sb.updating)
+      this.ms.endOfStream();
+  }
+  async start(position){
+    if(this.ms.readyState!=='open')await this.wait(this.ms,'sourceopen');
+    if(!this.alive())return;
+    const e=this.epoch;
+    await this.appendAt(position,false,e);
+    if(!this.alive(e))return;
+    this.v.currentTime=position;this.started=true;
+    this.failures=new Map();
+    this.v.addEventListener('timeupdate',this.tick=()=>this.schedule());
+    this.v.addEventListener('waiting',this.waiting=()=>this.schedule());
+    this.v.addEventListener('stalled',this.waiting);
+    this.v.addEventListener('seeking',this.seek=()=>{
+      ++this.epoch;clearTimeout(this.retryTimer);this.failures.clear();this.schedule()
+    });
+    this.schedule()
+  }
+  schedule(){
+    if(!this.alive()||this.busy||!this.sb||!Number.isFinite(this.duration))return;
+    const t=this.v.currentTime,e=this.epoch,base=Math.floor(t/5)*5;
+    const candidates=Array.from({length:this.lookahead+1},(_,i)=>base+5*i)
+      .filter(x=>x<this.duration);
+    const next=candidates.find(x=>{
+      const end=Math.min(x+5,this.duration),pad=Math.min(.15,(end-x)/2);
+      return !this.covers(x+pad)||!this.covers(end-pad)
+    });
+    if(next===undefined)return;
+    const failed=this.failures.get(next)||0;
+    if(failed>=3&&next!==base)return;
+    if(failed>=3){this.onFailure(Error('Window preparation failed'));return}
+    this.busy=true;
+    let success=false;
+    this.appendAt(next,next!==base,e).then(()=>{
+      if(this.alive(e)){this.failures.delete(next);success=true}
+    }).catch(err=>{
+      if(!this.alive(e))return;
+      const count=failed+1;this.failures.set(next,count);
+      if(count>=3&&next===base){this.onFailure(err);return}
+      if(count<3){
+        clearTimeout(this.retryTimer);
+        this.retryTimer=setTimeout(()=>this.schedule(),300*2**(count-1))
+      }
+    }).finally(()=>{
+      this.busy=false;
+      if(this.alive()&&(success||this.epoch!==e))this.schedule()
+    })
+  }
+  dispose(){
+    this.dead=true;++this.epoch;clearTimeout(this.retryTimer);
+    if(this.waiting){this.v.removeEventListener('waiting',this.waiting);this.v.removeEventListener('stalled',this.waiting)}
+    if(this.tick)this.v.removeEventListener('timeupdate',this.tick);
+    if(this.seek)this.v.removeEventListener('seeking',this.seek);
+    URL.revokeObjectURL(this.url)
+  }
+}
+
+async function play(item,start,position=0,allowWindows=true){
   if(video&&selected===item&&preparedStart===start){replay();return}
   stopChecks();release();const g=playback,began=performance.now();let key=null;
   const qoe=window.BlackBoxQoE?.begin({asset:item.asset_id,platform:'mcp',profile:quality,build:'unknown',widget:widgetRevision,
@@ -609,6 +764,27 @@ async function play(item,start,position=0){
   const busy=(n,t)=>state(n,t,{label:'Cancel',run:cancel});
   busy('resolving_source','Resolving source…');
   try{
+    if(allowWindows&&quality==='standard'&&item.availability?.preview==='durable'&&
+       Number(item.duration_seconds)>20&&typeof MediaSource!=='undefined'&&typeof URL.createObjectURL==='function'){
+      const v=document.createElement('video');video=v;v.controls=true;v.playsInline=true;v.preload='auto';
+      v.setAttribute('aria-label','Video of '+title(item.filename));$('stage').append(v);
+      preparedStart=start;preparedEnd=Number(item.duration_seconds);
+      const fallback=()=>{if(g===playback&&!disposed){const at=v.currentTime||start;
+        release();state('failed','Continuous playback could not continue.',
+          {label:'Play preview',run:()=>play(item,Math.max(0,at),0,false)})}};
+      const wp=new DurableWindowPlayer(v,item,g,fallback);v._windowPlayback=wp;
+      const ctl=new AbortController();v._qoe={qoe,controller:ctl};qoe?.bind(v,ctl.signal);
+      v.onplay=()=>state('playing');v.onpause=()=>{if(!v.ended)state('paused')};
+      v.ontimeupdate=()=>{if(Math.abs(v.currentTime-(resume?.position_seconds||0))>=5)remember(v.currentTime)};
+      v.onended=()=>{remember(0);state('ready');$('replay').hidden=false};
+      v.onerror=fallback;
+      let first=false;const frame=()=>{if(!first){first=true;diagnostic('first_frame',performance.now()-began,{bytes:0,latencies:[],assembly:0},null)}};
+      if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(frame);else v.onplaying=()=>{state('playing');frame()};
+      try{await wp.start(Math.max(0,start+position))}
+      catch(e){if(g===playback&&!disposed){release();return play(item,start,position,false)}return}
+      if(g!==playback||disposed)return;
+      state('ready');v.play().catch(()=>{if(g===playback)state('ready')});return
+    }
     let p,uri,stats;const cacheKey=previewKey(item,start),intent=playbackPrep.begin(cacheKey);playbackPrepKey={key:cacheKey,intent};
     const lease=await playbackPrep.promote(cacheKey,intent);
     if(g!==playback||disposed){lease?.release();return}
