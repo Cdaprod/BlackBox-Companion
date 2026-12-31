@@ -1,0 +1,150 @@
+import json
+import os
+import subprocess
+import time
+
+import pytest
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+from bridge.browser_previews import install as install_previews
+from bridge.durable_representations import DurableRepresentations, CHUNK, identity
+from test_acquisition_policy import setup
+from test_native_agents import native
+
+
+@pytest.fixture
+def pilot(native,tmp_path):
+    policy,agent,asset=setup(native)
+    root=tmp_path/'durable';root.mkdir(mode=0o700)
+    store=DurableRepresentations(native.r,root)
+    return store,agent,asset,root
+
+
+@pytest.fixture
+def movie(tmp_path):
+    path=tmp_path/'fixture.mp4'
+    subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
+                    'testsrc2=size=160x90:rate=12','-t','10','-c:v','libx264',
+                    '-pix_fmt','yuv420p','-movflags','+faststart',str(path)],check=True)
+    return path.read_bytes()
+
+
+def publish(store,agent,asset,data):
+    assert store.nominate(asset,'r1')['state']=='pending'
+    job=store.claim(agent);assert job['network_allowed'] is False
+    token=job['token']
+    store.prepare(agent,token)
+    assert store.start(agent,token,len(data))['offset']==0
+    for offset in range(0,len(data),CHUNK):
+        assert store.chunk(agent,token,offset,data[offset:offset+CHUNK])==min(offset+CHUNK,len(data))
+    assert store.finish(agent,token)['complete']
+    store.release_buffer(agent,token)
+    return token
+
+
+def test_persist_restart_decode_range_and_no_source_acquisition(native,pilot,movie,monkeypatch):
+    store,agent,asset,root=pilot
+    publish(store,agent,asset,movie)
+    restored=DurableRepresentations(native.r,root)
+    assert restored.lookup(asset,'r1')[1]['size']==len(movie)
+    assert restored.lookup(asset,'other') is None
+    with native.r.db() as db:
+        before=db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]
+    monkeypatch.setenv('BLACKBOX_DURABLE_DIR',str(root))
+    app=FastAPI()
+    def auth(req):
+        if req.headers.get('x-owner')!='yes':raise HTTPException(401)
+    install_previews(app,native,auth)
+    with TestClient(app) as client:
+        body={'asset_id':asset,'revision':'r1','start':0.,'profile':'standard'}
+        assert client.post('/api/media/browser-previews',json=body).status_code==401
+        response=client.post('/api/media/browser-previews',headers={'x-owner':'yes'},json=body)
+        assert response.status_code==200,response.text
+        state=response.json();assert state['durable_full'] and state['state']=='ready'
+        url=state['url']
+        assert client.get(url).status_code==401
+        response=client.get(url,headers={'x-owner':'yes','range':'bytes=0-31'})
+        assert response.status_code==206 and response.content==movie[:32]
+        full=client.get(url,headers={'x-owner':'yes'});assert full.content==movie
+        subprocess.run(['ffmpeg','-nostdin','-v','error','-i','pipe:0','-frames:v','1',
+                        '-f','null','-'],input=full.content,check=True)
+        client.delete('/api/media/browser-previews/'+state['session_id'],headers={'x-owner':'yes'})
+        # MCP/native-style bounded representations are derived from the durable source.
+        result=native.browser_previews.open(
+            __import__('bridge.browser_previews',fromlist=['OpenPreview']).OpenPreview(
+                asset_id=asset,revision='r1',start=2.,end=4.,profile='standard'),interactive=True)
+        for _ in range(200):
+            state=native.browser_previews.get(result['session_id'])
+            if state.state!='preparing_proxy':break
+            time.sleep(.05)
+        assert state.state=='ready' and state.acquisition is None
+        assert state.phase_times['source_acquisition_avoided_ms']==0
+        native.browser_previews.remove(result['session_id'])
+        native.retrieval.set_scope(asset,'private')
+        with pytest.raises(HTTPException):
+            from bridge.mcp_footage import FootageBrowser
+            try:FootageBrowser(lambda:native.r).authorized(asset,'r1')
+            except ValueError:raise HTTPException(403)
+    native.browser_previews.cache.close()
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==before
+
+
+def test_capacity_corruption_recovery_and_explicit_delete(native,pilot,movie):
+    store,agent,asset,root=pilot
+    store.ceiling=10
+    store.nominate(asset,'r1');token=store.claim(agent)['token']
+    with pytest.raises(HTTPException) as e:store.prepare(agent,token)
+    assert e.value.status_code==507
+    store.ceiling=20*1024**3
+    store.prepare(agent,token);store.start(agent,token,len(movie));store.chunk(agent,token,0,movie[:20])
+    restored=DurableRepresentations(native.r,root)
+    assert not list(root.glob('.work-*'))
+    assert restored.claim(agent) is None
+    restored.release_buffer(agent,token)
+    restored.nominate(asset,'r1');token=restored.claim(agent)['token']
+    restored.prepare(agent,token);restored.start(agent,token,30);restored.chunk(agent,token,0,b'x'*30)
+    with pytest.raises(HTTPException):restored.finish(agent,token)
+    assert not restored.lookup(asset,'r1') and not list(root.glob('.work-*'))
+    restored.release_buffer(agent,token)
+    publish(restored,agent,asset,movie)
+    path=restored.lookup(asset,'r1')[0]
+    with path.open('r+b') as f:f.seek(20);f.write(b'broken')
+    assert restored.lookup(asset,'r1') is None
+    assert restored.delete(asset,'r1')['deleted']
+    assert not (root/identity(asset,'r1')).exists()
+
+
+def test_grant_owner_revision_and_pilot_bound(native,pilot):
+    store,agent,asset,root=pilot
+    store.nominate(asset,'r1');token=store.claim(agent)['token']
+    with pytest.raises(HTTPException):store.start('other-agent',token,100)
+    with native.r.db() as db:db.execute('UPDATE media_assets SET revision=? WHERE id=?',('r2',asset))
+    with pytest.raises(HTTPException):store.start(agent,token,100)
+    assert store.lookup(asset,'r1') is None
+
+
+def test_forward_only_after_pilot_and_discovery_watermark(native,pilot,movie):
+    from bridge.browser_previews import BrowserPreviews
+    store,agent,asset,root=pilot
+    native.browser_previews=BrowserPreviews(native.r,native)
+    new='b'*64
+    with native.r.db() as db:
+        db.execute("""INSERT INTO media_assets(id,source,locator,filename,revision,size)
+                      VALUES(?,'apple_photos','new-local','new.mov','r1',1)""",(new,))
+        original=db.execute('SELECT payload FROM native_assets WHERE asset_id=? AND agent_id=?',(asset,agent)).fetchone()[0]
+        meta=json.loads(original);meta['local_identifier']='new-local'
+        db.execute('INSERT INTO native_assets VALUES(?,?,?,?)',(new,agent,'new-local',json.dumps(meta)))
+        payload={'asset_id':new,'revision':'r1','duration':10.,'local_identifier':'new-local',
+                 'purpose':'perception','sampling':{'network_access':False}}
+        db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('new-job',new,'r1','completed',time.time(),None,None))
+        db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',('new-job',agent,json.dumps(payload),time.time()+180))
+    assert store.indexed_source(agent,'new-job')==(new,'r1',10.)
+    assert store.claim_indexed(agent,new,'r1','new-job') is None
+    publish(store,agent,asset,movie)
+    token=store.claim_indexed(agent,new,'r1','new-job')
+    assert token and store.grant(agent,token)==(new,'r1')
+    with native.r.db() as db:
+        db.execute("UPDATE media_analysis SET state='cancelled' WHERE key='new-job'")
+    with pytest.raises(HTTPException):store.grant(agent,token)
+    native.browser_previews.cache.close()

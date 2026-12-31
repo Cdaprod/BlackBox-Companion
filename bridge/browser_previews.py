@@ -111,6 +111,8 @@ class Session:
     source_bytes:int=0
     preview_size:int=0
     profile:str|None=None
+    durable_path:object=None
+    full_durable:bool=False
     file_stamp:str|None=None
     file_path:object=None
     cache_key:tuple|None=None
@@ -139,6 +141,7 @@ class BrowserPreviews:
         self.resolving_files={}
         self.resolution_slots=threading.BoundedSemaphore(2)
         self.flights={}
+        self.durable=None
     def observe(self,asset,revision,state):
         if state not in ('local','cloud','unknown','unavailable'):return
         with self.lock:
@@ -161,8 +164,12 @@ class BrowserPreviews:
             preparing=any(s.asset_id==asset and s.revision==revision and s.start==start
                           and s.profile=='standard' and s.state not in ('ready','unavailable')
                           for s in self.sessions.values())
-            preview='server_cached' if ready else 'generating' if preparing else 'uncached'
-            state=('proxy_ready' if ready else 'preparing' if preparing else
+            durable=self.durable.lookup(asset,revision) if self.durable else None
+            if durable:
+                window={'start':0,'end':durable[1]['source_duration'],
+                        'source_duration':durable[1]['source_duration'],'complete_source':True}
+            preview='durable' if durable else 'server_cached' if ready else 'generating' if preparing else 'uncached'
+            state=('proxy_ready' if durable or ready else 'preparing' if preparing else
                    {'local':'local_source','cloud':'icloud_required','unavailable':'temporarily_unavailable'}.get(source,'unknown'))
             return {'source':source,'observed_at':row[1] if row and source!='unknown' else None,
                     'preview':preview,'playback_state':state,'cached_window':window}
@@ -222,6 +229,8 @@ class BrowserPreviews:
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
+        if s.durable_path and (not self.durable or not self.durable.lookup(s.asset_id,s.revision)):
+            self.remove(key);raise HTTPException(410,'Durable representation unavailable')
         valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id,online=not (s.cache_key or s.from_cached_source or s.state in ('waiting_indexed','waiting_shared')))
         if (s.interactive and not s.web_approval and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not valid_source:
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
@@ -443,7 +452,7 @@ class BrowserPreviews:
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
                 'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason,'admission':s.admission,'profile':s.profile,
-                'preview_bytes':self.size(s) if s.state=='ready' else 0,'cache_state':'server_cached' if s.cache_key else 'uncached',
+                'durable_full':s.full_durable,'durable_duration':s.duration if s.full_durable else None,'preview_bytes':self.size(s) if s.state=='ready' else 0,'cache_state':'durable' if s.durable_path else 'server_cached' if s.cache_key else 'uncached',
                 'timings_ms':{**s.phase_times,**s.timings_ms}}
     def open(self,b,*,local_only=False,interactive=False,web_approval=False,native_agent=None,max_bytes=MAX_BYTES):
         began=time.monotonic()
@@ -470,11 +479,27 @@ class BrowserPreviews:
             cached_raw=None
             if s.profile:
                 ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
-                hit=self.cache.acquire(ck)
-                if hit:
+                durable=self.durable.lookup(s.asset_id,s.revision) if self.durable else None
+                full=bool(durable and web_approval and not interactive and native_agent is None
+                          and b.start==0 and (b.end is None or b.end>=duration-.001) and b.profile=='standard')
+                hit=None if full else self.cache.acquire(ck)
+                if full:
+                    s.durable_path=durable[0];s.from_cached_source=True;s.full_durable=True
+                    s.state=s.phase='ready';s.ready_size=durable[1]['size']
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                elif hit:
                     s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready'
                     s.phase_times['cache_hit_ms']=0
                     s.phase_times['source_acquisition_avoided_ms']=0
+                elif durable:
+                    s.durable_path=durable[0];s.from_cached_source=True
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                    if b.cache_only:
+                        raise HTTPException(409,'Preview is not cached')
+                    elif ck in self.flights:
+                        s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
+                    else:
+                        s.flight_key=ck;self.flights[ck]=key;s.state='preparing_proxy';s.phase='preparing_preview'
                 elif b.cache_only:
                     raise HTTPException(409,'Preview is not cached')
                 elif ck in self.flights:
@@ -499,7 +524,10 @@ class BrowserPreviews:
                 with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
-            if s.state=='preparing_proxy' and s.from_cached_source:
+            if s.state=='preparing_proxy' and s.durable_path:
+                threading.Thread(target=self.prepare_proxy,args=(key,None),
+                                 kwargs={'durable_path':s.durable_path},daemon=True).start()
+            elif s.state=='preparing_proxy' and s.from_cached_source:
                 threading.Thread(target=self.prepare_proxy,args=(key,cached_raw),
                                  kwargs={'raw_start':s.start},daemon=True).start()
             return self.view(s)
@@ -668,11 +696,12 @@ class BrowserPreviews:
                 return {'state':s.state,'offset':size}
             return {'state':s.state,'offset':len(s.data)}
     def size(self,s):
+        if s.full_durable:return s.ready_size
         return s.ready_size if s.cache_key else len(s.data)
     def read(self,s,offset,length):
         if s.cache_key:return self.cache.read_range(s.cache_key,offset,length)
         return bytes(s.data[offset:offset+length]),len(s.data)
-    def prepare_proxy(self,key,raw,file_path=None,raw_start=0):
+    def prepare_proxy(self,key,raw,file_path=None,raw_start=0,durable_path=None):
         with self.lock:
             s=self.sessions.get(key)
             if not s or not s.flight_key:return
@@ -681,7 +710,11 @@ class BrowserPreviews:
         def timing(stage,ms):
             with self.lock:s.timings_ms[stage]=ms
         try:
-            if file_path is not None:
+            if durable_path is not None:
+                fd=os.open(durable_path,os.O_RDONLY|os.O_NOFOLLOW)
+                try:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
+                finally:os.close(fd)
+            elif file_path is not None:
                 with self.verified_file(file_path,s.file_stamp) as fd:
                     data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
             else:data=self.encoder.encode(raw,profile,raw_start,duration,cancel,timing)
@@ -787,6 +820,11 @@ class BrowserPreviews:
         with self.lock:
             s=self.get(key)
             if s.state!='ready':raise HTTPException(409,'Preview not ready')
+            if s.full_durable:
+                from fastapi.responses import FileResponse
+                found=self.durable.lookup(s.asset_id,s.revision)
+                if not found:raise HTTPException(410,'Durable representation unavailable')
+                return FileResponse(found[0],media_type='video/mp4',headers=HEADERS)
             length=self.size(s);lo=0;hi=length-1;status=200
             headers={**HEADERS,'Accept-Ranges':'bytes'}
             r=req.headers.get('range')
@@ -815,6 +853,10 @@ class BrowserPreviews:
 def install(app,native,require_auth):
     broker=BrowserPreviews(native.r,native)
     native.browser_previews=broker
+    try:from .durable_representations import install as install_durable
+    except ImportError:from durable_representations import install as install_durable
+    install_durable(app,native,require_auth)
+    broker.durable=getattr(native,'durable',None)
     def native_session(req,key):
         agent=native.authenticate(req)
         s=broker.get(key,agent)

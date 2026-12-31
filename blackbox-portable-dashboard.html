@@ -3438,7 +3438,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
  const ready=(async()=>{
   if(!/^(?:[0-9a-f]{32}|[0-9a-f]{64})$/.test(asset)||!revision){failure='Source identity or revision unavailable';return null}
   try{
-   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end:end===null?null:Math.min(end,start+20),profile:'standard',cache_only:cacheOnly,qoe_session_id:qoe?.session})});
+   let state=await requestBridge('/api/media/browser-previews',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset_id:asset,revision,start,end,profile:'standard',cache_only:cacheOnly,qoe_session_id:qoe?.session})});
    if(!/^[0-9a-f]{48}$/.test(state.session_id))return null;
    key=state.session_id;
    if(closed){release();return null}
@@ -3458,8 +3458,10 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
     if(state.state==='ready'){
      const expected='/api/media/browser-previews/'+key+'/video';
      if(state.url!==expected||!Number.isFinite(state.source_duration)||state.source_duration<boundEnd){release();return null}
+     const full=state.durable_full===true && start===0 && Number.isFinite(state.durable_duration)
+       && state.durable_duration===state.source_duration && (end===null||end>=state.source_duration-.001);
      opened=true;
-     return {url:expected,start:state.start,end:state.end,duration:state.source_duration,temporary:true,sessionId:key,startedAt:began,qoe};
+     return {url:expected,start:state.start,end:full?state.source_duration:state.end,duration:state.source_duration,temporary:true,sessionId:key,startedAt:began,qoe};
     }
     if(!['queued','claimed','policy_deferred','waiting_shared','waiting_indexed','preparing_proxy'].includes(state.state)){
      qoe?.fail(state.failure_reason);
@@ -4708,7 +4710,7 @@ function mediaAssetCard(asset,selection=null,presentation='browse'){
   }
   card.contextLongText.textContent=desc;card.contextDetails.hidden=false
  }else if(card.contextDetails)card.contextDetails.hidden=true;concepts.textContent=data.context?.keywords?.length?'Generated descriptive keywords · '+data.context.keywords.join(' · '):data.context?.concept_candidates?.length?'Inferred candidates · '+data.context.concept_candidates.slice(0,6).join(' · ')+' · not publication keywords':'';concepts.hidden=!concepts.textContent;coverage.textContent=asset.coverage_label||(data.context?.description?'Semantic context available':data.context?.concept_candidates?.length?'Visual concepts available':data.perception_state==='completed'?'Visual indexed · concepts inconclusive':'Visual: '+(data.perception_state||'metadata available')+' · deeper context not yet requested');if(card.semanticEvidence)card.semanticEvidence.remove();if(review||historical){const evidence=document.createElement('details');evidence.className='media-evidence';const label=document.createElement('summary');label.textContent=review?'Sampled description · alternatives require review':'Previous revision · not verified against current video';evidence.append(label);if(review){for(const candidate of data.context.description_candidates||[]){const p=document.createElement('p');p.textContent=candidate.value;evidence.append(p)}}if(historical){const p=document.createElement('p');p.textContent=historical.description;const k=document.createElement('p');k.textContent='Historical keywords · '+(historical.keywords||[]).join(' · ');evidence.append(p,k);if(!desc)evidence.open=true}body.append(evidence);card.semanticEvidence=evidence;if(review)coverage.textContent='Sampled context · review competing descriptions';if(historical&&!desc)coverage.textContent='Prior description retained · current revision awaiting hydration'} };card.updateContext(asset);if(asset.media_type!=='image'){const total=Number(asset.duration);if(Number.isFinite(total)&&total>0){const timeline=makeStoryTimeline({start:interval?.start??0,end:interval?.end??total,duration:total,full_source:!interval});body.insertBefore(timeline,description);card.sourceTimeline=timeline}}card.append(visual,body);card.mediaBody=body;attachImmersiveMedia(card,visual,image,{variant:asset.media_type==='image'?'image':'asset',label:asset.filename,bounds:interval||(asset.duration>0?{start:0,end:asset.duration}:null),source:{asset_id:asset.asset_id,revision:asset.revision},semanticTitle:()=>title.textContent,
-  openStream:(asset.source==='apple_photos'&&asset.media_type!=='image'||asset.media_type==='video')?(ask,at,until)=>{const start=at??interval?.start??0,maximum=Number(asset.duration)>0?Number(asset.duration):null,limit=interval?.end??maximum,end=Number.isFinite(until)?Math.min(maximum??until,until):limit;return nativeBrowserPreview(asset.asset_id,asset.revision,start,end===null?null:Math.min(end,start+30),ask)}:null,
+  openStream:(asset.source==='apple_photos'&&asset.media_type!=='image'||asset.media_type==='video')?(ask,at,until)=>{const start=at??interval?.start??0,maximum=Number(asset.duration)>0?Number(asset.duration):null,limit=interval?.end??maximum,end=Number.isFinite(until)?Math.min(maximum??until,until):limit;return nativeBrowserPreview(asset.asset_id,asset.revision,start,!interval&&!Number.isFinite(until)?null:end===null?null:Math.min(end,start+30),ask)}:null,
   acquireFrames:asset.source==='apple_photos'&&asset.media_type!=='image'?async()=>{
    const data=await sharedPreviewFrames(mediaPreviewKey('asset',asset.asset_id,asset.revision),'/api/assets/'+asset.asset_id+'/preview-frames?revision='+encodeURIComponent(asset.revision));
    if(card.isConnected&&data.frames?.length)card.setPreviewFrames(selectedFrames(data.frames))

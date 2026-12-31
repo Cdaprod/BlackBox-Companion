@@ -263,7 +263,8 @@ import Darwin
                             let playbackHandled = await self.pollPlayback(client)
                             let renderHandled = playbackHandled || Task.isCancelled || self.updateRequested ? true : await self.pollRenderSource(client)
                             let browserHandled = renderHandled || Task.isCancelled || self.updateRequested ? true : await self.pollBrowserPreview(client)
-                            let capabilityHandled = browserHandled || Task.isCancelled || self.updateRequested ? true : await self.pollCapability(client)
+                            let durableHandled = browserHandled || Task.isCancelled || self.updateRequested ? true : await self.pollDurablePilot(client)
+                            let capabilityHandled = durableHandled || Task.isCancelled || self.updateRequested ? true : await self.pollCapability(client)
                             let handled = capabilityHandled || Task.isCancelled || self.updateRequested ? true : await self.pollMetadata(client)
                             if !self.updateRequested && !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
                                 self.busy=true
@@ -547,6 +548,24 @@ import Darwin
             nextRenderSourcePoll=ContinuousClock.now.advanced(by:.seconds(30))
             return false
         }
+    }
+    private var nextDurableCleanup=ContinuousClock.now
+    private func pollDurablePilot(_ client:CompanionClient) async -> Bool {
+        guard photosAuthorized,!updateRequested,!busy,!previewLoading else {return false}
+        busy=true;defer {busy=false}
+        do {
+            if ContinuousClock.now>=nextDurableCleanup {
+                nextDurableCleanup=ContinuousClock.now.advanced(by:.seconds(60))
+                await BrowserPreviewWorker.cleanupDurable(client:client)
+            }
+            let reply=try await client.post("api/media/agent/durable/claim",timeout:5)
+            guard let job=reply["job"] as? [String:Any] else {return false}
+            await BrowserPreviewWorker.durablePilot(job,client:client,permitted:{
+                self.photosAuthorized && !self.previewLoading && !self.updateRequested &&
+                [.nominal,.fair].contains(ProcessInfo.processInfo.thermalState) && self.memoryPressureSafe()
+            })
+            return true
+        } catch {return false}
     }
     private func pollBrowserPreview(_ client: CompanionClient,selectedPreview:Bool=false) async -> Bool {
         guard photosAuthorized, !updateRequested, !busy, !previewLoading || selectedPreview else {return false}
@@ -1273,6 +1292,31 @@ import Darwin
                     key:key,acquisitionID:acquisitionID,client:client,current:{
                         guard let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
                         return AssetDiscovery.revision(current)==revision
+                    })
+            }
+            // Only a nominated pilot can reuse this already acquired source.
+            // Leave time for the parent receipt and never extend its lease.
+            if let source=managedVisual,asset.duration.isFinite,asset.duration>0,
+               deadline>ContinuousClock.now.advanced(by:.seconds(90)),
+               let offer=try? await client.post("api/media/agent/jobs/"+key+"/durable-offer",timeout:3),
+               let token=offer["token"] as? String {
+                try? await BrowserPreviewWorker.durable(source:AVURLAsset(url:source.url),duration:asset.duration,
+                    token:token,client:client,seconds:45,current:{
+                        guard !Task.isCancelled,let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+                        return AssetDiscovery.revision(current)==revision && ContinuousClock.now<deadline.advanced(by:.seconds(-10))
+                    })
+            }
+            // A locally verified indexing source can also serve a newly
+            // discovered asset. No Photos request is made for this derivative.
+            if !sampling.networkAllowed,asset.duration.isFinite,asset.duration>0,
+               deadline>ContinuousClock.now.advanced(by:.seconds(90)),
+               await MediaAccess.verifiedLocalRepresentation(item.asset),
+               let offer=try? await client.post("api/media/agent/jobs/"+key+"/durable-offer",timeout:3),
+               let token=offer["token"] as? String {
+                try? await BrowserPreviewWorker.durable(source:item.asset,duration:asset.duration,
+                    token:token,client:client,seconds:45,current:{
+                        guard !Task.isCancelled,let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+                        return AssetDiscovery.revision(current)==revision && ContinuousClock.now<deadline.advanced(by:.seconds(-10))
                     })
             }
             // Complete the original byte receipt only after parent frame

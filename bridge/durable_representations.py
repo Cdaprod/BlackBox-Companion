@@ -1,0 +1,455 @@
+"""Private, revision-addressed browsing derivatives. No originals or automatic eviction."""
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import threading
+import time
+
+from fastapi import HTTPException, Request
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+CEILING = 20 * 1024**3
+RESERVE = 5 * 1024**3
+MAX_ITEM = 256 * 1024**2
+CHUNK = 2 * 1024**2
+PROFILE = "standard"
+ENCODER = "native-640x480-v1"
+PILOT_LIMIT = 3
+LEASE_SECONDS = 900
+IDENTITY = re.compile(r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
+
+
+def identity(asset, revision):
+    return hashlib.sha256(json.dumps([asset, revision, PROFILE, ENCODER],
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try: os.fsync(fd)
+    finally: os.close(fd)
+
+
+def inspect_video(path, duration):
+    """Reject truncated, incompatible and non fast-start exports before publication."""
+    try:
+        with open(path,"rb") as f:
+            if f.read(8)[4:]!=b"ftyp":raise ValueError("not an MP4")
+        p = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist","file,pipe", "-show_streams", "-show_format",
+                            "-of", "json", str(path)], capture_output=True, check=True, timeout=20)
+        info = json.loads(p.stdout)
+        video = next(s for s in info["streams"] if s["codec_type"] == "video")
+        actual = float(video.get("duration") or info["format"]["duration"])
+        if (video.get("codec_name") != "h264" or video.get("pix_fmt") != "yuv420p"
+            or max(video["width"], video["height"]) > 640
+            or not math.isfinite(actual) or abs(actual-duration) > max(0.5, duration*.001)):
+            raise ValueError("incomplete or incompatible proxy")
+        # Check top-level MP4 boxes without loading the media into memory.
+        seen = []
+        with open(path, "rb") as f:
+            total = os.fstat(f.fileno()).st_size
+            while f.tell()+8 <= total and len(seen)<100:
+                pos=f.tell(); head=f.read(8); size=int.from_bytes(head[:4],"big"); kind=head[4:]
+                if size==1: size=int.from_bytes(f.read(8),"big")
+                if size==0: size=total-pos
+                if size<8 or pos+size>total: raise ValueError("invalid MP4 box")
+                seen.append(kind); f.seek(pos+size)
+        if not seen or seen[0]!=b"ftyp" or b"moov" not in seen or b"mdat" not in seen or seen.index(b"moov")>seen.index(b"mdat"):
+            raise ValueError("not a fast-start MP4")
+        subprocess.run(["ffmpeg","-nostdin","-v","error","-protocol_whitelist","file,pipe","-i",str(path),"-frames:v","1",
+                        "-f","null","-"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True, timeout=15)
+        return actual
+    except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError) as exc:
+        raise ValueError("invalid_durable_proxy") from exc
+
+
+class DurableRepresentations:
+    """Single bridge process owns publication; a private host bind provides persistence."""
+    def __init__(self, runtime, root=None, ceiling=CEILING, reserve=RESERVE):
+        self.r=runtime; self.root=Path(root) if root else None
+        self.ceiling=ceiling; self.reserve=reserve
+        self.lock=threading.RLock(); self.uploads={}; self.verified={}
+        if self.root:
+            # Fail closed: never fall back into the hot cache or container filesystem.
+            info=self.root.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+                raise RuntimeError("Durable store must be a private owned directory")
+        with self.r.db() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS durable_pilot(
+                asset TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL,
+                agent TEXT, token TEXT, expires REAL, source_job TEXT, kind TEXT NOT NULL DEFAULT 'pilot', PRIMARY KEY(asset,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS durable_policy(
+                id INTEGER PRIMARY KEY CHECK(id=1), discovery_cutoff INTEGER NOT NULL,
+                forward_enabled INTEGER NOT NULL DEFAULT 0)""")
+            if self.root:
+                db.execute("""INSERT OR IGNORE INTO durable_policy
+                    SELECT 1,coalesce(max(rowid),0),0 FROM media_assets""")
+                tokens=[row[0] for row in db.execute("SELECT token FROM durable_pilot WHERE state='claimed'")]
+                for token in tokens:
+                    if token and re.fullmatch(r"[0-9a-f]{48}",token):
+                        path=self.root/(".work-"+token)
+                        if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
+                db.execute("UPDATE durable_pilot SET state='interrupted',expires=NULL WHERE state='claimed'")
+
+    def reap(self):
+        with self.lock:
+            with self.r.db() as db:
+                expired=[r[0] for r in db.execute("SELECT token FROM durable_pilot WHERE state='claimed' AND expires<=?",(time.time(),))]
+                db.execute("UPDATE durable_pilot SET state='expired' WHERE state='claimed' AND expires<=?",(time.time(),))
+            for token in expired:
+                up=self.uploads.pop(token,None)
+                if up:shutil.rmtree(up["stage"],ignore_errors=True)
+
+    def usage(self):
+        self.reap()
+        if not self.root:return {"enabled":False}
+        used=0
+        for p in self.root.iterdir():
+            if re.fullmatch(r"[0-9a-f]{64}",p.name) and p.is_dir() and not p.is_symlink():
+                used+=sum(x.stat().st_size for x in p.iterdir() if x.is_file() and not x.is_symlink())
+        reserved=sum(x["limit"] for x in self.uploads.values())
+        free=shutil.disk_usage(self.root).free
+        return {"enabled":True,"used_bytes":used,"reserved_bytes":reserved,"ceiling_bytes":self.ceiling,
+                "free_bytes":free,"reserve_bytes":self.reserve,
+                "available_bytes":max(0,min(self.ceiling-used-reserved,free-self.reserve-reserved))}
+
+    def current(self,asset,revision,agent=None):
+        try:
+            item=self.r.get(asset)
+            if item["revision"]!=revision:return False
+            if agent:
+                with self.r.db() as db:
+                    return bool(db.execute("""SELECT 1 FROM native_assets n JOIN media_agents g
+                        ON g.id=n.agent_id AND g.revoked=0 WHERE n.asset_id=? AND n.agent_id=?
+                        AND json_extract(n.payload,'$.revision')=? AND
+                        json_extract(n.payload,'$.media_type')='video'""",(asset,agent,revision)).fetchone())
+            return True
+        except (ValueError,KeyError):return False
+
+    def lookup(self,asset,revision):
+        if not self.root or not self.current(asset,revision):return None
+        folder=self.root/identity(asset,revision)
+        try:
+            meta_path=folder/"manifest.json"; path=folder/"video.mp4"
+            if folder.is_symlink() or meta_path.is_symlink() or path.is_symlink():return None
+            meta=json.loads(meta_path.read_bytes()); st=path.stat()
+            if (not stat.S_ISREG(st.st_mode) or meta["asset"]!=asset or meta["revision"]!=revision
+                or meta["encoder"]!=ENCODER or meta["size"]!=st.st_size):return None
+            stamp=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,meta["digest"])
+            with self.lock:
+                if self.verified.get(str(path))!=stamp:
+                    h=hashlib.sha256()
+                    with open(path,"rb") as f:
+                        for block in iter(lambda:f.read(CHUNK),b""):h.update(block)
+                    if h.hexdigest()!=meta["digest"]:return None
+                    self.verified[str(path)]=stamp
+            return path,meta
+        except (OSError,ValueError,KeyError,TypeError):return None
+
+    def nominate(self,asset,revision):
+        if not self.root or not IDENTITY.fullmatch(asset) or not self.current(asset,revision):
+            raise HTTPException(409,"Current video unavailable")
+        item=self.r.get(asset)
+        if item["source"]!="apple_photos":raise HTTPException(422,"Pilot requires a Photos video")
+        with self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            old=db.execute("SELECT state FROM durable_pilot WHERE asset=? AND revision=?",(asset,revision)).fetchone()
+            if old:
+                if old[0] in ("failed","interrupted","expired","source_unavailable"):
+                    if db.execute("SELECT 1 FROM render_source_buffers WHERE id=(SELECT token FROM durable_pilot WHERE asset=? AND revision=?)",(asset,revision)).fetchone():
+                        raise HTTPException(409,"Previous pilot cleanup is pending")
+                    db.execute("UPDATE durable_pilot SET state='pending',agent=NULL,token=NULL,expires=NULL,source_job=NULL WHERE asset=? AND revision=?",(asset,revision))
+                    return {"state":"pending"}
+                return {"state":old[0]}
+            if db.execute("SELECT count(*) FROM durable_pilot WHERE kind='pilot'").fetchone()[0]>=PILOT_LIMIT:
+                raise HTTPException(409,"Bounded pilot limit reached")
+            db.execute("""INSERT INTO durable_pilot(asset,revision,state,kind)
+                          VALUES(?,?,'pending','pilot')""",(asset,revision))
+        return {"state":"pending"}
+
+    def claim(self,agent):
+        self.reap()
+        if not self.root:return None
+        with self.lock,self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("UPDATE durable_pilot SET state='expired' WHERE state='claimed' AND expires<=?",(time.time(),))
+            rows=db.execute("SELECT asset,revision FROM durable_pilot WHERE state='pending' LIMIT 3").fetchall()
+            for asset,rev in rows:
+                if not self.current(asset,rev,agent):continue
+                row=db.execute("""SELECT n.local_id,json_extract(n.payload,'$.duration') FROM native_assets n
+                                  WHERE n.asset_id=? AND n.agent_id=?""",(asset,agent)).fetchone()
+                if not row or not isinstance(row[1],(float,int)) or not math.isfinite(row[1]) or row[1]<=0:continue
+                token=secrets.token_hex(24);expires=time.time()+LEASE_SECONDS
+                db.execute("UPDATE durable_pilot SET state='claimed',agent=?,token=?,expires=? WHERE asset=? AND revision=?",
+                           (agent,token,expires,asset,rev))
+                return {"token":token,"local_identifier":row[0],"revision":rev,"duration":row[1],
+                        "max_bytes":MAX_ITEM,"network_allowed":False}
+        return None
+
+    def indexed_source(self,agent,key):
+        broker=self.r.native.browser_previews
+        cloud=broker.indexed_context(agent,key)
+        if cloud:return cloud
+        with self.r.db() as db:
+            row=db.execute("""SELECT m.asset_id,m.revision,j.payload,n.payload FROM native_jobs j
+                JOIN media_analysis m ON m.key=j.key
+                JOIN media_assets a ON a.id=m.asset_id AND a.revision=m.revision
+                JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=j.agent_id
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE j.key=? AND j.agent_id=? AND j.lease_until>?
+                AND m.state IN ('running','completed') AND n.local_id=json_extract(j.payload,'$.local_identifier')
+                AND json_extract(n.payload,'$.revision')=a.revision""",(key,agent,time.time())).fetchone()
+        if not row:return None
+        job=json.loads(row[2]);meta=json.loads(row[3]);duration=job.get("duration")
+        if (job.get("purpose")!="perception" or job.get("sampling",{}).get("network_access") is not False
+            or job.get("acquisition") or meta.get("media_type")!="video"
+            or not isinstance(duration,(int,float)) or not math.isfinite(duration) or duration<=0):
+            return None
+        return row[0],row[1],float(duration)
+
+    def claim_indexed(self,agent,asset,rev,source_job):
+        with self.lock,self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT state FROM durable_pilot WHERE asset=? AND revision=?",(asset,rev)).fetchone()
+            if not self.current(asset,rev,agent):return None
+            token=secrets.token_hex(24)
+            if not row:
+                # Only assets discovered after commissioning can be materialized
+                # automatically, and only after a real pilot has succeeded.
+                eligible=db.execute("""SELECT 1 FROM media_assets a JOIN durable_policy p ON p.id=1
+                    WHERE a.id=? AND a.rowid>p.discovery_cutoff AND p.forward_enabled=1""",(asset,)).fetchone()
+                if not eligible:return None
+                db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,token,expires,source_job,kind)
+                    VALUES(?,?,'claimed',?,?,?,?,'forward')""",
+                    (asset,rev,agent,token,time.time()+LEASE_SECONDS,source_job))
+            else:
+                if row[0]!="pending":return None
+                db.execute("UPDATE durable_pilot SET state='claimed',agent=?,token=?,expires=?,source_job=? WHERE asset=? AND revision=?",
+                           (agent,token,time.time()+LEASE_SECONDS,source_job,asset,rev))
+            return token
+
+    def grant(self,agent,token):
+        with self.r.db() as db:
+            row=db.execute("""SELECT asset,revision,source_job FROM durable_pilot WHERE token=? AND agent=?
+                              AND state='claimed' AND expires>?""",(token,agent,time.time())).fetchone()
+        if not row or not self.current(row[0],row[1],agent):raise HTTPException(410,"Pilot grant expired or revoked")
+        if row[2]:
+            context=self.indexed_source(agent,row[2])
+            if not context or context[:2]!=(row[0],row[1]):
+                raise HTTPException(410,"Index acquisition grant expired")
+        return row[:2]
+
+    def prepare(self,agent,token):
+        # Account for both the native export and the bridge staging copy using
+        # the existing shared processing budget. No source allowance is charged.
+        with self.lock:
+            self.grant(agent,token)
+            available=self.usage()["available_bytes"]
+            with self.r.db() as db:
+                db.execute("BEGIN IMMEDIATE")
+                if db.execute("SELECT 1 FROM render_source_buffers WHERE id=? AND owner=?",
+                              (token,"durable:"+agent)).fetchone():return {"reserved":True}
+                if self.uploads or available<MAX_ITEM:
+                    raise HTTPException(507,"Durable capacity or host reserve reached")
+                if db.execute("SELECT 1 FROM render_source_buffers WHERE root=?",(str(self.root),)).fetchone():
+                    raise HTTPException(409,"Durable processing capacity occupied")
+                try:self.r.native.acquisition.reserve_buffer(db,token,self.root,2*MAX_ITEM,"durable:"+agent,
+                                                             headroom_bytes=self.reserve)
+                except ValueError as exc:raise HTTPException(507,"Shared processing capacity exhausted") from exc
+                return {"reserved":True}
+
+    def cleanup_tokens(self,agent):
+        self.reap()
+        with self.r.db() as db:
+            return [row[0] for row in db.execute("""SELECT b.id FROM render_source_buffers b
+                JOIN durable_pilot p ON p.token=b.id WHERE b.owner=?
+                AND p.state IN ('complete','failed','expired','interrupted','source_unavailable')""",
+                ("durable:"+agent,))]
+
+    def release_buffer(self,agent,token):
+        with self.lock,self.r.db() as db:
+            if token in self.uploads:raise HTTPException(409,"Upload still active")
+            if db.execute("SELECT 1 FROM durable_pilot WHERE token=? AND agent=? AND state='claimed'",(token,agent)).fetchone():
+                raise HTTPException(409,"Pilot still active")
+            db.execute("DELETE FROM render_source_buffers WHERE id=? AND owner=?",(token,"durable:"+agent))
+        return {"released":True}
+
+    def start(self,agent,token,size):
+        with self.lock:
+            asset,rev=self.grant(agent,token)
+            with self.r.db() as db:
+                if not db.execute("SELECT 1 FROM render_source_buffers WHERE id=? AND owner=?",
+                                  (token,"durable:"+agent)).fetchone():
+                    raise HTTPException(409,"Processing reservation required")
+            if not 24<size<=MAX_ITEM:raise HTTPException(413,"Durable proxy exceeds per-item limit")
+            if self.lookup(asset,rev):
+                with self.r.db() as db:db.execute("UPDATE durable_pilot SET state='complete' WHERE token=?",(token,))
+                return {"complete":True}
+            if token in self.uploads:return {"offset":self.uploads[token]["offset"]}
+            # One active upload; reserve actual declared bytes against both limits.
+            if self.uploads or size>self.usage()["available_bytes"]:
+                raise HTTPException(507,"Durable capacity or host reserve reached")
+            stage=self.root/(".work-"+token);stage.mkdir(mode=0o700)
+            try:
+                with open(stage/"video.mp4","xb") as f:os.chmod(f.name,0o600)
+            except BaseException:
+                shutil.rmtree(stage);raise
+            self.uploads[token]={"agent":agent,"stage":stage,"limit":size,"offset":0}
+            return {"offset":0}
+
+    def chunk(self,agent,token,offset,data):
+        with self.lock:
+            self.grant(agent,token)
+            up=self.uploads.get(token)
+            if not up or up["agent"]!=agent or offset!=up["offset"] or not 0<len(data)<=CHUNK or offset+len(data)>up["limit"]:
+                raise HTTPException(409,"Invalid upload offset or size")
+            with open(up["stage"]/"video.mp4","ab") as f:f.write(data)
+            up["offset"]+=len(data)
+            return up["offset"]
+
+    def finish(self,agent,token):
+        with self.lock:
+            asset,rev=self.grant(agent,token)
+            up=self.uploads.get(token)
+            if not up or up["agent"]!=agent or up["offset"]!=up["limit"]:
+                raise HTTPException(409,"Incomplete durable upload")
+            stage=up["stage"];path=stage/"video.mp4"
+            with self.r.db() as db:
+                row=db.execute("""SELECT json_extract(payload,'$.duration') FROM native_assets
+                                  WHERE asset_id=? AND agent_id=?""",(asset,agent)).fetchone()
+            try:
+                duration=float(row[0]);actual=inspect_video(path,duration)
+                h=hashlib.sha256()
+                with open(path,"rb") as f:
+                    for block in iter(lambda:f.read(CHUNK),b""):h.update(block)
+                    os.fsync(f.fileno())
+                if self.grant(agent,token)!=(asset,rev):raise ValueError("revision changed")
+                meta={"asset":asset,"revision":rev,"encoder":ENCODER,"profile":PROFILE,
+                      "duration":actual,"source_duration":duration,"size":up["limit"],"digest":h.hexdigest()}
+                m=stage/"manifest.json"
+                with open(m,"x") as f:
+                    os.chmod(m,0o600);json.dump(meta,f,separators=(",",":"));f.flush();os.fsync(f.fileno())
+                sync_dir(stage)
+                dest=self.root/identity(asset,rev)
+                if dest.exists():raise ValueError("destination exists")
+                os.rename(stage,dest);sync_dir(self.root)
+                self.uploads.pop(token,None)
+                with self.r.db() as db:
+                    db.execute("UPDATE durable_pilot SET state='complete' WHERE token=?",(token,))
+                    db.execute("""UPDATE durable_policy SET forward_enabled=1 WHERE id=1 AND EXISTS
+                        (SELECT 1 FROM durable_pilot WHERE token=? AND kind='pilot' AND state='complete')""",(token,))
+                return {"complete":True,"bytes":meta["size"]}
+            except (ValueError,OSError,TypeError) as exc:
+                self.abort(agent,token,"failed")
+                raise HTTPException(422,"Durable proxy validation failed") from exc
+
+    def abort(self,agent,token,state="failed"):
+        with self.lock:
+            up=self.uploads.get(token)
+            if up and up["agent"]==agent:
+                shutil.rmtree(up["stage"],ignore_errors=True);self.uploads.pop(token,None)
+            with self.r.db() as db:
+                db.execute("""UPDATE durable_pilot SET state=? WHERE agent=? AND token=? AND state='claimed'""",
+                           (state,agent,token))
+        return {"closed":True}
+
+    def delete(self,asset,revision):
+        with self.lock:
+            if not self.root or not IDENTITY.fullmatch(asset):raise HTTPException(404)
+            path=self.root/identity(asset,revision)
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path);sync_dir(self.root)
+            return {"deleted":True}
+
+
+class PilotRequest(BaseModel):
+    model_config=ConfigDict(extra="forbid")
+    asset_id:str=Field(pattern=r"^(?:[0-9a-f]{32}|[0-9a-f]{64})$")
+    revision:str=Field(min_length=1,max_length=200)
+
+
+def install(app,native,require_auth):
+    root=os.getenv("BLACKBOX_DURABLE_DIR")
+    store=DurableRepresentations(native.r,root) if root else None
+    native.durable=store
+    if not store:return
+    def agent_token(req,token):
+        if not re.fullmatch(r"[0-9a-f]{48}",token):raise HTTPException(404)
+        return native.authenticate(req)
+    @app.get("/api/media/durable/capacity")
+    def capacity(req:Request):
+        require_auth(req);return store.usage()
+    @app.get("/api/media/durable/pilot")
+    def pilot_status(req:Request):
+        require_auth(req);store.reap()
+        with native.r.db() as db:
+            return {"items":[dict(zip(("asset_id","revision","state"),r)) for r in
+                            db.execute("SELECT asset,revision,state FROM durable_pilot")]}
+    @app.post("/api/media/durable/pilot")
+    def nominate(req:Request,body:PilotRequest):
+        require_auth(req);return store.nominate(body.asset_id,body.revision)
+    @app.post("/api/media/agent/durable/claim")
+    def claim(req:Request):
+        return {"job":store.claim(native.authenticate(req))}
+    @app.post("/api/media/agent/jobs/{key}/durable-offer")
+    def indexed_offer(req:Request,key:str):
+        agent=native.authenticate(req)
+        context=store.indexed_source(agent,key)
+        if not context:return {}
+        asset,rev,_=context
+        return {"token":store.claim_indexed(agent,asset,rev,key)}
+    @app.post("/api/media/agent/durable/cleanup")
+    def cleanup(req:Request):
+        return {"tokens":store.cleanup_tokens(native.authenticate(req))}
+    @app.post("/api/media/agent/durable/{token}/release")
+    def release(req:Request,token:str):
+        return store.release_buffer(agent_token(req,token),token)
+    @app.post("/api/media/agent/durable/{token}/prepare")
+    def prepare(req:Request,token:str):
+        return store.prepare(agent_token(req,token),token)
+    @app.post("/api/media/agent/durable/{token}/active")
+    def active(req:Request,token:str):
+        agent=agent_token(req,token)
+        try:store.grant(agent,token);return {"active":True}
+        except HTTPException:return {"active":False}
+    @app.post("/api/media/agent/durable/{token}/start")
+    def start(req:Request,token:str,body:dict):
+        agent=agent_token(req,token)
+        size=body.get("size")
+        if type(size) is not int:raise HTTPException(422)
+        return store.start(agent,token,size)
+    @app.patch("/api/media/agent/durable/{token}/chunk")
+    async def chunk(req:Request,token:str):
+        agent=agent_token(req,token)
+        try:offset=int(req.headers["upload-offset"])
+        except (KeyError,ValueError):raise HTTPException(422)
+        data=bytearray()
+        async for part in req.stream():
+            if len(data)+len(part)>CHUNK:raise HTTPException(413)
+            data.extend(part)
+        return {"offset":store.chunk(agent,token,offset,data)}
+    @app.post("/api/media/agent/durable/{token}/finish")
+    def finish(req:Request,token:str):
+        return store.finish(agent_token(req,token),token)
+    @app.post("/api/media/agent/durable/{token}/abort")
+    def abort(req:Request,token:str):
+        return store.abort(agent_token(req,token),token)
+    @app.get("/api/media/durable/{asset}/video")
+    def video(req:Request,asset:str,revision:str):
+        require_auth(req)
+        if not IDENTITY.fullmatch(asset) or len(revision)>200:raise HTTPException(404)
+        found=store.lookup(asset,revision)
+        if not found:raise HTTPException(404,"Durable representation unavailable")
+        return FileResponse(found[0],media_type="video/mp4",headers={"Cache-Control":"private, no-store"})
+    @app.delete("/api/media/durable/{asset}")
+    def delete(req:Request,asset:str,revision:str):
+        require_auth(req);return store.delete(asset,revision)

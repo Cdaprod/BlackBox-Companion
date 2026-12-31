@@ -66,6 +66,100 @@ import AppleMediaCore
             // Optional preparation must never fail the indexing job.
         }
     }
+    // Full-duration derivatives are created only for an explicitly nominated pilot.
+    // The same exporter is used for indexed sources and network-disabled local pilots.
+    static func durable(source:AVAsset,duration:Double,token:String,client:CompanionClient,
+                        seconds:Int=600,current:@escaping @MainActor () -> Bool) async throws {
+        guard token.count==48,token.allSatisfy({"0123456789abcdef".contains($0)}),
+              duration.isFinite,duration>0 else {throw Failure.invalid}
+        let route="api/media/agent/durable/"+token
+        func active() async throws {
+            try Task.checkCancellation()
+            guard current(),(try await client.post(route+"/active",timeout:5))["active"] as? Bool == true
+            else {throw Failure.inactive}
+        }
+        var temporary:URL?
+        func cleanup()->Bool {
+            guard let temporary else {return true}
+            do {try FileManager.default.removeItem(at:temporary);return true}
+            catch {return !FileManager.default.fileExists(atPath:temporary.path)}
+        }
+        do {
+            try await active()
+            _=try await client.post(route+"/prepare",timeout:8)
+            let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionDurable-"+token,isDirectory:true)
+            try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+            temporary=dir
+            let output=dir.appendingPathComponent("proxy.mp4")
+            let limit=256*1024*1024
+            try await export(source,to:output,start:0,end:duration,profile:"standard",maxBytes:limit,seconds:seconds,active:active)
+            try await active()
+            let size=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+            guard size>24,size<=limit else {throw Failure.export}
+            let reply=try await client.post(route+"/start",["size":size],timeout:8)
+            if reply["complete"] as? Bool == true {
+                if cleanup() {_=try? await client.post(route+"/release",timeout:5)}
+                return
+            }
+            guard reply["offset"] as? Int == 0 else {throw Failure.inactive}
+            let file=try FileHandle(forReadingFrom:output);defer {try? file.close()}
+            var offset=0
+            while offset<size {
+                try await active()
+                guard let data=try file.read(upToCount:min(2*1024*1024,size-offset)),!data.isEmpty else {throw Failure.export}
+                let received=try await client.uploadSourceChunk(route,offset:offset,data:data)
+                offset+=data.count
+                guard received==offset else {throw Failure.inactive}
+            }
+            try await active()
+            _=try await client.post(route+"/finish",timeout:120)
+            if cleanup() {_=try? await client.post(route+"/release",timeout:5)}
+        } catch {
+            let cleaned=cleanup()
+            _=try? await client.post(route+"/abort",timeout:5)
+            if cleaned {_=try? await client.post(route+"/release",timeout:5)}
+            throw error
+        }
+    }
+
+    static func cleanupDurable(client:CompanionClient) async {
+        guard let reply=try? await client.post("api/media/agent/durable/cleanup",timeout:5),
+              let tokens=reply["tokens"] as? [String] else {return}
+        for token in tokens where token.count==48 && token.allSatisfy({"0123456789abcdef".contains($0)}) {
+            let dir=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionDurable-"+token,isDirectory:true)
+            do {
+                if FileManager.default.fileExists(atPath:dir.path) {
+                    let values=try dir.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+                    guard values.isDirectory==true,values.isSymbolicLink != true,
+                          try FileManager.default.contentsOfDirectory(atPath:dir.path).allSatisfy({$0=="proxy.mp4"})
+                    else {continue}
+                    try FileManager.default.removeItem(at:dir)
+                }
+                _=try? await client.post("api/media/agent/durable/"+token+"/release",timeout:5)
+            } catch {continue}
+        }
+    }
+
+    static func durablePilot(_ job:[String:Any],client:CompanionClient,
+                             permitted:@escaping @MainActor () -> Bool) async {
+        guard let token=job["token"] as? String,token.count==48,
+              token.allSatisfy({"0123456789abcdef".contains($0)}),
+              let local=job["local_identifier"] as? String,let revision=job["revision"] as? String,
+              let duration=job["duration"] as? Double,job["network_allowed"] as? Bool == false else {return}
+        func current()->Bool {
+            guard permitted(),let asset=AssetDiscovery.asset(localIdentifier:local) else {return false}
+            return asset.mediaType == .video && AssetDiscovery.revision(asset)==revision
+        }
+        do {
+            guard current(),let asset=AssetDiscovery.asset(localIdentifier:local) else {throw Failure.inactive}
+            let (source,_)=await MediaAccess.localVideoRepresentation(asset)
+            guard let source,current() else {throw Failure.sourceLocalityUnverified}
+            try await durable(source:source,duration:duration,token:token,client:client,current:current)
+        } catch {
+            _=try? await client.post("api/media/agent/durable/"+token+"/abort",timeout:5)
+        }
+    }
+
     static func process(_ job:[String:Any], client:CompanionClient) async throws {
         if job["probe_only"] as? Bool == true {
             guard let key=job["session_id"] as? String,key.count==48,

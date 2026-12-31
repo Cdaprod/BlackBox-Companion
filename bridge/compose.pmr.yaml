@@ -1,0 +1,12 @@
+# Opt in only after creating the private host directory and verifying headroom.
+# This is a bind mount so the bridge's free-space check observes the host disk.
+services:
+  blackbox-bridge:
+    environment:
+      BLACKBOX_DURABLE_DIR: /var/lib/blackbox-durable
+    volumes:
+      - type: bind
+        source: ${BLACKBOX_PMR_HOST_DIR:?set the private durable directory}
+        target: /var/lib/blackbox-durable
+        bind:
+          create_host_path: false
