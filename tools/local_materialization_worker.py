@@ -284,8 +284,35 @@ def recover(db, state, root):
                 db.rollback()
                 raise
         elif p["state"] not in ("pending", "claimed"):
-            pause(state, "unclassified_worker_failure")
-            return
+            if p["state"] != "failed":
+                pause(state, "unclassified_worker_failure")
+                return
+            # A network-disabled export may fail for a cloud-only source.
+            # Defer without claiming a cause only after ruling out an active
+            # source lease, unfinished cleanup and any published output.
+            if p["token"] and db.execute("SELECT 1 FROM render_source_buffers WHERE id=?",
+                                         (p["token"],)).fetchone():
+                if time.time() - a["queued"] > 3600:
+                    pause(state, "cleanup_timeout")
+                    return
+                continue
+            if (root / identity(a["asset"], a["revision"])).exists():
+                pause(state, "unexpected_failed_output")
+                return
+            with state:
+                state.execute("""UPDATE attempts SET state='deferred',reason='local_export_unclassified',
+                  finished=? WHERE asset=? AND revision=?""",
+                              (time.time(), a["asset"], a["revision"]))
+                if get(state, "paused") == "1" and get(state, "reason") == "unclassified_worker_failure":
+                    put(state, "paused", 0)
+                    put(state, "reason", "")
+            # Stop if exports repeatedly fail without any verified progress.
+            recent = state.execute("""SELECT state,reason FROM attempts WHERE finished IS NOT NULL
+              AND reason IN ('local_export_unclassified','eligibility_changed','prior_attempt')
+              OR state IN ('verified','reused') ORDER BY finished DESC LIMIT 20""").fetchall()
+            if len(recent) == 20 and all(r["reason"] == "local_export_unclassified" for r in recent):
+                pause(state, "sustained_local_export_failure")
+                return
         elif time.time() - a["queued"] > 1800:
             pause(state, "worker_timeout")
             return
@@ -305,7 +332,7 @@ def tick(db, state, root):
         verified = state.execute("SELECT count(*) FROM attempts WHERE state='verified'").fetchone()[0]
         examined = state.execute("SELECT count(*) FROM attempts WHERE state IN ('verified','reused','deferred')").fetchone()[0]
         stage = int(get(state, "stage"))
-        if stage < len(STAGES) and examined >= STAGES[stage]:
+        if stage < len(STAGES) and verified >= STAGES[stage]:
             if not verified:
                 pause(state, "no_verified_outputs")
                 return

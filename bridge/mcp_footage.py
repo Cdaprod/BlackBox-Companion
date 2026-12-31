@@ -367,6 +367,11 @@ class FootageBrowser:
             # must not invoke an encoder, PhotoKit, or source admission.
             if item['source']!='apple_photos' or profile!='standard' or start!=0:
                 raise ValueError("Preview is not cached")
+            store=r.native.browser_previews.durable
+            durable=store.lookup(asset,revision) if store else None
+            if (not durable or durable[1]['source_duration']>PROXY_WINDOW
+                    or durable[1]['size']>MAX_BYTES):
+                raise ValueError("Preview is not cached")
             try:
                 view=await asyncio.to_thread(r.native.browser_previews.open,
                     OpenPreview(asset_id=asset,revision=revision,start=0.,profile=profile,cache_only=True),

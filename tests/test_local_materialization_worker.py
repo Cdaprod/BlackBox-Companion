@@ -92,7 +92,7 @@ def test_stage_gate_and_failure(setup):
     db.execute("UPDATE durable_pilot SET state='failed' WHERE state='pending'")
     db.commit()
     w.tick(db, state, root)
-    assert w.get(state, "reason") == "unclassified_worker_failure"
+    assert state.execute("SELECT count(*) FROM attempts WHERE reason='local_export_unclassified'").fetchone()[0] == 1
 
 
 def test_private_and_revoked_not_queued(setup):
@@ -127,3 +127,36 @@ def test_interrupted_claim_retries_only_after_cleanup_and_is_bounded(setup):
     db.commit()
     w.recover(db, state, root)
     assert w.get(state, "reason") == "restart_retry_limit"
+
+
+def test_failed_local_only_export_is_deferred_without_claiming_cloud(setup):
+    db, state, root = setup
+    w.tick(db, state, root)
+    db.execute("UPDATE durable_pilot SET state='failed'")
+    db.commit()
+    w.pause(state, "unclassified_worker_failure")
+    w.recover(db, state, root)
+    assert w.get(state, "paused") == "0"
+    assert state.execute("SELECT reason FROM attempts").fetchone()[0] == "local_export_unclassified"
+
+
+def test_failed_export_with_published_output_pauses(setup):
+    db, state, root = setup
+    w.tick(db, state, root)
+    asset, rev = db.execute("SELECT asset,revision FROM durable_pilot").fetchone()
+    (root / w.identity(asset, rev)).mkdir()
+    db.execute("UPDATE durable_pilot SET state='failed'")
+    db.commit()
+    w.recover(db, state, root)
+    assert w.get(state, "reason") == "unexpected_failed_output"
+
+
+def test_failed_export_with_source_lease_pauses(setup):
+    db, state, root = setup
+    w.tick(db, state, root)
+    asset = db.execute("SELECT asset FROM durable_pilot").fetchone()[0]
+    db.execute("UPDATE durable_pilot SET state='failed'")
+    db.execute("INSERT INTO acquisition_leases VALUES(?,?)", (asset, time.time()))
+    db.commit()
+    w.recover(db, state, root)
+    assert w.get(state, "reason") == "source_acquisition_observed"
