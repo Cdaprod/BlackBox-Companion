@@ -380,3 +380,60 @@ Before private integration, qualify scoped authentication and authorization,
 restricted ingress, credential rotation, storage identity and free-space
 admission, checksums, interrupted transfers and offline behavior. No desktop
 migration, private transfer or service exposure is authorized by this design.
+
+
+## Controlled activation and local qualification — 2026-12-31
+
+The owner authorized guarded activation, network-disabled 10/50/100/500
+qualification and automatic local-only continuation after the gates pass.
+No background cloud acquisition was authorized.
+
+The requested H.264 fix was activated as compatible successor
+`dd70cd0`; a separate queue-consumer gate prevents the catalog scanner from
+bypassing staged qualification. The guarded retry succeeded with matching
+signed agent, image identities, module hashes, mounts and authenticated
+health. A subsequent correction, `ec09306`, is now the verified running
+release. It reports cloud-only outcomes from the authenticated native agent
+only for an active local-only job. Unclassified failures still count against
+qualification; confirmed cloud-only results are deferred, not successes.
+26 focused durable/controller tests passed. The prior signed application
+and images are retained for rollback to `dd70cd0`; the earlier
+`8009954` rollback artifacts remain verified.
+
+The isolated controller is running with no network, a read-only root and
+read-only durable mount. Its persisted qualification epoch and 10-video gate
+survived restart. The 50/100/500 gates and unrestricted local catalog pass
+remain pending until their existing checks pass. A mounted-script hash check
+caught an incomplete old bind mount; restart remounted the verified script
+before resumption. No cloud-only result is counted as a prepared video.
+
+At the initial post-cutover observation, the store held 13 verified manifests
+(160,798,237 bytes), versus 3 objects (45,656,771 bytes) before the
+qualification epoch. This is approximately 0.0756% of 17,188 catalog videos;
+the catalog count is not a count of proven client-compatible videos.
+The direct MCP size/duration test found 2 complete eligible objects; prefix
+readiness and actual widget presentation are separate qualification signals.
+The 10-video gate completed in about 225 seconds of active pilot time
+(~160 videos/hour for that short sample). The later gross rate includes
+pauses, build and recovery time and is not a sustained throughput estimate.
+
+The local worker created zero source leases for its attempts. Six leases
+from the pre-existing indexing path occurred before its acquisition policy
+was paused; that policy remains paused with the 20 GiB daily ceiling
+unchanged. One partial measurement reported 757,554 bytes before the pause.
+Lease count is not wire-byte measurement. No ledger was reset, and no new
+iCloud acquisition is enabled. Confirmed cloud-only assets require a
+separately authorized acquisition path or an independently local source.
+
+The staged controller can be inspected with the existing
+`blackbox-local-materialization` container and its `/worker.py status`
+command using `--state /catalog/local-materialization`. Use its
+`pause` and `resume` commands for operator suspension; a fault pause
+requires diagnosis before resumption. Container restart retains the
+progress database. Do not enable the built-in catalog scanner or remove
+durable objects to advance a gate.
+
+The current release does not qualify desktop migration or actual iPhone
+presentation. Continue local-only preparation while monitoring the gate
+receipts, capacity and ledger. The desktop serving/authentication design
+above remains a future requirement.
