@@ -170,11 +170,47 @@ class DurableRepresentations:
                     db.execute("UPDATE durable_pilot SET state='pending',agent=NULL,token=NULL,expires=NULL,source_job=NULL WHERE asset=? AND revision=?",(asset,revision))
                     return {"state":"pending"}
                 return {"state":old[0]}
-            if db.execute("SELECT count(*) FROM durable_pilot WHERE kind='pilot'").fetchone()[0]>=PILOT_LIMIT:
+            if db.execute("SELECT count(*) FROM durable_pilot WHERE kind IN ('pilot','local')").fetchone()[0]>=PILOT_LIMIT:
                 raise HTTPException(409,"Bounded pilot limit reached")
             db.execute("""INSERT INTO durable_pilot(asset,revision,state,kind)
                           VALUES(?,?,'pending','pilot')""",(asset,revision))
         return {"state":"pending"}
+
+    def enqueue_local_pilot(self,limit):
+        """Nominate a bounded set of previously observed local videos.
+
+        Observations are hints only. The existing native worker rechecks each
+        source with network access disabled before exporting. This does not
+        authorize a library-wide backfill or consume a source retrieval lease.
+        """
+        if not self.root or type(limit) is not int or not 1<=limit<=PILOT_LIMIT:
+            raise HTTPException(422,"Invalid local pilot limit")
+        if self.usage()["available_bytes"]<MAX_ITEM:
+            raise HTTPException(507,"Durable capacity or host reserve reached")
+        with self.lock,self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            count=db.execute("SELECT count(*) FROM durable_pilot WHERE kind IN ('pilot','local')").fetchone()[0]
+            remaining=min(limit,max(0,PILOT_LIMIT-count))
+            if not remaining:return {"queued":0,"remaining":0}
+            # Bound catalog work and never retry a failed source automatically.
+            rows=db.execute("""SELECT o.asset_id,o.revision FROM source_local_observations o
+                JOIN media_assets a ON a.id=o.asset_id AND a.revision=o.revision
+                JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=o.agent_id
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
+                AND json_extract(n.payload,'$.media_type')='video'
+                AND json_type(n.payload,'$.duration') IN ('integer','real')
+                AND json_extract(n.payload,'$.duration')>0
+                AND NOT EXISTS (SELECT 1 FROM durable_pilot p WHERE p.asset=a.id AND p.revision=a.revision)
+                GROUP BY o.asset_id,o.revision ORDER BY max(o.observed) DESC LIMIT 64""").fetchall()
+            queued=0
+            for asset,revision in rows:
+                if not IDENTITY.fullmatch(asset) or self.lookup(asset,revision):continue
+                db.execute("INSERT OR IGNORE INTO durable_pilot(asset,revision,state,kind) VALUES(?,?,'pending','local')",
+                           (asset,revision))
+                queued+=1
+                if queued>=remaining:break
+            return {"queued":queued,"remaining":remaining-queued}
 
     def claim(self,agent):
         self.reap()
@@ -219,7 +255,8 @@ class DurableRepresentations:
     def claim_indexed(self,agent,asset,rev,source_job):
         with self.lock,self.r.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            row=db.execute("SELECT state FROM durable_pilot WHERE asset=? AND revision=?",(asset,rev)).fetchone()
+            row=db.execute("SELECT state,kind FROM durable_pilot WHERE asset=? AND revision=?",(asset,rev)).fetchone()
+            if row and row[1]=='local':return None  # local pilot must use network-disabled worker
             if not self.current(asset,rev,agent):return None
             token=secrets.token_hex(24)
             if not row:
@@ -397,6 +434,11 @@ def install(app,native,require_auth):
     @app.post("/api/media/durable/pilot")
     def nominate(req:Request,body:PilotRequest):
         require_auth(req);return store.nominate(body.asset_id,body.revision)
+    @app.post("/api/media/durable/local-pilot")
+    def local_pilot(req:Request,body:dict):
+        require_auth(req)
+        if set(body)!={'limit'}:raise HTTPException(422,"Expected a bounded limit")
+        return store.enqueue_local_pilot(body['limit'])
     @app.post("/api/media/agent/durable/claim")
     def claim(req:Request):
         return {"job":store.claim(native.authenticate(req))}

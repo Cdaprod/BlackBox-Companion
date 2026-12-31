@@ -149,3 +149,46 @@ def test_forward_only_after_pilot_and_discovery_watermark(native,pilot,movie):
         db.execute("UPDATE media_analysis SET state='cancelled' WHERE key='new-job'")
     with pytest.raises(HTTPException):store.grant(agent,token)
     native.browser_previews.cache.close()
+
+def test_local_pilot_is_bounded_and_never_uses_indexed_cloud_grants(native,pilot):
+    store,agent,asset,_=pilot
+    with native.r.db() as db:
+        db.execute('INSERT INTO source_local_observations VALUES(?,?,?,?)',(agent,asset,'r1',time.time()))
+    with pytest.raises(HTTPException):store.enqueue_local_pilot(4)
+    assert store.enqueue_local_pilot(3)['queued']==1
+    assert store.enqueue_local_pilot(3)['queued']==0
+    assert store.claim_indexed(agent,asset,'r1','unrelated-job') is None
+    job=store.claim(agent)
+    assert job['network_allowed'] is False
+    assert store.claim(agent) is None
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+        assert db.execute("SELECT kind FROM durable_pilot WHERE asset=?",(asset,)).fetchone()[0]=='local'
+
+
+def test_mcp_can_read_complete_durable_without_prior_window(native,pilot,movie,monkeypatch):
+    import asyncio
+    from bridge.mcp_footage import FootageBrowser,MAX_BYTES,CHUNK as MCP_CHUNK
+    store,agent,asset,root=pilot
+    publish(store,agent,asset,movie)
+    native.retrieval.set_scope(asset,'personal')
+    monkeypatch.setattr(native.r,'native',native,raising=False)
+    monkeypatch.setenv('BLACKBOX_DURABLE_DIR',str(root))
+    app=FastAPI()
+    install_previews(app,native,lambda req: None)
+    browser=FootageBrowser(lambda:native.r)
+    def forbidden(*args,**kwargs):raise AssertionError('No source acquisition or encoding allowed')
+    monkeypatch.setattr(native.browser_previews.encoder,'encode',forbidden)
+    with native.r.db() as db:
+        before=db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]
+    result=asyncio.run(browser.open(asset,'r1',0,'standard',cache_only=True))
+    assert result['state']=='ready' and result['cache_state']=='durable'
+    key=result['session_id'];parts=[]
+    for offset in range(0,len(movie),MCP_CHUNK):
+        info,data=browser.chunk(key,offset);parts.append(data)
+    assert b''.join(parts)==movie
+    native.retrieval.set_scope(asset,'private')
+    with pytest.raises(ValueError):browser.chunk(key,0)
+    browser.close(key);native.browser_previews.cache.close()
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==before

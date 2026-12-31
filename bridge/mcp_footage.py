@@ -321,7 +321,30 @@ class FootageBrowser:
             p.qoe_id=qoe_id;self.sessions[key]=p;self.record_trace(key,p)
             asyncio.get_running_loop().call_later(TTL,self.close,key)
             return self.status(key)
-        if cache_only:raise ValueError("Preview is not cached")
+        if cache_only:
+            # A short complete durable file is already MCP compatible. This path
+            # must not invoke an encoder, PhotoKit, or source admission.
+            if item['source']!='apple_photos' or profile!='standard' or start!=0:
+                raise ValueError("Preview is not cached")
+            try:
+                view=await asyncio.to_thread(r.native.browser_previews.open,
+                    OpenPreview(asset_id=asset,revision=revision,start=0.,profile=profile,cache_only=True),
+                    interactive=True,max_bytes=MAX_BYTES)
+            except HTTPException as exc:
+                raise ValueError("Preview is not cached") from exc
+            if not view.get('durable_full'):
+                r.native.browser_previews.remove(view['session_id'])
+                raise ValueError("Preview is not cached")
+            try:self.authorized(asset,revision)
+            except ValueError:
+                r.native.browser_previews.remove(view['session_id']);raise
+            p=Preview(asset,revision,0.,view['end'],time.monotonic()+TTL,view['source_duration'],
+                      photo=view['session_id'],state='ready',created=t,
+                      marks={'authorization_ms':authorization_ms,'cache_lookup_ms':cache_lookup_ms,
+                             'source_acquisition_avoided_ms':0},profile=profile)
+            p.qoe_id=qoe_id;self.sessions[key]=p;self.record_trace(key,p)
+            asyncio.get_running_loop().call_later(TTL,self.close,key)
+            return self.status(key)
         # The shared broker owns file validation, duration probing and generation.
         # Resolving here as well hashes production originals twice on a cold open.
         if item['source']!='apple_photos' and profile:
@@ -387,6 +410,7 @@ class FootageBrowser:
         size, state, reason, phase = len(p.data or b""), p.state, p.failure_reason or None, "preparing_preview"
         admission = None
         cached = bool(p.cache_key)
+        durable = False
         if p.cache_key:
             with self.cache.lock:
                 size = self.cache.entries[p.cache_key]["size"]
@@ -415,9 +439,12 @@ class FootageBrowser:
                         self.observe(p.asset, p.revision, "local")
                     self.trace(p, phase)
                     if state == "ready":
-                        if not s.cache_key:self.observe(p.asset, p.revision, "cloud" if s.acquisition else "local")
+                        durable = bool(s.full_durable and s.durable_path)
+                        if durable:
+                            cached=True;p.state="ready"
+                        elif not s.cache_key:self.observe(p.asset, p.revision, "cloud" if s.acquisition else "local")
                         self.trace(p, "preview_ready_ms", preview_bytes=size)
-                        if s.cache_key:
+                        if durable or s.cache_key:
                             cached=True;p.state="ready"
                         else:
                             cache_key=self.preview_key(p.asset,p.revision,p.start,p.end,p.profile)
@@ -466,7 +493,7 @@ class FootageBrowser:
                 except Exception:pass
         return {"session_id": key, "state": state, "size": size, "mime_type": "video/mp4",
                 "source_bytes": locals().get("source_bytes", 0), "preview_size": locals().get("preview_size", 0),
-                "cache_state": "server_cached" if cached or p.cache_key else "uncached",
+                "cache_state": "durable" if durable else "server_cached" if cached or p.cache_key else "uncached",
                 "unavailable_reason": reason, "unavailable_details": admission, "phase": phase, "start_seconds": p.start,
                 "end_seconds": p.end, "duration_seconds": p.duration}
 

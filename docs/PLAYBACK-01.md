@@ -1,119 +1,65 @@
-# PLAYBACK-01: bounded predictive playback
+[object Object]
+## First-ever readiness increment (candidate, 2026-12-31)
 
-## Scope and provenance
+The live catalog was inspected read-only. It contained 67,739 registered
+assets and 17,188 current videos (664,328.61 seconds total; median 17.99 s,
+p95 141.51 s). Of these, 14,824 were portrait, 2,321 landscape and 43
+unknown/square. There were 971 historical local observations and 16,185
+historical network-required records. These are not current availability
+decisions and may overlap. Original byte sizes were not populated in this
+catalog; codec distribution and universal storage projections remain unknown.
+One asset had retained first-frame evidence; the remaining playback histories
+are unknown, not confirmed never played.
 
-Candidate based on `ef441da` on `review/product-delivery-backend`. Issue #68 tracks
-qualification. This is a review candidate, not an activated production release.
-The observed production reference was `8009954c4b684ae8d7a2afa3c9e982d66be4f096`.
-The reported 268 ms historical measurement has different conditions and was not
-reproduced as a comparable baseline. No production settings or budgets changed.
+One additional real video was nominated through the existing bounded,
+network-disabled production pilot. It completed, bringing the durable total
+to two manifests / 7,468,387 bytes. The existing ledger showed zero new
+source leases after the pilot request. The pilot did not change the deployed
+revision or budget. This is not authorization for unrestricted historical
+backfill. The two durable assets represent approximately 0.012% of catalog
+videos; broader first-ever coverage is not established.
 
-## Design
+### Candidate behavior
 
-The existing browser and MCP widget embed the same portable
-`bridge/playback_core.js`; a regression test checks byte equality. The existing
-preview broker, durable store, authorization checks and QoE store remain the
-sources of truth. The MCP player displays a hash of the widget template as its
-build identifier; the application build remains unknown unless supplied by the
-host. A versioned readiness view is returned with existing availability
-responses; unknown source status does not trigger PhotoKit. It distinguishes
-complete durable media from a cached window. Startup bytes and estimated latency
-remain unknown until measured.
+- An authenticated local pilot endpoint nominates previously observed local
+  videos through the existing durable worker. The shared three-item pilot
+  ceiling, storage reserve, per-item limit, and network-disabled native
+  resolution remain enforced. Observations are rechecked by PhotoKit; failed
+  attempts are not automatically repeated. Indexed acquisition cannot claim a
+  local-only pilot.
+- The MCP cache-only path can read an authorized, complete Standard durable
+  MP4 directly when it fits both the 20-second window and 8 MiB transport
+  bound. Chunk reads recheck authorization and the durable revision. It does
+  not encode or acquire a source. Longer or larger assets still require a
+  compatible window; no general first-ever readiness claim is made.
+- The existing preview cache and normal explicit preparation remain available.
+  No new retrieval policy, storage ceiling or public endpoint is introduced.
 
-The default policy chooses visible candidates by heuristic likelihood. Rank and
-expected utility policies are available in the shared scheduler. Signals are not
-calibrated probabilities. Adapters request only existing, authorized cached
-representations. Speculation cannot acquire originals, enable iCloud or encode.
-The web adapter prepares a bounded Blob; the MCP adapter uses existing
-cache-only preview and chunk tools. The explicit open rechecks authorization and
-revision before reusing client bytes. The existing player handles decoding,
-seeking and replay. Native macOS reuses its existing prepared window after
-checking the agent and revision with the bridge; changing selection invalidates
-older asynchronous work.
+### Real-media evidence
 
-Limits: three candidates, one speculative transfer, 512 KiB cumulative
-speculative payload per scheduler lifetime, 2 MiB / three entries in client
-cache, 100 ms scheduling delay, five-second speculative abort deadline. Web
-requests have a 15-second deadline and an overall 180-second preparation bound;
-MCP open/status/availability requests have bounded deadlines. Active playback and
-hidden pages suspend speculation. Web counts media bytes; MCP counts encoded
-chunk characters. These are not network wire-byte measurements. Oversized
-representations remain available via the normal explicit path. A feature switch
-`window.BLACKBOX_PREDICTIVE_PLAYBACK=false` disables new web/widget speculation.
-Existing media budgets and storage policies remain unchanged.
+Run `python tools/playback_real_probe.py --catalog <read-only-catalog>
+--durable-root <read-only-store> --samples 5` in a network-disabled isolated
+runtime with the catalog and store mounted read-only. The probe prints only
+aggregates. Its catalog shim uses the actual candidate MCP adapter, durable
+lookup, authorization and chunk reader. The probe forbids encoding. It measures
+assembled bytes and FFmpeg decoded frames, not display presentation or a live
+ChatGPT host. SQLite WAL access needs a continuously open read connection.
 
-The coordinator uses generation ownership and pinned leases. Obsolete results
-cannot take over a newer intent. Existing QoE events include prefetch hit and
-bytes. Byte and waste counters are deltas reported on subsequent explicit
-playback; unreported final deltas at page teardown are not persisted. The
-readiness contract is additive; clients must not infer authorization from it.
+On two authorized durable assets, five trials each: 10/10 decoded; assembly
+p50 96.91 ms / p95 123.99 ms; intent through FFmpeg decoded frame p50 181.74 ms /
+p95 233.29 ms. This is ten repeated trials across two assets, not a
+representative first-ever playback distribution. Process CPU was 2,202.4 ms
+(including inventory), child CPU 1,099.0 ms, peak process RSS 138,852 KiB in
+the Linux qualification container. No source acquisition was requested by
+the probe. The source ledger was checked separately after the bounded pilot.
 
-## Research and choices
+### Remaining qualification and rollback
 
-- [Media3 preloading](https://developer.android.com/media/media3/exoplayer/preloading-media/preloadmanager)
-  provides a useful proximity and handoff pattern. Its implementation is Android
-  specific and is not a BlackBox dependency.
-- [dash.js preloading](https://dashif.org/dash.js/pages/usage/preloading.html)
-  illustrates reuse of prepared media. Its segmented virtual buffer requires a
-  DASH pipeline, which the existing progressive MP4 transport does not provide.
-- [BOLA](https://arxiv.org/abs/1601.06748) and
-  [BOLA-PL](https://groups.cs.umass.edu/wp-content/uploads/sites/3/2018/09/abr-dashjs.pdf)
-  address buffer-based bitrate adaptation; adopting them requires segment and
-  buffer control. No ABR, HLS or DASH conversion is justified by this experiment.
-- [Video frame callbacks](https://developer.mozilla.org/en-US/docs/Web/API/HTMLVideoElement/requestVideoFrameCallback)
-  measure presented frames where available. The existing QoE adapter labels
-  decoded fallbacks separately.
-- [AVPlayer](https://developer.apple.com/documentation/avfoundation/avplayer)
-  remains the native player; no second decoder or PhotoKit pipeline is introduced.
-
-## Controlled evidence
-
-Run from the repository root:
-
-```sh
-node --test tests/test_playback_core.js
-node tools/playback_policy_benchmark.js
-python -m pytest -q tests/test_playback_preparation.py tests/test_mcp_footage.py tests/test_browser_previews.py tests/test_qoe_evidence.py tests/test_qoe_browser.py
-swift test --package-path agents/apple --jobs 2
-python tools/playback_browser_benchmark.py --samples 12
-```
-
-The browser benchmark uses a generated 23,114-byte H.264 MP4, real Chromium
-presented-frame callbacks, alternating cold and prefetched trials, and simulated
-10 ms authorization / 60 ms media response. In one run (12 per group), cold
-p50 97.5 ms / p95 131.6 ms and prefetched p50 27.95 ms / p95 36.1 ms.
-With 12 observations p99 is the maximum, not a stable tail estimate. Each
-trial transferred the media once; prefetch moves that transfer before intent.
-The benchmark also superseded 100 intents: zero obsolete resolutions and zero
-remaining cache entries. This does not measure actual network, PhotoKit,
-physical iOS, native presentation or live MCP latency.
-
-The equal-budget synthetic model uses 2,000 seeded sessions. Sequential and rank
-had 73.0% hits, viewport 73.0%, and utility 68.1%. Mean speculative bytes were
-382,304, 382,304, 379,535 and 323,215 respectively; mean wasted bytes were
-288,088, 288,088, 285,229 and 243,425. No-prefetch transfers zero speculative
-bytes. This model does not establish real selection probabilities or p95
-production improvement. The simpler viewport policy is the default pending
-observed client data.
-
-## Qualification and rollback
-
-The existing regression suites cover authorization, preview and QoE contracts;
-new tests cover cancellation, deadlines, budget limits, stale ownership, cache
-pinning, readiness, telemetry and simulated MCP prefetch with a presented frame. The native target builds and runs its Swift tests.
-The simulated browser is not the ChatGPT iOS host.
-
-Still required before release: representative authorized real media and measured
-resource use; native presented-frame and real cross-client qualification;
-actual ChatGPT widget and physical iPhone acceptance; network variation,
-orientation, fullscreen, authorization expiry and background/foreground
-qualification. MCP speculation currently requires an already cached compatible
-window and does not prepare a durable representation that needs transcoding.
-The native adapter reuses an existing window but does not prewarm AVPlayer.
-The candidate does not claim universal startup targets or production success.
-
-Keep the current production release until qualification and its existing release
-gates pass. To roll back a future approved release, use the existing matching
-bridge, signed agent and versioned widget rollback procedure; retain durable
-media, authorization and retrieval ledgers. The client switch can disable
-speculation without deleting any media.
+Actual ChatGPT and physical iPhone presentation, sustained playback and seek,
+native presentation, longer media window preparation, source codec and size
+coverage, and a representative first-ever sample remain open. The candidate
+is not activated. Existing production PMR and rollback assets remain in place.
+To roll back a future approved release, restore the matching previous bridge,
+signed agent and widget using the existing release procedure; retain the
+durable store and retrieval ledger. The local pilot endpoint can be disabled
+by restoring the previous bridge without deleting media.

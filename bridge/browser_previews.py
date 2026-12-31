@@ -502,8 +502,12 @@ class BrowserPreviews:
                 lookup_started=time.monotonic()
                 durable=self.durable.lookup(s.asset_id,s.revision) if self.durable else None
                 lookup_ms=round((time.monotonic()-lookup_started)*1000,1)
-                full=bool(durable and web_approval and not interactive and native_agent is None
-                          and b.start==0 and (b.end is None or b.end>=duration-.001) and b.profile=='standard')
+                # A complete, compatible durable MP4 can be transported directly.
+                # Never expose a whole file as a bounded window unless it fits.
+                full=bool(durable and b.profile=='standard' and b.start==0
+                          and (b.end is None or b.end>=duration-.001)
+                          and (web_approval and not interactive and native_agent is None
+                               or interactive and end>=duration-.001 and durable[1]['size']<=max_bytes))
                 hit=None if full else self.cache.acquire(ck)
                 if full:
                     s.durable_path=durable[0];s.from_cached_source=True;s.full_durable=True
@@ -722,6 +726,13 @@ class BrowserPreviews:
         if s.full_durable:return s.ready_size
         return s.ready_size if s.cache_key else len(s.data)
     def read(self,s,offset,length):
+        if s.full_durable and s.durable_path:
+            # get() revalidates authorization and the durable manifest before each read.
+            fd=os.open(s.durable_path,os.O_RDONLY|os.O_NOFOLLOW)
+            try:
+                if os.fstat(fd).st_size!=s.ready_size:raise HTTPException(410,'Durable representation changed')
+                return os.pread(fd,length,offset),s.ready_size
+            finally:os.close(fd)
         if s.cache_key:return self.cache.read_range(s.cache_key,offset,length)
         return bytes(s.data[offset:offset+length]),len(s.data)
     def prepare_proxy(self,key,raw,file_path=None,raw_start=0,durable_path=None):
