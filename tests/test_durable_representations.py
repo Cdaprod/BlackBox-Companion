@@ -229,3 +229,41 @@ def test_durable_prefix_background_reuses_source_without_acquisition(native,pilo
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
     broker.cache.close()
+
+
+def test_full_range_native_export_is_normalized_before_publication(native,pilot,tmp_path):
+    from bridge.durable_representations import inspect_video
+    store,agent,asset,root=pilot
+    source=tmp_path/'full-range.mp4'
+    subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
+                    'testsrc2=size=160x90:rate=12','-t','10',
+                    '-vf','scale=in_range=tv:out_range=pc,format=yuvj420p',
+                    '-c:v','libx264','-color_range','pc','-movflags','+faststart',str(source)],check=True)
+    info=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_streams','-of','json',str(source)]))
+    assert info['streams'][0]['pix_fmt']=='yuvj420p'
+    with pytest.raises(ValueError):inspect_video(source,10.)
+    token=publish(store,agent,asset,source.read_bytes())
+    path,meta=store.lookup(asset,'r1')
+    assert inspect_video(path,10.)==pytest.approx(10.,abs=.5)
+    assert meta['size']==path.stat().st_size
+    assert not list(root.glob('.work-*'))
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+
+
+def test_normalization_failure_preserves_input_and_removes_owned_scratch(tmp_path,monkeypatch):
+    import bridge.durable_representations as durable
+    source=tmp_path/'full-range.mp4'
+    subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
+                    'testsrc2=size=160x90:rate=12','-t','1',
+                    '-vf','scale=in_range=tv:out_range=pc,format=yuvj420p',
+                    '-c:v','libx264','-color_range','pc','-movflags','+faststart',str(source)],check=True)
+    original=source.read_bytes()
+    run=durable.subprocess.run
+    def fail_encode(argv,**kwargs):
+        if argv[0]=='ffmpeg':raise subprocess.CalledProcessError(1,argv)
+        return run(argv,**kwargs)
+    monkeypatch.setattr(durable.subprocess,'run',fail_encode)
+    with pytest.raises(ValueError):durable.normalize_full_range(source,1.)
+    assert source.read_bytes()==original
+    assert not (tmp_path/'.normalized.mp4').exists()

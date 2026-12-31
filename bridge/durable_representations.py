@@ -72,6 +72,47 @@ def inspect_video(path, duration):
         raise ValueError("invalid_durable_proxy") from exc
 
 
+def normalize_full_range(path, duration):
+    """Convert only otherwise eligible full-range 8-bit H.264 to the required range.
+
+    Some native exports are tagged yuvj420p. Keep the published contract
+    yuv420p, and validate the replacement before it can be published.
+    """
+    path=Path(path)
+    try:
+        p=subprocess.run(["ffprobe","-v","error","-protocol_whitelist","file,pipe",
+                          "-show_streams","-of","json",str(path)],
+                         capture_output=True,check=True,timeout=20)
+        video=next(s for s in json.loads(p.stdout)["streams"] if s["codec_type"]=="video")
+        if (video.get("codec_name")!="h264" or video.get("pix_fmt")!="yuvj420p"
+            or max(video["width"],video["height"])>640):
+            return False
+        actual=float(video.get("duration") or 0)
+        if not math.isfinite(actual) or abs(actual-duration)>max(0.5,duration*.001):
+            return False
+        out=path.with_name(".normalized.mp4")
+        # Create our own private output; never replace a pre-existing scratch file.
+        with open(out,"xb") as f:os.chmod(f.name,0o600)
+        try:
+            subprocess.run(["ffmpeg","-nostdin","-v","error","-y","-threads","2",
+                            "-filter_threads","1","-protocol_whitelist","file,pipe",
+                            "-i",str(path),"-map","0:v:0","-map","0:a?",
+                            "-vf","scale=in_range=pc:out_range=tv,format=yuv420p",
+                            "-c:v","libx264","-threads","2","-preset","veryfast",
+                            "-crf","22","-pix_fmt","yuv420p","-color_range","tv",
+                            "-c:a","copy","-movflags","+faststart","-fs",str(MAX_ITEM),str(out)],
+                           stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                           check=True,timeout=600)
+            if not 24<out.stat().st_size<MAX_ITEM:raise ValueError("normalized proxy exceeds limit")
+            inspect_video(out,duration)
+            os.replace(out,path)
+            return True
+        finally:
+            out.unlink(missing_ok=True)
+    except (OSError,KeyError,StopIteration,subprocess.SubprocessError) as exc:
+        raise ValueError("invalid_durable_proxy") from exc
+
+
 class DurableRepresentations:
     """Single bridge process owns publication; a private host bind provides persistence."""
     def __init__(self, runtime, root=None, ceiling=CEILING, reserve=RESERVE):
@@ -383,7 +424,7 @@ class DurableRepresentations:
                     raise HTTPException(507,"Durable capacity or host reserve reached")
                 if db.execute("SELECT 1 FROM render_source_buffers WHERE root=?",(str(self.root),)).fetchone():
                     raise HTTPException(409,"Durable processing capacity occupied")
-                try:self.r.native.acquisition.reserve_buffer(db,token,self.root,2*MAX_ITEM,"durable:"+agent,
+                try:self.r.native.acquisition.reserve_buffer(db,token,self.root,3*MAX_ITEM,"durable:"+agent,
                                                              headroom_bytes=self.reserve)
                 except ValueError as exc:raise HTTPException(507,"Shared processing capacity exhausted") from exc
                 return {"reserved":True}
@@ -448,14 +489,23 @@ class DurableRepresentations:
                 row=db.execute("""SELECT json_extract(payload,'$.duration') FROM native_assets
                                   WHERE asset_id=? AND agent_id=?""",(asset,agent)).fetchone()
             try:
-                duration=float(row[0]);actual=inspect_video(path,duration)
+                duration=float(row[0])
+                try:actual=inspect_video(path,duration)
+                except ValueError:
+                    if not normalize_full_range(path,duration):raise
+                    actual=inspect_video(path,duration)
+                size=path.stat().st_size
+                usage=self.usage()
+                if (size>MAX_ITEM or size>usage["available_bytes"]+up["limit"]
+                    or usage["free_bytes"]<self.reserve):
+                    raise ValueError("durable capacity or host reserve reached")
                 h=hashlib.sha256()
                 with open(path,"rb") as f:
                     for block in iter(lambda:f.read(CHUNK),b""):h.update(block)
                     os.fsync(f.fileno())
                 if self.grant(agent,token)!=(asset,rev):raise ValueError("revision changed")
                 meta={"asset":asset,"revision":rev,"encoder":ENCODER,"profile":PROFILE,
-                      "duration":actual,"source_duration":duration,"size":up["limit"],"digest":h.hexdigest()}
+                      "duration":actual,"source_duration":duration,"size":size,"digest":h.hexdigest()}
                 m=stage/"manifest.json"
                 with open(m,"x") as f:
                     os.chmod(m,0o600);json.dump(meta,f,separators=(",",":"));f.flush();os.fsync(f.fileno())

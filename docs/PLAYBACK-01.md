@@ -252,9 +252,10 @@ off by default). It uses the existing durable worker and network-disabled
 PhotoKit claim, a bounded scan cursor, revision triggers and persistent
 state. Failed or unavailable assets are not automatically retried. Claims
 recheck access; existing valid derivatives are reused. The authenticated
-`/api/media/durable/local-status` reports queue states and storage. This
-candidate has not been enabled in production or run across the library.
-The existing bounded pilot and production policies remain unchanged.
+`/api/media/durable/local-status` reports queue states and storage. The candidate is opt-in. An isolated, network-disabled controller was
+commissioned against the existing production durable claim; its library-wide
+admission remains paused at stage zero (see the latest evidence below).
+The existing production application release and retrieval policies remain unchanged.
 
 `/api/media/acquisition/background-preview` is a read-only budget simulation.
 It evaluates a proposed 50% background, 40% interactive, 10% safety allocation
@@ -267,10 +268,9 @@ Scratch allocation can use pre-existing private directories configured by
 Per-volume process reservations account for the encoder reserve and cleanup
 headroom. This does not format, mount or migrate a volume. Read-only host
 discovery found internal free space above the existing reserve; the removable
-SSD was not mounted. The desktop hostname resolved on the LAN, but storage
-capacity, authentication, transfer performance and availability were not
-qualified. No distributed storage adapter or production migration was
-activated. Do not infer negotiated link speed from the cable rating.
+SSD was not mounted. The desktop service health and OpenAPI endpoints responded on the LAN;
+its storage capacity and sustained transfer performance were not qualified.
+No distributed storage adapter or production migration was activated. Do not infer negotiated link speed from the cable rating.
 
 Remaining gates: representative real long-video continuity and failure
 tests, actual ChatGPT, authenticated web and native presentation, physical
@@ -280,3 +280,74 @@ desktop storage discovery. No cloud downloads or production activation were
 performed. Roll back by restoring the previous matching release; disable
 local materialization before a future rollback and retain durable objects
 and the retrieval ledger.
+
+
+## Local-only commissioning and real window evidence
+
+The isolated local controller uses the existing signed PhotoKit worker's
+network-disabled durable claim. Its state lives with the private catalog,
+not in the repository. It has a persistent restart policy, a bounded scan,
+resource admission and explicit pause controls. Restart recovery preserved
+its checkpoint. The application release remains at 8009954; the isolated
+controller is not a production application release.
+
+The catalog contained 17,188 videos. The initial durable inventory was two
+videos (7,468,387 bytes). One additional real video was verified, bringing
+the inventory to three (45,656,771 bytes, 0.0175% coverage). The new
+38,188,384-byte object exceeds the 8 MiB direct MCP transport limit.
+Two existing short objects fit the direct size and duration criteria; this
+does not establish live widget presentation or complete prefix coverage.
+The controller recorded one newly verified object, one reused object and
+107 deferred attempts. No rollout gate passed. One verified object over
+the approximately 2,806 seconds from controller start to the status snapshot
+is 1.28 videos/hour gross, including paused time; this is not a sustainable
+throughput estimate. There were zero acquisition leases created for these
+attempts after admission. Network wire bytes were not independently measured.
+
+The controller is paused after repeated local export failures. A bounded
+source check found both cloud-only and local candidates; unknown or failed
+local exports are not evidence of cloud-only status. One inspected failure
+was full-range H.264 (yuvj420p), rejected by the existing yuv420p validator.
+The review candidate normalizes only otherwise eligible full-range exports
+within the existing item ceiling, reserves space for the additional output,
+and validates before publication. A bounded test using an existing real
+durable video converted to full range and back succeeded without source
+acquisition. The actual failed native export was not retained. The fix has
+not been activated in the production application; the paused controller
+cannot pass the gates until a compatible verified release is available.
+
+The real-media Chromium window benchmark exercised 0, 5 and 10 second
+windows, forward and backward seeking, end and replay, with 203 presented
+frames and no observed failures. It used a simulated MCP transport, not the
+ChatGPT host. A fix for end-of-stream after seeking was included. The real
+prefix matrix measured 1/2/3/5 second preparation at 372/416/586/1007 ms
+and 60,812/118,818/191,095/355,579 bytes, respectively. Cached assembly
+was 4.82/5.14/5.60/9.89 ms; these are not presented-frame latencies.
+The focused durable, browser and MCP regression suite passed 49 tests.
+Actual ChatGPT widget, native presentation and physical iPhone acceptance
+remain unverified.
+
+### Desktop service assessment
+
+The media-sync-api repository at 9293574 was inspected. Its LAN health and
+OpenAPI endpoints responded; it already provides source registration,
+reconciliation, ingestion claims and range streaming. Isolated tests of its
+existing streaming implementation returned correct full, partial, suffix
+and unsatisfiable GET responses; HEAD was not supported. The inspected
+read routes lack per-node bearer enforcement and the supplied configuration
+allows broad binding and CORS. No private media was transferred. Reuse the
+range semantics and reconciliation patterns where appropriate; do not
+connect the service to private BlackBox media until an authenticated,
+restricted adapter and verified storage identity are qualified. Desktop
+storage and the removable scratch drive are not prerequisites for local
+preparation.
+
+### Recovery and remaining gates
+
+Keep the isolated controller paused until a compatible candidate is
+approved and deployed, then resume the bounded 10/50/100/500 stages.
+The controller persists its cursor and verified objects across restarts.
+Stop it with the existing Docker container stop control; retain the
+catalog, ledger and durable objects. Re-enable only after checking source
+leases, storage, integrity and failure rates. The production application
+release, cloud retrieval limits and existing media remain unchanged.
