@@ -479,13 +479,16 @@ class BrowserPreviews:
             cached_raw=None
             if s.profile:
                 ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
+                lookup_started=time.monotonic()
                 durable=self.durable.lookup(s.asset_id,s.revision) if self.durable else None
+                lookup_ms=round((time.monotonic()-lookup_started)*1000,1)
                 full=bool(durable and web_approval and not interactive and native_agent is None
                           and b.start==0 and (b.end is None or b.end>=duration-.001) and b.profile=='standard')
                 hit=None if full else self.cache.acquire(ck)
                 if full:
                     s.durable_path=durable[0];s.from_cached_source=True;s.full_durable=True
                     s.state=s.phase='ready';s.ready_size=durable[1]['size']
+                    s.phase_times['cache_hit_ms']=lookup_ms
                     s.phase_times['source_acquisition_avoided_ms']=0
                 elif hit:
                     s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready'
@@ -819,6 +822,7 @@ class BrowserPreviews:
         began=time.monotonic()
         with self.lock:
             s=self.get(key)
+            req.state.net_trace_id=s.qoe_id
             if s.state!='ready':raise HTTPException(409,'Preview not ready')
             if s.full_durable:
                 from fastapi.responses import FileResponse
@@ -850,7 +854,35 @@ class BrowserPreviews:
                 except Exception:pass
             return Response(data,status_code=status,media_type='video/mp4',headers=headers)
 
+class PreviewDeliveryHeaders:
+    """Correlate preview delivery without changing other API responses."""
+    def __init__(self, app):
+        self.app=app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type']!='http' or not scope.get('path','').startswith('/api/media/browser-previews'):
+            return await self.app(scope,receive,send)
+        import re, uuid
+        from starlette.datastructures import MutableHeaders
+        began=time.monotonic()
+        request_id=uuid.uuid4().hex
+        async def deliver(message):
+            if message['type']=='http.response.start':
+                headers=MutableHeaders(scope=message)
+                content_range=headers.get('Content-Range','')
+                if message['status']==416 and re.fullmatch(r'\*/[0-9]+',content_range):
+                    headers['Content-Range']='bytes '+content_range
+                trace=scope.get('state',{}).get('net_trace_id')
+                headers['X-Request-ID']=request_id
+                headers['X-BlackBox-Trace-ID']=trace if isinstance(trace,str) and re.fullmatch(r'[0-9a-f]{32}',trace) else request_id
+                headers['Server-Timing']='app;dur=%.1f'%((time.monotonic()-began)*1000)
+                headers['Access-Control-Expose-Headers']='X-Request-ID, X-BlackBox-Trace-ID, Server-Timing, Content-Range, Accept-Ranges'
+            await send(message)
+        await self.app(scope,receive,deliver)
+
+
 def install(app,native,require_auth):
+    app.add_middleware(PreviewDeliveryHeaders)
     broker=BrowserPreviews(native.r,native)
     native.browser_previews=broker
     try:from .durable_representations import install as install_durable
@@ -896,6 +928,7 @@ def install(app,native,require_auth):
     def open_preview(req:Request,b:OpenPreview):
         began=time.monotonic()
         require_auth(req)
+        req.state.net_trace_id=b.qoe_session_id
         authorized=time.monotonic()
         try:
             if b.profile and native.r.get(b.asset_id)['source']!='apple_photos':
@@ -911,7 +944,10 @@ def install(app,native,require_auth):
     @app.get('/api/media/browser-previews/{key}')
     def status(req:Request,key:str):
         require_auth(req)
-        with broker.lock:return broker.view(broker.get(key))
+        with broker.lock:
+            session=broker.get(key)
+            req.state.net_trace_id=session.qoe_id
+            return broker.view(session)
     @app.delete('/api/media/browser-previews/{key}')
     def close(req:Request,key:str):
         require_auth(req);broker.remove(key);return {'closed':True}

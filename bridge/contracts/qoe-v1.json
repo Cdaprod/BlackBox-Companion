@@ -235,6 +235,20 @@
       "default": null,
       "title": "Bytes"
     },
+    "source_bytes": {
+      "anyOf": [
+        {
+          "maximum": 1099511627776,
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Source Bytes"
+    },
     "requests": {
       "anyOf": [
         {

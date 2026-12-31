@@ -61,6 +61,7 @@ def test_persist_restart_decode_range_and_no_source_acquisition(native,pilot,mov
         response=client.post('/api/media/browser-previews',headers={'x-owner':'yes'},json=body)
         assert response.status_code==200,response.text
         state=response.json();assert state['durable_full'] and state['state']=='ready'
+        assert 'cache_hit_ms' in state['timings_ms']
         url=state['url']
         assert client.get(url).status_code==401
         response=client.get(url,headers={'x-owner':'yes','range':'bytes=0-31'})

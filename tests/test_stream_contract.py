@@ -12,6 +12,30 @@ from fastapi.testclient import TestClient
 from bridge.assets import RangeFileResponse, Runtime, install
 from bridge.inventory import Inventory
 
+def test_network_response_correlation_and_unsatisfied_range(tmp_path):
+    from fastapi import Request
+    from fastapi.responses import FileResponse
+    import re
+    from bridge.browser_previews import PreviewDeliveryHeaders
+    app=FastAPI()
+    app.add_middleware(PreviewDeliveryHeaders)
+    clip=tmp_path/'clip.mp4';clip.write_bytes(b'0123456789')
+    @app.get('/api/media/browser-previews/video')
+    def video(req:Request):
+        req.state.net_trace_id='a'*32
+        return FileResponse(clip,media_type='video/mp4')
+    with TestClient(app) as client:
+        response=client.get('/api/media/browser-previews/video',headers={'Range':'bytes=10-'})
+        assert response.status_code==416
+        assert response.headers['Content-Range']=='bytes */10'
+        assert response.headers['X-BlackBox-Trace-ID']=='a'*32
+        assert re.fullmatch('[0-9a-f]{32}',response.headers['X-Request-ID'])
+        assert response.headers['Server-Timing'].startswith('app;dur=')
+        second=client.get('/api/media/browser-previews/video',headers={'Range':'bytes=0-2'})
+        assert second.status_code==206 and second.content==b'012'
+        assert second.headers['X-Request-ID']!=response.headers['X-Request-ID']
+
+
 class StreamContractTests(unittest.TestCase):
     def test_offload_is_capability_bound_and_closes_descriptor(self):
         with tempfile.TemporaryDirectory() as tmp:
