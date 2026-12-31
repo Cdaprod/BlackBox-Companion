@@ -345,28 +345,46 @@ def recover(db, state, root):
 
 
 def requalify_one(db, state, root):
-    """Recheck at most 512 legacy unclassified exports once through the local-only worker."""
+    """Retry legacy failures and recheck cloud-only sources under separate bounds."""
     since = float(get(state, "qualification_since"))
     if not since:
         return False
-    count = state.execute("SELECT count(*) FROM attempt_history WHERE retried_at>=?", (since,)).fetchone()[0]
-    if count >= 512:
-        return False
     last = state.execute("SELECT value FROM control WHERE key='recheck_empty_at'").fetchone()
-    if last and time.time()-float(last[0]) < 300:
+    now = time.time()
+    if last and now-float(last[0]) < 300:
         return False
-    rows = state.execute("""SELECT * FROM attempts WHERE state='deferred'
-      AND reason='local_export_unclassified'
-      ORDER BY finished DESC LIMIT 256""").fetchall()
+    legacy_count = state.execute("""SELECT count(*) FROM attempt_history
+      WHERE retried_at>=? AND reason='local_export_unclassified'""", (since,)).fetchone()[0]
+    cloud_count = state.execute("""SELECT count(*) FROM attempt_history
+      WHERE retried_at>=? AND reason='cloud_only_verified'""", (now-86400,)).fetchone()[0]
+    rows = []
+    if legacy_count < 512:
+        rows.extend(state.execute("""SELECT * FROM attempts WHERE state='deferred'
+          AND reason='local_export_unclassified' ORDER BY finished DESC LIMIT 256""").fetchall())
+    if cloud_count < 20:
+        # Revisit a cloud-only source after a week or after newer positive
+        # local evidence. Never request network access to establish locality.
+        rows.extend(state.execute("""SELECT * FROM attempts WHERE state='deferred'
+          AND reason='cloud_only_verified' AND finished<? ORDER BY finished LIMIT 20""",
+          (now-7*86400,)).fetchall())
+        # The observation catalog and controller state are separate databases.
+        # New positive local evidence may make a deferred asset eligible sooner.
+        hints = db.execute("""SELECT asset_id,revision,agent_id,observed FROM source_local_observations
+          WHERE observed>? ORDER BY observed DESC LIMIT 256""", (now-86400,)).fetchall()
+        for hint in hints:
+            row = state.execute("""SELECT * FROM attempts WHERE asset=? AND revision=? AND agent=?
+              AND state='deferred' AND reason='cloud_only_verified' AND finished<?""",
+              tuple(hint)).fetchone()
+            if row:
+                rows.append(row)
     for a in rows:
         asset, rev, agent = a["asset"], a["revision"], a["agent"]
+        cloud_recheck = a["reason"] == "cloud_only_verified"
         if not eligible(db, asset, rev, agent):
             continue
         retry = state.execute("SELECT count FROM retries WHERE asset=? AND revision=?", (asset, rev)).fetchone()
-        if retry and retry[0] >= 2:
+        if not cloud_recheck and retry and retry[0] >= 2:
             continue
-        # The signed worker rechecks local availability with networking disabled.
-        # A prior unclassified failure is not evidence of cloud-only residency.
         p = db.execute("""SELECT state,kind,token FROM durable_pilot WHERE asset=? AND revision=?""",
                        (asset, rev)).fetchone()
         if not p or p["state"] != "failed" or p["kind"] != "local_queue":
@@ -388,8 +406,9 @@ def requalify_one(db, state, root):
             with state:
                 state.execute("INSERT OR IGNORE INTO attempt_history VALUES(?,?,?,?,?,?,?,?)",
                               (asset, rev, a["queued"], a["finished"], a["state"], a["reason"], a["bytes"], now))
-                state.execute("INSERT INTO retries VALUES(?,?,1) ON CONFLICT(asset,revision) DO UPDATE SET count=count+1",
-                              (asset, rev))
+                if not cloud_recheck:
+                    state.execute("INSERT INTO retries VALUES(?,?,1) ON CONFLICT(asset,revision) DO UPDATE SET count=count+1",
+                                  (asset, rev))
                 state.execute("""UPDATE attempts SET state='nominated',queued=?,finished=NULL,reason=NULL,bytes=0
                   WHERE asset=? AND revision=?""", (now, asset, rev))
             changed = db.execute("""UPDATE durable_pilot SET state='pending',token=NULL,expires=NULL
@@ -406,7 +425,6 @@ def requalify_one(db, state, root):
     with state:
         put(state, "recheck_empty_at", time.time())
     return False
-
 
 def tick(db, state, root):
     check_schema(db)

@@ -246,3 +246,23 @@ def test_cloud_report_for_other_revision_is_not_trusted(setup):
     db.commit()
     w.recover(db, state, root)
     assert state.execute("SELECT reason FROM attempts").fetchone()[0] == "local_export_unclassified"
+
+
+def test_cloud_recheck_requires_age_or_new_local_evidence_and_is_bounded(setup):
+    db, state, root = setup
+    asset = f"{1:032x}"
+    now = time.time()
+    db.execute("INSERT INTO durable_pilot VALUES(?,'r1','failed','agent','old',NULL,NULL,'local_queue')", (asset,))
+    db.commit()
+    with state:
+        w.put(state, "qualification_since", now - 100)
+        state.execute("INSERT INTO attempts VALUES(?,?,'agent','deferred',?,?,0,'cloud_only_verified')",
+                      (asset, "r1", now - 20, now - 10))
+    assert not w.requalify_one(db, state, root)
+    db.execute("UPDATE source_local_observations SET observed=? WHERE asset_id=?", (now, asset))
+    db.commit()
+    with state:
+        state.execute("DELETE FROM control WHERE key='recheck_empty_at'")
+    assert w.requalify_one(db, state, root)
+    assert state.execute("SELECT reason FROM attempt_history").fetchone()[0] == "cloud_only_verified"
+    assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
