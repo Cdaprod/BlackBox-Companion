@@ -54,3 +54,32 @@ restart, revision checks, authorization, capacity, corruption, cleanup and
 cross-surface derivation without new acquisition. Real Photos and physical iOS
 playback require separate evidence. A pilot that cannot find a local source
 must remain blocked; do not grant cloud access or reset the ledger implicitly.
+
+
+## Live qualification receipt (2026-12-31)
+
+Release `3690873` was activated with the matching signed Photos agent,
+bridge and dashboard. The first cutover was rolled back when the mount guard
+encountered Docker Desktop's `/host_mnt` path; the retry verified the exact
+host bind and passed authenticated health checks. The prior runtime and
+signed agent remain available in the private deployment rollback receipt.
+
+One previously observed local Photos video was nominated through the bounded
+pilot. It produced a 4,505,337-byte full-duration derivative (12.902 seconds).
+The bridge and signed agent were restarted. With the agent stopped and only the
+pilot's temporary Standard derivative removed, the shipped browser media
+component presented a frame in 339.6 ms, sought in 40.0 ms and presented replay
+in 81.5 ms. Replay opened no additional preview session. These are single
+Chromium component observations, not a signed-in workspace or iOS measurement.
+
+Authenticated HTTP returned valid 206 ranges and the full proxy decoded.
+The registered MCP read tool returned a proxy chunk while the agent was
+stopped. The pilot's original-source lease count remained 1 before and after.
+An anonymous media request was rejected. No cloud acquisition was requested.
+The agent was relaunched and its heartbeat verified; maintenance was cleared.
+
+The host allocation remains subject to the 5 GiB reserve; 20 GiB is a ceiling,
+not a reservation. No historical sweep was started. Full signed-in workspace
+interaction, actual ChatGPT iOS playback, cloud acquisition and broader
+capacity qualification remain unverified. The browser component test used an
+authorized service identity and did not bypass operator sign-in.
