@@ -267,3 +267,22 @@ def test_normalization_failure_preserves_input_and_removes_owned_scratch(tmp_pat
     with pytest.raises(ValueError):durable.normalize_full_range(source,1.)
     assert source.read_bytes()==original
     assert not (tmp_path/'.normalized.mp4').exists()
+
+
+def test_queue_consumer_does_not_enable_automatic_scan(native,pilot,monkeypatch):
+    store,agent,asset,root=pilot
+    monkeypatch.delenv('BLACKBOX_LOCAL_MATERIALIZATION',raising=False)
+    monkeypatch.delenv('BLACKBOX_LOCAL_QUEUE_CONSUMER',raising=False)
+    native.retrieval.set_scope(asset,'personal')
+    with native.r.db() as db:
+        db.execute("INSERT INTO durable_pilot(asset,revision,state,agent,kind) VALUES(?,?,'pending',?,'local_queue')",
+                   (asset,'r1',agent))
+    assert store.claim(agent) is None
+    monkeypatch.setenv('BLACKBOX_LOCAL_QUEUE_CONSUMER','1')
+    job=store.claim(agent)
+    assert job and job['network_allowed'] is False
+    assert store.queue_next_local(agent)==0
+    with native.r.db() as db:
+        assert db.execute('SELECT enabled FROM durable_local_control WHERE id=1').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM durable_local_scan').fetchone()[0]==0
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0

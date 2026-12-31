@@ -321,6 +321,10 @@ class DurableRepresentations:
     def claim(self,agent,*,scan_local=True):
         self.reap()
         if not self.root:return None
+        # A separately authorized controller may submit bounded local jobs
+        # without enabling the automatic catalog scan.
+        consumer=os.getenv("BLACKBOX_LOCAL_QUEUE_CONSUMER")=="1"
+        enabled=os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")=="1"
         with self.lock,self.r.db() as db:
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE durable_pilot SET state='expired' WHERE state='claimed' AND expires<=?",(time.time(),))
@@ -329,14 +333,14 @@ class DurableRepresentations:
                 WHERE p.state='pending' AND (p.agent IS NULL OR p.agent=?)
                 AND json_extract(n.payload,'$.revision')=p.revision
                 AND (p.kind!='local_queue' OR (?=1
-                  AND (SELECT enabled FROM durable_local_control WHERE id=1)=1 AND NOT EXISTS (
+                  AND (?=1 OR (SELECT enabled FROM durable_local_control WHERE id=1)=1) AND NOT EXISTS (
                     SELECT 1 FROM asset_scopes s WHERE s.asset_id=p.asset
                     AND s.visibility NOT IN ('personal','commercial_candidate'))))
                 ORDER BY CASE WHEN p.kind='local_queue' THEN 1 ELSE 0 END,p.rowid LIMIT 3""",
-                (agent,agent,int(os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")=="1"))).fetchall()
+                (agent,agent,int(enabled or consumer),int(consumer))).fetchall()
             for asset,rev,kind in rows:
                 if not self.current(asset,rev,agent):continue
-                if kind=="local_queue" and (os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")!="1" or
+                if kind=="local_queue" and (not (enabled or consumer) or
                         not self.r.native.retrieval.can_access(asset,"personal_mcp")):continue
                 if kind=="local_queue" and self.lookup(asset,rev):
                     db.execute("UPDATE durable_pilot SET state='complete' WHERE asset=? AND revision=?",(asset,rev))

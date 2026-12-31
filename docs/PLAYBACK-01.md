@@ -351,3 +351,32 @@ Stop it with the existing Docker container stop control; retain the
 catalog, ledger and durable objects. Re-enable only after checking source
 leases, storage, integrity and failure rates. The production application
 release, cloud retrieval limits and existing media remain unchanged.
+
+
+## Storage-independent playback requirement
+
+The MacBook owns PhotoKit acquisition and preparation, but must not be a
+required online dependency for consuming already prepared representations.
+Resolve a logical representation identity (asset, source revision, profile,
+encoder revision and content digest) independently of physical location.
+The authoritative catalog must record verified locations and availability;
+authorization is evaluated on every delivery, including range and MCP requests.
+A location is not a public URL or a credential.
+
+A future desktop deployment must provide an independently reachable,
+authenticated catalog/authorization and delivery path when the MacBook is
+offline. A desktop file copy alone does not satisfy this: the current backend,
+catalog and ingress also run on the MacBook. Use authenticated, restricted
+transport, atomic publication, digest verification, resumable transfer and
+location reconciliation. Never delete the last verified compatible copy.
+Fail over to another authorized verified location without initiating PhotoKit
+or cloud retrieval. Preserve range semantics, revocation and private audit
+controls at each serving endpoint. Make offline and stale locations explicit.
+
+The existing media-sync-api has useful ingestion, reconciliation and HTTP
+range code. Its inspected read routes do not enforce per-node bearer
+authentication and its sample configuration permits broad binding/CORS.
+Before private integration, qualify scoped authentication and authorization,
+restricted ingress, credential rotation, storage identity and free-space
+admission, checksums, interrupted transfers and offline behavior. No desktop
+migration, private transfer or service exposure is authorized by this design.
