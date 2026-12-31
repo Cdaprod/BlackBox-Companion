@@ -396,7 +396,7 @@ health. A subsequent correction, `ec09306`, is now the verified running
 release. It reports cloud-only outcomes from the authenticated native agent
 only for an active local-only job. Unclassified failures still count against
 qualification; confirmed cloud-only results are deferred, not successes.
-26 focused durable/controller tests passed. The prior signed application
+27 focused durable/controller tests passed after adding bounded rechecks. The prior signed application
 and images are retained for rollback to `dd70cd0`; the earlier
 `8009954` rollback artifacts remain verified.
 
@@ -405,7 +405,10 @@ read-only durable mount. Its persisted qualification epoch and 10-video gate
 survived restart. The 50/100/500 gates and unrestricted local catalog pass
 remain pending until their existing checks pass. A mounted-script hash check
 caught an incomplete old bind mount; restart remounted the verified script
-before resumption. No cloud-only result is counted as a prepared video.
+before resumption. Cloud-only deferrals can be rechecked after seven days or
+when newer positive local evidence arrives, at most 20 per rolling day.
+Legacy unclassified retries remain separately bounded. No cloud-only result
+is counted as a prepared video.
 
 At the initial post-cutover observation, the store held 13 verified manifests
 (160,798,237 bytes), versus 3 objects (45,656,771 bytes) before the
@@ -413,6 +416,11 @@ qualification epoch. This is approximately 0.0756% of 17,188 catalog videos;
 the catalog count is not a count of proven client-compatible videos.
 The direct MCP size/duration test found 2 complete eligible objects; prefix
 readiness and actual widget presentation are separate qualification signals.
+The controller-only recheck change is `3f2546a` and does not change the
+running application revision. The post-restart sample recorded 31 confirmed
+cloud-only deferrals in the qualification epoch and 44 still unclassified;
+the worker remained active with no additional verified videos at that snapshot.
+
 The 10-video gate completed in about 225 seconds of active pilot time
 (~160 videos/hour for that short sample). The later gross rate includes
 pauses, build and recovery time and is not a sustained throughput estimate.
