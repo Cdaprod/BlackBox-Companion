@@ -2,6 +2,7 @@
 import asyncio
 import base64
 import json
+import math
 import os
 import re
 import secrets
@@ -149,9 +150,14 @@ class BrowserPreviews:
             row=self.observations.get((asset,revision))
             source=row[0] if row and time.time()-row[1]<(30 if row[0]=='unavailable' else 300) else 'unknown'
             with self.cache.lock:
-                ready=any(len(k)==6 and k[:3]==(asset,revision,float(start)) and k[4]=='standard'
-                          and not e.get('invalid') and e['until']>self.cache.clock()
-                          for k,e in self.cache.entries.items())
+                windows=[(k,e) for k,e in self.cache.entries.items()
+                         if len(k)==6 and k[:3]==(asset,revision,float(start)) and k[4]=='standard'
+                         and not e.get('invalid') and e['until']>self.cache.clock()]
+                ready=bool(windows)
+                best=max(windows,key=lambda pair:pair[0][3],default=None)
+                window=({'start':best[0][2],'end':best[0][3],'source_duration':best[1]['duration'],
+                         'complete_source':best[0][2]==0 and best[0][3]>=best[1]['duration']}
+                        if best else None)
             preparing=any(s.asset_id==asset and s.revision==revision and s.start==start
                           and s.profile=='standard' and s.state not in ('ready','unavailable')
                           for s in self.sessions.values())
@@ -159,7 +165,7 @@ class BrowserPreviews:
             state=('proxy_ready' if ready else 'preparing' if preparing else
                    {'local':'local_source','cloud':'icloud_required','unavailable':'temporarily_unavailable'}.get(source,'unknown'))
             return {'source':source,'observed_at':row[1] if row and source!='unknown' else None,
-                    'preview':preview,'playback_state':state}
+                    'preview':preview,'playback_state':state,'cached_window':window}
     def remove(self,key):
         with self.lock:
             s=self.sessions.pop(key,None)
@@ -232,8 +238,18 @@ class BrowserPreviews:
                     s.flight_key=None;s.state=s.phase='unavailable';s.failure_reason='cancelled'
         return s
 
+    def cached_indexed_prefix(self,s):
+        """Read a bounded, already published prefix; never acquire the original."""
+        end=min(s.duration,PROXY_WINDOW)
+        if not s.profile or not 0<=s.start<s.end<=end:return None
+        key=representation_key(s.asset_id,s.revision,0,end,s.profile)
+        hit=self.cache.acquire(key)
+        if not hit:return None
+        try:return self.cache.read_range(key,0,hit[0])[0]
+        finally:self.cache.release(key)
+
     def active_indexed(self,s):
-        if s.profile!='standard' or not 0<s.duration<=PROXY_WINDOW:return False
+        if s.profile!='standard' or not 0<=s.start<s.end<=min(s.duration,PROXY_WINDOW):return False
         service=getattr(self.native,'acquisition',None)
         if not service:return False
         with self.r.db() as db:
@@ -258,11 +274,8 @@ class BrowserPreviews:
             s.phase_times['cache_hit_ms']=0
             s.phase_times['source_acquisition_avoided_ms']=0
             return
-        whole=representation_key(s.asset_id,s.revision,0,s.duration,s.profile)
-        hit=self.cache.acquire(whole) if whole!=ck else None
-        if hit:
-            try:raw=self.cache.read_range(whole,0,hit[0])[0]
-            finally:self.cache.release(whole)
+        raw=self.cached_indexed_prefix(s)
+        if raw:
             s.from_cached_source=True;s.state='preparing_proxy';s.phase='preparing_preview'
             s.phase_times['source_acquisition_avoided_ms']=0
             threading.Thread(target=self.prepare_proxy,args=(s.key,raw),
@@ -468,14 +481,11 @@ class BrowserPreviews:
                     s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
                 else:
                     s.flight_key=ck;self.flights[ck]=key
-                    # A short indexed video may already have a complete proxy.
-                    # Derive a requested window from it without reopening Photos.
-                    whole=representation_key(s.asset_id,s.revision,0,duration,s.profile)
-                    hit=self.cache.acquire(whole)
-                    if hit:
-                        try:cached_raw=self.cache.read_range(whole,0,hit[0])[0]
-                        finally:self.cache.release(whole)
+                    # A bounded indexed prefix can serve contained windows without Photos.
+                    cached_raw=self.cached_indexed_prefix(s)
+                    if cached_raw:
                         s.from_cached_source=True;s.state='preparing_proxy';s.phase='preparing_preview'
+                        s.phase_times['source_acquisition_avoided_ms']=0
             s.timings_ms['source_catalog_and_cache_ms']=round((time.monotonic()-began)*1000,1)
             if s.state not in ('ready','waiting_shared','preparing_proxy') and (
                     time.monotonic()-self.workers.get(agent,float('-inf'))>120 or
@@ -494,7 +504,7 @@ class BrowserPreviews:
                                  kwargs={'raw_start':s.start},daemon=True).start()
             return self.view(s)
     def indexed_context(self,agent,key):
-        """Only reuse a live, already acquired visual source for its own short video."""
+        """Only reuse a live, already acquired visual source for its bounded prefix."""
         with self.r.db() as db:
             row=db.execute("""SELECT j.payload,m.state,m.asset_id,m.revision,j.lease_until
                 FROM native_jobs j JOIN media_analysis m ON m.key=j.key
@@ -503,7 +513,7 @@ class BrowserPreviews:
             p=json.loads(row[0]); grant=p.get('acquisition') or {}
             duration=p.get('duration')
             if (p.get('purpose')!='perception' or p.get('asset_id')!=row[2] or p.get('revision')!=row[3] or
-                not isinstance(duration,(int,float)) or not 0<duration<=PROXY_WINDOW or
+                not isinstance(duration,(int,float)) or not math.isfinite(duration) or duration<=0 or
                 not p.get('sampling',{}).get('network_access') or not grant.get('id')):
                 return None
             lease=db.execute("SELECT purpose,asset,revision FROM acquisition_leases WHERE id=? AND owner=?",
@@ -518,7 +528,7 @@ class BrowserPreviews:
         context=self.indexed_context(agent,key)
         if not context:return False
         asset,revision,duration=context
-        ck=representation_key(asset,revision,0,duration,'standard')
+        ck=representation_key(asset,revision,0,min(duration,PROXY_WINDOW),'standard')
         with self.lock:
             hit=self.cache.acquire(ck)
             if hit:self.cache.release(ck);return False
@@ -531,15 +541,16 @@ class BrowserPreviews:
             context=self.indexed_context(agent,key)
             if not context:return False
             asset,revision,duration=context
-            ck=representation_key(asset,revision,0,duration,'standard')
+            end=min(duration,PROXY_WINDOW)
+            ck=representation_key(asset,revision,0,end,'standard')
             hit=self.cache.acquire(ck)
             if hit:self.cache.release(ck);return True
             began=time.monotonic()
-            try:data=self.encoder.encode(raw,'standard',0,duration,threading.Event(),background=True)
+            try:data=self.encoder.encode(raw,'standard',0,end,threading.Event(),background=True)
             except (ProxyFailure,OSError,ValueError):return False
             # Revocation or a changed revision during encoding must prevent publication.
             if self.indexed_context(agent,key)!=context:return False
-            return self.cache.put(ck,data,duration,duration,regeneration_ms=(time.monotonic()-began)*1000,
+            return self.cache.put(ck,data,duration,end,regeneration_ms=(time.monotonic()-began)*1000,
                                   source_availability='acquired')
         finally:self.indexed_preview_slot.release()
 

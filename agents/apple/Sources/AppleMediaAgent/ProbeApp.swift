@@ -1268,7 +1268,7 @@ import Darwin
             // Borrow only the source already acquired for this authorized job.
             // Never request a second original or delay the normal receipt deadline.
             if let source=managedVisual,let acquisitionID=visualAcquisitionID,
-               asset.duration<=20,deadline>ContinuousClock.now.advanced(by:.seconds(40)) {
+               asset.duration.isFinite,asset.duration>0,deadline>ContinuousClock.now.advanced(by:.seconds(40)) {
                 await BrowserPreviewWorker.cacheIndexedVideo(source:AVURLAsset(url:source.url),duration:asset.duration,
                     key:key,acquisitionID:acquisitionID,client:client,current:{
                         guard let current=AssetDiscovery.asset(localIdentifier:local) else {return false}

@@ -41,7 +41,7 @@ import AppleMediaCore
 
     static func cacheIndexedVideo(source:AVAsset,duration:Double,key:String,acquisitionID:String,
                                   client:CompanionClient,current:@escaping @MainActor () -> Bool) async {
-        guard duration.isFinite,duration>0,duration<=20,!Task.isCancelled,
+        guard duration.isFinite,duration>0,!Task.isCancelled,
               (try? await client.post("api/media/agent/jobs/"+key+"/preview-offer",timeout:3))?["needed"] as? Bool == true else {return}
         func active() async throws {
             try Task.checkCancellation()
@@ -55,7 +55,8 @@ import AppleMediaCore
             try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
             defer {try? FileManager.default.removeItem(at:dir)}
             let output=dir.appendingPathComponent("preview.mp4")
-            try await export(source,to:output,start:0,end:duration,profile:"standard",maxBytes:3_000_000,seconds:16,active:active)
+            // Bound background work even when the authorized source is longer.
+            try await export(source,to:output,start:0,end:min(duration,20),profile:"standard",maxBytes:3_000_000,seconds:16,active:active)
             try await active()
             let size=try output.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
             guard size>24,size<=3_000_000 else {return}

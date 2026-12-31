@@ -152,3 +152,31 @@ sufficient to proceed with product work. Production activation remains
 separate. QOE #63 retains playback qualification, QOS/RES #64 retains resource
 qualification, and PERF #15 remains open. Continue #52–59 workspace acceptance
 and #29 cross-platform parity; do not close them on fixture results.
+
+## PMR-01 — Persistent Media Representations (primary)
+
+Production baseline: `388b68a`, matching bridge, dashboard and signed agent.
+The activation receipt is `.runtime/deployment/commission-388b68a.json`;
+physical iOS playback remains unverified. The existing Proxy 2 cache stores
+revision/profile/encoder keyed derivatives across restarts, bounded to 64 MiB
+and 24 hours. It is not a permanent media library.
+
+The PMR candidate extends authorized indexing-time materialization to the first
+20 seconds of longer videos. The native worker exports only that window from
+the already acquired source; the bridge rechecks the active grant and revision
+before publishing. Playback can reuse the prefix or derive a contained interval
+without reacquiring the original. Later intervals and expired or evicted
+representations still follow the existing acquisition policy. No historical
+backfill or retention increase is authorized by this increment.
+
+Qualification: `tests/test_pmr_prefix.py` covers long-source publication,
+restart, contained playback, budget preservation and revocation. Existing
+indexed-proxy and browser tests remain required. Native compilation and tests
+are supplementary; real PhotoKit, iOS and long-term retention qualification
+remain open. A policy for retention beyond 24 hours requires a separate
+review of privacy, capacity and rollback before any cutover.
+
+Handoff's deterministic objective admission requires an explicit local Docker
+project policy; the attempted admission was refused. Keep this objective in
+the checkpoint until that policy is available. Do not infer acceptance from
+the baseline checks or change execution permissions to bypass admission.
