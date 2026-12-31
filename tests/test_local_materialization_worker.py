@@ -14,7 +14,7 @@ def setup(tmp_path, monkeypatch):
       CREATE TABLE native_assets(asset_id TEXT,agent_id TEXT,payload TEXT);
       CREATE TABLE media_agents(id TEXT,revoked INTEGER);
       CREATE TABLE asset_scopes(asset_id TEXT,visibility TEXT);
-      CREATE TABLE source_local_observations(asset_id TEXT,revision TEXT,agent_id TEXT);
+      CREATE TABLE source_local_observations(asset_id TEXT,revision TEXT,agent_id TEXT,observed REAL);
       CREATE TABLE acquisition_leases(asset TEXT,created REAL);
       CREATE TABLE render_source_buffers(id TEXT,owner TEXT);
       CREATE TABLE durable_pilot(asset TEXT,revision TEXT,state TEXT,agent TEXT,token TEXT,
@@ -26,7 +26,7 @@ def setup(tmp_path, monkeypatch):
         db.execute("INSERT INTO media_assets VALUES(?,'apple_photos','r1')", (asset,))
         db.execute("INSERT INTO native_assets VALUES(?,'agent',?)",
                    (asset, json.dumps({"revision":"r1","media_type":"video","duration":12})))
-        db.execute("INSERT INTO source_local_observations VALUES(?,'r1','agent')", (asset,))
+        db.execute("INSERT INTO source_local_observations VALUES(?,'r1','agent',0)", (asset,))
     db.commit()
     state = w.state_db(tmp_path / "state")
     root = tmp_path / "durable"
@@ -160,3 +160,12 @@ def test_failed_export_with_source_lease_pauses(setup):
     db.commit()
     w.recover(db, state, root)
     assert w.get(state, "reason") == "source_acquisition_observed"
+
+
+def test_recent_local_observation_precedes_old_cursor(setup):
+    db, state, root = setup
+    asset = f"{12:032x}"
+    db.execute("UPDATE source_local_observations SET observed=? WHERE asset_id=?", (time.time(), asset))
+    db.commit()
+    w.tick(db, state, root)
+    assert db.execute("SELECT asset FROM durable_pilot").fetchone()[0] == asset

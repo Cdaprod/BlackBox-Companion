@@ -184,6 +184,25 @@ def eligible(db, asset, rev, agent):
 
 def candidate(db, state):
     phase, cursor = int(get(state, "phase")), int(get(state, "cursor"))
+    if phase == 0:
+        # Recent local observations are stronger than older hints. They are
+        # still rechecked by the network-disabled signed worker.
+        recent = db.execute("""
+          SELECT a.id,a.revision,n.agent_id FROM source_local_observations o
+          JOIN media_assets a ON a.id=o.asset_id AND a.revision=o.revision
+          JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=o.agent_id
+          JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+          LEFT JOIN asset_scopes s ON s.asset_id=a.id
+          WHERE o.observed>? AND a.source='apple_photos'
+          AND json_extract(n.payload,'$.media_type')='video'
+          AND json_extract(n.payload,'$.revision')=a.revision
+          AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+          ORDER BY o.observed DESC,a.rowid DESC LIMIT 256
+        """, (time.time() - 86400,)).fetchall()
+        for row in recent:
+            if not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?",
+                                 (row[0], row[1])).fetchone():
+                return cursor, row[0], row[1], row[2]
     rows = db.execute("""
       SELECT a.rowid,a.id,a.revision,n.agent_id FROM media_assets a
       JOIN native_assets n ON n.asset_id=a.id
