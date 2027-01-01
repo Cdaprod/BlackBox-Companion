@@ -53,7 +53,7 @@ def test_scoped_authorization_and_revocation(cloud):
     lease = job["acquisition"]["id"]
     assert job["network_allowed"] and broker.active(owner, lease)
     assert not broker.active("other", lease)
-    assert store.cloud.claim(owner) is None
+    assert store.cloud.claim(owner)["token"] == job["token"]
     assert broker.finish(owner, lease, 1000000, "retained")["recorded"]
     assert broker.active(owner, lease)
     configure(broker, paused=True)
@@ -141,3 +141,25 @@ def test_local_probe_reuses_media_without_cloud_charge(cloud):
     assert not broker.active(owner, lease)
     assert store.grant(owner, job["token"]) == (asset, "r1")
     assert store.cloud.status()["background_accounted_bytes"] == 0
+
+def test_lost_claim_response_is_reoffered_but_started_work_is_not(cloud):
+    store, broker, owner, _, _ = cloud
+    store.cloud.configure(True, broker.status()["epoch"], True)
+    job = store.cloud.claim(owner)
+    assert store.cloud.claim(owner)["token"] == job["token"]
+    assert store.cloud.begin(owner, job["token"])["started"]
+    assert not store.cloud.begin(owner, job["token"])["started"]
+    assert store.cloud.claim(owner) is None
+
+
+def test_pause_revokes_unfinished_grants_without_refund(cloud):
+    store, broker, owner, _, _ = cloud
+    epoch = broker.status()["epoch"]
+    store.cloud.configure(True, epoch, True)
+    job = store.cloud.claim(owner)
+    lease = job["acquisition"]["id"]
+    store.cloud.configure(False, epoch, True)
+    store.cloud.reconcile()
+    assert not broker.active(owner, lease)
+    assert store.cloud.status()["jobs"]["failed"] == 1
+    assert store.cloud.status()["background_accounted_bytes"] == job["acquisition"]["max_source_bytes"]

@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS cloud_materialization_jobs(
  state TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
  PRIMARY KEY(asset,revision));
 CREATE INDEX IF NOT EXISTS cloud_materialization_state ON cloud_materialization_jobs(state);
+CREATE INDEX IF NOT EXISTS cloud_local_outcome_identity ON durable_local_outcomes(asset,revision,agent,reason);
+CREATE TABLE IF NOT EXISTS cloud_materialization_starts(lease TEXT PRIMARY KEY, started REAL NOT NULL);
 """
 
 
@@ -127,6 +129,56 @@ class CloudMaterialization:
             return None
         return p, cap
 
+    def reoffer(self, db, owner):
+        # A lost claim response may be retried, but a started transfer never is.
+        row = db.execute("""SELECT j.token,j.lease,j.expected,l.reserved,n.local_id,
+            json_extract(n.payload,'$.duration') FROM cloud_materialization_jobs j
+            JOIN acquisition_leases l ON l.id=j.lease
+            JOIN native_assets n ON n.asset_id=j.asset AND n.agent_id=j.owner
+            WHERE j.owner=? AND j.state='claimed' AND l.state='active'
+            AND NOT EXISTS(SELECT 1 FROM cloud_materialization_starts s WHERE s.lease=j.lease)
+            ORDER BY j.created LIMIT 1""", (owner,)).fetchone()
+        if not row or not self.broker.active_in(db, owner, row[1]):
+            return None
+        return {"token": row[0], "local_identifier": row[4],
+                "duration": row[5], "max_bytes": self.store_item_limit, "network_allowed": True,
+                "acquisition": {"id": row[1], "max_source_bytes": row[3],
+                  "unmetered_only": self.broker.read(db)["policy"]["unmetered_only"],
+                  "expected_source_bytes": row[2], "purpose": PURPOSE}}
+
+    def begin(self, owner, token):
+        # The native agent must obtain this one-shot grant immediately before
+        # requesting network access, including after a claim retry.
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT lease FROM cloud_materialization_jobs
+                WHERE token=? AND owner=? AND state='claimed'""", (token, owner)).fetchone()
+            if not row or not self.broker.active_in(db, owner, row[0]):
+                return {"started": False}
+            changed = db.execute("INSERT OR IGNORE INTO cloud_materialization_starts VALUES(?,?)",
+                                 (row[0], time.time())).rowcount
+            return {"started": bool(changed)}
+
+    def revoke_paused(self):
+        # A stopped controller cannot leave a live grant behind. Keep the
+        # reservation charged and let the native cleanup path remove its copy.
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            control = self.control(db)
+            if control[0] and control[1] == self.broker.read(db)["epoch"]:
+                return
+            rows = db.execute("""SELECT token,lease FROM cloud_materialization_jobs
+                WHERE state='claimed'""").fetchall()
+            for token, lease in rows:
+                db.execute("INSERT OR REPLACE INTO acquisition_measurements VALUES(?,'unknown',0,?)",
+                           (lease, time.time()))
+                db.execute("UPDATE acquisition_leases SET state='revoked',actual=0 WHERE id=?",
+                           (lease,))
+                db.execute("UPDATE cloud_materialization_jobs SET state='failed',updated=? WHERE token=?",
+                           (time.time(), token))
+                db.execute("UPDATE durable_pilot SET state='interrupted' WHERE token=? AND state='claimed'",
+                           (token,))
+
     def yield_to_foreground(self, db):
         # Revoke authority immediately. Admission waits for native cleanup;
         # a preempted source is not automatically acquired a second time.
@@ -149,6 +201,9 @@ class CloudMaterialization:
         if not self.store.root or os.getenv("BLACKBOX_DESKTOP_PREFER") != "1":
             return None
         with self.r.db() as db:
+            existing = self.reoffer(db, owner)
+            if existing:
+                return existing
             if not self.admission(db, time.time()):
                 return None
         if self.store.usage()["available_bytes"] < self.store_item_limit:
@@ -276,6 +331,7 @@ class CloudMaterialization:
             from desktop_representations import DesktopStore
         if not self.store.root:
             return
+        self.revoke_paused()
         with self.r.db() as db:
             jobs = db.execute("""SELECT asset,revision,token,lease,state,updated
                 FROM cloud_materialization_jobs WHERE state IN ('claimed','staged')""").fetchall()

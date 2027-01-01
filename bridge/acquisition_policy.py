@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS native_acquisition_outcomes(
  acquisition TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL,
  actual INTEGER NOT NULL, received REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS acquisition_lease_window ON acquisition_leases(created,state);
+CREATE INDEX IF NOT EXISTS acquisition_source_identity ON acquisition_leases(asset,revision,state,owner);
 CREATE TABLE IF NOT EXISTS render_managed_charges(
  job TEXT NOT NULL, acquisition TEXT PRIMARY KEY, asset TEXT NOT NULL, revision TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS acquisition_source_active ON acquisition_leases(owner,asset,revision) WHERE state='active';'''

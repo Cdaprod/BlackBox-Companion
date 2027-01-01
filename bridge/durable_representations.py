@@ -705,6 +705,9 @@ def install(app,native,require_auth):
     @app.post("/api/media/agent/durable/{token}/release")
     def release(req:Request,token:str):
         return store.release_buffer(agent_token(req,token),token)
+    @app.post("/api/media/agent/durable/{token}/cloud-start")
+    def cloud_start(req:Request,token:str):
+        return store.cloud.begin(agent_token(req,token),token)
     @app.post("/api/media/agent/durable/{token}/local-probe")
     def local_probe(req:Request,token:str,body:dict):
         agent=agent_token(req,token)

@@ -182,6 +182,8 @@ import AppleMediaCore
                     _=try await client.post("api/media/agent/durable/"+token+"/local-probe",["local":false],timeout:5)
                     return
                 }
+                let start=try await client.post("api/media/agent/durable/"+token+"/cloud-start",timeout:15)
+                guard start["started"] as? Bool == true else {return}
                 let worker=Task {
                     try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,
                         unmeteredOnly:unmetered,renderLease:lease)

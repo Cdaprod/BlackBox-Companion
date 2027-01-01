@@ -560,7 +560,7 @@ import Darwin
                 nextDurableCleanup=ContinuousClock.now.advanced(by:.seconds(60))
                 await BrowserPreviewWorker.cleanupDurable(client:client)
             }
-            let reply=try await client.post("api/media/agent/durable/claim",timeout:5)
+            let reply=try await client.post("api/media/agent/durable/claim",timeout:30)
             guard let job=reply["job"] as? [String:Any] else {return false}
             await BrowserPreviewWorker.durablePilot(job,client:client,permitted:{
                 self.photosAuthorized && !self.previewLoading && !self.updateRequested &&
