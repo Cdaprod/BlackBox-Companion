@@ -593,13 +593,23 @@ def report(state):
             "verified_per_hour": round(counts.get("verified", 0)*3600/max(1,time.time()-started), 2) if started else 0}
 
 
+def verify_worker_artifact(expected):
+    # Verify the release artifact before opening or mutating any state.
+    if expected is not None:
+        actual = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected) or actual != expected:
+            raise SystemExit("Worker artifact checksum mismatch")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("check", "run", "status", "pause", "resume", "qualify"))
     parser.add_argument("--catalog", type=Path, default=Path("/catalog/inventory.sqlite3"))
     parser.add_argument("--root", type=Path, default=Path("/durable"))
     parser.add_argument("--state", type=Path, default=Path("/state"))
+    parser.add_argument("--expected-worker-sha256")
     args = parser.parse_args()
+    verify_worker_artifact(args.expected_worker_sha256)
     state = state_db(args.state)
     if args.action == "check":
         db = connect(args.catalog, readonly=True)

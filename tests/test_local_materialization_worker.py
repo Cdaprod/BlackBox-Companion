@@ -321,3 +321,21 @@ def test_scan_cursors_survive_restart_and_respect_scope(setup):
     state = w.state_db(w.Path(path).parent)
     assert w.candidate(db, state)[2] != asset
     state.close()
+
+
+def test_worker_artifact_guard_precedes_state_creation(tmp_path):
+    import hashlib
+    import subprocess
+    import sys
+    from pathlib import Path
+    from tools import local_materialization_worker as worker
+
+    path = Path(worker.__file__)
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    worker.verify_worker_artifact(digest)
+    state = tmp_path / "state"
+    result = subprocess.run([sys.executable, str(path), "status", "--state", str(state),
+                             "--expected-worker-sha256", "0" * 64], capture_output=True)
+    assert result.returncode != 0
+    assert b"checksum mismatch" in result.stderr
+    assert not state.exists()

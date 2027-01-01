@@ -500,3 +500,17 @@ until the candidate passes the established release procedure.
 
 Actual desktop SSD capacity, live MCP and physical iOS presentation, and
 sustained library-wide coverage growth remain unqualified.
+
+
+A read-only, network-disabled container replay against an in-memory copy of
+the live progress database selected 28 catalog and 12 hint candidates in
+40 simulated selections. No PhotoKit jobs were issued. The selection replay
+took approximately 29 seconds; it does not establish encoding throughput.
+
+The existing container's file bind exposed a truncated worker source after
+the review checkout changed. A fresh isolated container mounted the complete
+file with the expected SHA-256. Do not rely on a mutable review checkout as a
+production worker artifact. Build a versioned image or bind an immutable
+release file, verify the checksum and syntax in the target namespace, and
+pass --expected-worker-sha256 when launching the worker. Retain the previous
+container and state for rollback; do not start two owners of the same queue.
