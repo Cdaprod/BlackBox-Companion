@@ -339,3 +339,41 @@ def test_worker_artifact_guard_precedes_state_creation(tmp_path):
     assert result.returncode != 0
     assert b"checksum mismatch" in result.stderr
     assert not state.exists()
+
+
+def test_worker_terminates_cleanly_and_releases_owner_lock(setup):
+    import fcntl
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    db, state, root = setup
+    catalog = Path(root).parent / "catalog.sqlite3"
+    state_dir = Path(root).parent / "state"
+    w.pause(state, "owner_pause")
+    db.commit()
+    proc = subprocess.Popen([sys.executable, str(Path(w.__file__)), "run",
+                             "--catalog", str(catalog), "--state", str(state_dir),
+                             "--root", str(root)])
+    try:
+        deadline = time.monotonic() + 10
+        with (state_dir / "owner.lock").open("a") as lock:
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    pytest.fail("Worker exited before acquiring its lock")
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lock, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    break
+                time.sleep(.05)
+            else:
+                pytest.fail("Worker did not acquire its lock")
+            proc.terminate()
+            assert proc.wait(timeout=10) == 0
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(lock, fcntl.LOCK_UN)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()

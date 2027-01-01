@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
+import threading
 import sqlite3
 import subprocess
 import time
@@ -610,6 +612,10 @@ def main():
     parser.add_argument("--expected-worker-sha256")
     args = parser.parse_args()
     verify_worker_artifact(args.expected_worker_sha256)
+    stopping = threading.Event()
+    if args.action == "run":
+        signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+        signal.signal(signal.SIGINT, lambda *_: stopping.set())
     state = state_db(args.state)
     if args.action == "check":
         db = connect(args.catalog, readonly=True)
@@ -671,13 +677,18 @@ def main():
             put(state, "started", time.time())
         if float(get(state, "audit_at")) == 0:
             put(state, "audit_at", time.time())
-    while True:
-        try:
-            tick(db, state, args.root)
-        except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
-            db.rollback()
-            pause(state, "controller_fault")
-        time.sleep(5)
+    try:
+        while not stopping.is_set():
+            try:
+                tick(db, state, args.root)
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+                db.rollback()
+                pause(state, "controller_fault")
+            stopping.wait(5)
+    finally:
+        db.close()
+        state.close()
+        lock.close()
 
 
 if __name__ == "__main__":
