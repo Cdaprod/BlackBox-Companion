@@ -63,6 +63,12 @@ def state_db(root):
       CREATE TABLE IF NOT EXISTS attempt_history(asset TEXT,revision TEXT,queued REAL,finished REAL,
         state TEXT,reason TEXT,bytes INTEGER,retried_at REAL,PRIMARY KEY(asset,revision,queued));
       INSERT OR IGNORE INTO control VALUES('qualification_since','0');
+      CREATE TABLE IF NOT EXISTS cloud_plan(asset TEXT,revision TEXT,agent TEXT,state TEXT NOT NULL,
+        priority INTEGER NOT NULL,first_seen REAL NOT NULL,checked REAL NOT NULL,
+        PRIMARY KEY(asset,revision));
+      CREATE INDEX IF NOT EXISTS cloud_plan_state ON cloud_plan(state,priority);
+      INSERT OR IGNORE INTO control VALUES('cloud_cursor','0');
+      INSERT OR IGNORE INTO control VALUES('cloud_next_scan','0');
       CREATE TABLE IF NOT EXISTS gates(stage INTEGER PRIMARY KEY,observed REAL,verified INTEGER,
         examined INTEGER,used_bytes INTEGER);
     """)
@@ -624,6 +630,45 @@ def budget_scenarios(db, now=None):
               for n in (2, 5, 10, 15)], "acquisition_enabled_by_probe": False}
 
 
+def plan_cloud(db, state, root, now=None, *, force=False, limit=128):
+    """Persist a bounded dry-run queue; never call PhotoKit or create a lease."""
+    if not 1 <= limit <= 256:
+        raise ValueError("invalid_cloud_plan_batch")
+    now = time.time() if now is None else now
+    if get(state, "paused") == "1" or (not force and now < float(get(state, "cloud_next_scan"))):
+        return 0
+    cursor = int(get(state, "cloud_cursor"))
+    rows = state.execute("""SELECT rowid,asset,revision,agent,finished FROM attempts
+        WHERE rowid>? AND state='deferred' AND reason='cloud_only_verified'
+        ORDER BY rowid LIMIT ?""", (cursor, limit)).fetchall()
+    updates = []
+    for rowid, asset, revision, agent, finished in rows:
+        status, priority = "awaiting_authorization", 0
+        if not eligible(db, asset, revision, agent):
+            status = "ineligible"
+        else:
+            demand = db.execute("""SELECT max(strength) FROM intelligence_demand
+                WHERE asset_id=? AND revision=? AND owner=? AND expires>?""",
+                (asset, revision, agent, now)).fetchone()[0]
+            priority = int(demand or 0)
+            newer_local = db.execute("""SELECT 1 FROM source_local_observations
+                WHERE asset_id=? AND revision=? AND agent_id=? AND observed>? LIMIT 1""",
+                (asset, revision, agent, finished or 0)).fetchone()
+            folder = root / identity(asset, revision)
+            if folder.is_dir() and not folder.is_symlink() and (folder / "manifest.json").is_file():
+                status = "representation_check"
+            elif newer_local:
+                status = "local_recheck"
+        updates.append((asset, revision, agent, status, priority, now, now))
+    with state:
+        state.executemany("""INSERT INTO cloud_plan VALUES(?,?,?,?,?,?,?)
+            ON CONFLICT(asset,revision) DO UPDATE SET agent=excluded.agent,
+            state=excluded.state,priority=excluded.priority,checked=excluded.checked""", updates)
+        put(state, "cloud_cursor", rows[-1][0] if rows else 0)
+        put(state, "cloud_next_scan", now + (60 if rows else 21600))
+    return len(rows)
+
+
 def report(state):
     counts = dict(state.execute("SELECT state,count(*) FROM attempts GROUP BY state").fetchall())
     started = float(get(state, "started"))
@@ -637,6 +682,10 @@ def report(state):
             "qualified_stages": list(STAGES[:int(get(state, "stage"))]), "counts": counts,
             "direct_mcp_eligible": state.execute("SELECT coalesce(sum(direct),0) FROM readiness").fetchone()[0],
             "gate_evidence": [dict(r) for r in state.execute("SELECT * FROM gates ORDER BY stage")],
+            "cloud_plan": {"mode": "dry_run_only",
+                "states": dict(state.execute("SELECT state,count(*) FROM cloud_plan GROUP BY state").fetchall()),
+                "next_scan_at": float(get(state, "cloud_next_scan")),
+                "acquisition_enabled": False},
             "verified_bytes": total, "elapsed_seconds": round(time.time()-started, 1) if started else 0,
             "verified_per_hour": round(counts.get("verified", 0)*3600/max(1,time.time()-started), 2) if started else 0}
 
@@ -694,7 +743,7 @@ def verify_worker_artifact(expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("check", "run", "status", "pause", "resume", "qualify", "recover-fault"))
+    parser.add_argument("action", choices=("check", "run", "status", "pause", "resume", "qualify", "recover-fault", "plan-cloud"))
     parser.add_argument("--catalog", type=Path, default=Path("/catalog/inventory.sqlite3"))
     parser.add_argument("--root", type=Path, default=Path("/durable"))
     parser.add_argument("--state", type=Path, default=Path("/state"))
@@ -730,6 +779,15 @@ def main():
         return
     if args.action == "status":
         print(json.dumps(report(state), sort_keys=True))
+        return
+    if args.action == "plan-cloud":
+        db = connect(args.catalog, readonly=True)
+        try:
+            check_schema(db)
+            print(json.dumps({"planned": plan_cloud(db, state, args.root, force=True),
+                              "mode": "dry_run_only"}))
+        finally:
+            db.close()
         return
     if args.action == "pause":
         pause(state, "owner_pause")
@@ -778,6 +836,13 @@ def main():
         while not stopping.is_set():
             try:
                 tick(db, state, args.root)
+                # Optional planning must not stop local preparation.
+                try:
+                    plan_cloud(db, state, args.root)
+                except sqlite3.Error:
+                    state.rollback()
+                    with state:
+                        put(state, "cloud_next_scan", time.time() + 60)
                 busy_retries = 0
             except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
                 db.rollback()

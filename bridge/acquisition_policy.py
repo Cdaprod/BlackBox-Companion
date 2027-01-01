@@ -151,7 +151,7 @@ class AcquisitionPolicy:
         return {'dry_run':True,'eligible':not reasons,'reasons':reasons,'estimated_bytes':maximum,
                 'rolling_seconds':86400,'ceiling_bytes':ceiling,'background_cap_bytes':background_cap,
                 'interactive_headroom_bytes':interactive,'safety_bytes':safety,'accounted_bytes':total,
-                'background_accounted_bytes':bg,'background_hourly_cap_bytes':hourly_cap,
+                'background_accounted_bytes':bg,'background_hour_accounted_bytes':bg_hour,'background_hourly_cap_bytes':hourly_cap,
                 'next_quota_check_at':retry,'reservation_created':False}
 
     def interactive_capacity(self,db,now=None):

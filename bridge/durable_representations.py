@@ -598,6 +598,32 @@ def install(app,native,require_auth):
     @app.get("/api/media/durable/capacity")
     def capacity(req:Request):
         require_auth(req);return store.usage()
+    @app.get("/api/media/durable/operations")
+    def operations(req:Request, probe_desktop:bool=False):
+        require_auth(req)
+        try:
+            from .materialization_report import summarize
+            from .desktop_representations import DesktopStore
+        except ImportError:
+            from materialization_report import summarize
+            from desktop_representations import DesktopStore
+        progress = Path(native.r.inventory.path).parent / "local-materialization" / "progress.sqlite3"
+        with native.r.db() as db:
+            result = summarize(db, store.root, progress, getattr(native, "acquisition", None))
+        result["desktop_capacity"] = {"state": "not_probed"}
+        if probe_desktop:
+            remote = DesktopStore.configured()
+            if remote is None:
+                result["desktop_capacity"] = {"state": "not_configured"}
+            else:
+                try:
+                    capacity = remote.capacity()
+                    result["desktop_capacity"] = {"state": "online", **{
+                        k: capacity[k] for k in ("used_bytes", "logical_bytes", "allocated_bytes_estimate", "ceiling_bytes", "reserved_bytes", "free_bytes", "reserve_bytes", "available_bytes")
+                        if type(capacity.get(k)) is int and capacity[k] >= 0}}
+                except HTTPException:
+                    result["desktop_capacity"] = {"state": "unavailable"}
+        return result
     @app.get("/api/media/durable/pilot")
     def pilot_status(req:Request):
         require_auth(req);store.reap()

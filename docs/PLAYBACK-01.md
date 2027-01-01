@@ -613,3 +613,26 @@ After a verified pilot, BLACKBOX_DESKTOP_PREFER=1 selects a published desktop
 representation ahead of its verified local replica. Transient transport
 failures use the retained local replica; identity, authorization and range
 validation failures remain visible. The default remains local-first.
+
+
+### Post-commissioning operations
+
+The authenticated `GET /api/media/durable/operations` endpoint reports
+catalog eligibility, historical locality observations, manifest readiness,
+desktop publication, duplicate payload bytes, recent verification throughput,
+and presented-frame telemetry. Set `probe_desktop=true` for an authenticated
+capacity check. Publication markers are not a fresh integrity check; use the
+bounded replica audit for that evidence. Locality observations are historical,
+and direct MCP eligibility is not proof of widget presentation.
+
+The local-only worker maintains a bounded, resumable cloud planning inventory.
+It does not acquire cloud media or reserve retrieval bytes. The existing
+acquisition policy supplies a read-only budget preview; background cloud
+execution remains disabled. No completion date is promised without sustained
+measured throughput and authorization for cloud-dependent work.
+
+The desktop publisher persists retry backoff and advances its cursor after
+failure. Local copies are retained. `tools/playback_eviction_audit.py` checks
+both copies and current catalog authorization in bounded pages; its output
+requires separate deletion authorization and playback quiescence. It never
+deletes files. Run it only with the enrolled private credentials and CA pin.

@@ -464,3 +464,45 @@ def test_new_demand_rechecks_cloud_only_locally_and_at_most_once_per_hour(setup)
     assert w.requalify_one(db, state, root)
     assert db.execute("SELECT state FROM durable_pilot WHERE asset=?", (asset,)).fetchone()[0] == "pending"
     assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+
+
+def test_cloud_planning_is_persistent_bounded_and_never_acquires(setup):
+    db, state, root = setup
+    now = time.time()
+    assets = [f"{i:032x}" for i in (1, 2, 3)]
+    with state:
+        for asset in assets:
+            state.execute("INSERT INTO attempts VALUES(?,?,'agent','deferred',?,?,0,'cloud_only_verified')",
+                          (asset, "r1", now-100, now-50))
+    db.execute("INSERT INTO source_local_observations VALUES(?,'r1','agent',?)", (assets[0], now))
+    db.execute("INSERT INTO asset_scopes VALUES(?,'private')", (assets[1],))
+    db.execute("INSERT INTO intelligence_demand VALUES('agent',?,'r1',3,?,?)",
+               (assets[2], now, now+300))
+    db.commit()
+    assert w.plan_cloud(db, state, root, now, limit=2) == 2
+    assert w.plan_cloud(db, state, root, now+1, limit=2) == 0
+    assert w.plan_cloud(db, state, root, now+60, limit=2) == 1
+    rows = dict(state.execute("SELECT asset,state FROM cloud_plan"))
+    assert rows == dict(zip(assets, ("local_recheck", "ineligible", "awaiting_authorization")))
+    assert state.execute("SELECT priority FROM cloud_plan WHERE asset=?", (assets[2],)).fetchone()[0] == 3
+    assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+    assert db.execute("SELECT count(*) FROM durable_pilot").fetchone()[0] == 0
+    assert w.plan_cloud(db, state, root, now+120, limit=2) == 0
+    assert w.plan_cloud(db, state, root, now+120+21600, limit=2) == 2
+    with pytest.raises(ValueError):
+        w.plan_cloud(db, state, root, now, limit=257)
+
+
+def test_cloud_planning_respects_pause_and_revision_changes(setup):
+    db, state, root = setup
+    asset = f"{1:032x}"
+    with state:
+        state.execute("INSERT INTO attempts VALUES(?,'r1','agent','deferred',0,1,0,'cloud_only_verified')", (asset,))
+    db.execute("UPDATE media_assets SET revision='r2' WHERE id=?", (asset,))
+    db.commit()
+    w.pause(state, "owner_pause")
+    assert w.plan_cloud(db, state, root, force=True) == 0
+    with state:
+        w.put(state, "paused", 0)
+    assert w.plan_cloud(db, state, root, force=True) == 1
+    assert state.execute("SELECT state FROM cloud_plan").fetchone()[0] == "ineligible"

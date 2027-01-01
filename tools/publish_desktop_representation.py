@@ -9,8 +9,11 @@ import json
 import os
 import re
 import stat
+import sqlite3
 import subprocess
 import tempfile
+import time
+from fastapi import HTTPException
 from pathlib import Path
 
 from bridge.desktop_representations import DesktopStore, MAX_ITEM
@@ -114,8 +117,19 @@ def sweep(root, directory, origin, pin, limit, container):
     config = json.loads(credentials.read_bytes())
     store = DesktopStore(origin, config["store_id"], config["read_token"], config["write_token"], ca, pin)
     lock = os.open(directory / "publication.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    journal = None
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        journal_path = directory / "publication.sqlite3"
+        fd = os.open(journal_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(fd)
+        os.close(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Private publication journal required")
+        journal = sqlite3.connect(journal_path, timeout=5)
+        journal.execute("""CREATE TABLE IF NOT EXISTS retries(
+            identity TEXT PRIMARY KEY, failures INTEGER NOT NULL, retry_at REAL NOT NULL, error TEXT NOT NULL)""")
+        journal.commit()
         cursor_file = directory / "publication.cursor"
         cursor = cursor_file.read_text().strip() if cursor_file.exists() else ""
         if cursor and not re.fullmatch(r"[0-9a-f]{64}", cursor):
@@ -126,24 +140,40 @@ def sweep(root, directory, origin, pin, limit, container):
         ordered = [p for p in folders if p.name > cursor] + [p for p in folders if p.name <= cursor]
         published = 0
         for folder in ordered[:64]:
-            mp = folder / "manifest.json"
-            if mp.is_symlink() or not mp.is_file():
-                continue
-            meta = json.loads(mp.read_bytes())
-            asset, revision = meta["asset"], meta["revision"]
-            if identity(asset, revision) != folder.name:
-                raise ValueError("Invalid representation directory")
-            marker = folder / "desktop.json"
-            expected = {"store_id": store.identity, "digest": meta["digest"], "size": meta["size"]}
-            if marker.is_symlink():
-                raise ValueError("Unsafe desktop marker")
-            if marker.exists():
-                if json.loads(marker.read_bytes()) != expected:
-                    raise ValueError("Conflicting desktop location")
-            elif current_authorized(container, asset, revision):
-                publish_one(root, asset, revision, store,
-                            lambda a, r: current_authorized(container, a, r))
-                published += 1
+            stop = False
+            retry = journal.execute("SELECT failures,retry_at FROM retries WHERE identity=?",
+                                    (folder.name,)).fetchone()
+            if not retry or retry[1] <= time.time():
+                try:
+                    mp = folder / "manifest.json"
+                    if mp.is_symlink() or not mp.is_file():
+                        raise ValueError("Invalid manifest path")
+                    meta = json.loads(mp.read_bytes())
+                    asset, revision = meta["asset"], meta["revision"]
+                    if identity(asset, revision) != folder.name:
+                        raise ValueError("Invalid representation directory")
+                    marker = folder / "desktop.json"
+                    expected = {"store_id": store.identity, "digest": meta["digest"], "size": meta["size"]}
+                    if marker.is_symlink():
+                        raise ValueError("Unsafe desktop marker")
+                    if marker.exists():
+                        if json.loads(marker.read_bytes()) != expected:
+                            raise ValueError("Conflicting desktop location")
+                    elif current_authorized(container, asset, revision):
+                        publish_one(root, asset, revision, store,
+                                    lambda a, r: current_authorized(container, a, r))
+                        published += 1
+                    with journal:
+                        journal.execute("DELETE FROM retries WHERE identity=?", (folder.name,))
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError,
+                        subprocess.SubprocessError, HTTPException) as exc:
+                    failures = min(16, (retry[0] if retry else 0) + 1)
+                    delay = min(3600, 60 * 2**(failures-1))
+                    with journal:
+                        journal.execute("INSERT OR REPLACE INTO retries VALUES(?,?,?,?)",
+                            (folder.name, failures, time.time()+delay, type(exc).__name__))
+                    # Bound failed network attempts to one per invocation.
+                    stop = True
             with tempfile.NamedTemporaryFile(mode="w", dir=directory, delete=False) as f:
                 tmp = Path(f.name)
                 f.write(folder.name)
@@ -154,10 +184,12 @@ def sweep(root, directory, origin, pin, limit, container):
                 sync_dir(directory)
             finally:
                 tmp.unlink(missing_ok=True)
-            if published >= limit:
+            if stop or published >= limit:
                 break
         return published
     finally:
+        if journal:
+            journal.close()
         os.close(lock)
 
 

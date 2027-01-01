@@ -318,3 +318,32 @@ def test_desktop_only_representation_survives_missing_local_replica(
     monkeypatch.setattr(DesktopStore, "open_range", unavailable)
     with pytest.raises(DesktopUnavailable):
         selected.read(5, 12)
+
+def test_publisher_failure_is_durable_and_retries(pilot, movie, desktop, tmp_path, monkeypatch):
+    import sqlite3
+    import time
+    from tools import publish_desktop_representation as pub
+    store, agent, asset, root = pilot
+    publish(store, agent, asset, movie)
+    remote, objects = desktop
+    private = tmp_path / "credentials"
+    private.mkdir(mode=0o700)
+    for name, data in (("credentials.json", '{"store_id":"s","read_token":"r","write_token":"w"}'),
+                       ("ca.pem", "fixture")):
+        path = private / name
+        path.write_text(data)
+        path.chmod(0o600)
+    monkeypatch.setattr(pub, "DesktopStore", lambda *args: remote)
+    monkeypatch.setattr(pub, "current_authorized", lambda *args: True)
+    original = pub.publish_one
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted")
+    monkeypatch.setattr(pub, "publish_one", interrupted)
+    assert pub.sweep(root, private, "https://example.invalid", "pin", 1, "bridge") == 0
+    with sqlite3.connect(private / "publication.sqlite3") as db:
+        failures, retry_at = db.execute("SELECT failures,retry_at FROM retries").fetchone()
+        assert failures == 1 and retry_at > time.time()
+        db.execute("UPDATE retries SET retry_at=0")
+    monkeypatch.setattr(pub, "publish_one", original)
+    assert pub.sweep(root, private, "https://example.invalid", "pin", 1, "bridge") == 1
+    assert len(objects) == 1
