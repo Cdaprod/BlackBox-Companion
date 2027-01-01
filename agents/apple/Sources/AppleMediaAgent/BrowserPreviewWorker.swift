@@ -152,7 +152,10 @@ import AppleMediaCore
         }
         do {
             guard current(),let asset=AssetDiscovery.asset(localIdentifier:local) else {throw Failure.inactive}
-            let (source,cloud)=await MediaAccess.localVideoRepresentation(asset)
+            var (source,cloud)=await MediaAccess.localVideoRepresentation(asset)
+            if source == nil, current() {
+                source=await MediaAccess.localUnadjustedOriginalVideo(asset)
+            }
             guard current() else {throw Failure.inactive}
             guard let source else {
                 if cloud {
