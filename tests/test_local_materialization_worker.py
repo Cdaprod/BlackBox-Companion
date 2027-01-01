@@ -377,3 +377,29 @@ def test_worker_terminates_cleanly_and_releases_owner_lock(setup):
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+
+
+def test_fault_recovery_checks_admission_and_is_single_use(setup):
+    db, state, root = setup
+    asset = f"{1:032x}"
+    with state:
+        state.execute("INSERT INTO attempts VALUES(?,?,?,'nominated',?,NULL,0,NULL)",
+                      (asset, "r1", "agent", time.time()))
+        w.put(state, "fault_detail", "sqlite_busy")
+    w.pause(state, "controller_fault")
+    w.recover_controller_fault(db, state, root)
+    assert w.get(state, "paused") == "0"
+    assert db.execute("SELECT count(*) FROM durable_pilot").fetchone()[0] == 0
+    w.pause(state, "controller_fault")
+    with pytest.raises(SystemExit, match="already used"):
+        w.recover_controller_fault(db, state, root)
+
+
+def test_fault_recovery_rejects_unclassified_errors(setup):
+    db, state, root = setup
+    with state:
+        w.put(state, "fault_detail", "ValueError")
+    w.pause(state, "controller_fault")
+    with pytest.raises(SystemExit, match="separate diagnosis"):
+        w.recover_controller_fault(db, state, root)
+    assert w.get(state, "paused") == "1"

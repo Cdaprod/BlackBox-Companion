@@ -595,6 +595,49 @@ def report(state):
             "verified_per_hour": round(counts.get("verified", 0)*3600/max(1,time.time()-started), 2) if started else 0}
 
 
+def database_contention(exc):
+    code = getattr(exc, "sqlite_errorcode", None)
+    return isinstance(exc, sqlite3.OperationalError) and code is not None and (code & 255) in (
+        sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
+def recover_controller_fault(db, state, root):
+    """Reopen only a previously nominated job after a successful admission preflight."""
+    if get(state, "paused") != "1" or get(state, "reason") != "controller_fault":
+        raise SystemExit("No controller fault to recover")
+    detail = state.execute("SELECT value FROM control WHERE key='fault_detail'").fetchone()
+    if detail and detail[0] not in ("sqlite_busy", "sqlite_locked"):
+        raise SystemExit("Controller fault requires separate diagnosis")
+    rows = state.execute("SELECT * FROM attempts WHERE state IN ('nominated','queued')").fetchall()
+    if len(rows) != 1 or rows[0]["state"] != "nominated":
+        raise SystemExit("Recovery requires exactly one unqueued nomination")
+    a = rows[0]
+    key = hashlib.sha256(json.dumps([a["asset"], a["revision"]]).encode()).hexdigest()
+    prior = state.execute("SELECT value FROM control WHERE key='fault_recovered_nomination'").fetchone()
+    if prior and prior[0] == key:
+        raise SystemExit("This nomination already used its recovery attempt")
+    check_schema(db)
+    if storage(root, state)[2] < MAX_ITEM:
+        raise SystemExit("Storage admission blocked")
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        if (not eligible(db, a["asset"], a["revision"], a["agent"])
+            or db.execute("SELECT 1 FROM durable_pilot WHERE asset=? AND revision=?",
+                          (a["asset"], a["revision"])).fetchone()
+            or db.execute("SELECT 1 FROM durable_pilot WHERE state IN ('pending','claimed') LIMIT 1").fetchone()
+            or db.execute("SELECT 1 FROM render_source_buffers WHERE owner LIKE 'durable:%' LIMIT 1").fetchone()
+            or db.execute("SELECT 1 FROM acquisition_leases WHERE asset=? AND created>=? LIMIT 1",
+                          (a["asset"], a["queued"])).fetchone()):
+            raise SystemExit("Recovery admission blocked")
+    finally:
+        db.rollback()
+    with state:
+        put(state, "fault_recovered_nomination", key)
+        put(state, "fault_recovery_at", time.time())
+        put(state, "paused", 0)
+        put(state, "reason", "")
+
+
 def verify_worker_artifact(expected):
     # Verify the release artifact before opening or mutating any state.
     if expected is not None:
@@ -605,7 +648,7 @@ def verify_worker_artifact(expected):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("check", "run", "status", "pause", "resume", "qualify"))
+    parser.add_argument("action", choices=("check", "run", "status", "pause", "resume", "qualify", "recover-fault"))
     parser.add_argument("--catalog", type=Path, default=Path("/catalog/inventory.sqlite3"))
     parser.add_argument("--root", type=Path, default=Path("/durable"))
     parser.add_argument("--state", type=Path, default=Path("/state"))
@@ -631,6 +674,13 @@ def main():
           "ffmpeg_available": bool(shutil.which("ffmpeg")),
           "budget_simulation": budget_scenarios(db)}, sort_keys=True))
         db.close()
+        return
+    if args.action == "recover-fault":
+        db = connect(args.catalog)
+        try:
+            recover_controller_fault(db, state, args.root)
+        finally:
+            db.close()
         return
     if args.action == "status":
         print(json.dumps(report(state), sort_keys=True))
@@ -677,12 +727,26 @@ def main():
             put(state, "started", time.time())
         if float(get(state, "audit_at")) == 0:
             put(state, "audit_at", time.time())
+    busy_retries = 0
     try:
         while not stopping.is_set():
             try:
                 tick(db, state, args.root)
-            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError):
+                busy_retries = 0
+            except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError) as exc:
                 db.rollback()
+                state.rollback()
+                if database_contention(exc) and busy_retries < 4:
+                    busy_retries += 1
+                    stopping.wait(2 ** (busy_retries - 1))
+                    continue
+                code = getattr(exc, "sqlite_errorcode", 0) or 0
+                detail = ("sqlite_busy" if code & 255 == sqlite3.SQLITE_BUSY else
+                          "sqlite_locked" if code & 255 == sqlite3.SQLITE_LOCKED else
+                          type(exc).__name__)
+                with state:
+                    put(state, "fault_detail", detail)
+                    put(state, "fault_at", time.time())
                 pause(state, "controller_fault")
             stopping.wait(5)
     finally:
