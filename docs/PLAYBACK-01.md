@@ -571,3 +571,33 @@ was transferred or production desktop service changed.
 
 The optional desktop implementation is tracked separately in media-sync-api
 PR 178. Physical SSD capacity and authenticated deployment remain unqualified.
+
+### Intelligence and media reuse audit
+
+The catalog and intelligence remain independent of local PhotoKit residency.
+The SQLite inventory stores revision-linked retrieval records, observations,
+relationships and lineage; Qdrant stores separate vector collections. The
+source availability observation is disposable. Revision changes invalidate
+derived evidence, whereas a failed local sample removes the local observation
+without deleting valid vectors. The revision is based on PhotoKit modification
+metadata, not a content hash; a metadata change can therefore require
+revalidation even if the video bytes did not change.
+
+The native thumbnail broker is bounded memory, and lineage is not itself a
+playable video. Check staged bytes and verified derivative manifests before
+claiming reuse. Durable media and the hot proxy cache remain separate from
+the inventory and vector volumes.
+
+Online SQLite and Qdrant snapshots were restored in isolation and checked.
+They are independent snapshots, not a coordinated point in time; reconcile
+the SQLite vector outbox after restoration. Keep backup data private and
+verify restoration before any migration.
+
+The local materialization worker now uses bounded, expiring explicit
+interaction hints for a fair share of new candidates. It matches source
+revision, active agent and visibility, and may recheck a deferred cloud-only
+asset after a newer interaction and a one-hour cooldown. This only changes
+local-only scheduling: it does not authorize network access or establish
+local residency. Catalog scanning and existing admission limits remain in
+force. Desktop objects reference the existing BlackBox identity; no second
+intelligence store is required.

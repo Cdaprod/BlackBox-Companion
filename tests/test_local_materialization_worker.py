@@ -13,6 +13,8 @@ def setup(tmp_path, monkeypatch):
       CREATE TABLE media_assets(id TEXT,source TEXT,revision TEXT);
       CREATE TABLE native_assets(asset_id TEXT,agent_id TEXT,payload TEXT);
       CREATE TABLE media_agents(id TEXT,revoked INTEGER);
+      CREATE TABLE intelligence_demand(owner TEXT,asset_id TEXT,revision TEXT,strength INTEGER,
+        updated REAL,expires REAL,PRIMARY KEY(owner,asset_id,revision));
       CREATE TABLE asset_scopes(asset_id TEXT,visibility TEXT);
       CREATE TABLE source_local_observations(asset_id TEXT,revision TEXT,agent_id TEXT,observed REAL);
       CREATE TABLE capability_inspections(asset_id TEXT,source_revision TEXT,agent TEXT,state TEXT,result TEXT);
@@ -423,3 +425,42 @@ def test_original_inspection_hint_is_revision_scoped_and_rechecked(setup):
         w.put(state, "original_cursor_v2", 0)
         w.put(state, "turn_v2", 0)
     assert w.candidate(db, state)[0] != "original"
+
+def test_expiring_demand_prioritizes_only_current_authorized_local_candidates(setup):
+    db, state, root = setup
+    now = time.time()
+    target = f"{9:032x}"
+    db.executemany("INSERT INTO intelligence_demand VALUES(?,?,?,?,?,?)", [
+        ("agent", target, "r1", 3, now, now+300),
+        ("agent", f"{8:032x}", "r1", 4, now, now-1),
+        ("agent", f"{7:032x}", "old", 4, now, now+300),
+        ("agent", f"{6:032x}", "r1", 4, now, now+300),
+    ])
+    db.execute("INSERT INTO asset_scopes VALUES(?,'private')", (f"{6:032x}",))
+    db.commit()
+    with state:
+        w.put(state, "turn_v2", 1)
+    lane, rowid, asset, rev, agent = w.candidate(db, state)
+    assert (lane, asset, rev, agent) == ("demand", target, "r1", "agent")
+    with state:
+        state.execute("INSERT INTO attempts VALUES(?,?,?,'deferred',0,0,0,'cloud_only_verified')",
+                      (asset, rev, agent))
+        w.advance_candidate(state, lane, rowid)
+    assert w.candidate(db, state)[2] != target
+    assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+
+
+def test_new_demand_rechecks_cloud_only_locally_and_at_most_once_per_hour(setup):
+    db, state, root = setup
+    now = time.time()
+    asset = f"{9:032x}"
+    db.execute("INSERT INTO durable_pilot VALUES(?,'r1','failed','agent','old',NULL,NULL,'local_queue')", (asset,))
+    db.execute("INSERT INTO intelligence_demand VALUES('agent',?,'r1',3,?,?)", (asset, now, now+300))
+    db.commit()
+    with state:
+        w.put(state, "qualification_since", now-100)
+        state.execute("INSERT INTO attempts VALUES(?,?,'agent','deferred',?,?,0,'cloud_only_verified')",
+                      (asset, "r1", now-8000, now-7200))
+    assert w.requalify_one(db, state, root)
+    assert db.execute("SELECT state FROM durable_pilot WHERE asset=?", (asset,)).fetchone()[0] == "pending"
+    assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0

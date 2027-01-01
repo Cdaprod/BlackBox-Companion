@@ -146,6 +146,7 @@ def check_schema(db):
         "acquisition_leases": {"asset", "created"},
         "durable_local_outcomes": {"token", "agent", "asset", "revision", "reason", "observed"},
         "render_source_buffers": {"owner"},
+        "intelligence_demand": {"owner", "asset_id", "revision", "strength", "updated", "expires"},
     }
     for table, columns in required.items():
         actual = {r[1] for r in db.execute("PRAGMA table_info(" + table + ")")}
@@ -223,6 +224,27 @@ def candidate(db, state):
         if not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?",
                              (row[1], row[2])).fetchone():
             return "recent", row[0], row[1], row[2], row[3]
+
+    # Existing, expiring interaction hints may prioritize local-only work.
+    # A hint is never permission: ownership, revision and scope are rechecked,
+    # and the native export still runs with networking disabled.
+    turn = int(get(state, "turn_v2"))
+    if turn % 4 == 1:
+        demand = db.execute("""
+          SELECT a.rowid,a.id,a.revision,n.agent_id FROM intelligence_demand d
+          JOIN media_assets a ON a.id=d.asset_id AND a.revision=d.revision
+          JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=d.owner
+          JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+          WHERE d.expires>? AND d.strength>=2 AND a.source='apple_photos'
+          AND json_extract(n.payload,'$.revision')=a.revision
+          AND json_extract(n.payload,'$.media_type')='video'
+          ORDER BY d.strength DESC,d.updated DESC LIMIT 128
+        """, (now,)).fetchall()
+        for row in demand:
+            if (not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?",
+                                  (row[1], row[2])).fetchone()
+                and eligible(db, row[1], row[2], row[3])):
+                return "demand", row[0], row[1], row[2], row[3]
 
     # Alternate historical hints and a complete scan. The two cursors are
     # independent, so neither an old hint backlog nor catalog ordering can
@@ -412,6 +434,18 @@ def requalify_one(db, state, root):
             row = state.execute("""SELECT * FROM attempts WHERE asset=? AND revision=? AND agent=?
               AND state='deferred' AND reason='cloud_only_verified' AND finished<?""",
               tuple(hint)).fetchone()
+            if row:
+                rows.append(row)
+        # A newer explicit interaction can justify one earlier local-only
+        # recheck. It never proves residency or permits a cloud download.
+        demand = db.execute("""SELECT d.asset_id,d.revision,d.owner,d.updated
+          FROM intelligence_demand d JOIN media_agents g ON g.id=d.owner AND g.revoked=0
+          WHERE d.expires>? AND d.strength>=2
+          ORDER BY d.strength DESC,d.updated DESC LIMIT 128""", (now,)).fetchall()
+        for hint in demand:
+            row = state.execute("""SELECT * FROM attempts WHERE asset=? AND revision=? AND agent=?
+              AND state='deferred' AND reason='cloud_only_verified' AND finished<? AND finished<?""",
+              (hint[0], hint[1], hint[2], hint[3], now-3600)).fetchone()
             if row:
                 rows.append(row)
     for a in rows:
