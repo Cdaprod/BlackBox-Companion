@@ -560,8 +560,11 @@ remains stopped for rollback.
 After the guarded release and worker switch, the observed total remained
 13 durable assets, two directly eligible for MCP. Recent attempts were
 classified cloud-only and no new verified asset had appeared in the last hour.
-The worker was unpaused and advancing its examination cursor; sustained
-coverage growth and the result of the original-hint cohort remain unverified.
+The worker was unpaused and advancing its examination cursor. A subsequent
+read-only reconciliation found all four unique revision-matched original
+inspection hints had been attempted and deferred as cloud-only by the native
+local-only path. No new durable asset was verified. Sustained coverage growth
+remains unproven.
 Historical frame observations do not prove full video availability. No new
 source leases were observed in the preceding ten minutes. No desktop media
 was transferred or production desktop service changed.
