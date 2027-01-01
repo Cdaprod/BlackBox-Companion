@@ -448,69 +448,91 @@ receipts, capacity and ledger. The desktop serving/authentication design
 above remains a future requirement.
 
 
-## Production convergence: candidate qualification
+## Production convergence and worker commissioning
 
-The local materialization worker now interleaves historical local hints with
-an independent full catalog cursor. A stale hint backlog no longer prevents
-examining the rest of the catalog. Existing attempts, stage gates, network-off
-PhotoKit requests and storage admission remain in force. Historical local
-observations are hints, not proof of current video availability.
+The worker now interleaves historical local hints with an independent full
+catalog cursor. Historical observations are hints, not proof of current video
+availability. Existing stage gates, network-off PhotoKit requests, single
+ownership and storage admission remain in force.
 
-At the read-only production observation, the worker was running at stage 1;
-there were 11 verified and 2 reused attempts, 471 confirmed cloud-only
-deferrals and 96 unclassified deferrals. The last verified attempt was at
-2026-12-31 23:34 UTC. These are attempt counts, not a new coverage measurement.
-The running worker had not loaded this candidate. Source availability and
-qualification gates still limit the rate of successful preparation.
+The old worker was scanning historical hints first. An isolated replay against
+an in-memory copy of the live progress database selected 28 catalog and 12 hint
+candidates in 40 simulated selections, in approximately 29 seconds. No
+PhotoKit jobs were issued. This is not encoding throughput.
+
+The old container's file bind exposed a truncated source prefix after the review
+checkout changed. A fresh mount had the correct bytes. Production worker images
+now contain the source at build time and verify its SHA-256 at startup. A
+read-only schema and storage preflight passed against the live catalog.
+
+The worker initially paused with an unclassified controller fault after rollout.
+A rollback-only admission replay succeeded without publishing a queue record;
+the original exception was not recorded, so its cause is unproven. The
+successor bounds SQLite busy/locked retries, records safe fault categories,
+and allows a single guarded recovery of an unqueued nomination after
+rechecking authorization, storage, source leases and queue ownership. The
+guarded recovery succeeded. SIGTERM/SIGINT now stop the worker loop cleanly.
+
+The Companion bridge and ingress remain at ec09306. The separate local worker
+runs the b582fd9 source in image
+sha256:7da1c715237055f31233a669b451ce71d63eaee5003a1c68ad8566886e0bef12
+with networking disabled, read-only root and durable storage, the existing
+catalog volume, and a 512 MiB / one CPU limit. Its previous immutable worker
+container is stopped and retained for rollback. The source SHA-256 is
+9e7a70412060397ea3cf2d47e0bce5058561fec3b4b3503a02edba018ae71ac1.
+
+At the post-recovery observation the worker was running, unpaused, at stage 1
+with 11 verified and 2 reused assets, 578 confirmed cloud-only deferrals,
+96 unclassified deferrals, one prior-attempt deferral and one queued
+nomination. No new verified asset had appeared in the preceding hour. The
+last five-minute ledger observation before recovery had no source leases;
+this is not a measurement of unrelated iCloud traffic. Continue monitoring
+actual verified coverage and fault state rather than treating selection as
+successful preparation.
+
+Use the worker's status action with `--state /catalog/local-materialization`
+to inspect progress. Pause and drain before replacing the worker. Resume only
+an owner pause; `recover-fault` is limited to a single unqueued nomination
+and rechecks admission. Preserve the progress volume and use the previous
+immutable image for rollback. Never run two workers on the same state. Do not
+restart a worker bound to a mutable review checkout.
+
+### Real-media probe
+
+A network-disabled, read-only probe found 17,188 catalog videos, 13 matching
+durable manifests and two direct MCP size/duration candidates. Across three
+trials on each of those two real assets, adapter assembly p50/p95 was
+141.28/165.05 ms; intent to FFmpeg decoded frame was 244.57/335.00 ms.
+All six decoded. One longer asset decoded three windows in 1623.79, 1482.47
+and 124.19 ms (the last was replay). No source acquisition was requested.
+These are isolated adapter/decoder measurements, not actual presented frames,
+continuous playback or ChatGPT/iOS qualification.
+
+### Optional desktop transport
 
 Canonical complete media remains the preferred web delivery source. For
-fragmented startup windows, the existing proxy worker can remux a compatible,
-keyframe-aligned H.264/AAC canonical stream without re-encoding. It falls back
-to the existing encoder for incompatible streams and nonzero seek offsets.
-This is not arbitrary MP4 byte slicing or a guarantee of seamless fragments.
+fragmented startup windows, the existing proxy worker can remux compatible
+keyframe-aligned H.264/AAC streams without re-encoding; other streams and
+nonzero seek offsets use the existing encoder. Arbitrary MP4 byte slices are
+not independently playable.
 
 The optional desktop adapter resolves explicitly published immutable objects
 through a scoped authenticated service, with range validation and a private
-loopback gateway for the existing encoder. It never initiates PhotoKit access
-or publishes on search. The explicit publisher retains the local copy; there is
-no automatic migration or deletion. Local bytes remain preferred while present.
-
-### Qualification and activation
-
-Run the local materialization, durable representation, desktop adapter, browser
-preview, playback window, preparation and shared proxy HTTP regression tests.
-The desktop tests use an isolated loopback service and synthetic media; they
-do not establish live desktop capacity, authentication, or actual client TTFF.
+loopback gateway for the existing encoder. It never publishes on search or
+initiates PhotoKit access. The publisher retains the local copy. No private
+media was transferred during qualification.
 
 Before activation, verify the desktop physical volume and mount identity,
 provision the private namespace and distinct scoped credentials behind approved
 TLS, test capacity and range responses, and qualify rollback. Configure
 BLACKBOX_DESKTOP_ORIGIN, BLACKBOX_DESKTOP_STORE_ID, BLACKBOX_DESKTOP_READ_TOKEN
 and, only for an authorized publisher, BLACKBOX_DESKTOP_WRITE_TOKEN. The
-media-sync README describes the corresponding server settings. Do not point
-these settings at the existing unauthenticated LAN HTTP service.
+media-sync README describes server settings. Do not use the existing
+unauthenticated LAN HTTP endpoint for credentials.
 
-Use the explicit publisher only after separate authorization for a particular
-private object. It checks local integrity and the combined storage ceiling,
-resumes uploads, verifies the remote identity and range, and writes a location
+The explicit publisher checks local integrity and combined storage ceiling,
+resumes uploads, verifies remote identity and range, and writes a location
 record atomically. It does not remove the local copy. Roll back by disabling
-the desktop configuration while retaining verified local copies and accounting.
-The existing production release and local preparation controller are unchanged
-until the candidate passes the established release procedure.
-
-Actual desktop SSD capacity, live MCP and physical iOS presentation, and
-sustained library-wide coverage growth remain unqualified.
-
-
-A read-only, network-disabled container replay against an in-memory copy of
-the live progress database selected 28 catalog and 12 hint candidates in
-40 simulated selections. No PhotoKit jobs were issued. The selection replay
-took approximately 29 seconds; it does not establish encoding throughput.
-
-The existing container's file bind exposed a truncated worker source after
-the review checkout changed. A fresh isolated container mounted the complete
-file with the expected SHA-256. Do not rely on a mutable review checkout as a
-production worker artifact. Build a versioned image or bind an immutable
-release file, verify the checksum and syntax in the target namespace, and
-pass --expected-worker-sha256 when launching the worker. Retain the previous
-container and state for rollback; do not start two owners of the same queue.
+desktop configuration while retaining verified local copies and accounting.
+Physical desktop SSD capacity, live MCP/web presentation and sustained
+library-wide coverage growth remain unqualified.
