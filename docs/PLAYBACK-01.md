@@ -536,3 +536,35 @@ record atomically. It does not remove the local copy. Roll back by disabling
 desktop configuration while retaining verified local copies and accounting.
 Physical desktop SSD capacity, live MCP/web presentation and sustained
 library-wide coverage growth remain unqualified.
+
+### Production convergence follow-up
+
+The native generic abort previously returned HTTP 422, leaving claims open
+until expiry. The compatible abort fix was released as 64a7c7d with the
+existing guarded rollback procedure. Release 40bb029 then added a network-
+disabled original fallback only for a single original video resource; edited
+or ambiguous resources continue to use the current representation. The
+fallback has a resource policy test, but its benefit on real assets remains
+unproven.
+
+The worker at 758354f prioritizes revision- and agent-matched historical
+original inspections as hints, not proof of current residency. Eleven such
+inspections had resolved an original with networking disabled; none had a
+prior durable attempt at the time of the audit. A read-only replay selected
+four original hints, eight catalog candidates and four frame hints in sixteen
+selections. The signed agent rechecks every source without network access.
+The worker runs from a checksum-verified immutable image with no network,
+read-only durable storage and the existing resource limits. Its predecessor
+remains stopped for rollback.
+
+After the guarded release and worker switch, the observed total remained
+13 durable assets, two directly eligible for MCP. Recent attempts were
+classified cloud-only and no new verified asset had appeared in the last hour.
+The worker was unpaused and advancing its examination cursor; sustained
+coverage growth and the result of the original-hint cohort remain unverified.
+Historical frame observations do not prove full video availability. No new
+source leases were observed in the preceding ten minutes. No desktop media
+was transferred or production desktop service changed.
+
+The optional desktop implementation is tracked separately in media-sync-api
+PR 178. Physical SSD capacity and authenticated deployment remain unqualified.
