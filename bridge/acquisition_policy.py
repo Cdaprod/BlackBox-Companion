@@ -95,7 +95,7 @@ class AcquisitionPolicy:
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
         held_count,held_bytes=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='interactive_preview' AND expires>?",(now,)).fetchone()
         retained+=held_bytes
-        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose IN ('native_render','background_materialization')").fetchone()[0]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
         if active[0]+held_count>=p['max_concurrent'] or active[1]+retained+maximum>p['temporary_budget_bytes']:return False
         # Failed or expired transfers may have consumed bytes; never treat them as free.
@@ -165,7 +165,7 @@ class AcquisitionPolicy:
         active=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(now,)).fetchone()
         held=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='interactive_preview' AND expires>?",(now,)).fetchone()
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]+held[1]
-        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose IN ('native_render','background_materialization')").fetchone()[0]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
         used=db.execute("""SELECT coalesce(sum(CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
             WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
@@ -291,13 +291,24 @@ class AcquisitionPolicy:
         if not source or not 0<source[0]<=p['max_source_seconds']:return None
         if purpose=='interactive_preview' and db.execute("SELECT 1 FROM asset_scopes WHERE asset_id=? AND visibility NOT IN ('personal','commercial_candidate')",(asset,)).fetchone():return None
         if db.execute("SELECT 1 FROM acquisition_leases WHERE owner=? AND asset=? AND revision=? AND (state='active' OR (state='retained' AND (purpose='native_render' OR (purpose='interactive_preview' AND expires>?))))",(owner,asset,revision,now)).fetchone():return None
+        cloud=getattr(getattr(self.n,'durable',None),'cloud',None)
+        if cloud and purpose in ('interactive_preview','native_render') and cloud.yield_to_foreground(db):
+            return None
         if not self.has_capacity(db,now,purpose=purpose,maximum_bytes=maximum):return None
         key=secrets.token_hex(24)
         db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,created,expires) VALUES(?,?,?,?,?,?,'active',?,?,?)",(key,owner,asset,revision,purpose,row['epoch'],maximum,now,now+180))
         return {'id':key,'epoch':row['epoch'],'max_source_bytes':maximum,'unmetered_only':p['unmetered_only'],'expires_in':180,'network_allowed':True}
     def active_in(self,db,owner,key):
         p=self.read(db)
-        row=db.execute("SELECT asset,revision,purpose FROM acquisition_leases WHERE id=? AND owner=? AND epoch=? AND (state='active' OR (state='retained' AND purpose='native_render')) AND expires>?",(key,owner,p['epoch'],time.time())).fetchone()
+        row=db.execute("SELECT asset,revision,purpose FROM acquisition_leases WHERE id=? AND owner=? AND epoch=? AND (state='active' OR (state='retained' AND purpose IN ('native_render','background_materialization'))) AND expires>?",(key,owner,p['epoch'],time.time())).fetchone()
+        if row and row[2]=='background_materialization':
+            cloud=getattr(getattr(self.n,'durable',None),'cloud',None)
+            if not cloud or not cloud.valid(db,owner,key) or self.n.maintenance:return False
+            return bool(db.execute("""SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=?
+                AND json_extract(n.payload,'$.revision')=a.revision
+                AND NOT EXISTS(SELECT 1 FROM asset_scopes s WHERE s.asset_id=a.id
+                  AND s.visibility NOT IN ('personal','commercial_candidate'))""",(row[1],owner,row[0])).fetchone())
         if not row or (not p['policy']['enabled'] and row[2]!='interactive_preview') or p['policy']['paused'] or self.n.maintenance:return False
         if row[2]=='interactive_preview' and db.execute("SELECT 1 FROM asset_scopes WHERE asset_id=? AND visibility NOT IN ('personal','commercial_candidate')",(row[0],)).fetchone():return False
         return bool(db.execute("SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision",(row[1],owner,row[0])).fetchone())
@@ -313,8 +324,8 @@ class AcquisitionPolicy:
         # both the acquisition and native encoding deadlines.
         with self.r.db() as db:
             return [row[0] for row in db.execute(
-                "SELECT id FROM acquisition_leases WHERE owner=? AND purpose='native_render' "
-                "AND state IN ('active','retained') AND created<? ORDER BY created LIMIT 20",
+                "SELECT id FROM acquisition_leases WHERE owner=? AND purpose IN ('native_render','background_materialization') "
+                "AND state IN ('active','retained','expired','revoked') AND created<? ORDER BY created LIMIT 20",
                 (owner,time.time()-3600))]
     def finish(self,owner,key,actual,state='completed',measurement=None):
         if type(actual) is not int or actual<0 or state not in ('completed','failed','cancelled','unused','active','retained'):raise ValueError('Invalid acquisition receipt')
@@ -322,6 +333,32 @@ class AcquisitionPolicy:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT reserved,state,actual,purpose FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
             if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
+            if row[3]=='background_materialization':
+                job=db.execute("SELECT expected FROM cloud_materialization_jobs WHERE lease=? AND owner=?",(key,owner)).fetchone()
+                if not job:raise ValueError('Unknown background acquisition')
+                if row[1] in ('completed','failed','cancelled','unused'):
+                    return {'recorded':False,'state':row[1]}
+                if state=='retained':
+                    if actual!=job[0] or not self.active_in(db,owner,key):raise ValueError('Background source identity or grant changed')
+                    db.execute("UPDATE acquisition_leases SET actual=?,state='retained',expires=? WHERE id=?",
+                               (actual,time.time()+900,key))
+                elif state=='completed':
+                    if row[1]!='retained' or actual!=job[0] or row[2]!=actual:
+                        raise ValueError('Background completion requires a verified source receipt')
+                    db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=?",(key,))
+                elif state in ('failed','cancelled'):
+                    # A failed or interrupted transfer may have consumed the full reservation.
+                    db.execute("INSERT OR REPLACE INTO acquisition_measurements VALUES(?,'unknown',?,?)",
+                               (key,min(actual,row[0]),time.time()))
+                    db.execute("UPDATE acquisition_leases SET actual=0,state=? WHERE id=?",(state,key))
+                    job_state=db.execute("SELECT state FROM cloud_materialization_jobs WHERE lease=?",(key,)).fetchone()[0]
+                    if job_state=='preempting':
+                        db.execute("UPDATE cloud_materialization_jobs SET state='deferred',updated=? WHERE lease=?",(time.time(),key))
+                    elif job_state in ('claimed','staged'):
+                        db.execute("UPDATE cloud_materialization_jobs SET state='failed',updated=? WHERE lease=?",(time.time(),key))
+                        db.execute("UPDATE cloud_materialization_control SET enabled=0 WHERE id=1")
+                else:raise ValueError('Invalid background receipt')
+                return {'recorded':True}
             if row[3]=='interactive_preview' and state=='unused' and measurement!='pre_transfer':
                 raise ValueError('Unused preview requires confirmed pre-transfer measurement')
             # A cancellation revokes authority immediately, but its native receipt

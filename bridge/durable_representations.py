@@ -180,6 +180,9 @@ class DurableRepresentations:
                         path=self.root/(".work-"+token)
                         if path.is_dir() and not path.is_symlink():shutil.rmtree(path)
                 db.execute("UPDATE durable_pilot SET state='interrupted',expires=NULL WHERE state='claimed'")
+        try:from .cloud_materialization import CloudMaterialization
+        except ImportError:from cloud_materialization import CloudMaterialization
+        self.cloud=CloudMaterialization(self)
 
     def reap(self):
         with self.lock:
@@ -336,6 +339,7 @@ class DurableRepresentations:
         return 0
 
     def claim(self,agent,*,scan_local=True):
+        if scan_local:self.cloud.reconcile()
         self.reap()
         if not self.root:return None
         # A separately authorized controller may submit bounded local jobs
@@ -373,7 +377,7 @@ class DurableRepresentations:
                         "max_bytes":MAX_ITEM,"network_allowed":False}
         if scan_local and self.queue_next_local(agent):
             return self.claim(agent,scan_local=False)
-        return None
+        return self.cloud.claim(agent)
 
     def indexed_source(self,agent,key):
         broker=self.r.native.browser_previews
@@ -423,7 +427,13 @@ class DurableRepresentations:
             row=db.execute("""SELECT asset,revision,source_job,kind FROM durable_pilot WHERE token=? AND agent=?
                               AND state='claimed' AND expires>?""",(token,agent,time.time())).fetchone()
         if not row or not self.current(row[0],row[1],agent):raise HTTPException(410,"Pilot grant expired or revoked")
-        if row[3]=="local_queue" and not self.r.native.retrieval.can_access(row[0],"personal_mcp"):
+        if row[3]=="cloud_queue":
+            with self.r.db() as db:
+                lease=db.execute("SELECT lease FROM cloud_materialization_jobs WHERE token=? AND owner=?",
+                                 (token,agent)).fetchone()
+                if not lease or not self.r.native.acquisition.active_in(db,agent,lease[0]):
+                    raise HTTPException(410,"Background acquisition grant revoked")
+        if row[3] in ("local_queue","cloud_queue") and not self.r.native.retrieval.can_access(row[0],"personal_mcp"):
             raise HTTPException(410,"Local preparation access revoked")
         if row[2]:
             context=self.indexed_source(agent,row[2])
@@ -527,6 +537,10 @@ class DurableRepresentations:
                 if self.grant(agent,token)!=(asset,rev):raise ValueError("revision changed")
                 meta={"asset":asset,"revision":rev,"encoder":ENCODER,"profile":PROFILE,
                       "duration":actual,"source_duration":duration,"size":size,"digest":h.hexdigest()}
+                with self.r.db() as db:
+                    cloud=db.execute("SELECT 1 FROM cloud_materialization_jobs WHERE token=? AND owner=? AND state='claimed'",
+                                     (token,agent)).fetchone()
+                if cloud:meta["cloud_job"]=token
                 m=stage/"manifest.json"
                 with open(m,"x") as f:
                     os.chmod(m,0o600);json.dump(meta,f,separators=(",",":"));f.flush();os.fsync(f.fileno())
@@ -537,12 +551,15 @@ class DurableRepresentations:
                 self.uploads.pop(token,None)
                 with self.r.db() as db:
                     db.execute("UPDATE durable_pilot SET state='complete' WHERE token=?",(token,))
+                    if cloud:
+                        db.execute("UPDATE cloud_materialization_jobs SET state='staged',updated=? WHERE token=? AND state='claimed'",
+                                   (time.time(),token))
                     db.execute("""UPDATE durable_policy SET forward_enabled=1 WHERE id=1 AND EXISTS
                         (SELECT 1 FROM durable_pilot WHERE token=? AND kind='pilot' AND state='complete')""",(token,))
                 # Optional preparation uses only the published durable file.
                 # It never delays or invalidates durable publication.
                 broker=getattr(getattr(self.r,'native',None),'browser_previews',None)
-                if broker:
+                if broker and not cloud:
                     try:broker.schedule_durable_prefix(asset,rev)
                     except (RuntimeError,AttributeError):pass
                 return {"complete":True,"bytes":meta["size"]}
@@ -556,6 +573,9 @@ class DurableRepresentations:
             if up and up["agent"]==agent:
                 shutil.rmtree(up["stage"],ignore_errors=True);self.uploads.pop(token,None)
             with self.r.db() as db:
+                failed=db.execute("UPDATE cloud_materialization_jobs SET state='failed',updated=? WHERE token=? AND owner=? AND state='claimed'",
+                                  (time.time(),token,agent)).rowcount
+                if failed:db.execute("UPDATE cloud_materialization_control SET enabled=0 WHERE id=1")
                 if cloud_only and state=="failed":
                     # Only the authenticated owner of an active local-only job may
                     # report a network-disabled PhotoKit cloud requirement.
@@ -612,6 +632,9 @@ def install(app,native,require_auth):
             previews = getattr(native, "browser_previews", None)
             result = summarize(db, store.root, progress, getattr(native, "acquisition", None),
                                cache=getattr(previews, "cache", None))
+        result["cloud_materialization"] = store.cloud.status()
+        if result.get("retrieval"):
+            result["retrieval"]["background_execution_enabled"] = result["cloud_materialization"]["enabled"]
         result["desktop_capacity"] = {"state": "not_probed"}
         if probe_desktop:
             remote = DesktopStore.configured()
@@ -626,6 +649,15 @@ def install(app,native,require_auth):
                 except HTTPException:
                     result["desktop_capacity"] = {"state": "unavailable"}
         return result
+    @app.get("/api/media/durable/cloud-status")
+    def cloud_status(req:Request):
+        require_auth(req);return store.cloud.status()
+    @app.post("/api/media/durable/cloud-control")
+    def cloud_control(req:Request,body:dict):
+        require_auth(req)
+        if set(body)!={"enabled","expected_epoch","confirmed"}:raise HTTPException(422,"Invalid scoped authorization")
+        try:return store.cloud.configure(body["enabled"],body["expected_epoch"],body["confirmed"])
+        except ValueError as exc:raise HTTPException(409,str(exc)) from exc
     @app.get("/api/media/durable/pilot")
     def pilot_status(req:Request):
         require_auth(req);store.reap()
@@ -673,6 +705,12 @@ def install(app,native,require_auth):
     @app.post("/api/media/agent/durable/{token}/release")
     def release(req:Request,token:str):
         return store.release_buffer(agent_token(req,token),token)
+    @app.post("/api/media/agent/durable/{token}/local-probe")
+    def local_probe(req:Request,token:str,body:dict):
+        agent=agent_token(req,token)
+        if set(body)!={"local"}:raise HTTPException(422,"Invalid local probe")
+        try:return store.cloud.local_result(agent,token,body["local"])
+        except ValueError as exc:raise HTTPException(409,str(exc)) from exc
     @app.post("/api/media/agent/durable/{token}/prepare")
     def prepare(req:Request,token:str):
         return store.prepare(agent_token(req,token),token)

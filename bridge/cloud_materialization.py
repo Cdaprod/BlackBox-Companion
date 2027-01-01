@@ -1,0 +1,338 @@
+"""Scoped, revocable cloud materialization on the existing durable worker.
+
+The ledger measures bytes delivered to Companion, not PhotoKit's opaque wire
+traffic. Only a prior complete acquisition of the same current revision may
+supply a size estimate. Reserve the existing maximum, never the proxy size.
+"""
+import hashlib
+import json
+import os
+import time
+
+from fastapi import HTTPException
+
+GIB = 1024 ** 3
+WINDOW = 86400
+BACKGROUND = 5 * GIB
+HEADROOM = 15 * GIB
+PURPOSE = "background_materialization"
+STAGES = (1, 3, 10)
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS cloud_materialization_control(
+ id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL,
+ epoch INTEGER NOT NULL, stage INTEGER NOT NULL, updated REAL NOT NULL);
+INSERT OR IGNORE INTO cloud_materialization_control VALUES(1,0,0,0,0);
+CREATE TABLE IF NOT EXISTS cloud_materialization_jobs(
+ asset TEXT NOT NULL, revision TEXT NOT NULL, owner TEXT NOT NULL,
+ token TEXT NOT NULL, lease TEXT NOT NULL, expected INTEGER NOT NULL,
+ state TEXT NOT NULL, created REAL NOT NULL, updated REAL NOT NULL,
+ PRIMARY KEY(asset,revision));
+CREATE INDEX IF NOT EXISTS cloud_materialization_state ON cloud_materialization_jobs(state);
+"""
+
+
+class CloudMaterialization:
+    def __init__(self, store):
+        self.store = store
+        self.r = store.r
+        with self.r.db() as db:
+            db.executescript(SCHEMA)
+
+    @property
+    def broker(self):
+        return self.r.native.acquisition
+
+    def control(self, db):
+        return db.execute("SELECT enabled,epoch,stage FROM cloud_materialization_control WHERE id=1").fetchone()
+
+    def configure(self, enabled, epoch, confirmed):
+        if type(enabled) is not bool or type(epoch) is not int or confirmed is not True:
+            raise ValueError("Explicit scoped authorization required")
+        with self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy = self.broker.read(db)
+            if policy["epoch"] != epoch or self.r.native.maintenance:
+                raise ValueError("Policy changed or maintenance active")
+            if enabled and (not policy["policy"]["enabled"] or policy["policy"]["daily_source_bytes"] != 20*GIB
+                            or policy["policy"]["max_concurrent"] != 1):
+                raise ValueError("Unexpected retrieval policy")
+            db.execute("UPDATE cloud_materialization_control SET enabled=?,epoch=?,updated=? WHERE id=1",
+                       (int(enabled), epoch, time.time()))
+        return self.status()
+
+    def valid(self, db, owner, lease):
+        c = self.control(db)
+        if not c[0] or c[1] != self.broker.read(db)["epoch"] or self.r.native.maintenance:
+            return False
+        return bool(db.execute("""SELECT 1 FROM cloud_materialization_jobs j
+            JOIN durable_pilot p ON p.token=j.token AND p.asset=j.asset AND p.revision=j.revision
+            WHERE j.owner=? AND j.lease=? AND j.state='claimed' AND p.state='claimed'
+            AND p.expires>?""", (owner, lease, time.time())).fetchone())
+
+    @staticmethod
+    def accounting(db, now):
+        rows = db.execute("""SELECT l.created,l.purpose,
+          CASE WHEN m.kind='unknown' THEN l.reserved
+               WHEN m.kind IN ('pre_transfer','partial') THEN l.actual
+               WHEN l.state='unused' THEN 0 WHEN l.actual>0 THEN l.actual ELSE l.reserved END
+          FROM acquisition_leases l LEFT JOIN acquisition_measurements m ON m.acquisition=l.id
+          WHERE l.created>?""", (now-WINDOW,)).fetchall()
+        return sum(r[2] for r in rows), sum(r[2] for r in rows if r[1] == PURPOSE)
+
+    def status(self):
+        with self.r.db() as db:
+            c = self.control(db)
+            total, background = self.accounting(db, time.time())
+            counts = dict(db.execute("SELECT state,count(*) FROM cloud_materialization_jobs GROUP BY state"))
+            now = time.time()
+            recent = db.execute("""SELECT count(*) FROM cloud_materialization_jobs
+                WHERE state='verified' AND updated>?""", (now-3600,)).fetchone()[0]
+            measured = db.execute("""SELECT coalesce(sum(actual),0) FROM acquisition_leases
+                WHERE purpose=? AND state='completed' AND created>?""", (PURPOSE, now-WINDOW)).fetchone()[0]
+            next_release = db.execute("""SELECT min(created+?) FROM acquisition_leases
+                WHERE created>? AND state!='unused'""", (WINDOW, now-WINDOW)).fetchone()[0]
+            return {"enabled": bool(c[0] and c[1] == self.broker.read(db)["epoch"]),
+                    "verified_last_hour": recent, "completed_source_bytes_24h": measured,
+                    "remaining_ceiling_bytes": max(0, 20*GIB-total),
+                    "next_rolling_release_at": next_release,
+                    "policy_epoch": c[1], "stage": c[2], "jobs": counts,
+                    "rolling_seconds": WINDOW, "accounted_bytes": total,
+                    "background_accounted_bytes": background, "background_cap_bytes": BACKGROUND,
+                    "protected_headroom_bytes": HEADROOM,
+                    "measurement": "Companion received bytes; unknown transfers charged at reservation, not wire traffic"}
+
+    def admission(self, db, now):
+        p = self.broker.read(db)
+        c = self.control(db)
+        if not c[0] or c[1] != p["epoch"] or self.r.native.maintenance:
+            return None
+        policy = p["policy"]
+        cap = policy["max_source_bytes"]
+        if not policy["enabled"] or policy["daily_source_bytes"] != 20*GIB or policy["max_concurrent"] != 1:
+            return None
+        total, bg = self.accounting(db, now)
+        if total+cap > 20*GIB-HEADROOM or bg+cap > BACKGROUND:
+            return None
+        if db.execute("""SELECT 1 FROM acquisition_leases WHERE state='active' AND expires>?
+            UNION ALL SELECT 1 FROM acquisition_leases WHERE state='retained'
+              AND purpose IN ('native_render','background_materialization')
+            UNION ALL SELECT 1 FROM render_source_buffers LIMIT 1""", (now,)).fetchone():
+            return None
+        if db.execute("""SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'""",
+                      (now-3600,)).fetchone()[0] >= policy["max_per_hour"]:
+            return None
+        if db.execute("""SELECT 1 FROM cloud_materialization_jobs
+            WHERE state IN ('claimed','staged','preempting') LIMIT 1""").fetchone():
+            return None
+        return p, cap
+
+    def yield_to_foreground(self, db):
+        # Revoke authority immediately. Admission waits for native cleanup;
+        # a preempted source is not automatically acquired a second time.
+        rows = db.execute("""SELECT l.id FROM acquisition_leases l
+            JOIN cloud_materialization_jobs j ON j.lease=l.id
+            WHERE l.purpose=? AND l.state IN ('active','retained','revoked')
+            AND j.state IN ('claimed','preempting')""", (PURPOSE,)).fetchall()
+        for (lease,) in rows:
+            db.execute("UPDATE acquisition_leases SET state='revoked' WHERE id=?", (lease,))
+            db.execute("""UPDATE cloud_materialization_jobs SET state='preempting',updated=?
+                WHERE lease=? AND state='claimed'""", (time.time(), lease))
+        return bool(rows)
+
+    def claim(self, owner):
+        # Desktop availability is checked before granting any cloud acquisition.
+        try:
+            from .desktop_representations import DesktopStore
+        except ImportError:
+            from desktop_representations import DesktopStore
+        if not self.store.root or os.getenv("BLACKBOX_DESKTOP_PREFER") != "1":
+            return None
+        with self.r.db() as db:
+            if not self.admission(db, time.time()):
+                return None
+        if self.store.usage()["available_bytes"] < self.store_item_limit:
+            return None
+        remote = DesktopStore.configured()
+        if not remote:
+            return None
+        try:
+            capacity = remote.capacity()
+            if type(capacity.get("available_bytes")) is not int or capacity["available_bytes"] < self.store_item_limit:
+                return None
+        except HTTPException:
+            return None
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            admission = self.admission(db, now)
+            if not admission:
+                return None
+            policy, cap = admission
+            # A completed full source acquisition of this revision and owner
+            # provides a conservative size observation. Unknowns remain deferred.
+            rows = db.execute("""SELECT a.id,a.revision,n.local_id,
+                json_extract(n.payload,'$.duration'),max(l.actual),
+                coalesce((SELECT max(d.strength) FROM intelligence_demand d
+                   WHERE d.asset_id=a.id AND d.revision=a.revision AND d.owner=n.agent_id
+                     AND d.expires>?),0), min(l.created)
+              FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+              JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+              JOIN acquisition_leases l ON l.asset=a.id AND l.revision=a.revision AND l.owner=n.agent_id
+              LEFT JOIN asset_scopes s ON s.asset_id=a.id
+              WHERE n.agent_id=? AND a.source='apple_photos'
+                AND json_extract(n.payload,'$.revision')=a.revision
+                AND json_extract(n.payload,'$.media_type')='video'
+                AND json_extract(n.payload,'$.duration')>0
+                AND json_extract(n.payload,'$.duration')<=?
+                AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+                AND l.state='completed' AND l.actual>0
+                AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id
+                  AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
+                AND l.purpose IN ('visual','native_render','render_source','interactive_preview','preview')
+                AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
+                AND NOT EXISTS(SELECT 1 FROM durable_pilot p WHERE p.asset=a.id AND p.revision=a.revision
+                  AND p.state IN ('pending','claimed'))
+                AND NOT EXISTS(SELECT 1 FROM acquisition_leases x WHERE x.asset=a.id AND x.revision=a.revision
+                  AND x.state IN ('active','retained'))
+              GROUP BY a.id,a.revision,n.local_id HAVING max(l.actual)<=?
+              ORDER BY 6 DESC,7 ASC LIMIT 128""",
+              (now, owner, policy["policy"]["max_source_seconds"], cap)).fetchall()
+            try:
+                from .durable_representations import identity
+            except ImportError:
+                from durable_representations import identity
+            for asset, revision, local, duration, expected, _, _ in rows:
+                if (self.store.root / identity(asset, revision)).exists():
+                    continue
+                if not self.r.native.retrieval.can_access(asset, "personal_mcp"):
+                    continue
+                prior = db.execute("SELECT state,kind FROM durable_pilot WHERE asset=? AND revision=?",
+                                   (asset, revision)).fetchone()
+                if prior and (prior[1] != "local_queue" or prior[0] not in ("failed","expired","interrupted","source_unavailable")
+                    or not db.execute("""SELECT 1 FROM durable_local_outcomes WHERE asset=? AND revision=?
+                       AND agent=? AND reason='cloud_only'""", (asset, revision, owner)).fetchone()):
+                    continue
+                if prior and db.execute("SELECT 1 FROM render_source_buffers WHERE id=(SELECT token FROM durable_pilot WHERE asset=? AND revision=?)",
+                                        (asset, revision)).fetchone():
+                    continue
+                token, lease = os.urandom(24).hex(), os.urandom(24).hex()
+                db.execute("""INSERT INTO acquisition_leases
+                  (id,owner,asset,revision,purpose,epoch,state,reserved,created,expires)
+                  VALUES(?,?,?,?,?,?,'active',?,?,?)""",
+                  (lease, owner, asset, revision, PURPOSE, policy["epoch"], cap, now, now+180))
+                db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,token,expires,kind)
+                  VALUES(?,?,'claimed',?,?,?,'cloud_queue')
+                  ON CONFLICT(asset,revision) DO UPDATE SET state='claimed',agent=excluded.agent,
+                    token=excluded.token,expires=excluded.expires,kind='cloud_queue',source_job=NULL""",
+                  (asset, revision, owner, token, now+900))
+                db.execute("""INSERT INTO cloud_materialization_jobs VALUES(?,?,?,?,?,?,'claimed',?,?)""",
+                           (asset, revision, owner, token, lease, expected, now, now))
+                return {"token": token, "local_identifier": local, "revision": revision,
+                        "duration": duration, "max_bytes": self.store_item_limit, "network_allowed": True,
+                        "acquisition": {"id": lease, "max_source_bytes": cap,
+                         "unmetered_only": policy["policy"]["unmetered_only"],
+                         "expected_source_bytes": expected, "purpose": PURPOSE}}
+        return None
+
+    def local_result(self, owner, token, local):
+        """A network-disabled native probe found local media or could not classify it."""
+        if type(local) is not bool:
+            raise ValueError("Invalid local probe")
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("""SELECT lease FROM cloud_materialization_jobs
+                WHERE token=? AND owner=? AND state='claimed'""", (token, owner)).fetchone()
+            if not row or not self.broker.active_in(db, owner, row[0]):
+                raise ValueError("Background grant expired")
+            lease = db.execute("SELECT state,actual FROM acquisition_leases WHERE id=?", (row[0],)).fetchone()
+            if tuple(lease) != ("active", 0):
+                raise ValueError("Source transfer already started")
+            db.execute("INSERT INTO acquisition_measurements VALUES(?,'pre_transfer',0,?)", (row[0], time.time()))
+            db.execute("UPDATE acquisition_leases SET state='unused' WHERE id=?", (row[0],))
+            db.execute("UPDATE cloud_materialization_jobs SET state=?,updated=? WHERE token=?",
+                       ("local" if local else "deferred", time.time(), token))
+            if local:
+                db.execute("UPDATE durable_pilot SET kind='local_queue' WHERE token=?", (token,))
+            else:
+                db.execute("UPDATE durable_pilot SET state='source_unavailable' WHERE token=?", (token,))
+        return {"state": "local" if local else "deferred"}
+
+    @property
+    def store_item_limit(self):
+        try:
+            from .durable_representations import MAX_ITEM
+        except ImportError:
+            from durable_representations import MAX_ITEM
+        return MAX_ITEM
+
+    def reconcile(self):
+        """Finish only newly staged jobs after full authenticated remote verification."""
+        try:
+            from .durable_representations import identity, sync_dir
+            from .desktop_representations import DesktopStore
+        except ImportError:
+            from durable_representations import identity, sync_dir
+            from desktop_representations import DesktopStore
+        if not self.store.root:
+            return
+        with self.r.db() as db:
+            jobs = db.execute("""SELECT asset,revision,token,lease,state,updated
+                FROM cloud_materialization_jobs WHERE state IN ('claimed','staged')""").fetchall()
+        for asset, revision, token, lease, state, updated in jobs:
+            folder = self.store.root / identity(asset, revision)
+            manifest, video, marker = (folder / n for n in ("manifest.json", "video.mp4", "desktop.json"))
+            try:
+                if folder.is_symlink() or manifest.is_symlink() or video.is_symlink() or marker.is_symlink():
+                    continue
+                if not manifest.is_file():
+                    if time.time()-updated > 1200:
+                        with self.r.db() as db:
+                            db.execute("UPDATE cloud_materialization_jobs SET state='failed',updated=? WHERE token=?",
+                                       (time.time(), token))
+                            db.execute("UPDATE cloud_materialization_control SET enabled=0 WHERE id=1")
+                    continue
+                m = json.loads(manifest.read_bytes())
+                if m.get("cloud_job") != token or m.get("asset") != asset or m.get("revision") != revision:
+                    continue
+                with self.r.db() as db:
+                    l = db.execute("SELECT state FROM acquisition_leases WHERE id=?", (lease,)).fetchone()
+                if not l or l[0] != "completed" or not marker.is_file():
+                    continue
+                remote = DesktopStore.configured()
+                if not remote:
+                    continue
+                loc = json.loads(marker.read_bytes())
+                if loc != {"store_id": remote.identity, "digest": m["digest"], "size": m["size"]}:
+                    continue
+                digest = hashlib.sha256()
+                with remote.open_range(m["digest"], m["size"], 0, m["size"]) as response:
+                    remaining = m["size"]
+                    while remaining:
+                        block = response.read(min(1024*1024, remaining))
+                        if not block:
+                            raise OSError("Incomplete remote verification")
+                        digest.update(block)
+                        remaining -= len(block)
+                if digest.hexdigest() != m["digest"]:
+                    continue
+                # Only the new, token-bound temporary copy is eligible for cleanup.
+                if video.exists():
+                    h = hashlib.sha256()
+                    with video.open("rb") as f:
+                        for block in iter(lambda: f.read(1024*1024), b""):
+                            h.update(block)
+                    if video.stat().st_size != m["size"] or h.hexdigest() != m["digest"]:
+                        continue
+                    video.unlink()
+                    sync_dir(folder)
+                with self.r.db() as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    db.execute("UPDATE cloud_materialization_jobs SET state='verified',updated=? WHERE token=?",
+                               (time.time(), token))
+                    count = db.execute("SELECT count(*) FROM cloud_materialization_jobs WHERE state='verified'").fetchone()[0]
+                    stage = sum(count >= n for n in STAGES)
+                    db.execute("UPDATE cloud_materialization_control SET stage=? WHERE id=1", (stage,))
+            except (OSError, ValueError, KeyError, HTTPException):
+                # Leave both copies intact and retry after the next poll.
+                continue

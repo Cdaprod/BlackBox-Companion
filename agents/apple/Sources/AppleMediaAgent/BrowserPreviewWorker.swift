@@ -145,10 +145,79 @@ import AppleMediaCore
         guard let token=job["token"] as? String,token.count==48,
               token.allSatisfy({"0123456789abcdef".contains($0)}),
               let local=job["local_identifier"] as? String,let revision=job["revision"] as? String,
-              let duration=job["duration"] as? Double,job["network_allowed"] as? Bool == false else {return}
+              let duration=job["duration"] as? Double,let networkAllowed=job["network_allowed"] as? Bool else {return}
         func current()->Bool {
             guard permitted(),let asset=AssetDiscovery.asset(localIdentifier:local) else {return false}
             return asset.mediaType == .video && AssetDiscovery.revision(asset)==revision
+        }
+        if networkAllowed {
+            guard let grant=job["acquisition"] as? [String:Any],
+                  grant["purpose"] as? String == "background_materialization",
+                  let lease=grant["id"] as? String,lease.count==48,
+                  lease.allSatisfy({"0123456789abcdef".contains($0)}),
+                  let maximum=grant["max_source_bytes"] as? Int,
+                  let expected=grant["expected_source_bytes"] as? Int,expected>0,expected<=maximum,
+                  let unmetered=grant["unmetered_only"] as? Bool else {return}
+            let route="api/media/agent/acquisition/"+lease
+            var sourceBytes=0
+            do {
+                guard current(),let asset=AssetDiscovery.asset(localIdentifier:local),
+                      (try await client.post(route+"/active",timeout:5))["active"] as? Bool == true
+                else {throw Failure.inactive}
+                // Recheck with PhotoKit network access disabled. A stale cloud
+                // observation must not cause an avoidable original download.
+                let (candidate,_)=await MediaAccess.localVideoRepresentation(asset)
+                var localSource=candidate
+                if localSource == nil, current() {
+                    localSource=await MediaAccess.localUnadjustedOriginalVideo(asset)
+                }
+                if let localSource {
+                    _=try await client.post("api/media/agent/durable/"+token+"/local-probe",["local":true],timeout:5)
+                    try await durable(source:localSource,duration:duration,token:token,client:client,current:current)
+                    return
+                }
+                let (_,requiresNetwork)=try await MediaAccess.scopedLocalOriginal(asset,seconds:8)
+                guard current() else {throw Failure.inactive}
+                if !requiresNetwork {
+                    _=try await client.post("api/media/agent/durable/"+token+"/local-probe",["local":false],timeout:5)
+                    return
+                }
+                let worker=Task {
+                    try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,
+                        unmeteredOnly:unmetered,renderLease:lease)
+                }
+                let watchdog=Task {
+                    while !Task.isCancelled {
+                        try? await Task.sleep(nanoseconds:1_000_000_000)
+                        if Task.isCancelled {return}
+                        let reply=try? await client.post(route+"/active",timeout:3)
+                        if reply?["active"] as? Bool != true {worker.cancel();return}
+                    }
+                }
+                let source:ManagedAcquisition.Source
+                do {
+                    source=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+                } catch {watchdog.cancel();throw error}
+                watchdog.cancel()
+                sourceBytes=source.bytes
+                guard sourceBytes==expected,current() else {throw Failure.inactive}
+                let receipt=try await client.post(route+"/receipt",
+                    ["actual_bytes":sourceBytes,"state":"retained"],timeout:5)
+                guard receipt["recorded"] as? Bool == true else {throw Failure.inactive}
+                try await durable(source:AVURLAsset(url:source.url),duration:duration,
+                                  token:token,client:client,current:current)
+                guard ManagedAcquisition.removeRenderCopy(lease) else {throw Failure.inactive}
+                _=try await client.post(route+"/receipt",["actual_bytes":sourceBytes,"state":"completed"],timeout:5)
+            } catch {
+                // Unknown transfers retain the full reservation. Never acknowledge
+                // cleanup until the exact private staging directory is removed.
+                if ManagedAcquisition.removeRenderCopy(lease) {
+                    _=try? await client.post(route+"/receipt",
+                        ["actual_bytes":sourceBytes,"state":"failed","measurement":"unknown"],timeout:5)
+                }
+                _=try? await client.post("api/media/agent/durable/"+token+"/abort",timeout:5)
+            }
+            return
         }
         do {
             guard current(),let asset=AssetDiscovery.asset(localIdentifier:local) else {throw Failure.inactive}
