@@ -608,3 +608,8 @@ is the SHA-256 of the DER certificate, obtained through the trusted enrollment
 checkpoint. The client checks the exact CA bytes and still validates the TLS
 hostname; incomplete or mismatched configuration fails closed. Credentials
 remain server-side. This does not enroll or activate a desktop store.
+
+After a verified pilot, BLACKBOX_DESKTOP_PREFER=1 selects a published desktop
+representation ahead of its verified local replica. Transient transport
+failures use the retained local replica; identity, authorization and range
+validation failures remain visible. The default remains local-first.

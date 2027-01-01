@@ -2,6 +2,7 @@
 import contextlib
 import hashlib
 import http.server
+import http.client
 import json
 import os
 import re
@@ -13,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 
 from fastapi import HTTPException
 from fastapi.responses import Response, StreamingResponse
@@ -22,6 +24,9 @@ STORE_ID = re.compile(r"^[A-Za-z0-9_-]{16,80}$")
 MAX_ITEM = 256 * 1024**2
 CHUNK = 4 * 1024**2
 
+
+class DesktopUnavailable(HTTPException):
+    """Transient transport failure; a verified local replica may be used."""
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
@@ -81,9 +86,15 @@ class DesktopStore:
         req.add_unredirected_header("Authorization", "Bearer " + token)
         try:
             return self._http.open(req, timeout=20)
-        except (OSError, ValueError, urllib.error.URLError) as exc:
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+            exc.close()
+            if code in (429, 502, 503, 504):
+                raise DesktopUnavailable(503, "Desktop storage unavailable") from exc
+            raise HTTPException(503, "Desktop storage request rejected") from exc
+        except (OSError, urllib.error.URLError) as exc:
             # Never expose upstream URLs, credentials or response bodies.
-            raise HTTPException(503, "Desktop storage unavailable") from exc
+            raise DesktopUnavailable(503, "Desktop storage unavailable") from exc
 
     def _json(self, path, **kwargs):
         with self._request(path, **kwargs) as response:
@@ -153,14 +164,38 @@ class DesktopRepresentation:
     store: DesktopStore
     digest: str
     size: int
+    local_path: Path | None = None
+
+    def _local_range(self, offset):
+        if self.local_path is None:
+            raise DesktopUnavailable(503, "Desktop storage unavailable")
+        try:
+            f = self.local_path.open("rb")
+            f.seek(offset)
+            return f
+        except OSError as exc:
+            raise DesktopUnavailable(503, "Local replica unavailable") from exc
+
+    def open_range(self, offset, length):
+        try:
+            return self.store.open_range(self.digest, self.size, offset, length)
+        except DesktopUnavailable:
+            return self._local_range(offset)
 
     def read(self, offset, length):
         length = min(length, self.size-offset)
-        with self.store.open_range(self.digest, self.size, offset, length) as response:
-            data = response.read(length+1)
-        if len(data) != length:
-            raise HTTPException(503, "Incomplete desktop range")
-        return data
+        try:
+            with self.open_range(offset, length) as response:
+                data = response.read(length)
+            if len(data) != length:
+                raise OSError("Incomplete desktop range")
+            return data
+        except (OSError, http.client.HTTPException):
+            with self._local_range(offset) as local:
+                data = local.read(length)
+            if len(data) != length:
+                raise HTTPException(503, "Incomplete local replica")
+            return data
 
     def response(self, request, headers=None):
         # Authorization is performed by the caller before reaching this adapter.
@@ -189,22 +224,32 @@ class DesktopRepresentation:
         headers["Content-Length"] = str(length)
         headers["ETag"] = '"' + self.digest + '"'
         # Validate the remote object even for HEAD.
-        upstream = self.store.open_range(self.digest, self.size, start, 1 if request.method == "HEAD" else length)
+        upstream = self.open_range(start, 1 if request.method == "HEAD" else length)
         if request.method == "HEAD":
             upstream.close()
             return Response(status_code=status, headers=headers, media_type="video/mp4")
 
         def stream():
+            source = upstream
+            remaining = length
+            switched = False
             try:
-                remaining = length
                 while remaining:
-                    block = upstream.read(min(256*1024, remaining))
-                    if not block:
-                        raise OSError("Incomplete desktop transfer")
+                    try:
+                        block = source.read(min(256*1024, remaining))
+                        if not block:
+                            raise OSError("Incomplete desktop transfer")
+                    except (OSError, http.client.HTTPException):
+                        if switched or self.local_path is None:
+                            raise
+                        source.close()
+                        source = self._local_range(start + length - remaining)
+                        switched = True
+                        continue
                     remaining -= len(block)
                     yield block
             finally:
-                upstream.close()
+                source.close()
         return StreamingResponse(stream(), status_code=status, headers=headers, media_type="video/mp4")
 
     @contextlib.contextmanager
@@ -241,7 +286,7 @@ class DesktopRepresentation:
                     if not 0 <= start <= end < item.size:
                         self.send_error(416)
                         return
-                    with item.store.open_range(item.digest, item.size, start, end-start+1) as upstream:
+                    with item.open_range(start, end-start+1) as upstream:
                         self.send_response(206 if value else 200)
                         self.send_header("Accept-Ranges", "bytes")
                         self.send_header("Content-Type", "video/mp4")
@@ -250,8 +295,13 @@ class DesktopRepresentation:
                             self.send_header("Content-Range", f"bytes {start}-{end}/{item.size}")
                         self.end_headers()
                         if not head:
-                            while block := upstream.read(256*1024):
+                            remaining = end-start+1
+                            while remaining:
+                                block = upstream.read(min(256*1024, remaining))
+                                if not block:
+                                    raise OSError("Incomplete desktop transfer")
                                 self.wfile.write(block)
+                                remaining -= len(block)
                 except (HTTPException, OSError):
                     self.close_connection = True
                 finally:

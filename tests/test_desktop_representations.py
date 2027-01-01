@@ -231,3 +231,62 @@ def test_private_ca_pin_and_hostname_validation(tmp_path, monkeypatch):
         server.shutdown()
         server.server_close()
         thread.join()
+
+def test_preferred_desktop_uses_verified_local_replica_on_transport_failure(native, pilot, movie, desktop, monkeypatch):
+    from bridge.desktop_representations import DesktopUnavailable
+    store, agent, asset, root = pilot
+    publish(store, agent, asset, movie)
+    folder = root / identity(asset, "r1")
+    meta = json.loads((folder / "manifest.json").read_bytes())
+    remote, _ = desktop
+    marker = remote.publish(folder / "video.mp4", meta["digest"], meta["size"])
+    (folder / "desktop.json").write_text(json.dumps(marker))
+    assert not isinstance(store.lookup(asset, "r1")[0], DesktopRepresentation)
+    monkeypatch.setenv("BLACKBOX_DESKTOP_PREFER", "1")
+    selected, _ = store.lookup(asset, "r1")
+    assert isinstance(selected, DesktopRepresentation)
+    assert selected.read(5, 12) == movie[5:17]
+
+    def unavailable(*args):
+        raise DesktopUnavailable(503, "Desktop storage unavailable")
+    monkeypatch.setattr(DesktopStore, "open_range", unavailable)
+    assert selected.read(5, 12) == movie[5:17]
+
+    import asyncio
+    from types import SimpleNamespace
+    response = selected.response(SimpleNamespace(headers={"range": "bytes=5-16"}, method="GET"))
+    async def collect():
+        return b"".join([chunk async for chunk in response.body_iterator])
+    assert response.status_code == 206
+    assert asyncio.run(collect()) == movie[5:17]
+
+    def rejected(*args):
+        raise HTTPException(503, "Desktop storage request rejected")
+    monkeypatch.setattr(DesktopStore, "open_range", rejected)
+    with pytest.raises(HTTPException):
+        selected.read(5, 12)
+
+def test_publication_sweep_is_bounded_resumable_and_rechecks_scope(pilot, native, movie, desktop, tmp_path, monkeypatch):
+    from tools import publish_desktop_representation as pub
+    store, agent, asset, root = pilot
+    publish(store, agent, asset, movie)
+    remote, objects = desktop
+    private = tmp_path / "credentials"
+    private.mkdir(mode=0o700)
+    for name, data in (("credentials.json", '{"store_id":"s","read_token":"r","write_token":"w"}'),
+                       ("ca.pem", "fixture")):
+        path = private / name
+        path.write_text(data)
+        path.chmod(0o600)
+    monkeypatch.setattr(pub, "DesktopStore", lambda *args: remote)
+    monkeypatch.setattr(pub, "current_authorized", lambda *args: False)
+    assert pub.sweep(root, private, "https://example.invalid", "pin", 1, "bridge") == 0
+    assert not objects
+    monkeypatch.setattr(pub, "current_authorized", lambda *args: True)
+    assert pub.sweep(root, private, "https://example.invalid", "pin", 1, "bridge") == 1
+    assert pub.sweep(root, private, "https://example.invalid", "pin", 1, "bridge") == 0
+    assert len(objects) == 1
+    folder = root / identity(asset, "r1")
+    assert (folder / "video.mp4").is_file() and (folder / "desktop.json").is_file()
+    with pytest.raises(ValueError):
+        pub.sweep(root, private, "https://example.invalid", "pin", 17, "bridge")

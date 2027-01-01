@@ -237,6 +237,12 @@ class DurableRepresentations:
                         for block in iter(lambda:f.read(CHUNK),b""):h.update(block)
                     if h.hexdigest()!=meta["digest"]:return None
                     self.verified[str(path)]=stamp
+            # Opt in only after the desktop pilot. The checked local replica
+            # remains available for transient transport failures.
+            if os.getenv("BLACKBOX_DESKTOP_PREFER")=="1":
+                remote=resolve_desktop(folder,meta)
+                if remote:
+                    return DesktopRepresentation(remote.store,remote.digest,remote.size,path),meta
             return path,meta
         except (OSError,ValueError,KeyError,TypeError):return None
 
