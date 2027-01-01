@@ -358,19 +358,26 @@ def requalify_one(db, state, root):
     cloud_count = state.execute("""SELECT count(*) FROM attempt_history
       WHERE retried_at>=? AND reason='cloud_only_verified'""", (now-86400,)).fetchone()[0]
     rows = []
+    # Prioritize the current qualification epoch. Older unclassified attempts
+    # are revisited only after a week or with newer positive local evidence;
+    # otherwise they would delay first-time preparation of other assets.
+    hints = db.execute("""SELECT asset_id,revision,agent_id,observed FROM source_local_observations
+      WHERE observed>? ORDER BY observed DESC LIMIT 256""", (now-86400,)).fetchall()
     if legacy_count < 512:
         rows.extend(state.execute("""SELECT * FROM attempts WHERE state='deferred'
-          AND reason='local_export_unclassified' ORDER BY finished DESC LIMIT 256""").fetchall())
+          AND reason='local_export_unclassified' AND (finished>=? OR finished<?)
+          ORDER BY finished DESC LIMIT 256""", (since, now-7*86400)).fetchall())
+        for hint in hints:
+            row = state.execute("""SELECT * FROM attempts WHERE asset=? AND revision=? AND agent=?
+              AND state='deferred' AND reason='local_export_unclassified' AND finished<?""",
+              tuple(hint)).fetchone()
+            if row:
+                rows.append(row)
     if cloud_count < 20:
-        # Revisit a cloud-only source after a week or after newer positive
-        # local evidence. Never request network access to establish locality.
+        # Revisit a cloud-only source after a week or newer local evidence.
         rows.extend(state.execute("""SELECT * FROM attempts WHERE state='deferred'
           AND reason='cloud_only_verified' AND finished<? ORDER BY finished LIMIT 20""",
           (now-7*86400,)).fetchall())
-        # The observation catalog and controller state are separate databases.
-        # New positive local evidence may make a deferred asset eligible sooner.
-        hints = db.execute("""SELECT asset_id,revision,agent_id,observed FROM source_local_observations
-          WHERE observed>? ORDER BY observed DESC LIMIT 256""", (now-86400,)).fetchall()
         for hint in hints:
             row = state.execute("""SELECT * FROM attempts WHERE asset=? AND revision=? AND agent=?
               AND state='deferred' AND reason='cloud_only_verified' AND finished<?""",
