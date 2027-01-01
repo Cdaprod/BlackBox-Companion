@@ -290,3 +290,31 @@ def test_publication_sweep_is_bounded_resumable_and_rechecks_scope(pilot, native
     assert (folder / "video.mp4").is_file() and (folder / "desktop.json").is_file()
     with pytest.raises(ValueError):
         pub.sweep(root, private, "https://example.invalid", "pin", 17, "bridge")
+
+
+def test_desktop_only_representation_survives_missing_local_replica(
+        native, pilot, movie, desktop, monkeypatch):
+    """A verified desktop object can serve without a local media replica."""
+    from bridge.desktop_representations import DesktopUnavailable
+
+    store, agent, asset, root = pilot
+    publish(store, agent, asset, movie)
+    folder = root / identity(asset, "r1")
+    meta = json.loads((folder / "manifest.json").read_bytes())
+    remote, _ = desktop
+    marker = remote.publish(folder / "video.mp4", meta["digest"], meta["size"])
+    (folder / "desktop.json").write_text(json.dumps(marker))
+    # Remove only the test fixture's temporary replica, never production media.
+    (folder / "video.mp4").unlink()
+    monkeypatch.setenv("BLACKBOX_DESKTOP_PREFER", "1")
+    selected, _ = store.lookup(asset, "r1")
+    assert isinstance(selected, DesktopRepresentation)
+    assert selected.local_path is None
+    assert selected.read(5, 12) == movie[5:17]
+
+    def unavailable(*args):
+        raise DesktopUnavailable(503, "Desktop storage unavailable")
+
+    monkeypatch.setattr(DesktopStore, "open_range", unavailable)
+    with pytest.raises(DesktopUnavailable):
+        selected.read(5, 12)
