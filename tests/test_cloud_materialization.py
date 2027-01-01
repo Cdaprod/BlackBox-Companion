@@ -114,7 +114,10 @@ def test_only_new_verified_staging_is_released(cloud):
     remote.data = data
     store.cloud.reconcile()
     assert not (folder / "video.mp4").exists()
-    assert store.cloud.status()["jobs"]["verified"] == 1
+    status = store.cloud.status()
+    assert status["jobs"]["verified"] == 1
+    assert status["verified_last_24h"] == 1
+    assert status["first_verified_job_created_at"] <= status["last_verified_at"]
 
 
 def test_foreground_preempts_without_refunding_or_repeating(cloud):

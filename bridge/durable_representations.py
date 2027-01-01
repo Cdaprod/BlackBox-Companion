@@ -632,9 +632,15 @@ def install(app,native,require_auth):
             previews = getattr(native, "browser_previews", None)
             result = summarize(db, store.root, progress, getattr(native, "acquisition", None),
                                cache=getattr(previews, "cache", None))
-        result["cloud_materialization"] = store.cloud.status()
+        cloud = result["cloud_materialization"] = store.cloud.status()
+        if result.get("preparation"):
+            result["preparation"]["local_verified_last_24h"] = result["preparation"]["verified_last_24h"]
+            result["preparation"]["cloud_verified_last_24h"] = cloud["verified_last_24h"]
+            result["preparation"]["cloud_verified_last_hour"] = cloud["verified_last_hour"]
+            result["preparation"]["eta_reason"] = "Eligibility and sustained throughput vary; no reliable completion estimate yet."
         if result.get("retrieval"):
-            result["retrieval"]["background_execution_enabled"] = result["cloud_materialization"]["enabled"]
+            result["retrieval"]["background_execution_enabled"] = cloud["enabled"]
+            result["retrieval"]["note"] = "Legacy dry-run policy preview; active scoped limits and accounting are in cloud_materialization."
         result["desktop_capacity"] = {"state": "not_probed"}
         if probe_desktop:
             remote = DesktopStore.configured()

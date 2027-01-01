@@ -90,12 +90,16 @@ class CloudMaterialization:
             now = time.time()
             recent = db.execute("""SELECT count(*) FROM cloud_materialization_jobs
                 WHERE state='verified' AND updated>?""", (now-3600,)).fetchone()[0]
+            daily, first, last = db.execute("""SELECT count(*),min(created),max(updated)
+                FROM cloud_materialization_jobs WHERE state='verified' AND updated>?""", (now-WINDOW,)).fetchone()
             measured = db.execute("""SELECT coalesce(sum(actual),0) FROM acquisition_leases
                 WHERE purpose=? AND state='completed' AND created>?""", (PURPOSE, now-WINDOW)).fetchone()[0]
             next_release = db.execute("""SELECT min(created+?) FROM acquisition_leases
                 WHERE created>? AND state!='unused'""", (WINDOW, now-WINDOW)).fetchone()[0]
             return {"enabled": bool(c[0] and c[1] == self.broker.read(db)["epoch"]),
-                    "verified_last_hour": recent, "completed_source_bytes_24h": measured,
+                    "verified_last_hour": recent, "verified_last_24h": daily,
+                    "first_verified_job_created_at": first, "last_verified_at": last,
+                    "completed_source_bytes_24h": measured,
                     "remaining_ceiling_bytes": max(0, 20*GIB-total),
                     "next_rolling_release_at": next_release,
                     "policy_epoch": c[1], "stage": c[2], "jobs": counts,
