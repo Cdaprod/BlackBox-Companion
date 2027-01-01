@@ -322,7 +322,63 @@ class ProxyEncoder:
     def __init__(self):
         self.slot = threading.BoundedSemaphore(1)
 
-    def encode(self, source, profile, start, duration, cancel, timing=None, *, background=False, fragmented=False):
+    def _copy_startup(self, inp, out, profile, duration, cancel, deadline, fd, remote):
+        """Remux a compatible keyframe-aligned prefix; otherwise use the encoder."""
+        from fractions import Fraction
+        edge, fps, _, _, _, limit = PROFILES[profile]
+        inherited=() if fd is None else (fd,)
+        whitelist="http,tcp" if remote else "file,pipe"
+        def remaining():
+            if cancel.is_set():
+                raise ProxyFailure("cancelled")
+            left=deadline-time.monotonic()
+            if left <= 0:
+                raise ProxyFailure("encoder_timeout")
+            return min(left, 5)
+        try:
+            probe=subprocess.run(["ffprobe","-v","error","-protocol_whitelist",whitelist,
+                "-select_streams","v:0","-read_intervals","%+#1","-show_packets",
+                "-show_streams","-of","json",str(inp)],capture_output=True,check=True,
+                timeout=remaining(),pass_fds=inherited)
+            info=json.loads(probe.stdout)
+            v=info["streams"][0]
+            if (v.get("codec_name")!="h264" or v.get("pix_fmt")!="yuv420p"
+                or v.get("profile") not in ("Main","Baseline","Constrained Baseline")
+                or not 0 < int(v.get("level",0)) <= 31
+                or max(int(v["width"]),int(v["height"])) > edge
+                or Fraction(v.get("avg_frame_rate","0")) > fps
+                or "K" not in info["packets"][0].get("flags","")):
+                return None
+            # Check audio separately: selecting video above hides other streams.
+            all_streams=subprocess.run(["ffprobe","-v","error","-protocol_whitelist",whitelist,
+                "-show_streams","-of","json",str(inp)],capture_output=True,check=True,
+                timeout=remaining(),pass_fds=inherited)
+            for stream in json.loads(all_streams.stdout)["streams"]:
+                if stream["codec_type"]=="audio" and (stream.get("codec_name")!="aac"
+                        or stream.get("profile")!="LC"):
+                    return None
+            subprocess.run(["ffmpeg","-nostdin","-v","error","-protocol_whitelist",whitelist,
+                "-i",str(inp),"-t",str(duration),"-map","0:v:0","-map","0:a:0?",
+                "-c","copy","-movflags","+empty_moov+default_base_moof+frag_keyframe",
+                "-fs",str(limit),str(out)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                check=True,timeout=remaining(),pass_fds=inherited)
+            if not 24 < out.stat().st_size < limit:
+                raise ValueError("size")
+            check=subprocess.run(["ffprobe","-v","error","-show_streams","-show_format",
+                "-of","json",str(out)],capture_output=True,check=True,timeout=remaining())
+            data=json.loads(check.stdout)
+            actual=float(data["format"]["duration"])
+            if not duration-.3 <= actual <= duration+.3:
+                raise ValueError("duration")
+            subprocess.run(["ffmpeg","-nostdin","-v","error","-i",str(out),"-frames:v","1",
+                "-f","null","-"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,
+                check=True,timeout=remaining())
+            return out.read_bytes()
+        except (OSError,ValueError,KeyError,IndexError,ZeroDivisionError,subprocess.SubprocessError):
+            out.unlink(missing_ok=True)
+            return None
+
+    def encode(self, source, profile, start, duration, cancel, timing=None, *, background=False, fragmented=False, remote_url=None, canonical=False):
         if profile not in PROFILES or not 0 < duration <= 30.001 or start < 0:
             raise ProxyFailure("invalid_profile")
         edge,fps,video,peak,audio,limit = PROFILES[profile]
@@ -344,7 +400,11 @@ class ProxyEncoder:
             source_fd = source if type(source) is int else None
             with scratch_directory(limit+(len(raw) if raw else 0)) as folder:
                 root=Path(folder)
-                if raw is not None:
+                if remote_url is not None:
+                    if not re.fullmatch(r"http://127\.0\.0\.1:\d+/[A-Za-z0-9_-]+",remote_url):
+                        raise ProxyFailure("invalid_remote_gateway")
+                    inp=remote_url;seek=["-ss",str(start)]
+                elif raw is not None:
                     staging=time.monotonic()
                     inp=root/"input.mp4";inp.write_bytes(raw);seek=["-ss",str(start)] if start else []
                     mark('temporary_staging_ms',staging)
@@ -352,9 +412,18 @@ class ProxyEncoder:
                     inp=Path(f"/dev/fd/{source_fd}") if source_fd is not None else Path(source)
                     seek=["-ss",str(start)]
                 out=root/"proxy.mp4"
+                # Repackage only a keyframe-aligned canonical startup when its
+                # streams already meet the fragmented playback profile.
+                # Other windows retain the existing encoder and validation.
+                if canonical and fragmented and start == 0 and (source_fd is not None or remote_url):
+                    copied=self._copy_startup(inp, out, profile, duration, cancel, deadline,
+                                              source_fd, bool(remote_url))
+                    if copied is not None:
+                        mark("canonical_remux_ms",began)
+                        return copied
                 scale=f"scale=w='min({edge},iw)':h='min({edge},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
                 args=["ffmpeg","-nostdin","-v","error","-threads","1","-filter_threads","1",
-                      *seek,"-protocol_whitelist","file,pipe","-i",str(inp),"-t",str(duration),
+                      *seek,"-protocol_whitelist","http,tcp" if remote_url else "file,pipe","-i",str(inp),"-t",str(duration),
                       "-map","0:v:0","-map","0:a:0?","-sn","-dn","-vf",scale,
                       "-c:v","libx264","-threads","2","-preset","veryfast",
                       "-b:v",f"{video}k","-maxrate",f"{peak}k","-bufsize",f"{peak*2}k",

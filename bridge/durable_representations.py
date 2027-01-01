@@ -15,6 +15,10 @@ import time
 from fastapi import HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
+try:
+    from .desktop_representations import DesktopRepresentation, resolve_desktop
+except ImportError:
+    from desktop_representations import DesktopRepresentation, resolve_desktop
 
 CEILING = 20 * 1024**3
 RESERVE = 5 * 1024**3
@@ -218,9 +222,13 @@ class DurableRepresentations:
         try:
             meta_path=folder/"manifest.json"; path=folder/"video.mp4"
             if folder.is_symlink() or meta_path.is_symlink() or path.is_symlink():return None
-            meta=json.loads(meta_path.read_bytes()); st=path.stat()
-            if (not stat.S_ISREG(st.st_mode) or meta["asset"]!=asset or meta["revision"]!=revision
-                or meta["encoder"]!=ENCODER or meta["size"]!=st.st_size):return None
+            meta=json.loads(meta_path.read_bytes())
+            if meta["asset"]!=asset or meta["revision"]!=revision or meta["encoder"]!=ENCODER:return None
+            if not path.exists():
+                remote=resolve_desktop(folder,meta)
+                return (remote,meta) if remote else None
+            st=path.stat()
+            if not stat.S_ISREG(st.st_mode) or meta["size"]!=st.st_size:return None
             stamp=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,meta["digest"])
             with self.lock:
                 if self.verified.get(str(path))!=stamp:
@@ -667,6 +675,8 @@ def install(app,native,require_auth):
         if not IDENTITY.fullmatch(asset) or len(revision)>200:raise HTTPException(404)
         found=store.lookup(asset,revision)
         if not found:raise HTTPException(404,"Durable representation unavailable")
+        if isinstance(found[0],DesktopRepresentation):
+            return found[0].response(req)
         return FileResponse(found[0],media_type="video/mp4",headers={"Cache-Control":"private, no-store"})
     @app.delete("/api/media/durable/{asset}")
     def delete(req:Request,asset:str,revision:str):

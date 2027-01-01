@@ -446,3 +446,57 @@ The current release does not qualify desktop migration or actual iPhone
 presentation. Continue local-only preparation while monitoring the gate
 receipts, capacity and ledger. The desktop serving/authentication design
 above remains a future requirement.
+
+
+## Production convergence: candidate qualification
+
+The local materialization worker now interleaves historical local hints with
+an independent full catalog cursor. A stale hint backlog no longer prevents
+examining the rest of the catalog. Existing attempts, stage gates, network-off
+PhotoKit requests and storage admission remain in force. Historical local
+observations are hints, not proof of current video availability.
+
+At the read-only production observation, the worker was running at stage 1;
+there were 11 verified and 2 reused attempts, 471 confirmed cloud-only
+deferrals and 96 unclassified deferrals. The last verified attempt was at
+2026-12-31 23:34 UTC. These are attempt counts, not a new coverage measurement.
+The running worker had not loaded this candidate. Source availability and
+qualification gates still limit the rate of successful preparation.
+
+Canonical complete media remains the preferred web delivery source. For
+fragmented startup windows, the existing proxy worker can remux a compatible,
+keyframe-aligned H.264/AAC canonical stream without re-encoding. It falls back
+to the existing encoder for incompatible streams and nonzero seek offsets.
+This is not arbitrary MP4 byte slicing or a guarantee of seamless fragments.
+
+The optional desktop adapter resolves explicitly published immutable objects
+through a scoped authenticated service, with range validation and a private
+loopback gateway for the existing encoder. It never initiates PhotoKit access
+or publishes on search. The explicit publisher retains the local copy; there is
+no automatic migration or deletion. Local bytes remain preferred while present.
+
+### Qualification and activation
+
+Run the local materialization, durable representation, desktop adapter, browser
+preview, playback window, preparation and shared proxy HTTP regression tests.
+The desktop tests use an isolated loopback service and synthetic media; they
+do not establish live desktop capacity, authentication, or actual client TTFF.
+
+Before activation, verify the desktop physical volume and mount identity,
+provision the private namespace and distinct scoped credentials behind approved
+TLS, test capacity and range responses, and qualify rollback. Configure
+BLACKBOX_DESKTOP_ORIGIN, BLACKBOX_DESKTOP_STORE_ID, BLACKBOX_DESKTOP_READ_TOKEN
+and, only for an authorized publisher, BLACKBOX_DESKTOP_WRITE_TOKEN. The
+media-sync README describes the corresponding server settings. Do not point
+these settings at the existing unauthenticated LAN HTTP service.
+
+Use the explicit publisher only after separate authorization for a particular
+private object. It checks local integrity and the combined storage ceiling,
+resumes uploads, verifies the remote identity and range, and writes a location
+record atomically. It does not remove the local copy. Roll back by disabling
+the desktop configuration while retaining verified local copies and accounting.
+The existing production release and local preparation controller are unchanged
+until the candidate passes the established release procedure.
+
+Actual desktop SSD capacity, live MCP and physical iOS presentation, and
+sustained library-wide coverage growth remain unqualified.

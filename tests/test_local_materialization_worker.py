@@ -284,3 +284,40 @@ def test_old_unclassified_attempt_waits_for_fresh_local_evidence(setup):
     with state:
         state.execute("DELETE FROM control WHERE key='recheck_empty_at'")
     assert w.requalify_one(db, state, root)
+
+
+def test_stale_hints_do_not_starve_full_catalog(setup):
+    db, state, root = setup
+    # Only the first eight assets have old positive observations. A later
+    # unhinted asset must be visited before that backlog is exhausted.
+    db.execute("DELETE FROM source_local_observations WHERE asset_id > ?", (f"{8:032x}",))
+    db.commit()
+    seen = []
+    for _ in range(12):
+        lane, rowid, asset, rev, agent = w.candidate(db, state)
+        seen.append((lane, asset))
+        with state:
+            state.execute("INSERT INTO attempts VALUES(?,?,?,'deferred',0,0,0,'cloud_only_verified')",
+                          (asset, rev, agent))
+            w.advance_candidate(state, lane, rowid)
+    assert len({asset for _, asset in seen}) == 12
+    assert any(lane == "catalog" for lane, _ in seen[:4])
+    assert w.candidate(db, state) is None
+
+
+def test_scan_cursors_survive_restart_and_respect_scope(setup):
+    db, state, root = setup
+    db.execute("DELETE FROM source_local_observations")
+    db.execute("INSERT INTO asset_scopes VALUES(?,'private')", (f"{1:032x}",))
+    db.commit()
+    lane, rowid, asset, rev, agent = w.candidate(db, state)
+    assert lane == "catalog" and asset != f"{1:032x}"
+    with state:
+        state.execute("INSERT INTO attempts VALUES(?,?,?,'deferred',0,0,0,'cloud_only_verified')",
+                      (asset, rev, agent))
+        w.advance_candidate(state, lane, rowid)
+    path = state.execute("PRAGMA database_list").fetchone()[2]
+    state.close()
+    state = w.state_db(w.Path(path).parent)
+    assert w.candidate(db, state)[2] != asset
+    state.close()

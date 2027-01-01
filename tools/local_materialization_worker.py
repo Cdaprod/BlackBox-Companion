@@ -187,58 +187,74 @@ def eligible(db, asset, rev, agent):
 
 
 def candidate(db, state):
-    phase, cursor = int(get(state, "phase")), int(get(state, "cursor"))
-    if phase == 0:
-        # Recent local observations are stronger than older hints. They are
-        # still rechecked by the network-disabled signed worker.
-        recent = db.execute("""
-          SELECT a.id,a.revision,n.agent_id FROM source_local_observations o
-          JOIN media_assets a ON a.id=o.asset_id AND a.revision=o.revision
-          JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=o.agent_id
-          JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
-          LEFT JOIN asset_scopes s ON s.asset_id=a.id
-          WHERE o.observed>? AND a.source='apple_photos'
-          AND json_extract(n.payload,'$.media_type')='video'
-          AND json_extract(n.payload,'$.revision')=a.revision
-          AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
-          ORDER BY o.observed DESC,a.rowid DESC LIMIT 256
-        """, (time.time() - 86400,)).fetchall()
-        for row in recent:
-            if not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?",
-                                 (row[0], row[1])).fetchone():
-                return cursor, row[0], row[1], row[2]
-    rows = db.execute("""
-      SELECT a.rowid,a.id,a.revision,n.agent_id FROM media_assets a
-      JOIN native_assets n ON n.asset_id=a.id
+    """Interleave recent local hints with a complete, independent catalog scan.
+
+    A historical local observation is not proof of current residency. In
+    particular, a stale hint must not prevent examination of other videos.
+    The signed worker still verifies every candidate with networking off.
+    """
+    now = time.time()
+    with state:
+        for key, value in (("catalog_cursor_v2", 0), ("hint_cursor_v2", 0),
+                           ("turn_v2", 0), ("audit_at_v2", now)):
+            state.execute("INSERT OR IGNORE INTO control VALUES(?,?)", (key, str(value)))
+        if now - float(get(state, "audit_at_v2")) >= 7 * 86400:
+            put(state, "catalog_cursor_v2", 0)
+            put(state, "hint_cursor_v2", 0)
+            put(state, "audit_at_v2", now)
+
+    recent = db.execute("""
+      SELECT a.rowid,a.id,a.revision,n.agent_id FROM source_local_observations o
+      JOIN media_assets a ON a.id=o.asset_id AND a.revision=o.revision
+      JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=o.agent_id
       JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
       LEFT JOIN asset_scopes s ON s.asset_id=a.id
-      WHERE a.rowid>? AND a.source='apple_photos'
+      WHERE o.observed>? AND a.source='apple_photos'
       AND json_extract(n.payload,'$.media_type')='video'
       AND json_extract(n.payload,'$.revision')=a.revision
       AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
-      AND (?=1 OR EXISTS (SELECT 1 FROM source_local_observations o
-        WHERE o.asset_id=a.id AND o.revision=a.revision AND o.agent_id=n.agent_id))
-      ORDER BY a.rowid LIMIT 64
-    """, (cursor, phase)).fetchall()
-    for row in rows:
+      ORDER BY o.observed DESC,a.rowid DESC LIMIT 256
+    """, (now - 86400,)).fetchall()
+    for row in recent:
         if not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?",
                              (row[1], row[2])).fetchone():
-            return row[0], row[1], row[2], row[3]
-        with state:
-            put(state, "cursor", row[0])
-    if not rows:
-        with state:
-            if phase == 0:
-                put(state, "phase", 1)
-                put(state, "cursor", 0)
-            else:
-                # New rowids are discovered on subsequent passes; a slow audit
-                # catches revisions changed behind the cursor.
-                last = float(get(state, "audit_at"))
-                if time.time() - last >= 7 * 86400:
-                    put(state, "cursor", 0)
-                    put(state, "audit_at", time.time())
+            return "recent", row[0], row[1], row[2], row[3]
+
+    # Alternate historical hints and a complete scan. The two cursors are
+    # independent, so neither an old hint backlog nor catalog ordering can
+    # starve the other lane. Existing attempts and gates remain intact.
+    lanes = ("hint", "catalog") if int(get(state, "turn_v2")) % 2 == 0 else ("catalog", "hint")
+    for lane in lanes:
+        cursor = int(get(state, lane + "_cursor_v2"))
+        hint_filter = """AND EXISTS (SELECT 1 FROM source_local_observations o
+          WHERE o.asset_id=a.id AND o.revision=a.revision AND o.agent_id=n.agent_id)""" if lane == "hint" else ""
+        rows = db.execute("""
+          SELECT a.rowid,a.id,a.revision,n.agent_id FROM media_assets a
+          JOIN native_assets n ON n.asset_id=a.id
+          JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+          LEFT JOIN asset_scopes s ON s.asset_id=a.id
+          WHERE a.rowid>? AND a.source='apple_photos'
+          AND json_extract(n.payload,'$.media_type')='video'
+          AND json_extract(n.payload,'$.revision')=a.revision
+          AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+        """ + hint_filter + " ORDER BY a.rowid,n.agent_id LIMIT 64",
+          (cursor,)).fetchall()
+        for row in rows:
+            if not state.execute("SELECT 1 FROM attempts WHERE asset=? AND revision=?",
+                                 (row[1], row[2])).fetchone():
+                return lane, row[0], row[1], row[2], row[3]
+            cursor = row[0]
+        if cursor:
+            with state:
+                put(state, lane + "_cursor_v2", cursor)
     return None
+
+
+def advance_candidate(state, lane, rowid):
+    # Called in the same state transaction as the attempt record.
+    if lane in ("hint", "catalog"):
+        put(state, lane + "_cursor_v2", rowid)
+    put(state, "turn_v2", int(get(state, "turn_v2")) + 1)
 
 
 def record_readiness(state, root, asset, revision, size):
@@ -474,7 +490,7 @@ def tick(db, state, root):
         item = candidate(db, state)
         if item is None:
             return
-        rowid, asset, revision, agent = item
+        lane, rowid, asset, revision, agent = item
         if not ID.fullmatch(asset):
             return
         try:
@@ -489,7 +505,7 @@ def tick(db, state, root):
                 state.execute("INSERT OR IGNORE INTO attempts VALUES(?,?,?,'reused',?,?,?,NULL)",
                               (asset, revision, agent, time.time(), time.time(), size))
                 record_readiness(state, root, asset, revision, size)
-                put(state, "cursor", rowid)
+                advance_candidate(state, lane, rowid)
             return
         prior = db.execute("SELECT state FROM durable_pilot WHERE asset=? AND revision=?",
                            (asset, revision)).fetchone()
@@ -497,7 +513,7 @@ def tick(db, state, root):
             with state:
                 state.execute("INSERT OR IGNORE INTO attempts VALUES(?,?,?,'deferred',?,?,0,'prior_attempt')",
                               (asset, revision, agent, time.time(), time.time()))
-                put(state, "cursor", rowid)
+                advance_candidate(state, lane, rowid)
             return
         used, free, available = storage(root, state)
         if available < MAX_ITEM:
@@ -506,7 +522,7 @@ def tick(db, state, root):
         with state:
             state.execute("INSERT OR IGNORE INTO attempts VALUES(?,?,?,'nominated',?,NULL,0,NULL)",
                           (asset, revision, agent, time.time()))
-            put(state, "cursor", rowid)
+            advance_candidate(state, lane, rowid)
         a = state.execute("SELECT * FROM attempts WHERE asset=? AND revision=?", (asset, revision)).fetchone()
     asset, revision, agent = a["asset"], a["revision"], a["agent"]
     try:

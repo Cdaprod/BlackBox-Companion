@@ -20,6 +20,10 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 try:
+    from .desktop_representations import DesktopRepresentation
+except ImportError:
+    from desktop_representations import DesktopRepresentation
+try:
     from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, fragment_key, PROXY_WINDOW
 except ImportError:
     from media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, PROXY_WINDOW
@@ -181,6 +185,9 @@ class BrowserPreviews:
                     'profile':meta.get('profile'),'container':'mp4','codec':'h264',
                     'duration_ms':round(meta['source_duration']*1000),'bytes':meta.get('size'),
                     'complete':True}
+                if isinstance(durable[0],DesktopRepresentation):
+                    representation['location']='desktop'
+                    representation['transport_availability']='unverified'
             elif best:
                 key,entry=best
                 representation={'id':hashlib.sha256(json.dumps(key,separators=(',',':')).encode()).hexdigest(),
@@ -189,7 +196,8 @@ class BrowserPreviews:
                     'complete':window['complete_source']}
             readiness={'schema_version':1,'asset_id':asset,'source_revision':revision,
                 'source_availability':source,'artwork':'unknown',
-                'playback':'FULL_READY' if representation and representation['complete'] else
+                'playback':'UNKNOWN' if representation and representation.get('location')=='desktop' else
+                           'FULL_READY' if representation and representation['complete'] else
                            'PREVIEW_READY' if representation else 'PREPARING' if preparing else 'UNKNOWN',
                 'representation':representation,'startup_bytes':None,'estimated_startup_ms':None}
             return {'source':source,'observed_at':row[1] if row and source!='unknown' else None,
@@ -733,6 +741,8 @@ class BrowserPreviews:
         if s.full_durable:return s.ready_size
         return s.ready_size if s.cache_key else len(s.data)
     def read(self,s,offset,length):
+        if s.full_durable and isinstance(s.durable_path,DesktopRepresentation):
+            return s.durable_path.read(offset,length),s.ready_size
         if s.full_durable and s.durable_path:
             # get() revalidates authorization and the durable manifest before each read.
             fd=os.open(s.durable_path,os.O_RDONLY|os.O_NOFOLLOW)
@@ -756,6 +766,8 @@ class BrowserPreviews:
                     found=self.durable.lookup(asset,revision) if self.durable else None
                     if not found or not self.native.retrieval.can_access(asset,'personal_mcp'):return
                     path,meta=found
+                    # Remote preparation is demand driven; do not start LAN transfers from search.
+                    if isinstance(path,DesktopRepresentation):return
                     duration=meta['source_duration']
                     if duration<=PROXY_WINDOW and meta['size']<=8*1024*1024:return
                     source=self.source(asset,revision,online=False)
@@ -794,11 +806,15 @@ class BrowserPreviews:
         def timing(stage,ms):
             with self.lock:s.timings_ms[stage]=ms
         try:
-            if durable_path is not None:
+            if isinstance(durable_path,DesktopRepresentation):
+                with durable_path.encoder_gateway() as url:
+                    data=self.encoder.encode(None,profile,s.start,duration,cancel,timing,
+                                             background=background,fragmented=fragmented,remote_url=url,canonical=True)
+            elif durable_path is not None:
                 fd=os.open(durable_path,os.O_RDONLY|os.O_NOFOLLOW)
                 try:
                     if fragmented:
-                        data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=background,fragmented=True)
+                        data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=background,fragmented=True,canonical=True)
                     elif background:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=True)
                     else:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
                 finally:os.close(fd)
@@ -809,6 +825,7 @@ class BrowserPreviews:
             if file_path is not None and not self.file_current(s):
                 data=None;reason='source_changed'
         except ProxyFailure as exc:reason=str(exc)
+        except HTTPException:reason='desktop_unavailable'
         except (OSError,ValueError):reason='encoder_failed'
         with self.lock:
             if self.flights.get(ck)!=key:return
@@ -913,6 +930,8 @@ class BrowserPreviews:
                 from fastapi.responses import FileResponse
                 found=self.durable.lookup(s.asset_id,s.revision)
                 if not found:raise HTTPException(410,'Durable representation unavailable')
+                if isinstance(found[0],DesktopRepresentation):
+                    return found[0].response(req,HEADERS)
                 return FileResponse(found[0],media_type='video/mp4',headers=HEADERS)
             length=self.size(s);lo=0;hi=length-1;status=200
             headers={**HEADERS,'Accept-Ranges':'bytes'}
