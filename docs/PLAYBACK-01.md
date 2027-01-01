@@ -396,7 +396,7 @@ health. A subsequent correction, `ec09306`, is now the verified running
 release. It reports cloud-only outcomes from the authenticated native agent
 only for an active local-only job. Unclassified failures still count against
 qualification; confirmed cloud-only results are deferred, not successes.
-27 focused durable/controller tests passed after adding bounded rechecks. The prior signed application
+28 focused durable/controller tests passed after adding bounded rechecks. The prior signed application
 and images are retained for rollback to `dd70cd0`; the earlier
 `8009954` rollback artifacts remain verified.
 
@@ -416,8 +416,9 @@ qualification epoch. This is approximately 0.0756% of 17,188 catalog videos;
 the catalog count is not a count of proven client-compatible videos.
 The direct MCP size/duration test found 2 complete eligible objects; prefix
 readiness and actual widget presentation are separate qualification signals.
-The controller-only recheck change is `3f2546a` and does not change the
-running application revision. The post-restart sample recorded 31 confirmed
+The controller-only recheck changes are `3f2546a` and `799e52f`; they do not
+change the running application revision. The latter prioritizes current
+qualification and unattempted local hints over stale historical retries. The post-restart sample recorded 31 confirmed
 cloud-only deferrals in the qualification epoch and 44 still unclassified;
 the worker remained active with no additional verified videos at that snapshot.
 
