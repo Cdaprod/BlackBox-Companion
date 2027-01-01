@@ -306,3 +306,25 @@ def test_cloud_outcome_requires_matching_active_local_queue(native,pilot,monkeyp
         assert tuple(row)==(agent,asset,'r1','cloud_only')
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
 
+
+
+def test_abort_accepts_empty_native_body_without_claiming_cloud(native,pilot,monkeypatch):
+    from bridge.durable_representations import install
+    store,agent,asset,root=pilot
+    native.retrieval.set_scope(asset,'personal')
+    monkeypatch.setenv('BLACKBOX_DURABLE_DIR',str(root))
+    monkeypatch.setenv('BLACKBOX_LOCAL_QUEUE_CONSUMER','1')
+    monkeypatch.setattr(native,'authenticate',lambda req:agent)
+    app=FastAPI()
+    install(app,native,lambda req:None)
+    with native.r.db() as db:
+        db.execute("INSERT INTO durable_pilot(asset,revision,state,agent,kind) VALUES(?,?,'pending',?,'local_queue')",
+                   (asset,'r1',agent))
+    job=native.durable.claim(agent)
+    with TestClient(app) as client:
+        route='/api/media/agent/durable/'+job['token']+'/abort'
+        assert client.post(route,json={'reason':'invented'}).status_code==422
+        assert client.post(route,json={}).status_code==200
+    with native.r.db() as db:
+        assert db.execute("SELECT state FROM durable_pilot WHERE token=?",(job['token'],)).fetchone()[0]=='failed'
+        assert db.execute("SELECT count(*) FROM durable_local_outcomes").fetchone()[0]==0

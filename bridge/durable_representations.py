@@ -572,7 +572,7 @@ class DurableRepresentations:
 
 class DurableAbort(BaseModel):
     model_config=ConfigDict(extra="forbid")
-    reason:str=Field(pattern=r"^cloud_only$")
+    reason:str|None=Field(default=None,pattern=r"^cloud_only$")
 
 
 class PilotRequest(BaseModel):
