@@ -601,3 +601,10 @@ local-only scheduling: it does not authorize network access or establish
 local residency. Catalog scanning and existing admission limits remain in
 force. Desktop objects reference the existing BlackBox identity; no second
 intelligence store is required.
+
+The desktop client can use a private CA by setting
+BLACKBOX_DESKTOP_CA_FILE and BLACKBOX_DESKTOP_CA_SHA256 together. The latter
+is the SHA-256 of the DER certificate, obtained through the trusted enrollment
+checkpoint. The client checks the exact CA bytes and still validates the TLS
+hostname; incomplete or mismatched configuration fails closed. Credentials
+remain server-side. This does not enroll or activate a desktop store.

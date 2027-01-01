@@ -182,3 +182,52 @@ def test_canonical_startup_remux_and_non_keyframe_fallback(tmp_path):
         assert "canonical_remux_ms" not in timings
     finally:
         os.close(fd)
+
+def test_private_ca_pin_and_hostname_validation(tmp_path, monkeypatch):
+    import ssl
+    import subprocess
+
+    key, cert = tmp_path / "key.pem", tmp_path / "ca.pem"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(key), "-out", str(cert), "-days", "1",
+                    "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"],
+                   check=True, capture_output=True)
+    pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text().strip())).hexdigest()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            body = b'{"store_id":"test-desktop-store","used_bytes":0}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        origin = f"https://localhost:{server.server_port}"
+        store = DesktopStore(origin, "test-desktop-store", "reader", ca_file=cert, ca_sha256=pin)
+        assert store.capacity()["used_bytes"] == 0
+        with pytest.raises(ValueError):
+            DesktopStore(origin, "test-desktop-store", "reader", ca_file=cert, ca_sha256="0"*64)
+        wrong_host = DesktopStore(f"https://127.0.0.1:{server.server_port}", "test-desktop-store",
+                                  "reader", ca_file=cert, ca_sha256=pin)
+        with pytest.raises(HTTPException):
+            wrong_host.capacity()
+        monkeypatch.setenv("BLACKBOX_DESKTOP_ORIGIN", origin)
+        monkeypatch.setenv("BLACKBOX_DESKTOP_STORE_ID", "test-desktop-store")
+        monkeypatch.setenv("BLACKBOX_DESKTOP_READ_TOKEN", "reader")
+        monkeypatch.setenv("BLACKBOX_DESKTOP_CA_FILE", str(cert))
+        monkeypatch.setenv("BLACKBOX_DESKTOP_CA_SHA256", "0"*64)
+        assert DesktopStore.configured() is None
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

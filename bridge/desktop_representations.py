@@ -6,6 +6,8 @@ import json
 import os
 import re
 import secrets
+import ssl
+import hmac
 import threading
 import urllib.error
 import urllib.parse
@@ -28,7 +30,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class DesktopStore:
     """The configured service is a trusted TLS endpoint, never a media URL."""
-    def __init__(self, origin, identity, read_token, write_token=None):
+    def __init__(self, origin, identity, read_token, write_token=None, ca_file=None, ca_sha256=None):
         url = urllib.parse.urlsplit(origin)
         if (url.scheme not in ("https", "http") or not url.hostname or url.username
                 or url.password or url.query or url.fragment or url.path not in ("", "/")
@@ -37,7 +39,25 @@ class DesktopStore:
             raise ValueError("Invalid private desktop configuration")
         self.base = origin.rstrip("/") + "/api/blackbox/v1"
         self.identity, self._read, self._write = identity, read_token, write_token
-        self._http = urllib.request.build_opener(NoRedirect())
+        context = None
+        if ca_file or ca_sha256:
+            if (url.scheme != "https" or not ca_file or not ca_sha256
+                    or not SHA.fullmatch(ca_sha256)):
+                raise ValueError("Invalid desktop TLS trust configuration")
+            try:
+                with open(ca_file, "r", encoding="ascii") as f:
+                    pem = f.read(65537)
+                if (len(pem) > 65536 or not re.fullmatch(
+                        r"\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+-----END CERTIFICATE-----\s*", pem)):
+                    raise ValueError("Invalid desktop CA")
+                der = ssl.PEM_cert_to_DER_cert(pem.strip())
+                if not hmac.compare_digest(hashlib.sha256(der).hexdigest(), ca_sha256):
+                    raise ValueError("Desktop CA fingerprint mismatch")
+                # Load exactly the bytes checked above; keep hostname verification enabled.
+                context = ssl.create_default_context(cadata=pem)
+            except (OSError, UnicodeError, ssl.SSLError) as exc:
+                raise ValueError("Invalid desktop TLS trust configuration") from exc
+        self._http = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=context))
 
     @classmethod
     def configured(cls):
@@ -45,7 +65,9 @@ class DesktopStore:
             return cls(os.environ.get("BLACKBOX_DESKTOP_ORIGIN", ""),
                        os.environ.get("BLACKBOX_DESKTOP_STORE_ID", ""),
                        os.environ.get("BLACKBOX_DESKTOP_READ_TOKEN", ""),
-                       os.environ.get("BLACKBOX_DESKTOP_WRITE_TOKEN"))
+                       os.environ.get("BLACKBOX_DESKTOP_WRITE_TOKEN"),
+                       os.environ.get("BLACKBOX_DESKTOP_CA_FILE"),
+                       os.environ.get("BLACKBOX_DESKTOP_CA_SHA256"))
         except ValueError:
             return None
 
