@@ -83,3 +83,18 @@ def test_eviction_grace_and_invalid_bounds(tmp_path, desktop):
     assert audit(root, store, lambda *_: True)["states"] == {"retention_grace": 1}
     with pytest.raises(ValueError):
         audit(root, store, lambda *_: True, limit=257)
+
+def test_report_counts_only_current_unexpired_mcp_cache_metadata(setup):
+    import threading
+    from types import SimpleNamespace
+    from bridge.media_representations import representation_key
+    db, state, root = setup
+    now = 100
+    keys = [representation_key(f"{i:032x}", "r1", 0, 20, "standard") for i in (1, 2, 3)]
+    entry = dict(duration=30, size=1024, until=200)
+    cache = SimpleNamespace(lock=threading.RLock(), clock=lambda: now, entries={
+        keys[0]: entry, keys[1]: {**entry, "until": 99},
+        (keys[2][0], "old", *keys[2][2:]): entry})
+    report = summarize(db, root, root.parent / "state/progress.sqlite3", None, cache=cache)
+    assert report["representations"]["cached_mcp_startup_candidates"] == 1
+    assert report["representations"]["mcp_startup_candidates"] == 1

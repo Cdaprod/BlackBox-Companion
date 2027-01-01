@@ -9,9 +9,11 @@ from pathlib import Path
 try:
     from .durable_representations import identity, ENCODER, CEILING
     from .qoe import distribution
+    from .media_representations import ENCODER_VERSION, PROXY_WINDOW
 except ImportError:
     from durable_representations import identity, ENCODER, CEILING
     from qoe import distribution
+    from media_representations import ENCODER_VERSION, PROXY_WINDOW
 
 SHA = re.compile(r"^[0-9a-f]{64}$")
 
@@ -23,7 +25,7 @@ def read_progress(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
 
 
-def summarize(db, root, progress_path, broker, now=None):
+def summarize(db, root, progress_path, broker, now=None, cache=None):
     now = time.time() if now is None else now
     root = Path(root)
     eligible = dict(db.execute("""SELECT DISTINCT a.id,a.revision FROM media_assets a
@@ -58,6 +60,7 @@ def summarize(db, root, progress_path, broker, now=None):
             local += 1
     local_bytes = remote_bytes = duplicate_bytes = full = remote = direct_count = 0
     invalid = 0
+    direct_assets = set()
     if root.is_dir() and not root.is_symlink():
         for folder in root.iterdir():
             if not SHA.fullmatch(folder.name) or folder.is_symlink() or not folder.is_dir():
@@ -93,8 +96,21 @@ def summarize(db, root, progress_path, broker, now=None):
                     duplicate_bytes += size
                 if float(m["source_duration"]) <= 20 and size <= 8*1024**2:
                     direct_count += 1
+                    direct_assets.add((asset, rev))
             except (OSError, ValueError, TypeError, KeyError):
                 invalid += 1
+    cached_assets = set()
+    if cache:
+        # Read metadata only. The normal cache acquisition verifies integrity on use.
+        with cache.lock:
+            clock = cache.clock()
+            for key, entry in cache.entries.items():
+                if (len(key) == 6 and eligible.get(key[0]) == key[1] and key[2] == 0
+                    and key[4:] == ("standard", ENCODER_VERSION)
+                    and not entry.get("invalid") and entry["until"] > clock
+                    and entry["size"] <= 8*1024**2
+                    and key[3] == min(entry["duration"], PROXY_WINDOW)):
+                    cached_assets.add(key[:2])
     budget = None
     if broker:
         policy = broker.read(db)["policy"]
@@ -129,7 +145,8 @@ def summarize(db, root, progress_path, broker, now=None):
             "unknown_or_unclassified": len(eligible)-cloud-local,
             "note": "Historical outcomes, not a current PhotoKit availability check."},
         "representations": {"full_duration": full, "desktop_published": remote,
-            "direct_mcp_eligible": direct_count, "verified_mcp_windows": None,
+            "direct_mcp_eligible": direct_count, "cached_mcp_startup_candidates": len(cached_assets) if cache else None,
+            "mcp_startup_candidates": len(direct_assets | cached_assets) if cache else None,
             "invalid_manifests": invalid, "note": "Manifest evidence; remote objects are not rehashed here."},
         "storage": {"local_payload_bytes": local_bytes, "desktop_published_payload_bytes": remote_bytes,
             "duplicate_payload_bytes": duplicate_bytes, "local_free_bytes": free,

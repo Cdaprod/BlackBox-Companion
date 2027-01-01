@@ -347,3 +347,43 @@ def test_publisher_failure_is_durable_and_retries(pilot, movie, desktop, tmp_pat
     monkeypatch.setattr(pub, "publish_one", original)
     assert pub.sweep(root, private, "https://example.invalid", "pin", 1, "bridge") == 1
     assert len(objects) == 1
+
+def test_background_prefix_reuses_authenticated_desktop_media(
+        native, pilot, movie, desktop, monkeypatch):
+    import time
+    from bridge import browser_previews as previews
+    store, agent, asset, root = pilot
+    publish(store, agent, asset, movie)
+    folder = root / identity(asset, "r1")
+    meta = json.loads((folder / "manifest.json").read_bytes())
+    remote, _ = desktop
+    marker = remote.publish(folder / "video.mp4", meta["digest"], meta["size"])
+    (folder / "desktop.json").write_text(json.dumps(marker))
+    monkeypatch.setenv("BLACKBOX_DESKTOP_PREFER", "1")
+    monkeypatch.setattr(previews, "PROXY_WINDOW", 1)
+    monkeypatch.setattr(native.r, "native", native, raising=False)
+    native.retrieval.set_scope(asset, "personal")
+    broker = previews.BrowserPreviews(native.r, native)
+    native.browser_previews = broker
+    broker.durable = store
+    calls = []
+    def encode(source, profile, start, duration, cancel, timing, **kwargs):
+        calls.append(kwargs)
+        return movie
+    monkeypatch.setattr(broker.encoder, "encode", encode)
+    try:
+        assert broker.schedule_durable_prefix(asset, "r1")
+        key = previews.representation_key(asset, "r1", 0, 1, "standard")
+        for _ in range(200):
+            hit = broker.cache.acquire(key)
+            if hit:
+                break
+            time.sleep(.01)
+        assert hit
+        broker.cache.release(key)
+        assert len(calls) == 1 and calls[0]["background"]
+        assert calls[0]["canonical"] and calls[0]["remote_url"].startswith("http://127.0.0.1:")
+        with native.r.db() as db:
+            assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+    finally:
+        broker.cache.close()

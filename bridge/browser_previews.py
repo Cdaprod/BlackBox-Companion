@@ -766,8 +766,8 @@ class BrowserPreviews:
                     found=self.durable.lookup(asset,revision) if self.durable else None
                     if not found or not self.native.retrieval.can_access(asset,'personal_mcp'):return
                     path,meta=found
-                    # Remote preparation is demand driven; do not start LAN transfers from search.
-                    if isinstance(path,DesktopRepresentation):return
+                    # This explicit background job reads only an authorized durable representation.
+                    # Search and viewport prefetch never start remote preparation.
                     duration=meta['source_duration']
                     if duration<=PROXY_WINDOW and meta['size']<=8*1024*1024:return
                     source=self.source(asset,revision,online=False)

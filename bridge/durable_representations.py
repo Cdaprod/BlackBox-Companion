@@ -609,7 +609,9 @@ def install(app,native,require_auth):
             from desktop_representations import DesktopStore
         progress = Path(native.r.inventory.path).parent / "local-materialization" / "progress.sqlite3"
         with native.r.db() as db:
-            result = summarize(db, store.root, progress, getattr(native, "acquisition", None))
+            previews = getattr(native, "browser_previews", None)
+            result = summarize(db, store.root, progress, getattr(native, "acquisition", None),
+                               cache=getattr(previews, "cache", None))
         result["desktop_capacity"] = {"state": "not_probed"}
         if probe_desktop:
             remote = DesktopStore.configured()
