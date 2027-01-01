@@ -25,9 +25,13 @@ class OverlayTests(unittest.TestCase):
     def test_current_overlay_includes_both_source_groups_and_policy(self):
         dockerfile = (Path(__file__).resolve().parents[1] / "bridge/Dockerfile.runtime-overlay").read_bytes()
         files = module.overlay_files(dockerfile)
-        for expected in ("progressive.py", "recovery_graph.py", "destination_delivery.py", "policies/creator-profiles-v1.json"):
+        for expected in ("progressive.py", "recovery_graph.py", "destination_delivery.py",
+                         "desktop_representations.py", "policies/creator-profiles-v1.json",
+                         "contracts/qoe-v1.json"):
             self.assertIn(expected, files)
         self.assertEqual(len(files), len(set(files)))
+        revision = module.command(["git", "rev-parse", "HEAD"]).decode().strip()
+        self.assertEqual(files, module.selected_files(revision, "full"))
 
     def test_secondary_copy_rejects_duplicates_and_extra_instructions(self):
         prefix = b"ARG BASE_IMAGE\nFROM ${BASE_IMAGE}\nCOPY --chown=10001:10001 a.py /app/\n"
