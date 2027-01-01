@@ -25,7 +25,7 @@ def read_progress(path):
     return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)
 
 
-def summarize(db, root, progress_path, broker, now=None, cache=None):
+def summarize(db, root, progress_path, broker, now=None, cache=None, owner=None):
     now = time.time() if now is None else now
     root = Path(root)
     eligible = dict(db.execute("""SELECT DISTINCT a.id,a.revision FROM media_assets a
@@ -34,8 +34,9 @@ def summarize(db, root, progress_path, broker, now=None, cache=None):
         LEFT JOIN asset_scopes s ON s.asset_id=a.id
         WHERE a.source='apple_photos' AND json_extract(n.payload,'$.media_type')='video'
         AND json_extract(n.payload,'$.revision')=a.revision
-        AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))"""))
-    progress = read_progress(Path(progress_path))
+        AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+        AND (? IS NULL OR n.agent_id=?)""", (owner, owner)))
+    progress = read_progress(Path(progress_path)) if progress_path else None
     attempts, plan, recent, gates, direct = {}, {}, 0, [], set()
     last_verified = None
     if progress:
@@ -129,8 +130,8 @@ def summarize(db, root, progress_path, broker, now=None, cache=None):
         budget["note"] = "Dry-run capacity only; existing admission and explicit cloud authorization still apply."
     frames = {}
     try:
-        for (raw,) in db.execute("SELECT payload FROM qoe_sessions WHERE updated>? ORDER BY updated DESC LIMIT 10000",
-                                 (now-86400,)):
+        for (raw,) in (db.execute("SELECT payload FROM qoe_sessions WHERE updated>? ORDER BY updated DESC LIMIT 10000",
+                                  (now-86400,)) if owner is None else []):
             row = json.loads(raw)
             if row.get("measurement") == "presented" and isinstance(row.get("ttff_ms"), (int, float)):
                 frames.setdefault(row.get("platform", "unknown"), []).append(row["ttff_ms"])

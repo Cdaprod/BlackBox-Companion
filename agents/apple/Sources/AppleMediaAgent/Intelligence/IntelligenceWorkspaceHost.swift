@@ -105,6 +105,7 @@ struct IntelligenceWorkspaceHost: View {
                                   snapshot: overview?.snapshot, models: nil, projection: overview?.projection, captionProjection: overview?.captionProjection,
                                   posterEvidence: overview?.posterEvidence,
                                   unifiedCoverage: overview?.unifiedCoverage,
+                                  playbackPreparation: overview?.playbackPreparation,
                                   catalogDiscovery: catalogDiscovery, catalogAsset: catalogAsset, catalogObservedAt: catalogObservedAt,
                                   catalogDiscoveryUnavailable: catalogDiscoveryUnavailable, catalogAssetUnavailable: catalogAssetUnavailable,
                                   catalogRefreshing: catalogRefreshing, refreshCatalog: { cache.discoveryAt = nil; cache.assetAt = nil; catalogRefresh = UUID() }, inspectTarget: selectTarget)

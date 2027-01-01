@@ -1894,6 +1894,11 @@ def install(app,native,require_auth):
                     result=overview(db,agent)
             except InspectionBudgetExceeded as error:
                 raise HTTPException(503,str(error)) from error
+            store=getattr(native,'durable',None)
+            if store:
+                try:result['playbackPreparation']=store.agent_readiness(db,agent)
+                except (OSError,ValueError):
+                    result['playbackPreparation']=None
         return Response(json.dumps(result,allow_nan=False,separators=(',',':')),media_type='application/json',
                         headers={'Cache-Control':'private, no-store'})
     @app.post('/api/media/agent/previews/{key}')

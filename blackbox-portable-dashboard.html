@@ -6034,6 +6034,30 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
  discoveryShelf('assets-suggestions',$('view-assets').dataset.assetMode==='discoveries'?4:1000);return true
  }catch(e){$('assets-suggestions').textContent=e.message;if(!query)discoveryCount('discovery-moments',null);return false}
 }
+// Playback reporting is read-only; opening this panel never acquires source media.
+{
+ const anchor=$('assets-coverage'), panel=document.createElement('details');
+ panel.className='workspace-disclosure';
+ const title=document.createElement('summary');title.textContent='Playback preparation';
+ const status=document.createElement('p');status.setAttribute('role','status');status.textContent='Open to load current measurements.';
+ const refresh=document.createElement('button');refresh.type='button';refresh.className='btn';refresh.textContent='Refresh playback status';
+ panel.append(title,status,refresh);anchor.after(panel);
+ let busy=false,last=0;
+ const gib=n=>(Number(n||0)/1073741824).toFixed(2)+' GiB';
+ async function loadPlaybackStatus(){
+  if(busy||!panel.open||document.hidden)return;
+  busy=true;refresh.disabled=true;
+  try{
+   const r=await requestBridge('/api/media/durable/operations'), p=r.representations,c=r.cloud_materialization,s=r.storage;
+   status.textContent=r.eligible_videos.toLocaleString()+' eligible · '+p.full_duration.toLocaleString()+' complete · '+p.desktop_published.toLocaleString()+' desktop published · '+p.mcp_startup_candidates.toLocaleString()+' current MCP candidates. Cloud: '+(c.enabled?'enabled':'paused')+' · '+c.verified_last_hour+' verified in 1h · '+c.completed_source_bytes_24h.toLocaleString()+' received bytes in 24h · '+gib(c.background_accounted_bytes)+' background accounted / '+gib(c.background_cap_bytes)+'. Desktop payload '+gib(s.desktop_published_payload_bytes)+'. Physical PhotoKit traffic is not measured here.';
+   last=Date.now();
+  }catch(e){status.textContent='Playback status unavailable: '+e.message}
+  finally{busy=false;refresh.disabled=false}
+ }
+ panel.addEventListener('toggle',()=>{if(panel.open)void loadPlaybackStatus()});
+ refresh.onclick=()=>void loadPlaybackStatus();
+ setInterval(()=>{if(Date.now()-last>=60000)void loadPlaybackStatus()},60000);
+}
 function updateIndexCoverage(coverage){
  $('assets-coverage').textContent=coverage.analyzed_assets+' deeply described · '+(coverage.concept_tagged_assets||0)+' with concept candidates / '+coverage.discovered_assets+' discovered references · '+coverage.photos_discovery_scope;
   $('assets-enrichment').checked=coverage.progressive?.policy.semantic_enrichment===true;

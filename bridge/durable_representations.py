@@ -123,6 +123,7 @@ class DurableRepresentations:
         self.r=runtime; self.root=Path(root) if root else None
         self.ceiling=ceiling; self.reserve=reserve
         self.lock=threading.RLock(); self.uploads={}; self.verified={}
+        self.agent_reports={}; self.report_lock=threading.Lock()
         if self.root:
             # Fail closed: never fall back into the hot cache or container filesystem.
             info=self.root.lstat()
@@ -192,6 +193,26 @@ class DurableRepresentations:
             for token in expired:
                 up=self.uploads.pop(token,None)
                 if up:shutil.rmtree(up["stage"],ignore_errors=True)
+
+    def agent_readiness(self, db, agent):
+        # Scoped, read-only manifest evidence. Bound repeat scans for Studio refreshes.
+        with self.report_lock:
+            cached=self.agent_reports.get(agent)
+            if cached and time.monotonic()-cached[0]<60:return cached[1]
+        try:from .materialization_report import summarize
+        except ImportError:from materialization_report import summarize
+        report=summarize(db,self.root,None,None,owner=agent)
+        reps=report["representations"]
+        count=db.execute("""SELECT count(*) FROM cloud_materialization_jobs j
+            JOIN media_assets a ON a.id=j.asset AND a.revision=j.revision
+            WHERE j.owner=? AND j.state='verified' AND j.updated>?""",
+            (agent,time.time()-86400)).fetchone()[0]
+        result={"eligible":report["eligible_videos"],"complete":reps["full_duration"],
+                "desktop":reps["desktop_published"],"directMcp":reps["direct_mcp_eligible"],
+                "cloudVerified24h":count}
+        with self.report_lock:
+            self.agent_reports[agent]=(time.monotonic(),result)
+        return result
 
     def usage(self):
         self.reap()

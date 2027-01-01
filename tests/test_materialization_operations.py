@@ -98,3 +98,18 @@ def test_report_counts_only_current_unexpired_mcp_cache_metadata(setup):
     report = summarize(db, root, root.parent / "state/progress.sqlite3", None, cache=cache)
     assert report["representations"]["cached_mcp_startup_candidates"] == 1
     assert report["representations"]["mcp_startup_candidates"] == 1
+
+
+def test_playback_report_is_scoped_to_authenticated_agent(setup):
+    db, _, root = setup
+    db.execute("INSERT INTO media_agents VALUES('other',0)")
+    asset = "f" * 32
+    db.execute("INSERT INTO media_assets VALUES(?,'apple_photos','r1')", (asset,))
+    db.execute("INSERT INTO native_assets VALUES(?,'other',?)",
+               (asset, json.dumps({"revision":"r1","media_type":"video","duration":12})))
+    make_rep(root, asset, b"other private video")
+    db.commit()
+    mine = summarize(db, root, None, None, owner="agent")
+    other = summarize(db, root, None, None, owner="other")
+    assert mine["eligible_videos"] == 12 and mine["representations"]["full_duration"] == 0
+    assert other["eligible_videos"] == 1 and other["representations"]["full_duration"] == 1
