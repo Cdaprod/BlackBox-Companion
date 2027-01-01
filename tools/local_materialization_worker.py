@@ -142,6 +142,7 @@ def check_schema(db):
         "media_agents": {"id", "revoked"},
         "asset_scopes": {"asset_id", "visibility"},
         "source_local_observations": {"asset_id", "revision", "agent_id"},
+        "capability_inspections": {"asset_id", "source_revision", "agent", "state", "result"},
         "acquisition_leases": {"asset", "created"},
         "durable_local_outcomes": {"token", "agent", "asset", "revision", "reason", "observed"},
         "render_source_buffers": {"owner"},
@@ -198,11 +199,12 @@ def candidate(db, state):
     now = time.time()
     with state:
         for key, value in (("catalog_cursor_v2", 0), ("hint_cursor_v2", 0),
-                           ("turn_v2", 0), ("audit_at_v2", now)):
+                           ("original_cursor_v2", 0), ("turn_v2", 0), ("audit_at_v2", now)):
             state.execute("INSERT OR IGNORE INTO control VALUES(?,?)", (key, str(value)))
         if now - float(get(state, "audit_at_v2")) >= 7 * 86400:
             put(state, "catalog_cursor_v2", 0)
             put(state, "hint_cursor_v2", 0)
+            put(state, "original_cursor_v2", 0)
             put(state, "audit_at_v2", now)
 
     recent = db.execute("""
@@ -225,11 +227,21 @@ def candidate(db, state):
     # Alternate historical hints and a complete scan. The two cursors are
     # independent, so neither an old hint backlog nor catalog ordering can
     # starve the other lane. Existing attempts and gates remain intact.
-    lanes = ("hint", "catalog") if int(get(state, "turn_v2")) % 2 == 0 else ("catalog", "hint")
+    turn = int(get(state, "turn_v2"))
+    lanes = ["hint", "catalog"] if turn % 2 == 0 else ["catalog", "hint"]
+    # An original-item inspection is a stronger hint than a sampled frame,
+    # but still not proof of current residency. Recheck with networking off.
+    lanes.insert(0 if turn % 4 == 0 else len(lanes), "original")
     for lane in lanes:
         cursor = int(get(state, lane + "_cursor_v2"))
-        hint_filter = """AND EXISTS (SELECT 1 FROM source_local_observations o
-          WHERE o.asset_id=a.id AND o.revision=a.revision AND o.agent_id=n.agent_id)""" if lane == "hint" else ""
+        hint_filter = {
+          "hint": """AND EXISTS (SELECT 1 FROM source_local_observations o
+            WHERE o.asset_id=a.id AND o.revision=a.revision AND o.agent_id=n.agent_id)""",
+          "original": """AND (a.id,a.revision,n.agent_id) IN (
+            SELECT c.asset_id,c.source_revision,c.agent FROM capability_inspections c
+            WHERE c.state='completed' AND json_extract(c.result,'$.network_allowed')=0
+            AND json_extract(c.result,'$.original_access')='original_item_resolved')"""
+        }.get(lane, "")
         rows = db.execute("""
           SELECT a.rowid,a.id,a.revision,n.agent_id FROM media_assets a
           JOIN native_assets n ON n.asset_id=a.id
@@ -254,7 +266,7 @@ def candidate(db, state):
 
 def advance_candidate(state, lane, rowid):
     # Called in the same state transaction as the attempt record.
-    if lane in ("hint", "catalog"):
+    if lane in ("hint", "catalog", "original"):
         put(state, lane + "_cursor_v2", rowid)
     put(state, "turn_v2", int(get(state, "turn_v2")) + 1)
 

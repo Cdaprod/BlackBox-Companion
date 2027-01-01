@@ -15,6 +15,7 @@ def setup(tmp_path, monkeypatch):
       CREATE TABLE media_agents(id TEXT,revoked INTEGER);
       CREATE TABLE asset_scopes(asset_id TEXT,visibility TEXT);
       CREATE TABLE source_local_observations(asset_id TEXT,revision TEXT,agent_id TEXT,observed REAL);
+      CREATE TABLE capability_inspections(asset_id TEXT,source_revision TEXT,agent TEXT,state TEXT,result TEXT);
       CREATE TABLE durable_local_outcomes(token TEXT PRIMARY KEY,agent TEXT,asset TEXT,revision TEXT,reason TEXT,observed REAL);
       CREATE TABLE acquisition_leases(asset TEXT,created REAL);
       CREATE TABLE render_source_buffers(id TEXT,owner TEXT);
@@ -403,3 +404,22 @@ def test_fault_recovery_rejects_unclassified_errors(setup):
     with pytest.raises(SystemExit, match="separate diagnosis"):
         w.recover_controller_fault(db, state, root)
     assert w.get(state, "paused") == "1"
+
+def test_original_inspection_hint_is_revision_scoped_and_rechecked(setup):
+    db, state, root = setup
+    asset = f"{12:032x}"
+    result = json.dumps({"network_allowed": False, "original_access": "original_item_resolved"})
+    db.execute("INSERT INTO capability_inspections VALUES(?,'r1','agent','completed',?)", (asset, result))
+    lane, rowid, chosen, rev, agent = w.candidate(db, state)
+    assert (lane, chosen, rev, agent) == ("original", asset, "r1", "agent")
+    with state:
+        state.execute("INSERT INTO attempts VALUES(?,?,?,'deferred',?,?,0,'cloud_only_verified')",
+                      (asset, rev, agent, time.time(), time.time()))
+        w.advance_candidate(state, lane, rowid)
+    assert w.candidate(db, state)[2] != asset
+    db.execute("DELETE FROM capability_inspections")
+    db.execute("INSERT INTO capability_inspections VALUES(?,'stale','agent','completed',?)", (asset, result))
+    with state:
+        w.put(state, "original_cursor_v2", 0)
+        w.put(state, "turn_v2", 0)
+    assert w.candidate(db, state)[0] != "original"
