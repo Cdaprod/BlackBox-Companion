@@ -196,6 +196,12 @@ class CloudMaterialization:
                 WHERE lease=? AND state='claimed'""", (time.time(), lease))
         return bool(rows)
 
+    @staticmethod
+    def oldest_turn(db):
+        # One in four admissions favors age over demand so low-ranked assets
+        # can progress. This never changes the independent admission checks.
+        return db.execute("SELECT count(*) FROM cloud_materialization_jobs").fetchone()[0] % 4 == 3
+
     def prioritize_playback(self, owner, local, asset, revision):
         """Hint an already eligible job; never grant or enlarge acquisition authority."""
         with self.r.db() as db:
@@ -218,8 +224,8 @@ class CloudMaterialization:
                 WHERE a.id=? AND a.revision=? AND a.source='apple_photos'
                   AND json_extract(n.payload,'$.revision')=a.revision
                   AND json_extract(n.payload,'$.media_type')='video'
+                  AND json_type(n.payload,'$.duration') IN ('integer','real')
                   AND json_extract(n.payload,'$.duration')>0
-                  AND json_extract(n.payload,'$.duration')<=?
                   AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
                   AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id
                     AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
@@ -228,8 +234,7 @@ class CloudMaterialization:
                   AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j
                     WHERE j.asset=a.id AND j.revision=a.revision)
                 GROUP BY a.id HAVING max(l.actual)<=?""",
-                (owner, local, asset, revision, policy["policy"]["max_source_seconds"],
-                 policy["policy"]["max_source_bytes"])).fetchone()
+                (owner, local, asset, revision, policy["policy"]["max_source_bytes"])).fetchone()
             if not row:
                 return False
             prior = db.execute("SELECT state,kind FROM durable_pilot WHERE asset=? AND revision=?",
@@ -291,8 +296,8 @@ class CloudMaterialization:
               WHERE n.agent_id=? AND a.source='apple_photos'
                 AND json_extract(n.payload,'$.revision')=a.revision
                 AND json_extract(n.payload,'$.media_type')='video'
+                AND json_type(n.payload,'$.duration') IN ('integer','real')
                 AND json_extract(n.payload,'$.duration')>0
-                AND json_extract(n.payload,'$.duration')<=?
                 AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
                 AND l.state='completed' AND l.actual>0
                 AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id
@@ -300,12 +305,12 @@ class CloudMaterialization:
                 AND l.purpose IN ('visual','native_render','render_source','interactive_preview','preview')
                 AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
                 AND NOT EXISTS(SELECT 1 FROM durable_pilot p WHERE p.asset=a.id AND p.revision=a.revision
-                  AND p.state IN ('pending','claimed'))
+                  AND (p.kind!='local_queue' OR p.state NOT IN ('failed','expired','interrupted','source_unavailable')))
                 AND NOT EXISTS(SELECT 1 FROM acquisition_leases x WHERE x.asset=a.id AND x.revision=a.revision
                   AND x.state IN ('active','retained'))
               GROUP BY a.id,a.revision,n.local_id HAVING max(l.actual)<=?
-              ORDER BY 6 DESC,7 ASC LIMIT 128""",
-              (now, owner, policy["policy"]["max_source_seconds"], cap)).fetchall()
+              ORDER BY CASE WHEN ? THEN min(l.created) END ASC,6 DESC,7 ASC,a.id LIMIT 128""",
+              (now, owner, cap, self.oldest_turn(db))).fetchall()
             try:
                 from .durable_representations import identity
             except ImportError:

@@ -166,3 +166,25 @@ def test_pause_revokes_unfinished_grants_without_refund(cloud):
     assert not broker.active(owner, lease)
     assert store.cloud.status()["jobs"]["failed"] == 1
     assert store.cloud.status()["background_accounted_bytes"] == job["acquisition"]["max_source_bytes"]
+
+def test_long_recording_uses_source_evidence_not_duration_cap(cloud):
+    store, broker, owner, asset, _ = cloud
+    with store.r.db() as db:
+        db.execute("""UPDATE native_assets SET payload=json_set(payload,'$.duration',430.287)
+                      WHERE asset_id=? AND agent_id=?""", (asset, owner))
+    store.cloud.configure(True, broker.status()["epoch"], True)
+    job = store.cloud.claim(owner)
+    assert job and job["duration"] == 430.287
+    assert job["acquisition"]["expected_source_bytes"] == 1000000
+    assert job["acquisition"]["max_source_bytes"] == broker.status()["policy"]["max_source_bytes"]
+    assert store.cloud.claim(owner)["token"] == job["token"]
+
+
+def test_long_recording_without_bounded_evidence_stays_deferred(cloud):
+    store, broker, owner, asset, _ = cloud
+    with store.r.db() as db:
+        db.execute("""UPDATE native_assets SET payload=json_set(payload,'$.duration',430.287)
+                      WHERE asset_id=? AND agent_id=?""", (asset, owner))
+        db.execute("UPDATE acquisition_leases SET actual=0 WHERE id='prior'")
+    store.cloud.configure(True, broker.status()["epoch"], True)
+    assert store.cloud.claim(owner) is None
