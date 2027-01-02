@@ -1725,8 +1725,8 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
 
     def clip(self,b):
         a=self.r.get(b.asset_id)
-        with self.r.db() as db:row=db.execute('SELECT payload FROM native_assets WHERE asset_id=? LIMIT 1',(b.asset_id,)).fetchone()
-        if a['revision']!=b.revision or not row or b.end<=b.start or b.end>json.loads(row[0])['duration']:raise ValueError('Invalid virtual clip interval or revision')
+        duration=self.r.source_duration(b.asset_id,b.revision)
+        if a['revision']!=b.revision or b.end<=b.start or b.end>duration:raise ValueError('Invalid virtual clip interval or revision')
         # Preserve identities of existing selections when optional intent is absent.
         payload=b.model_dump(exclude_none=True);key=hashlib.sha256(json.dumps(payload,sort_keys=True).encode()).hexdigest()
         with self.r.db() as db:db.execute('INSERT OR IGNORE INTO virtual_clips VALUES(?,?)',(key,json.dumps(payload)))

@@ -8,6 +8,19 @@ import Speech
 import CryptoKit
 import Darwin
 
+// Change notifications only wake the existing persistent-token discovery loop.
+// The notification itself is never used as a catalog delta or media grant.
+private final class PhotoDiscoveryWakeup: NSObject, PHPhotoLibraryChangeObserver {
+    private let notify: @Sendable () -> Void
+    init(notify: @escaping @Sendable () -> Void) {
+        self.notify = notify
+        super.init()
+        PHPhotoLibrary.shared().register(self)
+    }
+    func photoLibraryDidChange(_ changeInstance: PHChange) { notify() }
+    deinit { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
+}
+
 @MainActor final class Probe: ObservableObject {
     @Published var status = "Ready. Grant Photos access to inspect video representations."
     // Only one visible page is materialized; PhotoKit retains the metadata-only fetch result.
@@ -195,6 +208,8 @@ import Darwin
         updateStatus = "Native intake resumed · see updater output for installation status"
     }
     private var discoveryTask: Task<Void,Never>?
+    private var photoDiscoveryWakeup: PhotoDiscoveryWakeup?
+    private var photoChangeGeneration: UInt64 = 0
     private var contextRefreshTask: Task<Void,Never>?
     private var contextLoading = false
     private var previewLoading = false
@@ -224,12 +239,29 @@ import Darwin
             discoveryTask=Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else {return}
+                    if self.photosAuthorized && self.photoDiscoveryWakeup == nil {
+                        self.photoDiscoveryWakeup = PhotoDiscoveryWakeup { [weak self] in
+                            Task { @MainActor [weak self] in self?.photoChangeGeneration &+= 1 }
+                        }
+                    } else if !self.photosAuthorized {
+                        self.photoDiscoveryWakeup = nil
+                    }
+                    let generation = self.photoChangeGeneration
                     if !self.updateRequested {
                         self.discoveryRunning = true
                         await self.discoverLibrary(client)
                         self.discoveryRunning = false
                     }
-                    try? await Task.sleep(nanoseconds:60_000_000_000)
+                    // Coalesce bursts, but retain the periodic recovery poll if
+                    // notifications are missed or Photos is not authorized.
+                    var quietTicks = 0
+                    for tick in 0..<60 {
+                        do { try await Task.sleep(nanoseconds:1_000_000_000) } catch { return }
+                        if self.photoChangeGeneration != generation {
+                            quietTicks += 1
+                            if quietTicks >= 2 || tick >= 5 { break }
+                        }
+                    }
                 }
             }
             contextRefreshTask=Task { [weak self] in

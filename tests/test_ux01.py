@@ -151,3 +151,36 @@ def test_catalog_search_includes_unindexed_filesystem_and_photos(tmp_path,monkey
         assert client.get(route,params={'exclude':'bad'}).status_code==422
         assert client.get(route,params={'orientation':'invalid'}).status_code==422
         assert client.get(route,params={'query':'%'}).json()['total']==0
+
+
+def test_mixed_source_selection_and_composition_without_embeddings(tmp_path,monkeypatch):
+    import json
+    import shutil
+    import pytest
+    from bridge.assets import Runtime
+    from bridge.inventory import Inventory
+    from bridge.native_agents import NativeAgents, Discovery, VirtualClip
+    from bridge.production import Composition
+    if not shutil.which('ffmpeg') or not shutil.which('ffprobe'):
+        pytest.skip('FFmpeg tools unavailable')
+    monkeypatch.setenv('MEDIA_SOURCE_ROOTS',json.dumps({'share':str(tmp_path)}))
+    video=tmp_path/'local.mp4'
+    subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i',
+                    'color=c=blue:s=160x90:d=3','-c:v','mpeg4',str(video)],check=True)
+    runtime=Runtime(Inventory(tmp_path/'catalog.sqlite3'))
+    native=NativeAgents(runtime);runtime.native=native
+    file=runtime.register('share','local.mp4')
+    agent=native.pair('Fixture')['agent_id']
+    photo=native.discover(agent,Discovery.model_validate({'assets':[
+        {'local_identifier':'photo','revision':'r1','filename':'phone.mov',
+         'duration':3,'width':160,'height':90}]}))['assets'][0]['asset_id']
+    selections=[native.clip(VirtualClip(asset_id=a,revision=r,start=0,end=2,name='Selection'))['clip_id']
+                for a,r in ((photo,'r1'),(file['asset_id'],file['revision']))]
+    result=native.production.compose(Composition(name='Mixed sources',selection_ids=selections,
+        source_trims=[None,{'start':500000,'end':1500000}]))
+    assert [x['source']['asset_id'] for x in result['content']['timeline']]==[photo,file['asset_id']]
+    assert result['content']['timeline'][1]['duration']==1000000
+    video.write_bytes(b'changed')
+    with pytest.raises(ValueError):
+        native.clip(VirtualClip(asset_id=file['asset_id'],revision=file['revision'],
+                                start=0,end=1,name='Stale'))

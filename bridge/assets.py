@@ -9,6 +9,7 @@ import mimetypes
 import os
 import sqlite3
 import stat
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -265,6 +266,44 @@ CREATE TABLE IF NOT EXISTS media_selections(id TEXT PRIMARY KEY, payload TEXT);'
             asset.update(revision=revision,size_bytes=size)
             if hasattr(self,'native'):self.native.retrieval.upsert_metadata(asset)
         return asset, path
+
+    def source_duration(self, asset_id, revision):
+        """Validate an explicit selection without acquiring a Photos original."""
+        asset = self.get(asset_id)
+        if asset['revision'] != revision:
+            raise ValueError('Source revision changed')
+        if asset['source'] == 'apple_photos':
+            with self.db() as db:
+                row = db.execute("""SELECT n.payload FROM native_assets n
+                    JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                    WHERE n.asset_id=? AND json_extract(n.payload,'$.revision')=?
+                    AND coalesce(json_extract(n.payload,'$.media_type'),'video')='video'
+                    ORDER BY g.last_seen DESC LIMIT 1""", (asset_id, revision)).fetchone()
+            if not row:
+                raise ValueError('Current Photos source unavailable')
+            duration = float(json.loads(row[0])['duration'])
+        else:
+            current, path = self.resolve(asset_id)
+            if current['revision'] != revision:
+                raise ValueError('Source revision changed')
+            before = stat_revision(path.stat())
+            try:
+                probe = subprocess.run(
+                    ['ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe',
+                     '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1',
+                     '-i', str(path)], capture_output=True, timeout=15, check=True)
+                if len(probe.stdout) > 128:
+                    raise ValueError('Invalid source duration')
+                duration = float(probe.stdout.strip())
+                if (self.path(current['source'], current['locator']) != path
+                        or stat_revision(path.stat()) != before
+                        or self.get(asset_id)['revision'] != revision):
+                    raise ValueError('Source changed during inspection')
+            except (OSError, subprocess.SubprocessError, ValueError) as exc:
+                raise ValueError('Source duration unavailable or changed') from exc
+        if not math.isfinite(duration) or duration <= 0:
+            raise ValueError('Invalid source duration')
+        return duration
 
     def catalog(self, query='', offset=0, media_type='all'):
         if media_type not in ('all','video','image'):raise ValueError('Invalid media type')
