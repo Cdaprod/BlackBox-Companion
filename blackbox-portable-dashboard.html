@@ -3813,7 +3813,7 @@ if('MutationObserver' in window)new MutationObserver(records=>{
 window.addEventListener('scroll',updateWebPlayback,{passive:true,capture:true});
 window.addEventListener('resize',updateWebPlayback);
 // Status reads never authorize a download. Only the explicit action persists intent.
-function mountPlaybackPreparation(host,source,onReady){
+function mountPlaybackPreparation(host,source,onReady,{request=false}={}){
  if(!source?.asset_id||!source?.revision||!host.isConnected)return;
  host.querySelector('.playback-preparation')?.remove();
  const box=document.createElement('div');box.className='playback-preparation';
@@ -3829,14 +3829,14 @@ function mountPlaybackPreparation(host,source,onReady){
  const render=s=>{
   stop();if(!box.isConnected)return;box.replaceChildren(document.createTextNode(labels[s.state]||'Preparation status unavailable.'));
   if(s.state==='ready'){
-   if(requested){box.remove();onReady();return}
+   if(requested&&!document.hidden){box.remove();onReady();return}
    button('Play',()=>{box.remove();onReady()});return
   }
   if(!requested)button('Prepare for playback',()=>void submit(false));
   else if(s.state==='failed'||s.state==='awaiting_authorization')button('View preparation status',()=>void inspect());
   if(s.can_check_local&&(s.state==='failed'||s.state==='awaiting_authorization'))button('Check for local copy',()=>void submit(true));
   if(s.reason){const detail=document.createElement('small');detail.textContent=s.reason;box.append(detail)}
-  if(requested&&['queued','awaiting_capacity','acquiring','preparing','awaiting_authorization'].includes(s.state))
+  if(requested&&['queued','awaiting_capacity','acquiring','preparing'].includes(s.state))
    timer=setTimeout(()=>void inspect(),10000);
  };
  async function inspect(){if(busy||!box.isConnected)return;busy=true;
@@ -3848,14 +3848,16 @@ function mountPlaybackPreparation(host,source,onReady){
   catch{if(box.isConnected){box.textContent='Could not save preparation request.';button('Try again',()=>void submit(check_local))}}
   finally{busy=false}
  }
- void inspect()
+ // Only an explicit Play action may save preparation intent. Inspection,
+ // browsing and predictive prefetch remain read-only.
+ if(request)void submit(false);else void inspect()
 }
 // Resolve a complete, revision-bound stream without opening a temporary preview.
 // A bounded range probe checks delivery without requesting a PhotoKit original.
 function openPreparedWeb(asset,start,end,ask){
  if(start!==0||end!==null)
   return nativeBrowserPreview(asset.asset_id,asset.revision,start,end,ask,true);
- const lifetime=new AbortController();let closed=false,lease=null,fallback=null,failure='';
+ const lifetime=new AbortController();let closed=false,lease=null,fallback=null,failure='',needsPreparation=false;
  const close=()=>{if(closed)return;closed=true;lifetime.abort();fallback?.close();lease?.release()};
  const ready=(async()=>{
   try{
@@ -3890,7 +3892,7 @@ function openPreparedWeb(asset,start,end,ask){
      stream={...cached,temporary:false,complete:true};
     }else{
      fallback.close();fallback=null;
-     failure='No complete playable copy is available. Inspect or prepare this video.';return null
+     needsPreparation=true;failure='This video needs preparation.';return null
     }
    }
    if(closed)return null;
@@ -3911,7 +3913,7 @@ function openPreparedWeb(asset,start,end,ask){
    return null
   }
  })();
- return {ready,close,get failure(){return failure||'Video is unavailable. Inspect or retry the source.'}}
+ return {ready,close,get needsPreparation(){return needsPreparation},get failure(){return failure||'Video is unavailable. Inspect or retry the source.'}}
 }
 
 function observePreviewTiming(video,stream,signal){
@@ -4096,8 +4098,14 @@ function attachImmersiveMedia(card,visual,image,options={}){
    }
    if(epoch!==inlineEpoch||!inline)return;
    if(!inline.stream){
+    const needsPreparation=inline.transport?.needsPreparation&&!resume?.preparationResumed&&
+      !Number.isFinite(resume?.windowStart)&&!Number.isFinite(resume?.windowEnd)&&source;
     const reason=inline.transport?.failure||'Video is unavailable.';
     endInline();
+    if(needsPreparation){
+     mountPlaybackPreparation(card,source,()=>{if(card.isConnected&&!document.hidden)void playInline({...resume,preparationResumed:true})}, {request:true});
+     return
+    }
     if(inlineStatus){inlineStatus.textContent=reason;inlineStatus.hidden=false}
     if(inlineRecovery){inlineRecovery.textContent='Inspect or prepare video';inlineRecovery.hidden=false;
       inlineRecovery.onclick=()=>openInspector({skipPlayback:true,reason,retry:()=>void playInline(resume)})}

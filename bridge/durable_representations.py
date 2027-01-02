@@ -123,6 +123,7 @@ class DurableRepresentations:
         self.r=runtime; self.root=Path(root) if root else None
         self.ceiling=ceiling; self.reserve=reserve
         self.lock=threading.RLock(); self.uploads={}; self.verified={}
+        self.publication_lock=threading.Lock()
         self.agent_reports={}; self.report_lock=threading.Lock()
         if self.root:
             # Fail closed: never fall back into the hot cache or container filesystem.
@@ -144,6 +145,10 @@ class DurableRepresentations:
                 forward_enabled INTEGER NOT NULL DEFAULT 0)""")
             db.execute("""CREATE TABLE IF NOT EXISTS durable_local_scan(
                 agent TEXT PRIMARY KEY, cursor INTEGER NOT NULL DEFAULT 0)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS desktop_publications(
+                asset TEXT NOT NULL, revision TEXT NOT NULL, job TEXT NOT NULL,
+                state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+                due REAL NOT NULL, owner TEXT, PRIMARY KEY(asset,revision))""")
             db.execute("""CREATE TABLE IF NOT EXISTS durable_local_control(
                 id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0)""")
             enabled=bool(self.root and os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")=="1")
@@ -187,6 +192,118 @@ class DurableRepresentations:
         try:from .cloud_materialization import CloudMaterialization
         except ImportError:from cloud_materialization import CloudMaterialization
         self.cloud=CloudMaterialization(self)
+
+    def schedule_publication(self):
+        """Run at most one resumable publication outside the request thread."""
+        if not self.root or os.getenv("BLACKBOX_DESKTOP_PREFER")!="1":
+            return
+        if not self.publication_lock.acquire(blocking=False):
+            return
+        try:
+            with self.r.db() as db:
+                due=db.execute("""SELECT 1 FROM desktop_publications
+                    WHERE state IN ('pending','working') AND due<=? LIMIT 1""",
+                    (time.time(),)).fetchone()
+            if not due:
+                self.publication_lock.release()
+                return
+            def run():
+                try:self.publish_one()
+                finally:self.publication_lock.release()
+            threading.Thread(target=run,daemon=True,name="desktop-publication").start()
+        except Exception:
+            self.publication_lock.release()
+            raise
+
+    def publish_one(self):
+        try:
+            from .desktop_representations import DesktopStore
+        except ImportError:
+            from desktop_representations import DesktopStore
+        remote=DesktopStore.configured()
+        if not remote:return
+        owner=secrets.token_hex(16); now=time.time()
+        with self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("""SELECT asset,revision,job,attempts FROM desktop_publications
+                WHERE state IN ('pending','working') AND due<=?
+                AND NOT EXISTS(SELECT 1 FROM desktop_publications WHERE state='working' AND due>?)
+                ORDER BY due LIMIT 1""",(now,now)).fetchone()
+            if not row:return
+            asset,revision,job,attempts=row
+            db.execute("""UPDATE desktop_publications SET state='working',owner=?,due=?,attempts=attempts+1
+                WHERE asset=? AND revision=?""",(owner,now+3600,asset,revision))
+        try:
+            folder=self.root/identity(asset,revision)
+            manifest=folder/"manifest.json"; video=folder/"video.mp4"; marker=folder/"desktop.json"
+            if any(p.is_symlink() for p in (folder,manifest,video,marker)):
+                raise ValueError("Unsafe publication path")
+            meta=json.loads(manifest.read_bytes())
+            if (meta.get("asset")!=asset or meta.get("revision")!=revision
+                or meta.get("publication_job")!=job or not self.current(asset,revision)
+                or not self.r.native.retrieval.can_access(asset,"personal_mcp")):
+                raise ValueError("Publication source changed")
+            expected={"store_id":remote.identity,"digest":meta["digest"],"size":meta["size"]}
+            if marker.is_file():
+                location=json.loads(marker.read_bytes())
+                if location!=expected:raise ValueError("Desktop location changed")
+            else:
+                # The existing operator publisher counts both retained copies
+                # against the durable ceiling. Include partial upload progress.
+                capacity=remote.capacity()
+                status=remote._json("/uploads/"+meta["digest"],write=True)
+                offset=status.get("offset")
+                if (type(offset) is not int or not 0<=offset<=meta["size"]
+                    or type(capacity.get("used_bytes")) is not int
+                    or type(capacity.get("available_bytes")) is not int):
+                    raise ValueError("Invalid desktop capacity evidence")
+                remaining=meta["size"]-offset
+                usage=self.usage()
+                if (remaining+4096>capacity["available_bytes"]
+                    or usage["used_bytes"]+usage["reserved_bytes"]+capacity["used_bytes"]
+                       +remaining+4096>self.ceiling):
+                    raise ValueError("Durable publication capacity reached")
+                location=remote.publish(video,meta["digest"],meta["size"])
+                if location!=expected:raise ValueError("Invalid desktop location")
+            digest=hashlib.sha256(); remaining=meta["size"]
+            with remote.open_range(meta["digest"],remaining,0,remaining) as response:
+                while remaining:
+                    block=response.read(min(CHUNK,remaining))
+                    if not block:raise OSError("Incomplete desktop verification")
+                    digest.update(block);remaining-=len(block)
+            if digest.hexdigest()!=meta["digest"]:
+                raise ValueError("Desktop integrity mismatch")
+            if not self.current(asset,revision) or not self.r.native.retrieval.can_access(asset,"personal_mcp"):
+                raise ValueError("Publication source changed")
+            temp=folder/(".desktop-"+owner)
+            try:
+                with open(temp,"x") as f:
+                    os.chmod(temp,0o600);json.dump(location,f,separators=(",",":"));f.flush();os.fsync(f.fileno())
+                os.replace(temp,marker);sync_dir(folder)
+            finally:
+                if temp.exists():temp.unlink()
+            # Only this job's newly generated staging copy is eligible for
+            # cleanup. Never remove a pre-existing representation or original.
+            try:
+                with video.open("rb") as f:
+                    local=hashlib.sha256()
+                    for block in iter(lambda:f.read(CHUNK),b""):local.update(block)
+                    size=f.tell()
+                if size!=meta["size"] or local.hexdigest()!=meta["digest"]:
+                    raise ValueError("Local staging integrity mismatch")
+                video.unlink();sync_dir(folder)
+            except FileNotFoundError:
+                pass
+            with self.r.db() as db:
+                db.execute("""UPDATE desktop_publications SET state='verified',owner=NULL
+                    WHERE asset=? AND revision=? AND owner=?""",(asset,revision,owner))
+                db.execute("""UPDATE durable_pilot SET state='complete' WHERE asset=? AND revision=?
+                    AND token=? AND state IN ('claimed','interrupted')""",(asset,revision,job))
+        except (OSError,ValueError,KeyError,TypeError,HTTPException):
+            with self.r.db() as db:
+                db.execute("""UPDATE desktop_publications SET state='pending',owner=NULL,due=?
+                    WHERE asset=? AND revision=? AND owner=?""",
+                    (time.time()+min(3600,30*2**min(attempts,7)),asset,revision,owner))
 
     def reap(self):
         with self.lock:
@@ -363,6 +480,7 @@ class DurableRepresentations:
         return 0
 
     def claim(self,agent,*,scan_local=True):
+        if scan_local:self.schedule_publication()
         if scan_local:self.cloud.reconcile()
         self.reap()
         if not self.root:return None
@@ -575,12 +693,25 @@ class DurableRepresentations:
                     cloud=db.execute("SELECT 1 FROM cloud_materialization_jobs WHERE token=? AND owner=? AND state='claimed'",
                                      (token,agent)).fetchone()
                 if cloud:meta["cloud_job"]=token
+                item=self.r.get(asset)
+                meta["source_pointer"]={"provider":item["source"],"locator":item["locator"],
+                                        "asset_id":asset,"revision":rev}
+                if os.getenv("BLACKBOX_DESKTOP_PREFER")=="1":
+                    meta["publication_job"]=token
                 m=stage/"manifest.json"
                 with open(m,"x") as f:
                     os.chmod(m,0o600);json.dump(meta,f,separators=(",",":"));f.flush();os.fsync(f.fileno())
                 sync_dir(stage)
                 dest=self.root/identity(asset,rev)
                 if dest.exists():raise ValueError("destination exists")
+                # Journal before rename so a restart can recover a published
+                # manifest without reacquiring its source.
+                if "publication_job" in meta:
+                    with self.r.db() as db:
+                        db.execute("""INSERT INTO desktop_publications
+                            (asset,revision,job,state,due) VALUES(?,?,?,'pending',?)
+                            ON CONFLICT(asset,revision) DO UPDATE SET job=excluded.job,state='pending',
+                            attempts=0,owner=NULL,due=excluded.due""",(asset,rev,token,time.time()+5))
                 os.rename(stage,dest);sync_dir(self.root)
                 self.uploads.pop(token,None)
                 with self.r.db() as db:

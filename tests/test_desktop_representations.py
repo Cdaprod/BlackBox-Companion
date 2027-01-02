@@ -294,6 +294,39 @@ def test_publication_sweep_is_bounded_resumable_and_rechecks_scope(pilot, native
         pub.sweep(root, private, "https://example.invalid", "pin", 17, "bridge")
 
 
+def test_new_publication_retries_and_preserves_source_identity(pilot, native, movie, desktop, monkeypatch):
+    store, agent, asset, root = pilot
+    monkeypatch.setenv("BLACKBOX_DESKTOP_PREFER", "1")
+    monkeypatch.setattr(DesktopStore, "capacity", lambda self: {"used_bytes": 0, "available_bytes": 10**9})
+    publish(store, agent, asset, movie)
+    folder = root / identity(asset, "r1")
+    meta = json.loads((folder / "manifest.json").read_bytes())
+    assert meta["source_pointer"]["asset_id"] == asset
+    assert meta["source_pointer"]["revision"] == "r1"
+    original = DesktopStore.publish
+    def interrupted(*args):
+        raise OSError("interrupted")
+    monkeypatch.setattr(DesktopStore, "publish", interrupted)
+    def due():
+        with native.r.db() as db:
+            db.execute("UPDATE desktop_publications SET due=0")
+    due()
+    store.publish_one()
+    with native.r.db() as db:
+        assert db.execute("SELECT state FROM desktop_publications").fetchone()[0] == "pending"
+    assert (folder / "video.mp4").is_file() and not (folder / "desktop.json").exists()
+    monkeypatch.setattr(DesktopStore, "publish", original)
+    due()
+    store.publish_one()
+    with native.r.db() as db:
+        assert db.execute("SELECT state FROM desktop_publications").fetchone()[0] == "verified"
+        assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
+    assert not (folder / "video.mp4").exists()
+    selected, _ = store.lookup(asset, "r1")
+    assert isinstance(selected, DesktopRepresentation)
+    assert selected.read(5, 12) == movie[5:17]
+
+
 def test_desktop_only_representation_survives_missing_local_replica(
         native, pilot, movie, desktop, monkeypatch):
     """A verified desktop object can serve without a local media replica."""

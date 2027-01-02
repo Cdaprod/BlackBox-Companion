@@ -167,6 +167,48 @@ def test_web_preparation_requires_action_and_resumes_when_ready():
             browser.close()
 
 
+def test_explicit_full_play_saves_intent_but_browsing_does_not():
+    import os
+    from playwright.sync_api import sync_playwright, expect
+    root = Path(__file__).resolve().parents[1]
+    html = (root / 'blackbox-portable-dashboard.html').read_text()
+    preparation = html[html.index('function mountPlaybackPreparation('):html.index('let activeInlineMedia=null')]
+    immersive = html[html.index('function attachImmersiveMedia('):html.index('// END immersive media surface')]
+    core = (root / 'bridge/playback_core.js').read_text()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'))
+        try:
+            page = browser.new_page()
+            page.route('http://blackbox.test/**', lambda route: route.fulfill(
+                status=200 if route.request.url == 'http://blackbox.test/' else 404,
+                content_type='text/html', body='<article id="card"><div><img></div></article>'))
+            page.goto('http://blackbox.test/')
+            page.add_script_tag(content=core + """
+              window.BLACKBOX_PREDICTIVE_PLAYBACK=false;
+              let activeInlineMedia=null,sharedSampleOwner=null;
+              function spatialSceneState(){} function mediaViewportActive(){return false}
+              const calls=[];
+              async function requestBridge(path,opts={}){
+                calls.push({path,method:opts.method||'GET'});
+                return {state:'awaiting_authorization',requested:true,reason:'Authorization required.'};
+              }
+              function nativeBrowserPreview(){return {ready:Promise.resolve(null),close(){}}}
+            """ + preparation + immersive + """
+              const card=document.querySelector('#card'),visual=card.firstElementChild;
+              const asset={asset_id:'a'.repeat(64),revision:'r1',source:'apple_photos',duration:40};
+              attachImmersiveMedia(card,visual,visual.querySelector('img'),{
+                source:asset,openStream:ask=>openPreparedWeb(asset,0,null,ask)
+              });
+            """)
+            assert page.evaluate('calls.length') == 0
+            page.get_by_role('button', name='Play original video:').click()
+            expect(page.get_by_text('Authorization required.')).to_be_visible()
+            assert page.evaluate("calls.filter(c=>c.method==='POST').length") == 1
+            assert page.evaluate("calls[0].path") == '/api/media/playback-preparation'
+        finally:
+            browser.close()
+
+
 def test_mcp_preparation_action_does_not_retry_cloud():
     import os
     from playwright.sync_api import sync_playwright, expect
