@@ -73,6 +73,15 @@ reservation required for another grant. The worker waits for rolling capacity;
 it must not reduce the reservation or erase the failed attempt to proceed.
 Gates 3 and 10 remain unqualified. The known-size worker continues independently.
 
+The scoped host runner `tools/qualify_unknown_pilot.py` checks the existing
+pilot every five minutes. It reads desktop media through the authenticated
+gateway, checks range and SHA-256, decodes the full file and probes seek and
+replay, then records only the next eligible gate. It does not grant acquisitions.
+It stops on failure or completion; inspect the private runner state and the
+cloud status before rearming after a failure. Decode timings are not presented
+frame timings. The runner's launch agent uses a pinned private copy of the
+committed script and is disabled when the pilot stops.
+
 
 
 Candidate based on `ef441da` on `review/product-delivery-backend`. Issue #68 tracks
