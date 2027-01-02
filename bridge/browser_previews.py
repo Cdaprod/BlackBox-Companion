@@ -118,6 +118,7 @@ class Session:
     profile:str|None=None
     durable_path:object=None
     full_durable:bool=False
+    wait_full:bool=False
     fragmented:bool=False
     file_stamp:str|None=None
     file_path:object=None
@@ -503,6 +504,7 @@ class BrowserPreviews:
             s.local_only=local_only
             s.interactive=interactive
             s.web_approval=web_approval
+            s.wait_full=bool(web_approval and b.start==0 and (b.end is None or b.end>=duration-.001))
             s.native_client=native_agent is not None
             s.max_bytes=max_bytes
             s.profile=b.profile
@@ -898,6 +900,14 @@ class BrowserPreviews:
             if s.web_approval:
                 if s.state!='network_required' or s.network_allowed:
                     raise HTTPException(409,'No pending network approval')
+                # Only prioritize a separately authorized, eligible background job.
+                # This does not unpause or grant foreground acquisition.
+                cloud=getattr(getattr(self.native,'durable',None),'cloud',None)
+                if s.wait_full and cloud and cloud.prioritize_playback(
+                        s.agent,s.local_id,s.asset_id,s.revision):
+                    s.state='waiting_materialization';s.phase='waiting_materialization'
+                    s.policy_managed=True
+                    return self.view(s)
                 s.interactive=True;s.policy_managed=True
                 self.admit_policy(s)
                 return self.view(s)
@@ -911,6 +921,19 @@ class BrowserPreviews:
             s.expiry=time.monotonic()+TTL
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
             return self.view(s)
+    def refresh_materialized(self,s):
+        if s.state!='waiting_materialization':return
+        found=self.durable.lookup(s.asset_id,s.revision) if self.durable else None
+        if found:
+            s.durable_path=found[0];s.from_cached_source=True;s.full_durable=True
+            s.ready_size=found[1]['size'];s.state=s.phase='ready'
+            s.phase_times['source_acquisition_avoided_ms']=0
+            if s.flight_key and self.flights.get(s.flight_key)==s.key:
+                self.flights.pop(s.flight_key,None)
+            s.flight_key=None
+        elif time.monotonic()-s.created>90:
+            s.state='unavailable';s.failure_reason='materialization_pending'
+
     def fail(self,agent,key,reason='unavailable',details=None):
         with self.lock:
             s=self.get(key,agent)
@@ -1050,6 +1073,7 @@ def install(app,native,require_auth):
         require_auth(req)
         with broker.lock:
             session=broker.get(key)
+            broker.refresh_materialized(session)
             req.state.net_trace_id=session.qoe_id
             return broker.view(session)
     @app.delete('/api/media/browser-previews/{key}')

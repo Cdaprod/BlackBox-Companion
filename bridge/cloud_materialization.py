@@ -196,6 +196,55 @@ class CloudMaterialization:
                 WHERE lease=? AND state='claimed'""", (time.time(), lease))
         return bool(rows)
 
+    def prioritize_playback(self, owner, local, asset, revision):
+        """Hint an already eligible job; never grant or enlarge acquisition authority."""
+        with self.r.db() as db:
+            control = self.control(db)
+            policy = self.broker.read(db)
+            if (not control[0] or control[1] != policy["epoch"] or self.r.native.maintenance
+                    or not policy["policy"]["enabled"] or not policy["policy"]["paused"]
+                    or policy["policy"]["daily_source_bytes"] != 20*GIB):
+                return False
+            running = db.execute("""SELECT 1 FROM cloud_materialization_jobs
+                WHERE asset=? AND revision=? AND owner=? AND state IN ('claimed','staged')""",
+                (asset, revision, owner)).fetchone()
+            if running:
+                return True
+            row = db.execute("""SELECT 1 FROM media_assets a
+                JOIN native_assets n ON n.asset_id=a.id AND n.agent_id=? AND n.local_id=?
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                JOIN acquisition_leases l ON l.asset=a.id AND l.revision=a.revision AND l.owner=n.agent_id
+                LEFT JOIN asset_scopes s ON s.asset_id=a.id
+                WHERE a.id=? AND a.revision=? AND a.source='apple_photos'
+                  AND json_extract(n.payload,'$.revision')=a.revision
+                  AND json_extract(n.payload,'$.media_type')='video'
+                  AND json_extract(n.payload,'$.duration')>0
+                  AND json_extract(n.payload,'$.duration')<=?
+                  AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+                  AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id
+                    AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
+                  AND l.state='completed' AND l.actual>0
+                  AND l.purpose IN ('visual','native_render','render_source','interactive_preview','preview')
+                  AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j
+                    WHERE j.asset=a.id AND j.revision=a.revision)
+                GROUP BY a.id HAVING max(l.actual)<=?""",
+                (owner, local, asset, revision, policy["policy"]["max_source_seconds"],
+                 policy["policy"]["max_source_bytes"])).fetchone()
+            if not row:
+                return False
+            prior = db.execute("SELECT state,kind FROM durable_pilot WHERE asset=? AND revision=?",
+                               (asset, revision)).fetchone()
+            if prior and (prior[1] != "local_queue" or prior[0] not in
+                          ("failed","expired","interrupted","source_unavailable")):
+                return False
+            if db.execute("""SELECT 1 FROM acquisition_leases WHERE asset=? AND revision=?
+                AND state IN ('active','retained')""", (asset, revision)).fetchone():
+                return False
+        if not self.r.native.retrieval.can_access(asset, "personal_mcp"):
+            return False
+        # The cloud worker still independently checks every admission constraint.
+        return self.r.native.record_interest(owner, local, revision, "play")
+
     def claim(self, owner):
         # Desktop availability is checked before granting any cloud acquisition.
         try:

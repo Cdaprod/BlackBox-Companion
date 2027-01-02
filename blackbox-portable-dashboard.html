@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="blackbox-ui-build" content="ux01-shell-2">
+<meta name="blackbox-ui-build" content="ux01-shell-3">
 <script>
 // A restored mobile tab can outlive a deployment. Offer a safe reload rather
 // than discarding an in-progress edit.
@@ -3659,7 +3659,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
     if(state.state==='network_required'&&!approved){
      if(!askNetwork||!await askNetwork()||closed){qoe?.finish('cancelled','cancelled','user');failure='iCloud retrieval not approved';release();return null}
      state=await request('/api/media/browser-previews/'+key+'/allow-network',{method:'POST'});
-     approved=true;i=-1;continue
+     approved=state.network_allowed===true;i=-1;continue
     }
     if(state.state==='ready'){
      const expected='/api/media/browser-previews/'+key+'/video';
@@ -3669,7 +3669,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
      opened=true;
      return {url:expected,size:state.preview_bytes,start:state.start,end:full?state.source_duration:state.end,duration:state.source_duration,temporary:true,sessionId:key,startedAt:began,qoe};
     }
-    if(!['queued','claimed','policy_deferred','waiting_shared','waiting_indexed','preparing_proxy'].includes(state.state)){
+    if(!['queued','claimed','policy_deferred','waiting_shared','waiting_indexed','preparing_proxy','waiting_materialization'].includes(state.state)){
      qoe?.fail(state.failure_reason);
      if(state.failure_reason==='hourly_limit'){
       const retry=Number(state.admission?.retry_at);
@@ -3679,7 +3679,8 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
      }else if(state.failure_reason==='concurrency_limit'){
       failure='Another source retrieval is in progress. Try again shortly.';
      }else {
-      const messages={policy_paused:'This video is not prepared yet. Source retrieval is paused.',
+      const messages={materialization_pending:'This video is awaiting scheduled preparation. Try again later.',
+       policy_paused:'This video is not prepared. No source download is currently authorized for this preview.',
        source_or_scope_denied:'This source is not available for playback.',
        local_source_requires_network:'This video needs an authorized source download.',
        source_locality_unverified:'Local availability could not be verified.',
@@ -3963,7 +3964,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   try{
    if(!inline.stream){
     if(options.openStream){
-     if(inlineStatus){inlineStatus.textContent='Preparing Standard preview…';inlineStatus.hidden=false}
+     if(inlineStatus){inlineStatus.textContent='Preparing video…';inlineStatus.hidden=false}
      inline.transport=options.openStream(inlineAsk,resume?.windowStart,resume?.windowEnd);inline.stream=await inline.transport.ready
     }
     else if(options.resolveStream)inline.stream=await options.resolveStream();
