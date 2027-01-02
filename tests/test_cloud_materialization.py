@@ -225,6 +225,32 @@ def test_unknown_pilot_recovery_charges_reservation(cloud):
     assert store.cloud.status()["unknown_size_pilot"]["accounted_bytes"]==512*1024**2+10
 
 
+def test_unknown_timeout_recovery_keeps_charge_and_uses_distinct_source(cloud,monkeypatch):
+    from bridge.native_agents import Discovery
+    store,broker,owner,asset,_=cloud
+    epoch=enable_unknown(cloud)
+    job=store.cloud.claim(owner)
+    lease=job["acquisition"]["id"]
+    assert store.cloud.begin(owner,job["token"])["started"]
+    broker.finish(owner,lease,0,"failed","unknown")
+    with store.r.db() as db:
+        db.execute("UPDATE cloud_materialization_jobs SET updated=(SELECT started+90 FROM cloud_materialization_starts WHERE lease=?) WHERE lease=?",(lease,lease))
+    extra=store.r.native.discover(owner,Discovery(assets=[dict(local_identifier="recovery",
+        cloud_identifier="recovery",revision="r1",filename="recovery.mov",duration=10,
+        width=1920,height=1080)]))["assets"][0]["asset_id"]
+    monkeypatch.setattr(store.r.native.retrieval,"can_access",lambda *_:True)
+    with store.r.db() as db:
+        db.execute("INSERT INTO durable_local_outcomes VALUES(?,?,?,'r1','cloud_only',?)",
+                   ("recovery",owner,extra,time.time()))
+    status=store.cloud.resume_unknown_after_timeout(epoch,True)["unknown_size_pilot"]
+    assert status["enabled"] and status["accounted_bytes"]==512*1024**2
+    second=store.cloud.claim(owner)
+    assert second and second["local_identifier"]=="recovery"
+    with pytest.raises(ValueError):store.cloud.resume_unknown_after_timeout(epoch,True)
+    broker.finish(owner,second["acquisition"]["id"],512*1024**2+1,"failed","unknown")
+    with pytest.raises(ValueError):store.cloud.resume_unknown_after_timeout(epoch,True)
+
+
 def test_unknown_pilot_stops_after_ten_verified(cloud,monkeypatch):
     from bridge.native_agents import Discovery
     store, broker, owner, asset, remote = cloud

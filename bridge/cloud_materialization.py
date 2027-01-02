@@ -105,6 +105,51 @@ class CloudMaterialization:
                            (epoch,target_asset,target_revision))
         return self.status()
 
+    def resume_unknown_after_timeout(self, epoch, confirmed):
+        """Permit one distinct attempt after the initial 90-second zero-byte timeout.
+
+        Never retry that source or erase its full reservation. This recovery
+        cannot follow an overshoot, another failure, or a policy change.
+        """
+        if type(epoch) is not int or confirmed is not True:
+            raise ValueError("Explicit scoped authorization required")
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy=self.broker.read(db)
+            control=db.execute("SELECT enabled,epoch,stop_reason FROM unknown_size_pilot_control WHERE id=1").fetchone()
+            rows=db.execute("""SELECT u.asset,u.observed,l.reserved,j.state,j.updated-s.started
+                FROM unknown_size_pilot_jobs u JOIN cloud_materialization_jobs j ON j.lease=u.lease
+                JOIN acquisition_leases l ON l.id=u.lease JOIN cloud_materialization_starts s ON s.lease=u.lease""").fetchall()
+            if (epoch!=policy["epoch"] or control[1]!=epoch or control[0] or
+                    control[2]!="interrupted_or_failed" or self.r.native.maintenance or
+                    not self.control(db)[0] or self.control(db)[1]!=epoch or
+                    not policy["policy"]["enabled"] or policy["policy"]["daily_source_bytes"]!=20*GIB or
+                    policy["policy"]["max_concurrent"]!=1 or len(rows)!=1 or
+                    rows[0][1]!=0 or rows[0][2]!=UNKNOWN_LIMIT or rows[0][3]!="failed" or
+                    not 89<=rows[0][4]<=100 or self.unknown_status(db,time.time())["accounted_bytes"]!=UNKNOWN_LIMIT):
+                raise ValueError("Initial timeout is not eligible for a distinct recovery attempt")
+            candidates=db.execute("""SELECT a.id,a.revision FROM media_assets a
+                JOIN native_assets n ON n.asset_id=a.id JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                LEFT JOIN asset_scopes s ON s.asset_id=a.id
+                WHERE a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
+                  AND json_extract(n.payload,'$.media_type')='video' AND json_extract(n.payload,'$.duration')>0
+                  AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+                  AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id
+                    AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
+                  AND NOT EXISTS(SELECT 1 FROM acquisition_leases l WHERE l.asset=a.id AND l.revision=a.revision)
+                  AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
+                  AND NOT EXISTS(SELECT 1 FROM durable_pilot p WHERE p.asset=a.id AND p.revision=a.revision)
+                ORDER BY json_extract(n.payload,'$.duration'),a.id LIMIT 128""").fetchall()
+            try:from .durable_representations import identity
+            except ImportError:from durable_representations import identity
+            target=next(((a,r) for a,r in candidates if a!=rows[0][0]
+                         and not (self.store.root/identity(a,r)).exists()
+                         and self.r.native.retrieval.can_access(a,"personal_mcp")),None)
+            if not target:raise ValueError("No distinct eligible recovery target")
+            db.execute("""UPDATE unknown_size_pilot_control SET enabled=1,target_asset=?,target_revision=?,
+                stop_reason=NULL WHERE id=1""",target)
+        return self.status()
+
     def unknown_status(self, db, now):
         control=db.execute("SELECT enabled,epoch,stop_reason FROM unknown_size_pilot_control WHERE id=1").fetchone()
         used=db.execute("""SELECT coalesce(sum(CASE WHEN m.kind='unknown' THEN max(l.reserved,u.observed)
@@ -463,7 +508,7 @@ class CloudMaterialization:
         p=policy["policy"]
         if UNKNOWN_LIMIT>p["temporary_budget_bytes"] or db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]>=p["max_per_hour"]:
             return None
-        first=not db.execute("SELECT 1 FROM unknown_size_pilot_jobs LIMIT 1").fetchone()
+        first=not db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE asset=? AND revision=?",(u[2],u[3])).fetchone()
         rows=db.execute("""SELECT a.id,a.revision,n.local_id,json_extract(n.payload,'$.duration')
             FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
             JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
@@ -488,7 +533,7 @@ class CloudMaterialization:
             token,lease=os.urandom(24).hex(),os.urandom(24).hex()
             db.execute("""INSERT INTO acquisition_leases
               (id,owner,asset,revision,purpose,epoch,state,reserved,created,expires)
-              VALUES(?,?,?,?,?,?,'active',?,?,?)""",(lease,owner,asset,revision,PURPOSE,policy["epoch"],UNKNOWN_LIMIT,now,now+180))
+              VALUES(?,?,?,?,?,?,'active',?,?,?)""",(lease,owner,asset,revision,PURPOSE,policy["epoch"],UNKNOWN_LIMIT,now,now+360))
             db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,token,expires,kind)
               VALUES(?,?,'claimed',?,?,?,'cloud_queue') ON CONFLICT(asset,revision) DO UPDATE SET
               state='claimed',agent=excluded.agent,token=excluded.token,expires=excluded.expires,kind='cloud_queue',source_job=NULL""",

@@ -192,7 +192,9 @@ public enum ManagedAcquisition {
                     meter?.start()
                     let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0,fromPhotos:true)})
                     gate.set(request)
-                    DispatchQueue.global().asyncAfter(deadline:.now()+90) {gate.finish(Failure.cancelled)}
+                    // Unknown sizes may require PhotoKit to buffer before delivering bytes.
+                    // The bridge lease allows 360 seconds; retain the usual limit for known sizes.
+                    DispatchQueue.global().asyncAfter(deadline:.now()+(stopAtLimit ? 300:90)) {gate.finish(Failure.cancelled)}
                 }
             },onCancel:{box.cancel()})
             try Task.checkCancellation()
