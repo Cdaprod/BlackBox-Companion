@@ -11,6 +11,20 @@ struct IntelligenceOverview: Decodable {
     let posterEvidence: PosterEvidence?
     let unifiedCoverage: UnifiedCoverage?
     let vectorThroughput: VectorThroughput?
+    let playbackPreparation: PlaybackPreparation?
+
+    struct PlaybackPreparation: Decodable {
+        let eligible: Int
+        let complete: Int
+        let desktop: Int
+        let directMcp: Int
+        let cloudVerified24h: Int
+        var valid: Bool {
+            eligible >= 0 && complete >= 0 && complete <= eligible &&
+            desktop >= 0 && desktop <= complete && directMcp >= 0 && directMcp <= complete &&
+            cloudVerified24h >= 0
+        }
+    }
 
     struct VectorThroughput: Decodable {
         let ratePerHour: Double
@@ -93,7 +107,8 @@ struct IntelligenceOverview: Decodable {
         (projection.map { $0.valid } ?? true) && (captionProjection.map { $0.valid } ?? true) &&
         (posterEvidence.map { $0.valid && $0.eligible == eligibleVideos } ?? true) &&
         (unifiedCoverage.map { $0.valid && $0.eligible == eligibleVideos } ?? true) &&
-        (vectorThroughput.map { $0.valid } ?? true)
+        (vectorThroughput.map { $0.valid } ?? true) &&
+        (playbackPreparation.map { $0.valid } ?? true)
     }
 
     var snapshot: IntelligenceSnapshot {

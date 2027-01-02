@@ -43,9 +43,29 @@ def source(revision, path):
     return command([GIT, "show", revision + ":bridge/" + path])
 
 
-def overlay_files(dockerfile):
+def overlay_files(dockerfile, revision="HEAD"):
     lines = [s.strip() for s in dockerfile.decode().splitlines()
              if s.strip() and not s.lstrip().startswith("#")]
+    # Expand only the supported full-source Dockerfile, from the pinned Git tree.
+    canonical = [
+        "COPY --chown=10001:10001 *.py *.js footage_browser.html /app/",
+        "COPY --chown=10001:10001 policies/ /app/policies/",
+        "COPY --chown=10001:10001 contracts/ /app/contracts/",
+    ]
+    if lines[:2] == ["ARG BASE_IMAGE", "FROM " + chr(36) + "{BASE_IMAGE}"] and lines[2:] == canonical:
+        if revision != "HEAD" and not REVISION.fullmatch(revision):
+            raise ValueError("Require full source revision")
+        paths = command([GIT, "ls-tree", "-r", "--name-only", revision,
+                         "--", "bridge"]).decode().splitlines()
+        names = [p.removeprefix("bridge/") for p in paths if p.startswith("bridge/")]
+        files = [n for n in names if re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*\.(py|js)", n)
+                 or n == "footage_browser.html"
+                 or re.fullmatch(r"(policies|contracts)/[A-Za-z0-9_-][A-Za-z0-9_.-]*\.json", n)]
+        if (not any(n.endswith(".py") for n in files)
+                or not any(n.startswith("policies/") for n in files)
+                or not any(n.startswith("contracts/") for n in files)):
+            raise ValueError("Incomplete source overlay")
+        return files
     if len(lines) not in (3,4,5) or lines[:2] != ["ARG BASE_IMAGE", "FROM ${BASE_IMAGE}"]:
         raise ValueError("Unexpected source-only Dockerfile")
     match = re.fullmatch(r"COPY --chown=10001:10001 (.+) /app/", lines[2])
@@ -120,7 +140,7 @@ def selected_files(revision, profile):
         return ["retrieval.py", "companion.py", "mcp_footage.py"]
     if profile != "full":
         raise ValueError("Unknown overlay profile")
-    return overlay_files(source(revision, "Dockerfile.runtime-overlay"))
+    return overlay_files(source(revision, "Dockerfile.runtime-overlay"), revision)
 
 
 def verify_footage_base(base_id, base_revision):

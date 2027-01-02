@@ -8,6 +8,19 @@ import Speech
 import CryptoKit
 import Darwin
 
+// Change notifications only wake the existing persistent-token discovery loop.
+// The notification itself is never used as a catalog delta or media grant.
+private final class PhotoDiscoveryWakeup: NSObject, PHPhotoLibraryChangeObserver {
+    private let notify: @Sendable () -> Void
+    init(notify: @escaping @Sendable () -> Void) {
+        self.notify = notify
+        super.init()
+        PHPhotoLibrary.shared().register(self)
+    }
+    func photoLibraryDidChange(_ changeInstance: PHChange) { notify() }
+    deinit { PHPhotoLibrary.shared().unregisterChangeObserver(self) }
+}
+
 @MainActor final class Probe: ObservableObject {
     @Published var status = "Ready. Grant Photos access to inspect video representations."
     // Only one visible page is materialized; PhotoKit retains the metadata-only fetch result.
@@ -87,10 +100,12 @@ import Darwin
     private var previewGeneration = UUID()
     private var nativeProxyWaiting = false
     private var nativeProxyFile: URL?
+    private var nativeProxyIdentity: (local:String, revision:String, start:Double)?
     @Published private(set) var nativePreviewEnd:Double = 0
     @Published private(set) var sourcePlaybackAvailability="Availability unknown"
     private func releaseNativeProxy() {
         if let file=nativeProxyFile {try? FileManager.default.removeItem(at:file);nativeProxyFile=nil}
+        nativeProxyIdentity=nil
     }
     @Published var selected: String = ""
     @Published var report = ""
@@ -193,6 +208,8 @@ import Darwin
         updateStatus = "Native intake resumed · see updater output for installation status"
     }
     private var discoveryTask: Task<Void,Never>?
+    private var photoDiscoveryWakeup: PhotoDiscoveryWakeup?
+    private var photoChangeGeneration: UInt64 = 0
     private var contextRefreshTask: Task<Void,Never>?
     private var contextLoading = false
     private var previewLoading = false
@@ -222,12 +239,29 @@ import Darwin
             discoveryTask=Task { [weak self] in
                 while !Task.isCancelled {
                     guard let self else {return}
+                    if self.photosAuthorized && self.photoDiscoveryWakeup == nil {
+                        self.photoDiscoveryWakeup = PhotoDiscoveryWakeup { [weak self] in
+                            Task { @MainActor [weak self] in self?.photoChangeGeneration &+= 1 }
+                        }
+                    } else if !self.photosAuthorized {
+                        self.photoDiscoveryWakeup = nil
+                    }
+                    let generation = self.photoChangeGeneration
                     if !self.updateRequested {
                         self.discoveryRunning = true
                         await self.discoverLibrary(client)
                         self.discoveryRunning = false
                     }
-                    try? await Task.sleep(nanoseconds:60_000_000_000)
+                    // Coalesce bursts, but retain the periodic recovery poll if
+                    // notifications are missed or Photos is not authorized.
+                    var quietTicks = 0
+                    for tick in 0..<60 {
+                        do { try await Task.sleep(nanoseconds:1_000_000_000) } catch { return }
+                        if self.photoChangeGeneration != generation {
+                            quietTicks += 1
+                            if quietTicks >= 2 || tick >= 5 { break }
+                        }
+                    }
                 }
             }
             contextRefreshTask=Task { [weak self] in
@@ -263,7 +297,8 @@ import Darwin
                             let playbackHandled = await self.pollPlayback(client)
                             let renderHandled = playbackHandled || Task.isCancelled || self.updateRequested ? true : await self.pollRenderSource(client)
                             let browserHandled = renderHandled || Task.isCancelled || self.updateRequested ? true : await self.pollBrowserPreview(client)
-                            let capabilityHandled = browserHandled || Task.isCancelled || self.updateRequested ? true : await self.pollCapability(client)
+                            let durableHandled = browserHandled || Task.isCancelled || self.updateRequested ? true : await self.pollDurablePilot(client)
+                            let capabilityHandled = durableHandled || Task.isCancelled || self.updateRequested ? true : await self.pollCapability(client)
                             let handled = capabilityHandled || Task.isCancelled || self.updateRequested ? true : await self.pollMetadata(client)
                             if !self.updateRequested && !handled && !self.busy && !self.previewLoading && !Task.isCancelled {
                                 self.busy=true
@@ -547,6 +582,27 @@ import Darwin
             nextRenderSourcePoll=ContinuousClock.now.advanced(by:.seconds(30))
             return false
         }
+    }
+    private var nextDurableCleanup=ContinuousClock.now
+    private func pollDurablePilot(_ client:CompanionClient) async -> Bool {
+        guard photosAuthorized,!updateRequested,!busy,!previewLoading else {return false}
+        busy=true;defer {busy=false}
+        do {
+            if ContinuousClock.now>=nextDurableCleanup {
+                nextDurableCleanup=ContinuousClock.now.advanced(by:.seconds(60))
+                await BrowserPreviewWorker.recoverOriginals(client:client,permitted:{
+                    self.photosAuthorized && !self.previewLoading && !self.updateRequested && self.memoryPressureSafe()
+                })
+                await BrowserPreviewWorker.cleanupDurable(client:client)
+            }
+            let reply=try await client.post("api/media/agent/durable/claim",timeout:30)
+            guard let job=reply["job"] as? [String:Any] else {return false}
+            await BrowserPreviewWorker.durablePilot(job,client:client,permitted:{
+                self.photosAuthorized && !self.previewLoading && !self.updateRequested &&
+                [.nominal,.fair].contains(ProcessInfo.processInfo.thermalState) && self.memoryPressureSafe()
+            })
+            return true
+        } catch {return false}
     }
     private func pollBrowserPreview(_ client: CompanionClient,selectedPreview:Bool=false) async -> Bool {
         guard photosAuthorized, !updateRequested, !busy, !previewLoading || selectedPreview else {return false}
@@ -959,19 +1015,33 @@ import Darwin
                             return
                         }
                         let count=delta.ids.count+delta.removed.count
+                        // A retry from the same persistent token must carry the same
+                        // receipt identity even after the agent or bridge restarts.
+                        func postDelta(_ page:[String:Any]) async throws {
+                            let encoded=try JSONSerialization.data(withJSONObject:page,options:[.sortedKeys])
+                            var identity=Data(SHA256.hash(data:data))
+                            identity.append(contentsOf:SHA256.hash(data:encoded))
+                            var request=page
+                            request["event_id"]=SHA256.hash(data:identity).map {String(format:"%02x",$0)}.joined()
+                            _=try await client.post("api/media/agent/discover",request)
+                        }
+                        if count>0 && delta.token==nil {
+                            discoveryStatus="Photos changes lack a checkpoint · recovery required"
+                            return
+                        }
                         if count>0 {discoveryStatus="Photos changes · \(count) references"}
                         for start in stride(from:0,to:delta.ids.count,by:100) {
                             guard !updateRequested else { discoveryStatus="Discovery paused · uncommitted change token retained for replay"; return }
                             try Task.checkCancellation()
                             let ids=Array(delta.ids[start..<min(start+100,delta.ids.count)])
                             let records=AssetDiscovery.page(localIdentifiers:ids,includeLocation:includeLocation)
-                            _=try await client.post("api/media/agent/discover",["assets":records,"baseline_scan_id":stored.scan])
+                            try await postDelta(["assets":records,"baseline_scan_id":stored.scan])
                             try await Task.sleep(nanoseconds:100_000_000)
                         }
                         for start in stride(from:0,to:delta.removed.count,by:100) {
                             guard !updateRequested else { discoveryStatus="Discovery paused · uncommitted change token retained for replay"; return }
                             try Task.checkCancellation()
-                            _=try await client.post("api/media/agent/discover",["assets":[],"baseline_scan_id":stored.scan,"removed_local_identifiers":Array(delta.removed[start..<min(start+100,delta.removed.count)])])
+                            try await postDelta(["assets":[],"baseline_scan_id":stored.scan,"removed_local_identifiers":Array(delta.removed[start..<min(start+100,delta.removed.count)])])
                         }
                         if let advanced=delta.token {
                             try JSONEncoder().encode(Checkpoint(scan:stored.scan,token:advanced)).write(to:tokenURL,options:[.atomic,.completeFileProtection])
@@ -1265,6 +1335,49 @@ import Darwin
             failure="frame_delivery_transport"
             _=try await client.post("api/media/agent/jobs/"+key+"/frames",payload,timeout:try budget(20,reserve:0))
             frames.removeAll()
+            // Borrow only the source already acquired for this authorized job.
+            // Never request a second original or delay the normal receipt deadline.
+            if let source=managedVisual,let acquisitionID=visualAcquisitionID,
+               asset.duration.isFinite,asset.duration>0,deadline>ContinuousClock.now.advanced(by:.seconds(40)) {
+                await BrowserPreviewWorker.cacheIndexedVideo(source:AVURLAsset(url:source.url),duration:asset.duration,
+                    key:key,acquisitionID:acquisitionID,client:client,current:{
+                        guard let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+                        return AssetDiscovery.revision(current)==revision
+                    })
+            }
+            // Reuse an authorized indexing source when its revision is unedited.
+            // Leave time for the parent receipt and never extend its lease.
+            if let source=managedVisual,asset.duration.isFinite,asset.duration>0,
+               deadline>ContinuousClock.now.advanced(by:.seconds(90)),
+               let offer=try? await client.post("api/media/agent/jobs/"+key+"/durable-offer",timeout:3),
+               let token=offer["token"] as? String {
+                let current:@MainActor () -> Bool = {
+                    guard !Task.isCancelled,let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+                    return AssetDiscovery.revision(current)==revision && ContinuousClock.now<deadline.advanced(by:.seconds(-10))
+                }
+                let route="api/media/agent/durable/"+token+"/original/needed"
+                let needed=(try? await client.post(route,timeout:5))?["required"] as? Bool == true
+                let unedited = !PHAssetResource.assetResources(for:asset).contains(where:{$0.type == .adjustmentData})
+                do {
+                    let ready=needed && unedited ? try await BrowserPreviewWorker.stageOriginal(source.url,token:token,client:client,current:current) : false
+                    if !ready {try await BrowserPreviewWorker.durable(source:AVURLAsset(url:source.url),duration:asset.duration,
+                        token:token,client:client,seconds:45,current:current)}
+                    if needed && unedited {BrowserPreviewWorker.releaseOriginal(token)}
+                } catch { /* The persisted source can resume independently. */ }
+            }
+            // A locally verified indexing source can also serve a newly
+            // discovered asset. No Photos request is made for this derivative.
+            if !sampling.networkAllowed,asset.duration.isFinite,asset.duration>0,
+               deadline>ContinuousClock.now.advanced(by:.seconds(90)),
+               await MediaAccess.verifiedLocalRepresentation(item.asset),
+               let offer=try? await client.post("api/media/agent/jobs/"+key+"/durable-offer",timeout:3),
+               let token=offer["token"] as? String {
+                try? await BrowserPreviewWorker.durable(source:item.asset,duration:asset.duration,
+                    token:token,client:client,seconds:45,current:{
+                        guard !Task.isCancelled,let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+                        return AssetDiscovery.revision(current)==revision && ContinuousClock.now<deadline.advanced(by:.seconds(-10))
+                    })
+            }
             // Complete the original byte receipt only after parent frame
             // acceptance and cleanup. Never publish a child on an active receipt.
             if !children.isEmpty,let source=managedVisual,let visualAcquisitionID {
@@ -1288,7 +1401,7 @@ import Darwin
                 }
                 children.removeAll()
             }
-            agentStatus="Frames delivered to local inference · no media files exported"
+            agentStatus="Frames delivered to local inference"
         } catch {
             if error is CancellationError {failure="cancelled"}
             else if failure=="frame_delivery_transport", case CompanionClient.ClientError.response(let code)=error, code>=400 && code<500 {failure="frame_delivery_rejected"}
@@ -1303,6 +1416,7 @@ import Darwin
     func select(_ id: String) {
         guard !compositionPlayback, selected != id else { return }
         previewGeneration = UUID()
+        previewLoading=false;nativeProxyWaiting=false
         player?.pause(); player = nil;releaseNativeProxy()
         nativePreviewEnd=0
         selected = id
@@ -1360,11 +1474,28 @@ import Darwin
         let knownAsset=identities[local]?["asset_id"] as? String
         Task {
             var qoe=knownAsset.map {NativePlaybackQoE(asset:$0,client:client,began:intent)}
-            defer { self.previewLoading=false;self.nativeProxyWaiting=false }
+            defer { if self.previewGeneration==generation {self.previewLoading=false;self.nativeProxyWaiting=false} }
             var key:String?
             var failureReason:String?
             defer {if let key {Task {_=try? await client.post("api/media/agent/shared-previews/"+key+"/close",timeout:5)}}}
             do {
+                // Reuse this exact prepared window only after checking the current
+                // agent identity and revision with the bridge. No PhotoKit read.
+                if let identity=self.nativeProxyIdentity,identity.local==local,identity.revision==revision,
+                   identity.start==start,let file=self.nativeProxyFile,let player=self.player,
+                   FileManager.default.fileExists(atPath:file.path) {
+                    _=try await client.post("api/media/agent/shared-previews/availability",
+                                            ["local_identifier":local,"revision":revision,"start":start],timeout:5)
+                    guard self.previewGeneration==generation,self.selected==local,self.player===player,
+                          self.nativeProxyFile==file,!self.updateRequested else {throw CancellationError()}
+                    await player.seek(to:.zero,toleranceBefore:.zero,toleranceAfter:.zero)
+                    guard self.previewGeneration==generation,self.selected==local,self.player===player,
+                          !self.updateRequested else {throw CancellationError()}
+                    self.nativeQoE?.finish("cancelled");self.nativeQoE=qoe;qoe?.bind(player)
+                    player.play();self.sourcePlaybackAvailability="Proxy ready"
+                    self.status="Replaying prepared preview"
+                    return
+                }
                 var body:[String:Any]=["local_identifier":local,"revision":revision,"start":start]
                 if let qoe {body["qoe_session_id"]=qoe.session}
                 var state=try await client.post("api/media/agent/shared-previews/open",body,timeout:8)
@@ -1372,7 +1503,9 @@ import Darwin
                     qoe=NativePlaybackQoE(asset:id,client:client,began:intent)
                 }
                 guard let id=state["session_id"] as? String,id.count==48 else {throw MediaAccess.AccessError.noFrame}
-                key=id;self.nativeProxyWaiting=true
+                key=id
+                guard self.previewGeneration==generation,self.selected==local,!self.updateRequested else {throw CancellationError()}
+                self.nativeProxyWaiting=true
                 self.sourcePlaybackAvailability=state["state"] as? String == "ready" ? "Proxy ready" : "Preparing proxy"
                 let route="api/media/agent/shared-previews/"+id
                 let deadline=ContinuousClock.now.advanced(by:.seconds(120))
@@ -1403,6 +1536,7 @@ import Darwin
                 do {try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)}
                 catch {try? FileManager.default.removeItem(at:file);throw error}
                 self.player?.pause();self.player=nil;self.releaseNativeProxy();self.nativeProxyFile=file
+                self.nativeProxyIdentity=(local,revision,start)
                 let player=AVPlayer(url:file);self.player=player
                 self.nativeQoE=qoe;qoe?.bind(player);player.play()
                 self.sourcePlaybackAvailability="Proxy ready"

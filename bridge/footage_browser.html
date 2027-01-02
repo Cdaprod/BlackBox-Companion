@@ -67,11 +67,202 @@ header{grid-area:header}form{grid-area:search}#searchStatus{grid-area:status}#fi
   <div id="selected" class="row"><span id="filename"></span><small id="match"></small>
     <button id="replay" aria-label="Replay" hidden>↻ Replay</button><button id="infoButton" aria-label="Show footage information" aria-expanded="false">ⓘ</button></div>
 </section>
-<div id="details" hidden><small>Player build: d1203a9bfabb</small><small id="qoeSession"></small><div id="detailText"></div>
+<div id="details" hidden><small>Player build: <span id="playerBuild"></span></small><small id="qoeSession"></small><div id="detailText"></div>
 <label>Preview quality <select id="quality"><option value="standard">Standard</option><option value="economy">Economy</option><option value="expanded">High quality</option></select></label>
 <div id="legend">⚡ Cached · ▣ Local · ☁ iCloud · ? Unknown</div><small id="timings"></small><button id="nextClip" hidden>Next 20 seconds</button></div>
 <section id="grid" aria-label="Footage filmstrip"></section>
 <script>
+/* PLAYBACK_CORE_BEGIN */
+/* Shared playback preparation policy. No source acquisition is performed here. */
+(function(root,factory){
+  const api=factory();if(typeof module==='object'&&module.exports)module.exports=api;
+  else root.BlackBoxPlayback=api;
+})(typeof globalThis!=='undefined'?globalThis:this,function(){
+  'use strict';
+  const defaults=Object.freeze({candidates:3,bytes:512*1024,cacheBytes:2*1024*1024,
+    cacheEntries:3,delay:100,timeout:5000});
+  const clamp=x=>Math.max(0,Math.min(1,Number.isFinite(x)?x:0));
+  // Inputs are heuristic signals, not calibrated probabilities.
+  function score(c){
+    return clamp(c.likelihood)*Math.max(0,Number(c.savings)||0)*
+      clamp(c.reuse??1)*clamp(c.deadline??1)/
+      (Math.max(16384,Number(c.bytes)||0)*(1+Math.max(0,Number(c.contention)||0)+Math.max(0,Number(c.waste)||0)));
+  }
+  class PlaybackError extends Error{
+    constructor(code,message){super(message);this.name='PlaybackError';this.code=code}
+  }
+  function failureClass(error){
+    if(error?.code==='TRANSPORT_TIMEOUT')return 'timeout';
+    if(error?.code==='USER_CANCELLED'||error?.name==='AbortError')return 'cancelled';
+    if(error?.status===401||error?.status===403)return 'authorization';
+    if(error?.status===410)return 'expired';
+    if(error?.status===429)return 'admission_denied';
+    if(error?.status===404||error?.status===409)return 'source_unavailable';
+    return 'transport'
+  }
+  function withDeadline(work,ms,signal){
+    if(!Number.isSafeInteger(ms)||ms<=0)throw Error('Invalid playback deadline');
+    const controller=new AbortController();
+    const cancelled=()=>new PlaybackError('USER_CANCELLED','Playback cancelled');
+    if(signal?.aborted)return Promise.reject(cancelled());
+    let timer,abort;
+    const limit=new Promise((_,reject)=>{
+      abort=()=>{reject(cancelled());controller.abort()};
+      signal?.addEventListener('abort',abort,{once:true});
+      timer=setTimeout(()=>{reject(new PlaybackError('TRANSPORT_TIMEOUT','Playback request timed out'));controller.abort()},ms)
+    });
+    return Promise.race([Promise.resolve().then(()=>work(controller.signal)),limit])
+      .finally(()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort)})
+  }
+  // Observe presentation independently from metadata, transport and play() success.
+  function observePresentation(video,onState,{timeout=12000}={}){
+    let stopped=false,shown=false,timer=null,frame=null,attempt=0;
+    const listeners=[];
+    const clear=()=>{clearTimeout(timer);timer=null};
+    const emit=(state,reason='')=>{if(!stopped)onState(state,reason)};
+    const listen=(name,fn)=>{video.addEventListener(name,fn);listeners.push([name,fn])};
+    const arm=()=>{clear();if(!shown&&!stopped)timer=setTimeout(()=>{
+      emit('failed','No video frame was presented. Retry playback or inspect the source.');
+    },timeout)};
+    const presented=state=>{if(stopped||shown)return;shown=true;clear();emit(state)};
+    if(typeof video.requestVideoFrameCallback==='function'){
+      frame=video.requestVideoFrameCallback(()=>presented('presented'));
+    }else listen('playing',()=>presented('estimated'));
+    listen('play',arm);
+    listen('error',()=>{clear();emit('failed','The video could not be decoded or delivered. Retry playback.')});
+    return {
+      async play(){
+        if(stopped)return;
+        const token=++attempt;arm();
+        try{await video.play()}
+        catch(error){
+          if(stopped||token!==attempt)return;
+          clear();
+          if(error?.name==='NotAllowedError')emit('manual','Press Play to start the video.');
+          else emit('failed','Playback could not start. Retry playback or inspect the source.');
+        }
+      },
+      stop(){
+        if(stopped)return;stopped=true;attempt++;clear();
+        for(const [name,fn] of listeners)video.removeEventListener(name,fn);
+        if(frame!==null&&typeof video.cancelVideoFrameCallback==='function')video.cancelVideoFrameCallback(frame);
+      }
+    }
+  }
+  class Generation{
+    constructor(){this.value=0}
+    next(){return ++this.value}
+    current(value){return value===this.value}
+  }
+  class Scheduler{
+    constructor(options={}){
+      const {policy='viewport',...limits}=options;
+      if(!['viewport','rank','utility'].includes(policy))throw Error('Invalid playback policy');
+      this.policy=policy;this.config={...defaults,...limits};
+      for(const [key,value] of Object.entries(this.config))
+        if(!Number.isSafeInteger(value)||value<0)throw Error('Invalid playback limit: '+key);
+      if(!this.config.bytes||!this.config.cacheBytes||!this.config.timeout)throw Error('Invalid playback limits');
+      this.entries=new Map();this.flights=new Map();this.attempted=new Set();
+      this.candidates=[];this.spent=0;this.reserved=0;this.cacheBytes=0;
+      this.active=null;this.enabled=true;this.epoch=0;this.intent=0;this.timer=null;
+      this.metrics={started:0,hits:0,wasted:0,consumed:0,cancelled:0};this.reported={consumed:0,wasted:0};
+    }
+    update(candidates){
+      const priority=c=>this.policy==='utility'?score(c):this.policy==='rank'?-(c.rank??0):clamp(c.likelihood);
+      this.candidates=candidates.filter(c=>c&&c.ready===true&&typeof c.key==='string'&&typeof c.prepare==='function'
+          &&(this.policy!=='viewport'||c.visible!==false))
+        .sort((a,b)=>priority(b)-priority(a)).slice(0,this.config.candidates);
+      const keys=new Set(this.candidates.map(c=>c.key));
+      for(const [key,f] of this.flights)if(!keys.has(key)&&!f.promoted)f.abort.abort();
+      this.schedule();
+    }
+    schedule(){
+      clearTimeout(this.timer);
+      if(this.enabled&&!this.active)this.timer=setTimeout(()=>this.pump(),this.config.delay);
+    }
+    pump(){
+      if(!this.enabled||this.active||this.flights.size||this.spent+this.reserved>=this.config.bytes)return;
+      const c=this.candidates.find(x=>!this.attempted.has(x.key)&&!this.entries.has(x.key));
+      if(!c)return;
+      this.attempted.add(c.key);
+      if(this.attempted.size>256)this.attempted.delete(this.attempted.values().next().value);
+      const abort=new AbortController(),epoch=this.epoch;
+      const f={abort,promoted:false,used:0,held:0,promise:null};
+      this.flights.set(c.key,f);this.metrics.started++;
+      const ctx={signal:abort.signal,limit:this.config.bytes-this.spent-this.reserved,
+        reserve:n=>{
+          if(!Number.isSafeInteger(n)||n<=0||f.held||n>this.config.bytes-this.spent-this.reserved)throw Error('Prefetch budget');
+          f.held=n;this.reserved+=n
+        },
+        consume:n=>{
+          if(!Number.isSafeInteger(n)||n<0||n>f.held-f.used)throw Error('Prefetch byte limit');
+          f.used+=n;this.spent+=n;this.reserved-=n;this.metrics.consumed+=n
+        }};
+      const timer=setTimeout(()=>abort.abort(),this.config.timeout);
+      f.promise=Promise.resolve().then(()=>c.prepare(ctx)).then(value=>{
+        if(!value)return false;
+        if(abort.signal.aborted||epoch!==this.epoch){value.dispose?.();return false}
+        f.cached=this.put(c.key,value,f.used);return f.cached
+      }).catch(()=>false).finally(()=>{
+        clearTimeout(timer);this.reserved-=f.held-f.used;
+        if(!f.cached)this.metrics.wasted+=f.used;
+        if(abort.signal.aborted)this.metrics.cancelled++;
+        if(this.flights.get(c.key)===f)this.flights.delete(c.key);
+        this.schedule()
+      });
+    }
+    put(key,value,bytes){
+      if(!Number.isSafeInteger(bytes)||bytes<0||bytes>this.config.cacheBytes){value.dispose?.();return false}
+      const old=this.entries.get(key);
+      if(old){value.dispose?.();return false}
+      this.entries.set(key,{value,bytes,pins:0,invalid:false,used:false});this.cacheBytes+=bytes;this.trim();return true
+    }
+    trim(){
+      for(const [key,e] of this.entries){
+        if(!e.pins&&(e.invalid||this.cacheBytes>this.config.cacheBytes||this.entries.size>this.config.cacheEntries)){
+          this.entries.delete(key);this.cacheBytes-=e.bytes;if(!e.used)this.metrics.wasted+=e.bytes;e.value.dispose?.()
+        }
+      }
+    }
+    acquire(key){
+      const e=this.entries.get(key);if(!e||e.invalid)return null;
+      this.entries.delete(key);this.entries.set(key,e);e.pins++;e.used=true;this.metrics.hits++;
+      let released=false;
+      return {value:e.value,release:()=>{if(!released){released=true;e.pins--;this.trim()}}}
+    }
+    begin(key){this.active=key;clearTimeout(this.timer);return ++this.intent}
+    current(key,intent){return this.active===key&&this.intent===intent}
+    async promote(key,intent=this.begin(key)){
+      if(!this.current(key,intent))return null;
+      for(const [k,f] of this.flights){
+        if(k===key)f.promoted=true;else f.abort.abort()
+      }
+      const flight=this.flights.get(key);
+      if(flight){
+        let timer;await Promise.race([flight.promise,new Promise(resolve=>{timer=setTimeout(()=>{flight.abort.abort();resolve(false)},300)})]);clearTimeout(timer)
+      }
+      return this.current(key,intent)?this.acquire(key):null
+    }
+    finish(key,intent){if(this.active===key&&(intent===undefined||this.intent===intent)){this.active=null;this.intent++;this.schedule()}}
+    suspend(){this.enabled=false;clearTimeout(this.timer);for(const f of this.flights.values())f.abort.abort()}
+    resume(){this.enabled=true;this.schedule()}
+    reset(){
+      this.epoch++;this.intent++;this.suspend();this.candidates=[];this.attempted.clear();this.active=null;
+      for(const e of this.entries.values())e.invalid=true;
+      this.trim();this.enabled=true
+      // Consumed bytes remain charged for the lifetime of this scheduler.
+    }
+    report(hit){
+      const bytes=this.metrics.consumed-this.reported.consumed,waste=this.metrics.wasted-this.reported.wasted;
+      this.reported={consumed:this.metrics.consumed,wasted:this.metrics.wasted};
+      return {prefetch_hit:!!hit,prefetch_bytes:bytes,prefetch_waste_bytes:waste}
+    }
+    snapshot(){return {...this.metrics,spent:this.spent,reserved:this.reserved,cacheBytes:this.cacheBytes,
+      flights:this.flights.size,entries:this.entries.size}}
+  }
+  return {Scheduler,Generation,PlaybackError,withDeadline,failureClass,score,defaults,observePresentation};
+});
+/* PLAYBACK_CORE_END */
 /* QOE_ADAPTER_BEGIN */
 /* Shared player adapter. No telemetry operation is awaited by playback. */
 (function(){
@@ -200,6 +391,54 @@ function state(name,message='',action=null){
 function title(name){return (name||'Untitled').replace(/^\d{4}-\d\d-\d\dT[\d:.-]+Z\s*[·•|]\s*/,'')}
 function duration(n){if(!Number.isFinite(n)||n<0)return '';n=Math.round(n);return Math.floor(n/60)+':'+String(n%60).padStart(2,'0')}
 function key(item){return item.asset_id+'|'+item.revision}
+// Prefetch only a server-cached derivative. The cache-only tool cannot acquire
+// originals or start an encoder. Count base64 transport bytes against the budget.
+const widgetRevision=/^[0-9a-f]{12}$/.test('__BLACKBOX_WIDGET_REVISION__')?'__BLACKBOX_WIDGET_REVISION__':'unknown';
+$('playerBuild').textContent=widgetRevision;
+const playbackPrep=new BlackBoxPlayback.Scheduler();
+let playbackPrepKey=null,playbackPrepFrame=0;
+async function prepareMcpPlayback(item,ctx){
+ let key=null;
+ try{
+  const p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,
+    start:item.start_seconds||0,profile:quality,cache_only:true},5000);
+  key=p.session_id;
+  if(ctx.signal.aborted||p.state!=='ready'||!Number.isSafeInteger(p.size)||p.size<=0)return null;
+  ctx.reserve(4*Math.ceil(p.size/3));
+  const parts=[],latencies=[];let offset=0;
+  while(offset<p.size){
+   if(ctx.signal.aborted)return null;
+   const began=performance.now(),part=await call('footage_preview_chunk',{session_id:key,offset},5000);
+   const count=Math.min(196608,p.size-offset);
+   if(part.offset!==offset||part.size!==p.size||!part.media||part.media.length!==4*Math.ceil(count/3))throw Error('Invalid preview chunk');
+   ctx.consume(part.media.length);parts.push(part.media);latencies.push(performance.now()-began);offset+=count
+  }
+  if(ctx.signal.aborted)return null;
+  return {p,uri:'data:video/mp4;base64,'+parts.join(''),stats:{bytes:p.size,latencies,assembly:0}}
+ }finally{if(key)void closeSession(key)}
+}
+function updateMcpPlayback(){
+ if(playbackPrepFrame)return;
+ playbackPrepFrame=requestAnimationFrame(()=>{
+  playbackPrepFrame=0;
+  if(document.hidden||window.BLACKBOX_PREDICTIVE_PLAYBACK===false||video||transferBusy){playbackPrep.update([]);return}
+  const grid=$('grid'),bounds=grid.getBoundingClientRect();
+  const candidates=[...grid.children].map((tile,index)=>{
+   const item=tile._item,r=tile.getBoundingClientRect();
+   if(!item||item.availability?.preview!=='server_cached'||r.right<=bounds.left||r.left>=bounds.right||r.bottom<=0||r.top>=innerHeight)return null;
+   const center=Math.max(0,1-Math.abs((r.left+r.right-bounds.left-bounds.right)/2)/Math.max(1,bounds.width));
+   const intent=tile.matches(':focus,:hover')?1:0;
+   return {key:previewKey(item),ready:true,likelihood:Math.min(1,.15+.3*center+.2/(1+index)+.35*intent),
+    savings:200,bytes:262144,prepare:ctx=>prepareMcpPlayback(item,ctx)}
+  }).filter(Boolean);
+  playbackPrep.update(candidates)
+ })
+}
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden)playbackPrep.suspend();else{playbackPrep.resume();updateMcpPlayback()}
+});
+
+document.addEventListener('DOMContentLoaded',()=>{$('grid').addEventListener('scroll',updateMcpPlayback,{passive:true});window.addEventListener('resize',updateMcpPlayback)});
 function previewKey(item,start=item.start_seconds||0){return key(item)+'|'+start+'|'+quality}
 function cachedPreview(k){
   const e=previewCache.get(k);if(!e)return null;
@@ -254,9 +493,10 @@ function remember(pos=0){
 }
 function closeSession(k){if(k)return call('footage_preview_close',{session_id:k}).catch(()=>{});return Promise.resolve()}
 function release(){
+  if(playbackPrepKey){playbackPrep.finish(playbackPrepKey.key,playbackPrepKey.intent);playbackPrepKey=null}
   activeQoE?.finish('cancelled','cancelled','switch');activeQoE=null;
   ++playback;const k=session;session=null;transferBusy=false;
-  if(video){const v=video;video=null;v.onerror=v.onended=v.ontimeupdate=v.onloadedmetadata=v.onplay=v.onpause=v.oncanplay=v.onplaying=null;
+  if(video){const v=video;video=null;v._windowPlayback?.dispose();v.onerror=v.onended=v.ontimeupdate=v.onloadedmetadata=v.onplay=v.onpause=v.oncanplay=v.onplaying=null;
     v._qoe?.controller.abort();v._qoe?.qoe?.finish('cancelled','cancelled','switch');
     v.pause();v.removeAttribute('src');v.load();v.remove()}
   $('replay').hidden=true;traceId=null;state('idle');pump();return closeSession(k);
@@ -320,8 +560,9 @@ function select(item){
 }
 function badge(item){
   const a=item.availability||{},source=a.source||'unknown';
-  if(cachedPreview(previewKey(item)))return ['⚡','Preview cached in this browser'];
+  if(cachedPreview(previewKey(item))||playbackPrep.entries.has(previewKey(item)))return ['⚡','Preview prepared in this browser'];
   if(a.preview==='server_cached')return ['⚡','Preview cached on server'];
+  if(a.preview==='durable')return ['▣','Durable proxy available · preview may need preparation'];
   if(a.preview==='generating')return ['◌','Preview preparing'];
   if(source==='local')return ['▣','Local source observed'];
   if(source==='cloud')return ['☁','iCloud required at last check'];
@@ -331,7 +572,7 @@ function badge(item){
 function renderGrid(){
   const grid=$('grid');intersection?.disconnect();intersection=null;grid.replaceChildren();
   const filter=$('filter').value;
-  const visible=results.filter(x=>filter==='all'||(filter==='ready'?(!!cachedPreview(previewKey(x))||x.availability?.preview==='server_cached'):x.availability?.source===filter));
+  const visible=results.filter(x=>filter==='all'||(filter==='ready'?(!!cachedPreview(previewKey(x))||playbackPrep.entries.has(previewKey(x))||['server_cached','durable'].includes(x.availability?.preview)):x.availability?.source===filter));
   $('count').textContent=visible.length+' matches';
   if(typeof IntersectionObserver!=='undefined'){
     intersection=new IntersectionObserver(entries=>{
@@ -348,15 +589,15 @@ function renderGrid(){
     const d=document.createElement('span');d.className='duration';d.textContent=duration(item.duration_seconds);
     b.title=label+' · Original '+duration(item.duration_seconds)+' · Preview up to 20s';
     const a=document.createElement('span');a.className='badge';a.textContent=icon;
-    b.append(img,ph,d,a);b.onclick=()=>select(item);grid.append(b);
+    b.append(img,ph,d,a);b.onclick=()=>select(item);b.addEventListener('focus',updateMcpPlayback);b.addEventListener('pointerenter',updateMcpPlayback);grid.append(b);
     if(intersection)intersection.observe(b);else attachPoster(item,img);
   }
-  grid.scrollLeft=0;scheduleSize();
+  grid.scrollLeft=0;scheduleSize();updateMcpPlayback();
 }
 function show(data){
   if(!data||!Array.isArray(data.results))return;
   stopChecks();
-  release();lastDiagnostics=null;++posterGeneration;queue.length=0;results=data.results;$('query').value=data.query||'';
+  release();playbackPrep.reset();lastDiagnostics=null;++posterGeneration;queue.length=0;results=data.results;$('query').value=data.query||'';
   selected=results.find(x=>resume?.query===$('query').value&&x.asset_id===resume.asset_id&&x.revision===resume.revision)||results[0]||null;
   preparedStart=0;preparedEnd=0;$('featured').hidden=!selected;updateSelection();hero(selected);state('idle');
   status(data.degraded_reason||(!results.length?'No footage found':''));renderGrid();
@@ -391,10 +632,219 @@ function replay(){
   v.currentTime=0;v.play().then(()=>diagnostic('replay',performance.now()-t,stats,id)).catch(()=>{});
   $('replay').hidden=true;
 }
-async function play(item,start,position=0){
+
+/* Progressive windows use the same authorized MCP chunk transport. Each
+   fragment carries its own initialization segment; timestamps are placed on
+   the source timeline. Unsupported hosts retain the bounded preview path. */
+class DurableWindowPlayer {
+  constructor(element,item,g,onFailure) {
+    this.v=element;this.item=item;this.g=g;this.onFailure=onFailure;
+    this.epoch=0;this.dead=false;this.busy=false;this.mime=null;this.sb=null;
+    this.windowTimes=[];this.lookahead=2;
+    this.ms=new MediaSource();this.url=URL.createObjectURL(this.ms);
+    this.v.src=this.url;
+  }
+  alive(e=this.epoch){return !this.dead&&e===this.epoch&&video===this.v&&playback===this.g}
+  wait(target,event,ms=15000){
+    return new Promise((resolve,reject)=>{
+      const done=()=>{clearTimeout(timer);target.removeEventListener(event,ok);target.removeEventListener('error',bad)};
+      const ok=()=>{done();resolve()},bad=()=>{done();reject(Error('Media buffer failed'))};
+      const timer=setTimeout(bad,ms);
+      target.addEventListener(event,ok,{once:true});target.addEventListener('error',bad,{once:true});
+    })
+  }
+  async fetchWindow(pos,background,e){
+    let id=null;
+    try {
+      let p=await call('footage_window_open',{asset_id:this.item.asset_id,revision:this.item.revision,
+        position:pos,background},15000);id=p.session_id;
+      const until=performance.now()+65000;
+      while(this.alive(e)&&p.state!=='ready'&&p.state!=='unavailable'&&performance.now()<until){
+        await new Promise(r=>setTimeout(r,200));
+        if(!this.alive(e))throw Error('Superseded');
+        p=await call('footage_preview_status',{session_id:id},10000)
+      }
+      if(!this.alive(e)||p.state!=='ready'||!p.fragmented||!Number.isSafeInteger(p.size)||p.size<=0||p.size>8388608)
+        throw Error('Window unavailable');
+      if(!MediaSource.isTypeSupported(p.mime_type))throw Error('Unsupported window codec');
+      const bytes=new Uint8Array(p.size);
+      for(let off=0;off<p.size;off+=196608){
+        if(!this.alive(e))throw Error('Superseded');
+        const part=await call('footage_preview_chunk',{session_id:id,offset:off},15000);
+        const n=Math.min(196608,p.size-off);
+        if(part.offset!==off||part.size!==p.size||!part.media||part.media.length!==4*Math.ceil(n/3))
+          throw Error('Invalid window transfer');
+        const raw=atob(part.media);
+        if(raw.length!==n)throw Error('Invalid window size');
+        for(let j=0;j<n;j++)bytes[off+j]=raw.charCodeAt(j)
+      }
+      return {p,bytes}
+    } finally {if(id)void closeSession(id)}
+  }
+  covers(t){
+    if(!this.sb)return false;
+    const b=this.sb.buffered;
+    for(let i=0;i<b.length;i++)if(b.start(i)<=t+.08&&b.end(i)>t+.08)return true;
+    return false
+  }
+  async mutate(action){
+    const done=this.wait(this.sb,'updateend');
+    try{action()}catch(err){
+      // SourceBuffer can reject synchronously (quota or invalid state).
+      void done.catch(()=>{});throw err
+    }
+    await done
+  }
+  async appendAt(pos,background,e){
+    const began=performance.now();
+    const {p,bytes}=await this.fetchWindow(pos,background,e);
+    if(!this.alive(e))return;
+    if(!this.sb){
+      this.mime=p.mime_type;
+      if(this.ms.readyState!=='open')throw Error('Media source closed');
+      this.sb=this.ms.addSourceBuffer(this.mime);
+      this.ms.duration=p.duration_seconds;
+    }else if(this.mime!==p.mime_type)throw Error('Window codec changed');
+    const sb=this.sb;
+    if(sb.updating)await this.wait(sb,'updateend');
+    if(!this.alive(e))return;
+    sb.timestampOffset=p.start_seconds;
+    await this.mutate(()=>sb.appendBuffer(bytes));
+    if(!this.alive(e))return;
+    this.duration=p.duration_seconds;
+    this.windowTimes.push(performance.now()-began);
+    if(this.windowTimes.length>8)this.windowTimes.shift();
+    // Bound lookahead even when observed preparation becomes slow.
+    const tail=Math.max(...this.windowTimes,0);
+    const rate=Math.max(1,Math.abs(this.v.playbackRate||1));
+    const wanted=Math.min(4,Math.max(1,Math.ceil((tail+1000)*rate/5000)));
+    this.lookahead=wanted>this.lookahead?wanted:
+      Math.max(wanted,this.lookahead-1);
+    if(!this.started)return;
+    // Remove whole windows only: cutting a window at an arbitrary time
+    // can leave its start buffered while its tail is no longer playable.
+    const anchor=this.v.currentTime,before=Math.max(0,Math.floor((anchor-5)/5)*5),
+      after=Math.ceil(anchor/5)*5+5*this.lookahead;
+    if(before>0&&sb.buffered.length&&sb.buffered.start(0)<before)
+      await this.mutate(()=>sb.remove(0,before));
+    if(sb.buffered.length&&sb.buffered.end(sb.buffered.length-1)>after)
+      await this.mutate(()=>sb.remove(after,Infinity));
+    if(p.end_seconds>=p.duration_seconds-.001&&this.ms.readyState==='open'&&!sb.updating)
+      this.ms.endOfStream();
+  }
+  async start(position){
+    if(this.ms.readyState!=='open')await this.wait(this.ms,'sourceopen');
+    if(!this.alive())return;
+    const e=this.epoch;
+    await this.appendAt(position,false,e);
+    if(!this.alive(e))return;
+    this.v.currentTime=position;this.started=true;
+    this.failures=new Map();
+    this.v.addEventListener('timeupdate',this.tick=()=>this.schedule());
+    this.v.addEventListener('waiting',this.waiting=()=>this.schedule());
+    this.v.addEventListener('stalled',this.waiting);
+    this.v.addEventListener('seeking',this.seek=()=>{
+      ++this.epoch;clearTimeout(this.retryTimer);this.failures.clear();this.schedule()
+    });
+    this.schedule()
+  }
+  schedule(){
+    if(!this.alive()||this.busy||!this.sb||!Number.isFinite(this.duration))return;
+    const t=this.v.currentTime,e=this.epoch,base=Math.floor(t/5)*5;
+    const candidates=Array.from({length:this.lookahead+1},(_,i)=>base+5*i)
+      .filter(x=>x<this.duration);
+    const next=candidates.find(x=>{
+      const end=Math.min(x+5,this.duration),pad=Math.min(.15,(end-x)/2);
+      return !this.covers(x+pad)||!this.covers(end-pad)
+    });
+    if(next===undefined){
+      // Seeking and buffer removal can reopen an ended MediaSource.
+      if(this.ms.readyState==='open'&&!this.sb.updating&&
+         this.covers(Math.max(0,this.duration-.15))){
+        this.ms.endOfStream()
+      }
+      return;
+    }
+    const failed=this.failures.get(next)||0;
+    if(failed>=3&&next!==base)return;
+    if(failed>=3){this.onFailure(Error('Window preparation failed'));return}
+    this.busy=true;
+    let success=false;
+    this.appendAt(next,next!==base,e).then(()=>{
+      if(this.alive(e)){this.failures.delete(next);success=true}
+    }).catch(err=>{
+      if(!this.alive(e))return;
+      const count=failed+1;this.failures.set(next,count);
+      if(count>=3&&next===base){this.onFailure(err);return}
+      if(count<3){
+        clearTimeout(this.retryTimer);
+        this.retryTimer=setTimeout(()=>this.schedule(),300*2**(count-1))
+      }
+    }).finally(()=>{
+      this.busy=false;
+      if(this.alive()&&(success||this.epoch!==e))this.schedule()
+    })
+  }
+  dispose(){
+    this.dead=true;++this.epoch;clearTimeout(this.retryTimer);
+    if(this.waiting){this.v.removeEventListener('waiting',this.waiting);this.v.removeEventListener('stalled',this.waiting)}
+    if(this.tick)this.v.removeEventListener('timeupdate',this.tick);
+    if(this.seek)this.v.removeEventListener('seeking',this.seek);
+    URL.revokeObjectURL(this.url)
+  }
+}
+
+async function preparePlayback(item,start,checkLocal=false){
+  const g=playback,valid=()=>g===playback&&!disposed&&selected===item;
+  const show=s=>{
+    if(!valid())return;
+    if(s.state==='ready'){void play(item,start);return}
+    const labels={queued:'Queued for preparation.',awaiting_capacity:'Waiting for preparation capacity.',
+      awaiting_authorization:'Preparation is awaiting authorization or an eligible source.',
+      acquiring:'Acquiring source…',preparing:'Preparing playback…',failed:'Previous preparation failed.'};
+    const message=(labels[s.state]||'Preparation status unavailable.')+(s.reason?' '+s.reason:'');
+    if(s.can_check_local&&['failed','awaiting_authorization'].includes(s.state)){
+      state('preparation',message,{label:'Check for local copy',run:()=>void preparePlayback(item,start,true)});return
+    }
+    if(s.state==='failed'||s.state==='awaiting_authorization'){
+      state('preparation',message,{label:'View preparation status',run:()=>void watchPreparation(item,start,g)});return
+    }
+    state('preparation',message,{label:'View preparation status',run:()=>void watchPreparation(item,start,g)});
+    setTimeout(()=>void watchPreparation(item,start,g,true),10000)
+  };
+  try{
+    const s=await call('footage_prepare',{asset_id:item.asset_id,revision:item.revision,check_local:checkLocal},15000);
+    show(s)
+  }catch{if(valid())state('failed','Could not save preparation request.',{label:'Try again',run:()=>void preparePlayback(item,start,checkLocal)})}
+}
+async function watchPreparation(item,start,g,allowReady=false){
+  const valid=()=>g===playback&&!disposed&&selected===item;
+  if(!valid())return;
+  try{
+    const s=await call('footage_preparation_status',{asset_id:item.asset_id,revision:item.revision},15000);
+    if(!valid())return;
+    if(s.state==='ready'){
+      if(allowReady){void play(item,start);return}
+      state('preparation','Playback is ready.',{label:'Retry playback',run:()=>play(item,start)});return
+    }
+    if(!s.requested){state('failed','Video is not prepared for playback.',
+      {label:'Prepare for playback',run:()=>void preparePlayback(item,start)});return}
+    const labels={queued:'Queued for preparation.',awaiting_capacity:'Waiting for preparation capacity.',
+      awaiting_authorization:'Preparation needs authorization or an eligible source.',acquiring:'Acquiring source…',
+      preparing:'Preparing playback…',failed:'Previous preparation failed.'};
+    const action=s.can_check_local&&['failed','awaiting_authorization'].includes(s.state)
+      ?{label:'Check for local copy',run:()=>void preparePlayback(item,start,true)}
+      :{label:'View preparation status',run:()=>void watchPreparation(item,start,g,true)};
+    state('preparation',(labels[s.state]||'Preparation status unavailable.')+(s.reason?' '+s.reason:''),action);
+    if(['queued','awaiting_capacity','acquiring','preparing'].includes(s.state))
+      setTimeout(()=>void watchPreparation(item,start,g,true),10000)
+  }catch{if(valid())state('failed','Preparation status unavailable.',{label:'View preparation status',run:()=>void watchPreparation(item,start,g)})}
+}
+
+async function play(item,start,position=0,allowWindows=true){
   if(video&&selected===item&&preparedStart===start){replay();return}
   stopChecks();release();const g=playback,began=performance.now();let key=null;
-  const qoe=window.BlackBoxQoE?.begin({asset:item.asset_id,platform:'mcp',profile:quality,build:'d1203a9bfabb',widget:'d1203a9bfabb',
+  const qoe=window.BlackBoxQoE?.begin({asset:item.asset_id,platform:'mcp',profile:quality,build:'unknown',widget:widgetRevision,
     send:events=>call('footage_qoe',{asset_id:item.asset_id,revision:item.revision,events})});
   activeQoE=qoe;
   if(cachedPoster(item.asset_id+'|'+item.revision))qoe?.emit('poster',{outcome:'success'});
@@ -403,14 +853,40 @@ async function play(item,start,position=0){
   const busy=(n,t)=>state(n,t,{label:'Cancel',run:cancel});
   busy('resolving_source','Resolving source…');
   try{
-    let p,uri,stats;const cacheKey=previewKey(item,start),hit=cachedPreview(cacheKey);
+    if(allowWindows&&quality==='standard'&&item.availability?.preview==='durable'&&
+       Number(item.duration_seconds)>20&&typeof MediaSource!=='undefined'&&typeof URL.createObjectURL==='function'){
+      const v=document.createElement('video');video=v;v.controls=true;v.playsInline=true;v.preload='auto';
+      v.setAttribute('aria-label','Video of '+title(item.filename));$('stage').append(v);
+      preparedStart=start;preparedEnd=Number(item.duration_seconds);
+      const fallback=()=>{if(g===playback&&!disposed){const at=v.currentTime||start;
+        release();state('failed','Continuous playback could not continue.',
+          {label:'Play preview',run:()=>play(item,Math.max(0,at),0,false)})}};
+      const wp=new DurableWindowPlayer(v,item,g,fallback);v._windowPlayback=wp;
+      const ctl=new AbortController();v._qoe={qoe,controller:ctl};qoe?.bind(v,ctl.signal);
+      v.onplay=()=>state('playing');v.onpause=()=>{if(!v.ended)state('paused')};
+      v.ontimeupdate=()=>{if(Math.abs(v.currentTime-(resume?.position_seconds||0))>=5)remember(v.currentTime)};
+      v.onended=()=>{remember(0);state('ready');$('replay').hidden=false};
+      v.onerror=fallback;
+      let first=false;const frame=()=>{if(!first){first=true;diagnostic('first_frame',performance.now()-began,{bytes:0,latencies:[],assembly:0},null)}};
+      if(v.requestVideoFrameCallback)v.requestVideoFrameCallback(frame);else v.onplaying=()=>{state('playing');frame()};
+      try{await wp.start(Math.max(0,start+position))}
+      catch(e){if(g===playback&&!disposed){release();return play(item,start,position,false)}return}
+      if(g!==playback||disposed)return;
+      state('ready');v.play().catch(()=>{if(g===playback)state('ready')});return
+    }
+    let p,uri,stats;const cacheKey=previewKey(item,start),intent=playbackPrep.begin(cacheKey);playbackPrepKey={key:cacheKey,intent};
+    const lease=await playbackPrep.promote(cacheKey,intent);
+    if(g!==playback||disposed){lease?.release();return}
+    const hit=lease?.value||cachedPreview(cacheKey);lease?.release();
     if(hit){
       busy('resolving_source','Checking preview access…');
-      await call('footage_availability',{asset_id:item.asset_id,revision:item.revision,check_local:false,start});
+      await call('footage_availability',{asset_id:item.asset_id,revision:item.revision,check_local:false,start},10000);
       if(g!==playback||disposed)return;
-      ({p,uri,stats}=hit);transferStats=stats;qoe?.emit('stage',{stage:'cache_lookup',elapsed_ms:0,cache:'browser'})
+      ({p,uri,stats}=hit);transferStats=stats;qoe?.emit('stage',{stage:'cache_lookup',elapsed_ms:0,cache:'browser'});
+      qoe?.emit('resources',playbackPrep.report(!!lease))
     }else{
-    p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start,profile:quality,qoe_session_id:qoe?.session});key=p.session_id;
+    qoe?.emit('resources',playbackPrep.report(false));
+    p=await call('footage_preview_open',{asset_id:item.asset_id,revision:item.revision,start,profile:quality,qoe_session_id:qoe?.session},20000);key=p.session_id;
     if(g!==playback||disposed){closeSession(key);return}session=key;traceId=key;
     const deadline=performance.now()+170000;
     while(p.state!=='ready'&&performance.now()<deadline){
@@ -419,7 +895,7 @@ async function play(item,start,position=0){
       else if(p.phase==='preparing_preview')busy('preparing_preview','Preparing preview…');
       else if(p.phase==='uploading_preview')busy('transferring_preview','Preparing transfer · '+Math.round(p.preview_size/1024)+' KiB');
       await new Promise(r=>setTimeout(r,performance.now()-began<5000?500:1000));if(g!==playback||disposed)return;
-      p=await call('footage_preview_status',{session_id:key});if(g!==playback||disposed)return;
+      p=await call('footage_preview_status',{session_id:key},10000);if(g!==playback||disposed)return;
     }
     if(p.state!=='ready'||!Number.isSafeInteger(p.size)||p.size<=0||p.size>8*1048576)throw Error('Preview timed out or exceeds the size limit.');
     if(selected===item&&p.cache_state==='server_cached'){item.availability={...item.availability,preview:'server_cached'};
@@ -483,7 +959,9 @@ async function play(item,start,position=0){
     v.play().catch(()=>{if(g===playback)state('ready')});
   }catch(e){
     if(g!==playback||disposed)return;
-    qoe?.finish('failure','transport');release();state('failed',e.message||'Preview unavailable.',{label:'Retry',run:()=>play(item,start)});
+    qoe?.finish('failure','transport');release();state('failed','Video is not prepared for playback.',
+      {label:'Prepare for playback',run:()=>void preparePlayback(item,start)});
+    void watchPreparation(item,start,playback);
   }finally{scheduleSize()}
 }
 $('play').onclick=()=>{
@@ -534,7 +1012,7 @@ function scheduleSize(){
 }
 function teardown(){
   if(disposed)return Promise.resolve();
-  stopChecks();const closing=release();disposed=true;++posterGeneration;++searchSeq;queue.length=0;posterCache.clear();previewCache.clear();previewChars=0;
+  stopChecks();const closing=release();playbackPrep.reset();disposed=true;++posterGeneration;++searchSeq;queue.length=0;posterCache.clear();previewCache.clear();previewChars=0;
   observer?.disconnect();intersection?.disconnect();if(sizeFrame)cancelAnimationFrame(sizeFrame);
   for(const [id,p] of pending){if(!p.closing){clearTimeout(p.timer);p.reject(Error('Browser closed'));pending.delete(id)}}
   return Promise.race([closing,new Promise(r=>setTimeout(r,1500))]).finally(()=>{

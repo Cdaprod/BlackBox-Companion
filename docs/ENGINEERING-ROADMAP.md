@@ -128,3 +128,55 @@ RES-01 and its benchmark for the single-run limitations and unique-sample
 comparison. The cache is not deployed. The remaining persistent execution
 boundary is the registered dirty main checkout and lack of configured named
 checks for this project; Handoff reports automatic dispatch disabled.
+
+
+### Product delivery and backend gate · 2026-12-30
+
+PR #66 records the live retrieval ledger and corrects late receipt and preview
+byte accounting. The review integration also fixes cached reads when the
+native agent is offline, while rechecking current catalog identity and owner
+authorization. The shared proxy cache now evicts unpinned entries by measured
+encoding cost per byte, with LRU tie breaks and bounded idle expiry. Active
+readers remain pinned. No quota, original or production runtime was changed.
+
+The acquisition/MCP regression ran 83 tests, including offline cached reads
+and revocation. Three standard-library cache checks passed. A synthetic
+300-request skewed workload compared an LRU reference model (300 misses,
+10,200 modeled cost units) with the actual candidate cache (201 misses,
+300 modeled units). These are modeled regeneration costs, not measured
+production latency or FFmpeg savings. Live PhotoKit, cloud accounting and
+device playback still require controlled qualification.
+
+For review delivery, backend checks and the workspace browser gates are
+sufficient to proceed with product work. Production activation remains
+separate. QOE #63 retains playback qualification, QOS/RES #64 retains resource
+qualification, and PERF #15 remains open. Continue #52–59 workspace acceptance
+and #29 cross-platform parity; do not close them on fixture results.
+
+## PMR-01 — Persistent Media Representations (primary)
+
+Production baseline: `388b68a`, matching bridge, dashboard and signed agent.
+The activation receipt is `.runtime/deployment/commission-388b68a.json`;
+physical iOS playback remains unverified. The existing Proxy 2 cache stores
+revision/profile/encoder keyed derivatives across restarts, bounded to 64 MiB
+and 24 hours. It is not a permanent media library.
+
+The PMR candidate extends authorized indexing-time materialization to the first
+20 seconds of longer videos. The native worker exports only that window from
+the already acquired source; the bridge rechecks the active grant and revision
+before publishing. Playback can reuse the prefix or derive a contained interval
+without reacquiring the original. Later intervals and expired or evicted
+representations still follow the existing acquisition policy. No historical
+backfill or retention increase is authorized by this increment.
+
+Qualification: `tests/test_pmr_prefix.py` covers long-source publication,
+restart, contained playback, budget preservation and revocation. Existing
+indexed-proxy and browser tests remain required. Native compilation and tests
+are supplementary; real PhotoKit, iOS and long-term retention qualification
+remain open. A policy for retention beyond 24 hours requires a separate
+review of privacy, capacity and rollback before any cutover.
+
+Handoff's deterministic objective admission requires an explicit local Docker
+project policy; the attempted admission was refused. Keep this objective in
+the checkpoint until that policy is available. Do not infer acceptance from
+the baseline checks or change execution permissions to bypass admission.

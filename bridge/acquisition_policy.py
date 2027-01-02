@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS native_acquisition_outcomes(
  acquisition TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL,
  actual INTEGER NOT NULL, received REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS acquisition_lease_window ON acquisition_leases(created,state);
+CREATE INDEX IF NOT EXISTS acquisition_source_identity ON acquisition_leases(asset,revision,state,owner);
 CREATE TABLE IF NOT EXISTS render_managed_charges(
  job TEXT NOT NULL, acquisition TEXT PRIMARY KEY, asset TEXT NOT NULL, revision TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS acquisition_source_active ON acquisition_leases(owner,asset,revision) WHERE state='active';'''
@@ -95,7 +96,7 @@ class AcquisitionPolicy:
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]
         held_count,held_bytes=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='interactive_preview' AND expires>?",(now,)).fetchone()
         retained+=held_bytes
-        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose IN ('native_render','background_materialization')").fetchone()[0]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
         if active[0]+held_count>=p['max_concurrent'] or active[1]+retained+maximum>p['temporary_budget_bytes']:return False
         # Failed or expired transfers may have consumed bytes; never treat them as free.
@@ -108,7 +109,51 @@ class AcquisitionPolicy:
         # this headroom; existing leases and all historical charges still count.
         # Storage and concurrency remain independent hard constraints.
         protected=min(p['daily_source_bytes']//10, max(0,p['daily_source_bytes']-p['max_source_bytes'])) if purpose!='native_render' else 0
-        return used+maximum<=p['daily_source_bytes']-protected and hourly<p['max_per_hour']
+        # Keep part of the existing hourly allowance available to explicit
+        # playback and renders. All grants still count against the hard cap.
+        reserve_hourly=min(p['max_per_hour']-1,max(1,p['max_per_hour']//10))
+        hourly_limit=p['max_per_hour'] if purpose in ('interactive_preview','native_render') else p['max_per_hour']-reserve_hourly
+        return used+maximum<=p['daily_source_bytes']-protected and hourly<hourly_limit
+
+    def background_preview(self,db,maximum,now=None):
+        """Dry-run a proposed background budget; never create or alter a lease."""
+        now=time.time() if now is None else now
+        p=self.read(db)['policy']
+        if type(maximum) is not int or not 8*1024**2<=maximum<=p['max_source_bytes']:
+            raise ValueError('Invalid source estimate')
+        ceiling=p['daily_source_bytes']
+        # Scale the proposed 10/8/2 GiB split down for a smaller configured cap.
+        background_cap=ceiling//2
+        interactive=ceiling*4//10
+        safety=ceiling-background_cap-interactive
+        rows=db.execute("""SELECT created,purpose,
+            CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
+                 WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
+                 WHEN state='unused' THEN 0 WHEN actual>0 THEN actual ELSE reserved END
+            FROM acquisition_leases WHERE created>? ORDER BY created""",(now-86400,)).fetchall()
+        total=sum(r[2] for r in rows)
+        # Unclassified historical work counts against background conservatively.
+        bg=sum(r[2] for r in rows if r[1] not in ('interactive_preview','native_render'))
+        bg_hour=sum(r[2] for r in rows if r[0]>now-3600 and r[1] not in ('interactive_preview','native_render'))
+        hourly_cap=max(p['max_source_bytes'],background_cap//24)
+        reasons=[]
+        if not p['enabled'] or p['paused'] or self.n.maintenance:reasons.append('policy_disabled')
+        if total+maximum>ceiling-interactive-safety:reasons.append('protected_headroom')
+        if bg+maximum>background_cap:reasons.append('background_rolling_limit')
+        if bg_hour+maximum>hourly_cap:reasons.append('background_smoothing')
+        if not self.has_capacity(db,now,purpose='background_materialization',maximum_bytes=maximum):
+            reasons.append('existing_admission')
+        # This is a recheck hint, not a promise of admission at that instant.
+        retry=None
+        if reasons and 'policy_disabled' not in reasons:
+            boundaries=[r[0]+86400 for r in rows if r[0]+86400>now]
+            boundaries.extend(r[0]+3600 for r in rows if r[0]+3600>now)
+            retry=min(boundaries,default=None)
+        return {'dry_run':True,'eligible':not reasons,'reasons':reasons,'estimated_bytes':maximum,
+                'rolling_seconds':86400,'ceiling_bytes':ceiling,'background_cap_bytes':background_cap,
+                'interactive_headroom_bytes':interactive,'safety_bytes':safety,'accounted_bytes':total,
+                'background_accounted_bytes':bg,'background_hour_accounted_bytes':bg_hour,'background_hourly_cap_bytes':hourly_cap,
+                'next_quota_check_at':retry,'reservation_created':False}
 
     def interactive_capacity(self,db,now=None):
         """Bound an explicit preview to remaining quota without spending protected headroom."""
@@ -121,7 +166,7 @@ class AcquisitionPolicy:
         active=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND expires>?",(now,)).fetchone()
         held=db.execute("SELECT count(*),coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='interactive_preview' AND expires>?",(now,)).fetchone()
         retained=db.execute('SELECT coalesce(sum(reserved),0) FROM render_source_buffers').fetchone()[0]+held[1]
-        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose='native_render'").fetchone()[0]
+        retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='retained' AND purpose IN ('native_render','background_materialization')").fetchone()[0]
         retained+=db.execute("SELECT coalesce(sum(reserved),0) FROM acquisition_leases WHERE state='active' AND purpose='native_render' AND expires<=?",(now,)).fetchone()[0]
         used=db.execute("""SELECT coalesce(sum(CASE WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind='unknown') THEN reserved
             WHEN EXISTS (SELECT 1 FROM acquisition_measurements m WHERE m.acquisition=acquisition_leases.id AND m.kind IN ('pre_transfer','partial')) THEN actual
@@ -133,7 +178,10 @@ class AcquisitionPolicy:
         result.update(daily_available_bytes=daily,temporary_available_bytes=temporary,
                       protected_bytes=protected,accounted_bytes=used)
         if active[0]+held[0]>=p['max_concurrent']:return {**result,'reason':'concurrency_limit'}
-        if hourly>=p['max_per_hour']:return {**result,'reason':'hourly_limit'}
+        if hourly>=p['max_per_hour']:
+            row=db.execute("SELECT created FROM acquisition_leases WHERE created>? AND state!='unused' ORDER BY created LIMIT 1 OFFSET ?",
+                           (now-3600,hourly-p['max_per_hour'])).fetchone()
+            return {**result,'reason':'hourly_limit','retry_at':row[0]+3600 if row else None}
         if temporary<8*1024**2:return {**result,'reason':'temporary_budget'}
         if daily<8*1024**2:return {**result,'reason':'daily_budget'}
         # Round down, so the grant can never exceed either remaining budget.
@@ -244,13 +292,24 @@ class AcquisitionPolicy:
         if not source or not 0<source[0]<=p['max_source_seconds']:return None
         if purpose=='interactive_preview' and db.execute("SELECT 1 FROM asset_scopes WHERE asset_id=? AND visibility NOT IN ('personal','commercial_candidate')",(asset,)).fetchone():return None
         if db.execute("SELECT 1 FROM acquisition_leases WHERE owner=? AND asset=? AND revision=? AND (state='active' OR (state='retained' AND (purpose='native_render' OR (purpose='interactive_preview' AND expires>?))))",(owner,asset,revision,now)).fetchone():return None
+        cloud=getattr(getattr(self.n,'durable',None),'cloud',None)
+        if cloud and purpose in ('interactive_preview','native_render') and cloud.yield_to_foreground(db):
+            return None
         if not self.has_capacity(db,now,purpose=purpose,maximum_bytes=maximum):return None
         key=secrets.token_hex(24)
         db.execute("INSERT INTO acquisition_leases(id,owner,asset,revision,purpose,epoch,state,reserved,created,expires) VALUES(?,?,?,?,?,?,'active',?,?,?)",(key,owner,asset,revision,purpose,row['epoch'],maximum,now,now+180))
         return {'id':key,'epoch':row['epoch'],'max_source_bytes':maximum,'unmetered_only':p['unmetered_only'],'expires_in':180,'network_allowed':True}
     def active_in(self,db,owner,key):
         p=self.read(db)
-        row=db.execute("SELECT asset,revision,purpose FROM acquisition_leases WHERE id=? AND owner=? AND epoch=? AND (state='active' OR (state='retained' AND purpose='native_render')) AND expires>?",(key,owner,p['epoch'],time.time())).fetchone()
+        row=db.execute("SELECT asset,revision,purpose FROM acquisition_leases WHERE id=? AND owner=? AND epoch=? AND (state='active' OR (state='retained' AND purpose IN ('native_render','background_materialization'))) AND expires>?",(key,owner,p['epoch'],time.time())).fetchone()
+        if row and row[2]=='background_materialization':
+            cloud=getattr(getattr(self.n,'durable',None),'cloud',None)
+            if not cloud or not cloud.valid(db,owner,key) or self.n.maintenance:return False
+            return bool(db.execute("""SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=?
+                AND json_extract(n.payload,'$.revision')=a.revision
+                AND NOT EXISTS(SELECT 1 FROM asset_scopes s WHERE s.asset_id=a.id
+                  AND s.visibility NOT IN ('personal','commercial_candidate'))""",(row[1],owner,row[0])).fetchone())
         if not row or (not p['policy']['enabled'] and row[2]!='interactive_preview') or p['policy']['paused'] or self.n.maintenance:return False
         if row[2]=='interactive_preview' and db.execute("SELECT 1 FROM asset_scopes WHERE asset_id=? AND visibility NOT IN ('personal','commercial_candidate')",(row[0],)).fetchone():return False
         return bool(db.execute("SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 JOIN media_assets a ON a.id=n.asset_id AND a.revision=? WHERE n.agent_id=? AND n.asset_id=? AND json_extract(n.payload,'$.revision')=a.revision",(row[1],owner,row[0])).fetchone())
@@ -266,15 +325,65 @@ class AcquisitionPolicy:
         # both the acquisition and native encoding deadlines.
         with self.r.db() as db:
             return [row[0] for row in db.execute(
-                "SELECT id FROM acquisition_leases WHERE owner=? AND purpose='native_render' "
-                "AND state IN ('active','retained') AND created<? ORDER BY created LIMIT 20",
+                "SELECT id FROM acquisition_leases WHERE owner=? AND purpose IN ('native_render','background_materialization') "
+                "AND state IN ('active','retained','expired','revoked') AND created<? ORDER BY created LIMIT 20",
                 (owner,time.time()-3600))]
-    def finish(self,owner,key,actual,state='completed',measurement=None):
+    def finish(self,owner,key,actual,state='completed',measurement=None,pilot_observation=None):
         if type(actual) is not int or actual<0 or state not in ('completed','failed','cancelled','unused','active','retained'):raise ValueError('Invalid acquisition receipt')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT reserved,state,actual,purpose FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
-            if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
+            if not row:raise ValueError('Unknown acquisition')
+            if row[3]=='background_materialization':
+                cloud=getattr(getattr(self.n,'durable',None),'cloud',None)
+                if cloud and db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE lease=?",(key,)).fetchone():
+                    try:from . import unknown_pilot_qualification as representative
+                    except ImportError:import unknown_pilot_qualification as representative
+                    if state=="retained" and pilot_observation is not None and pilot_observation.get("outcome")!="acquired":
+                        raise ValueError("Successful source observation required")
+                    if pilot_observation is not None:
+                        representative.observation(db,owner,key,actual,pilot_observation)
+                    elif state=="retained" and representative.enabled(db):
+                        raise ValueError("Representative acquisition observation required")
+                    return cloud.finish_unknown(db,owner,key,actual,state,measurement)
+            if actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
+            if row[3]=='background_materialization':
+                job=db.execute("SELECT expected FROM cloud_materialization_jobs WHERE lease=? AND owner=?",(key,owner)).fetchone()
+                if not job:raise ValueError('Unknown background acquisition')
+                if row[1] in ('completed','failed','cancelled','unused'):
+                    return {'recorded':False,'state':row[1]}
+                if state=='retained':
+                    if actual!=job[0] or not self.active_in(db,owner,key):raise ValueError('Background source identity or grant changed')
+                    db.execute("UPDATE acquisition_leases SET actual=?,state='retained',expires=? WHERE id=?",
+                               (actual,time.time()+900,key))
+                elif state=='completed':
+                    if row[1]!='retained' or actual!=job[0] or row[2]!=actual:
+                        raise ValueError('Background completion requires a verified source receipt')
+                    db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=?",(key,))
+                elif state in ('failed','cancelled'):
+                    # A failed or interrupted transfer may have consumed the full reservation.
+                    db.execute("INSERT OR REPLACE INTO acquisition_measurements VALUES(?,'unknown',?,?)",
+                               (key,min(actual,row[0]),time.time()))
+                    db.execute("UPDATE acquisition_leases SET actual=0,state=? WHERE id=?",(state,key))
+                    job_state=db.execute("SELECT state FROM cloud_materialization_jobs WHERE lease=?",(key,)).fetchone()[0]
+                    if job_state=='preempting':
+                        db.execute("UPDATE cloud_materialization_jobs SET state='deferred',updated=? WHERE lease=?",(time.time(),key))
+                    elif job_state in ('claimed','staged'):
+                        db.execute("UPDATE cloud_materialization_jobs SET state='failed',updated=? WHERE lease=?",(time.time(),key))
+                        db.execute("UPDATE cloud_materialization_control SET enabled=0 WHERE id=1")
+                else:raise ValueError('Invalid background receipt')
+                return {'recorded':True}
+            if row[3]=='interactive_preview' and state=='unused' and measurement!='pre_transfer':
+                raise ValueError('Unused preview requires confirmed pre-transfer measurement')
+            # A cancellation revokes authority immediately, but its native receipt
+            # may arrive after the lease was retained or expired. Accept only
+            # terminal measurements; never restore an active lease.
+            late_interactive=(row[3]=='interactive_preview' and row[1] in ('retained','expired','failed','cancelled')
+                and measurement is not None and state in ('failed','cancelled','unused'))
+            if late_interactive:
+                prior=db.execute('SELECT kind,observed FROM acquisition_measurements WHERE acquisition=?',(key,)).fetchone()
+                if prior:
+                    return {'recorded':tuple(prior)==(measurement,actual),'state':row[1]}
             if measurement is not None:
                 if measurement not in ('pre_transfer','partial','unknown') or state not in ('failed','cancelled','unused'):
                     raise ValueError('Invalid acquisition measurement')
@@ -282,7 +391,7 @@ class AcquisitionPolicy:
                     raise ValueError('Unused requires confirmed pre-transfer measurement')
                 if measurement=='pre_transfer' and (actual!=0 or row[2]!=0):
                     raise ValueError('Pre-transfer receipt conflicts with observed bytes')
-                if row[1]=='active' or (row[1]=='retained' and row[3]=='native_render'):
+                if row[1]=='active' or (row[1]=='retained' and row[3]=='native_render') or late_interactive:
                     db.execute('INSERT OR IGNORE INTO acquisition_measurements VALUES(?,?,?,?)',
                                (key,measurement,actual,time.time()))
             if row[3]=='native_render' and state in ('completed','failed','cancelled','unused'):
@@ -303,7 +412,7 @@ class AcquisitionPolicy:
             if row[1]=='active' and state=='retained':
                 db.execute("UPDATE acquisition_leases SET actual=?,state='retained',expires=? WHERE id=?",
                            (max(actual,row[2]),time.time()+600,key))
-            elif row[1]=='active' or (row[1]=='retained' and row[3]=='native_render' and state in ('completed','failed','cancelled')):
+            elif row[1]=='active' or late_interactive or (row[1]=='retained' and row[3]=='native_render' and state in ('completed','failed','cancelled')):
                 db.execute('UPDATE acquisition_leases SET actual=?,state=? WHERE id=?',(max(actual,row[2]),state,key))
         return {'recorded':True}
     def shared_windows(self,owner,parent_key,*,reserve=False):
@@ -459,6 +568,7 @@ class Receipt(BaseModel):
     actual_bytes:int=Field(ge=0)
     state:str='completed'
     measurement:Literal['pre_transfer','partial','unknown']|None=None
+    pilot_observation:dict|None=None
 
 class Control(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
@@ -472,6 +582,12 @@ def install(app,native,require_auth):
         except ValueError as e:raise HTTPException(409,str(e))
     @app.get('/api/media/acquisition/policy')
     def policy(req:Request):require_auth(req);return response(broker.status)
+    @app.get('/api/media/acquisition/background-preview')
+    def background_preview(req:Request,maximum_bytes:int):
+        require_auth(req)
+        def preview():
+            with native.r.db() as db:return broker.background_preview(db,maximum_bytes)
+        return response(preview)
     @app.post('/api/media/acquisition/policy')
     def update(req:Request,b:Update):require_auth(req);return response(lambda:broker.configure(b))
     @app.get('/api/media/agent/acquisition/policy')
@@ -499,4 +615,4 @@ def install(app,native,require_auth):
     @app.post('/api/media/agent/acquisition/{key}/active')
     def active(req:Request,key:str):return {'active':broker.active(native.authenticate(req),key)}
     @app.post('/api/media/agent/acquisition/{key}/receipt')
-    def receipt(req:Request,key:str,b:Receipt):return response(lambda:broker.finish(native.authenticate(req),key,b.actual_bytes,b.state,b.measurement))
+    def receipt(req:Request,key:str,b:Receipt):return response(lambda:broker.finish(native.authenticate(req),key,b.actual_bytes,b.state,b.measurement,b.pilot_observation))

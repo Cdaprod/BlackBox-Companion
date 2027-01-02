@@ -100,7 +100,10 @@ def surface(media, request):
             if path == '/api/assets':
                 return r.fulfill(json={'assets': [asset], 'sources': []})
             if path == '/api/media/library/index':
-                return r.fulfill(json={'items': [asset], 'total': 1})
+                from urllib.parse import parse_qs
+                query = parse_qs(urlsplit(r.request.url).query).get('query', [''])[0]
+                rows = [asset] if not query or query.lower() in asset['filename'].lower() else []
+                return r.fulfill(json={'items': rows, 'total': len(rows)})
             if path == '/api/media/card-context':
                 return r.fulfill(json={'assets': [asset]})
             if path == '/api/media/search':
@@ -112,6 +115,9 @@ def surface(media, request):
                                      value=name)) for i, name, score in
                     [(ASSET, 'Workshop footage', 2), ('d'*64, 'Workshop detail', 1)]] if 'woodworking' in term else []
                 return r.fulfill(json={'matches': matches})
+            if path.startswith('/api/media/library/thumbnail/'):
+                return r.fulfill(body=base64.b64decode(poster), content_type='image/jpeg',
+                                 headers={'X-Thumbnail-State':'ready'})
             if path.endswith('/thumbnail'):
                 return r.fulfill(json={'state': 'ready', 'jpeg': poster, 'quality': 'full', 'width': 320, 'height': 180})
             if path == '/api/media/browser-previews':
@@ -146,12 +152,88 @@ def surface(media, request):
         browser.close()
 
 
+@pytest.mark.parametrize('width', [390, 1440])
+def test_stock_review_saves_single_interval_without_composition(surface, width):
+    page, requests, errors = surface
+    page.set_viewport_size({'width': width, 'height': 844})
+    saved = []
+    def clips(route):
+        if route.request.method != 'POST':
+            return route.fulfill(json={'clips': [{**c, 'clip_id': 'e'*64} for c in saved]})
+        saved.append(route.request.post_data_json)
+        return route.fulfill(json={**saved[-1], 'clip_id': 'e'*64})
+    page.route('**/api/media/clips*', clips)
+    page.get_by_role('button', name='Monetize footage').click()
+    page.get_by_role('button', name='Open Workshop footage', exact=True).click()
+    page.get_by_role('button', name='Media actions').click()
+    menu = page.locator('.mf-preview-menu:popover-open')
+    item = menu.get_by_role('button', name='Save as stock candidate')
+    assert item.bounding_box()['height'] <= 70
+    item.click()
+    expect(page.get_by_role('button', name='Save stock candidate')).to_be_visible()
+    if width == 390 and os.getenv('STOCK_REVIEW_SCREENSHOT_DIR'):
+        folder = Path(os.environ['STOCK_REVIEW_SCREENSHOT_DIR'])
+        folder.mkdir(parents=True, exist_ok=True)
+        page.screenshot(path=str(folder/'stock-review-mobile.png'))
+    page.get_by_label('Stock batch name (optional)').fill('Landscape batch')
+    page.get_by_text('Precise times', exact=True).click()
+    page.get_by_label('In (seconds)').fill('1')
+    page.get_by_label('Out (seconds)').fill('3')
+    page.get_by_role('button', name='Save stock candidate').click()
+    expect(page.get_by_role('status').filter(has_text='Stock candidate saved')).to_be_visible()
+    assert len(saved)==1 and saved[0]['purpose']=='stock_candidate'
+    assert saved[0]['stock_batch']=='Landscape batch'
+    assert saved[0]['start']==1 and saved[0]['end']==3
+    assert not any(method=='POST' and path=='/api/media/compositions' for method,path in requests)
+    expect(page.get_by_role('button', name='Save stock candidate')).to_be_disabled()
+    navigate(page, 'Projects')
+    expect(page.get_by_role('heading', name='Stock candidates')).to_be_visible()
+    expect(page.get_by_role('button', name='Review stock candidate')).to_be_visible()
+    page.get_by_role('button', name='Review stock candidate').click()
+    expect(page.get_by_label('Stock batch name (optional)')).to_have_value('Landscape batch')
+    expect(page.get_by_role('button', name='Save stock candidate')).to_be_disabled()
+    navigate(page, 'Library')
+    page.get_by_role('button', name='Stock candidates').click()
+    expect(page.get_by_role('heading', name='Stock candidates')).to_be_visible()
+    assert not errors
+
+
+def test_stock_batch_reviews_each_source_independently(surface):
+    page, requests, errors = surface
+    saved = []
+    assets = [dict(asset_id=key, revision=REV, filename=name, source='apple_photos',
+                   media_type='video', duration=4, context={'description': name})
+              for key, name in [(ASSET, 'Workshop footage'), ('d'*64, 'Other angle')]]
+    page.route('**/api/media/library/index?*', lambda r: r.fulfill(json={'items': assets, 'total': 2}))
+    def clips(route):
+        if route.request.method == 'POST':
+            saved.append(route.request.post_data_json)
+            return route.fulfill(json={'clip_id': f'{len(saved):064x}', **saved[-1]})
+        return route.fulfill(json={'clips': saved})
+    page.route('**/api/media/clips', clips)
+    page.get_by_role('button', name='Monetize footage').click()
+    for name in ('Workshop footage', 'Other angle'):
+        page.get_by_role('button', name='Open '+name, exact=True).click()
+        preview_action(page, 'Select for stock batch')
+    page.get_by_role('button', name='Review as stock batch').click()
+    page.get_by_label('Stock batch name (optional)').fill('Two views')
+    page.get_by_role('button', name='Save stock candidate').click()
+    expect(page.get_by_text('Stock candidate saved in Projects and Library.', exact=False)).to_be_visible()
+    page.get_by_role('button', name='Next', exact=True).click()
+    page.get_by_role('button', name='Save stock candidate').click()
+    assert len(saved)==2 and len({x['asset_id'] for x in saved})==2
+    assert all(x['purpose']=='stock_candidate' and x['stock_batch']=='Two views' for x in saved)
+    assert not any(method=='POST' and path=='/api/media/compositions' for method,path in requests)
+    assert not errors
+
+
 def test_media_first_responsive_and_legacy_navigation(surface):
     page, requests, errors = surface
     for width in (320, 390, 430, 768, 1440):
         page.set_viewport_size({'width': width, 'height': 900})
         page.get_by_role('button', name='Create a production').click()
-        expect(page.get_by_role('heading', name='Discover footage')).to_be_visible()
+        expect(page.get_by_role('heading', name='Assets', exact=True)).to_be_visible()
+        expect(page.get_by_text('Open a recording to review an interval and add it to a project.')).to_be_visible()
         expect(page.get_by_role('button', name='Open Workshop footage', exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         navigate(page, 'Home')
@@ -351,7 +433,7 @@ def test_library_curated_references_recall_without_writes(surface):
     expect(page.locator('.mf-tile')).to_have_count(1)
     page.get_by_role('button', name='Collection shelf').click()
     expect(page.get_by_role('heading', name='Collection shelf')).to_be_visible()
-    assert not any(method != 'GET' and path != '/api/media/library/atlas' for method, path in requests)
+    assert not any(method not in ('GET','HEAD') and path != '/api/media/library/atlas' for method, path in requests)
     assert not errors
 
 
@@ -390,8 +472,8 @@ def test_library_and_validated_compilation_share_asset_surfaces(surface, media):
     page.locator('.mf-tile[data-preview=true] video').evaluate('(v) => {window.sequenceVideo = v}')
     page.get_by_role('button', name='Close preview').click()
     expect(page.locator('#mf-content video')).to_have_count(0)
-    assert not any(method == 'POST' and ('render' in path or 'browser-previews' in path)
-                   for method, path in requests)
+    assert [(method, path) for method, path in requests
+            if method == 'POST' and ('render' in path or 'browser-previews' in path)] == []
     assert not errors
 
 
@@ -462,7 +544,7 @@ def test_compilation_does_not_approve_cloud_retrieval(surface):
     page.route('**/api/media/browser-previews', cloud)
     navigate(page, 'Projects')
     preview_production(page, 'Cloud cut')
-    expect(page.get_by_text('Clip 1 unavailable · iCloud retrieval not approved')).to_be_visible()
+    expect(page.get_by_text('Clip 1 unavailable · This video needs preparation before it can play.')).to_be_visible()
     assert not any('/allow-network' in path or '/renders' in path for _, path in requests)
     assert not errors
 
@@ -598,10 +680,12 @@ def test_semantic_retrieval_diversity_and_ranked_browse(surface):
         route.fulfill(json={'matches': [dict(asset_id=i, revision=REV, filename=f'{i[0]}.mov',
             provider='apple_photos', duration=4, score=2-n/10, node_id=i,
             signals={'semantic': .65}, observation=dict(predicate='sampled_video_description',
-                coverage='sampled_frames', value='A rotating cutting tool removes material from a hardwood blank'))
+                coverage='sampled_frames', value=('An electronic circuit board' if i in ('e'*64,'f'*64)
+                else 'A woodworking cutting tool removes material from a hardwood blank')))
             for n, i in enumerate(ids)]})
 
     page.route('**/api/media/search?**', search)
+    page.evaluate('window.endMediaFirstSession()')
     navigate(page, 'Assets')
     workshop = page.locator('[data-kind="rail:workshop"]')
     expect(workshop.locator('.mf-tile')).to_have_count(2)
@@ -614,6 +698,7 @@ def test_semantic_retrieval_diversity_and_ranked_browse(surface):
     dialog.get_by_role('button', name='Close inspection').click()
     page.get_by_role('button', name='Close preview').click()
     expect(page.locator('[data-kind="rail:nature"]')).to_be_hidden()
+    page.locator('[data-kind="rail:engineering"]').evaluate('(n) => {n.scrollIntoView();return n.loadRail()}')
     expect(page.locator('[data-kind="rail:engineering"] .mf-tile')).to_have_count(2)
     workshop.get_by_role('button', name='Browse ranked matches ›').click()
     expect(page.get_by_text('2 ranked matches on this page · search limited to 50 hits')).to_be_visible()
@@ -628,7 +713,7 @@ def test_rail_automatically_windows_and_restores(surface):
         route.fulfill(json={'matches': [dict(asset_id=f'{n+1:064x}', revision=REV,
             filename=f'Clip {n}.mov', provider='apple_photos', duration=4, score=50-n,
             node_id=f'{n:064x}', signals={'semantic': .5}, observation=dict(
-                predicate='sampled_video_description', coverage='sampled_frames', value='A cutting tool'))
+                predicate='sampled_video_description', coverage='sampled_frames', value='A woodworking cutting tool'))
             for n in range(50)]})
     page.route('**/api/media/search?**', search)
     navigate(page, 'Assets')
@@ -666,13 +751,15 @@ def test_assets_restore_vertical_rail_anchor_after_navigation(surface):
                  duration=4, score=20-n, signals={'semantic': .5},
                  observation=dict(predicate='spoken_text' if category == 4 else
                                   'sampled_video_description', coverage='sampled_frames',
-                                  value='A detailed explanation of the process in the workshop.'))
-            for n in range(8)]})
+                 value={1:'A woodworking workshop',2:'A mountain landscape',3:'A circuit board with wiring',
+                        4:'A spoken explanation of the process'}.get(category,'')))
+            for n in range(8)] if category else []})
 
     page.route('**/api/media/search?**', search)
+    page.evaluate('window.endMediaFirstSession()')
     navigate(page, 'Assets')
     rail = page.locator('[data-kind="rail:engineering"]')
-    rail.scroll_into_view_if_needed()
+    rail.evaluate('(n) => {n.scrollIntoView();return n.loadRail()}')
     expect(rail.locator('.mf-tile')).to_have_count(8)
     rail.evaluate('(n) => window.scrollBy(0, n.getBoundingClientRect().top - 120)')
     top = rail.evaluate('(n) => n.getBoundingClientRect().top')
@@ -690,13 +777,15 @@ def test_assets_restore_scroll_after_legacy_manager(surface):
     def search(route):
         from urllib.parse import parse_qs
         query = parse_qs(urlsplit(route.request.url).query)['query'][0]
-        group = sum(map(ord, query))
+        concept = ('A woodworking workshop' if query.startswith('woodworking') else
+                   'A mountain landscape' if query.startswith('natural landscapes') else
+                   'A circuit board with wiring' if query.startswith('electronic') else '')
         route.fulfill(json={'matches': [
-            dict(asset_id=f'{group*100+n:064x}', revision=REV, filename=f'Clip {n}',
+            dict(asset_id=f'{sum(map(ord, query))*100+n:064x}', revision=REV, filename=f'Clip {n}',
                  provider='apple_photos', duration=4, score=20-n, signals={'semantic': .5},
                  observation=dict(predicate='sampled_video_description', coverage='sampled_frames',
-                                  value='A detailed description of the process.'))
-            for n in range(8)]})
+                                  value=concept))
+            for n in range(8)] if concept else []})
     page.route('**/api/media/search?**', search)
     navigate(page, 'Assets')
     scroll = page.locator('.mf-workspace-scroll')
@@ -705,7 +794,7 @@ def test_assets_restore_scroll_after_legacy_manager(surface):
     before = scroll.evaluate('(n) => n.scrollTop')
     assert before > 0
     page.get_by_label('Open workspace menu').click()
-    page.get_by_role('button', name='Legacy asset tools').click()
+    page.get_by_role('button', name='Source library manager').click()
     page.locator('[data-view="media-first"]').evaluate('(b) => b.click()')
     page.wait_for_function('top => Math.abs(document.querySelector(".mf-workspace-scroll").scrollTop-top)<3', arg=before)
     assert not errors
@@ -879,12 +968,13 @@ def test_inline_play_review_keep_and_compose(surface):
     assert not errors
 
 
-def test_selected_inline_play_approves_only_its_cloud_preview(surface, media):
+def test_selected_inline_play_offers_preparation_without_cloud_retrieval(surface, media):
     page, requests, errors = surface
     video, _ = media
-    opened, approved = {}, []
+    opened, approved, attempts = {}, [], []
     def prepare(route):
         body = route.request.post_data_json
+        attempts.append(body)
         opened.update(body)
         route.fulfill(json=dict(**body, session_id=SESSION, state='network_required',
             network_allowed=False, policy_managed=False, original_export=False))
@@ -901,10 +991,16 @@ def test_selected_inline_play_approves_only_its_cloud_preview(surface, media):
     navigate(page, 'Assets')
     card = page.locator('[data-rail="rail:workshop"] .mf-media').first
     expect(card.locator('.media-visual img')).to_be_visible()
-    assert not opened
+    # Viewport speculation may probe an existing cache. It must never
+    # request network access or acquire a source before explicit intent.
+    assert all(a.get('cache_only') is True for a in attempts)
+    assert not approved
     card.locator('.media-visual').click()
-    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
-    assert approved == [ASSET]
+    active = page.locator('.mf-tile[data-preview=true]')
+    active.get_by_role('button', name='Media actions').click()
+    expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare for playback')).to_be_visible()
+    assert not approved
+    assert all(a.get('asset_id') == ASSET for a in attempts if not a.get('cache_only'))
     assert not errors
 
 
@@ -934,26 +1030,28 @@ def test_selection_survives_paging_and_review(surface):
     page, requests, errors = surface
     assets = [dict(asset_id=f'{i:064x}', revision=REV, filename=f'Clip {i}.mov',
                    source='apple_photos', media_type='video', duration=4,
-                   context={'description': f'Clip {i}'}) for i in range(13)]
+                   context={'description': f'Clip {i}'}) for i in range(30)]
 
     def catalog(route):
         from urllib.parse import parse_qs
         offset = int(parse_qs(urlsplit(route.request.url).query).get('offset', ['0'])[0])
-        route.fulfill(json={'assets': assets[offset:offset + 50], 'items': assets[offset:offset + 12], 'total': len(assets), 'sources': []})
+        from urllib.parse import parse_qs
+        limit = int(parse_qs(urlsplit(route.request.url).query).get('limit', ['24'])[0])
+        route.fulfill(json={'assets': assets[offset:offset + limit], 'items': assets[offset:offset + limit], 'total': len(assets), 'sources': []})
 
     page.route('**/api/assets?**', catalog)
     page.route('**/api/media/library/index?**', catalog)
     page.get_by_role('button', name='Create a production').click()
     select_asset(page, 'Clip 0')
-    page.locator('.mf-discovery-pages .mf-workspace-sentinel').scroll_into_view_if_needed()
+    page.locator('.mf-assets-grid-pages .mf-workspace-sentinel').evaluate('(n) => n.scrollIntoView()')
     page.get_by_role('button', name='Open Clip 12').wait_for()
-    select_asset(page, 'Clip 12')
+    select_asset(page, 'Clip 24')
     page.get_by_role('button', name='Review selected footage').click()
     expect(page.get_by_role('heading', name='Clip 0', exact=True)).to_be_visible()
     page.get_by_text('Precise times', exact=True).click()
     page.get_by_role('spinbutton', name='In (seconds)').fill('0.75')
     page.get_by_role('button', name='Next', exact=True).click()
-    expect(page.get_by_role('heading', name='Clip 12', exact=True)).to_be_visible()
+    expect(page.get_by_role('heading', name='Clip 24', exact=True)).to_be_visible()
     page.get_by_role('button', name='Previous', exact=True).click()
     page.get_by_text('Precise times', exact=True).click()
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('0.75')
@@ -1105,10 +1203,10 @@ def test_discovery_filter_uses_existing_search_contract(surface):
         route.fulfill(json={'matches': []})
     page.route('**/api/media/search?*', search)
     page.get_by_role('button', name='Create a production').click()
-    page.get_by_label('Search footage').fill('forest')
-    page.get_by_label('Search filters').click()
+    page.locator('#view-media-first .mf-search input').fill('forest')
+    page.locator('#view-media-first').get_by_label('Search filters').click()
     page.locator('#view-media-first').get_by_label('Search orientation').select_option('portrait')
-    expect(page.get_by_text('No matching footage.', exact=False)).to_be_visible()
+    expect(page.get_by_text('No matching current assets in this context.', exact=False)).to_be_visible()
     from urllib.parse import parse_qs
     assert parse_qs(urlsplit(searches[-1]).query)['orientation'] == ['portrait']
     assert not any('allow-network' in path for _, path in requests)
@@ -1175,8 +1273,8 @@ def test_poster_selection_and_kept_category(surface):
     page.route('**/api/media/card-context?*', lambda r: r.fulfill(json={'assets': [
         dict(asset_id=ASSET, revision=REV, filename='Workshop.mov', media_type='video',
              source='apple_photos', duration=4, context={'description': 'Workshop footage'})]}))
-    page.get_by_role('button', name='Kept intervals', exact=True).click()
-    expect(page.get_by_text('1 saved interval', exact=False)).to_be_visible()
+    page.get_by_role('button', name='Kept', exact=True).click()
+    expect(page.get_by_role('button', name='Open Workshop footage', exact=True)).to_be_visible()
     review_asset(page, 'Workshop footage')
     page.get_by_text('Precise times', exact=True).click()
     expect(page.get_by_role('spinbutton', name='In (seconds)')).to_have_value('0.5')
@@ -1457,4 +1555,53 @@ def test_shared_workspace_scroll_and_opaque_revision_artwork(surface, media):
     assert page.evaluate('window.scrollY') == 0
     for node, box in zip((header, nav, toolbar), before):
         assert abs(node.bounding_box()['y'] - box['y']) < 2
+    assert not errors
+
+def test_home_renders_while_semantic_context_is_pending(surface):
+    page, _, errors = surface
+    held = []
+    asset = dict(asset_id=ASSET, revision=REV, filename='Workshop.mov',
+                 source='apple_photos', media_type='video', duration=4)
+    page.route('**/api/media/library/index?**',
+               lambda r: r.fulfill(json={'items': [asset], 'total': 1}))
+    page.route('**/api/media/card-context?**', lambda r: held.append(r))
+    page.reload()
+    page.get_by_role('button', name='Open media library').click()
+    with page.expect_request('**/api/media/card-context?**'):
+        page.locator('[data-view="media-first"]').click()
+    expect(page.get_by_text('Featured footage', exact=True)).to_be_visible()
+    assert held
+    for route in held:
+        route.fulfill(json={'assets': [{**asset, 'context': {'description': 'Workshop footage'}}]})
+    expect(page.get_by_text('Workshop footage', exact=True).first).to_be_visible()
+    assert not errors
+
+def test_assets_search_and_multiselect_across_source_types(surface):
+    page, requests, errors = surface
+    from urllib.parse import parse_qs
+    phone_id='b'*64
+    phone=dict(asset_id=phone_id, revision=REV, filename='Workshop phone.mov',
+               source='apple_photos', media_type='video', duration=4,
+               context={'description':'Workshop phone'})
+    desktop=dict(asset_id='d'*64, revision=REV, filename='Workshop desktop.mov',
+                 source='desktop_files', media_type='video', duration=4,
+                 context={'description':'Workshop desktop'})
+    page.route('**/api/media/search?**', lambda r:r.fulfill(json={'matches':[
+        dict(asset_id=phone_id,revision=REV,filename=phone['filename'],provider='apple_photos',
+             duration=4,observation={'value':'Workshop phone'})]}))
+    def catalog(route):
+        params=parse_qs(urlsplit(route.request.url).query)
+        if params.get('query'):
+            assert params.get('exclude')==[phone_id]
+            return route.fulfill(json={'items':[desktop],'total':1})
+        return route.fulfill(json={'items':[phone,desktop],'total':2})
+    page.route('**/api/media/library/index?**',catalog)
+    page.route('**/api/media/card-context?**',lambda r:r.fulfill(json={'assets':[phone,desktop]}))
+    navigate(page,'Assets')
+    search=page.locator('#mf-workspace-toolbar').get_by_label('Search assets')
+    search.fill('Workshop');search.press('Enter')
+    for title in ('Workshop phone','Workshop desktop'):
+        select_asset(page,title)
+    expect(page.get_by_text('2 selected')).to_be_visible()
+    assert not any('allow-network' in path for _,path in requests)
     assert not errors

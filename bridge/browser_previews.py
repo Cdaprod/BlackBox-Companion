@@ -1,6 +1,9 @@
 """Explicit-open temporary previews; network retrieval only after scoped owner approval."""
+import asyncio
 import base64
+import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -17,7 +20,11 @@ from fastapi.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 try:
-    from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, PROXY_WINDOW
+    from .desktop_representations import DesktopRepresentation
+except ImportError:
+    from desktop_representations import DesktopRepresentation
+try:
+    from .media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, fragment_key, PROXY_WINDOW
 except ImportError:
     from media_representations import PreviewCache, ProxyEncoder, ProxyFailure, representation_key, PROXY_WINDOW
 
@@ -100,6 +107,7 @@ class Session:
     interactive:bool=False
     web_approval:bool=False
     native_client:bool=False
+    from_cached_source:bool=False
     max_bytes:int=MAX_BYTES
     next_policy_attempt:float=0
     phase:str="resolving_source"
@@ -108,6 +116,10 @@ class Session:
     source_bytes:int=0
     preview_size:int=0
     profile:str|None=None
+    durable_path:object=None
+    full_durable:bool=False
+    wait_full:bool=False
+    fragmented:bool=False
     file_stamp:str|None=None
     file_path:object=None
     cache_key:tuple|None=None
@@ -127,13 +139,16 @@ class BrowserPreviews:
         self.workers={}
         self.probes={}
         self.observations=OrderedDict()
-        self.cache=PreviewCache()
+        # Only derived proxies are persisted, within the existing 64 MiB budget.
+        self.cache=PreviewCache(ttl=86400,directory=self.r.inventory.path.parent/'playback-proxies-v1')
         self.encoder=ProxyEncoder()
+        self.indexed_preview_slot=threading.BoundedSemaphore(1)
         self.file_probes=threading.BoundedSemaphore(2)
         self.file_resolutions=OrderedDict()
         self.resolving_files={}
         self.resolution_slots=threading.BoundedSemaphore(2)
         self.flights={}
+        self.durable=None
     def observe(self,asset,revision,state):
         if state not in ('local','cloud','unknown','unavailable'):return
         with self.lock:
@@ -145,17 +160,49 @@ class BrowserPreviews:
             row=self.observations.get((asset,revision))
             source=row[0] if row and time.time()-row[1]<(30 if row[0]=='unavailable' else 300) else 'unknown'
             with self.cache.lock:
-                ready=any(len(k)==6 and k[:3]==(asset,revision,float(start)) and k[4]=='standard'
-                          and not e.get('invalid') and e['until']>self.cache.clock()
-                          for k,e in self.cache.entries.items())
+                windows=[(k,e) for k,e in self.cache.entries.items()
+                         if len(k)==6 and k[:3]==(asset,revision,float(start)) and k[4]=='standard'
+                         and not e.get('invalid') and e['until']>self.cache.clock()]
+                ready=bool(windows)
+                best=max(windows,key=lambda pair:pair[0][3],default=None)
+                window=({'start':best[0][2],'end':best[0][3],'source_duration':best[1]['duration'],
+                         'complete_source':best[0][2]==0 and best[0][3]>=best[1]['duration']}
+                        if best else None)
             preparing=any(s.asset_id==asset and s.revision==revision and s.start==start
                           and s.profile=='standard' and s.state not in ('ready','unavailable')
                           for s in self.sessions.values())
-            preview='server_cached' if ready else 'generating' if preparing else 'uncached'
-            state=('proxy_ready' if ready else 'preparing' if preparing else
+            durable=self.durable.lookup(asset,revision) if self.durable else None
+            if durable:
+                window={'start':0,'end':durable[1]['source_duration'],
+                        'source_duration':durable[1]['source_duration'],'complete_source':True}
+            preview='durable' if durable else 'server_cached' if ready else 'generating' if preparing else 'uncached'
+            state=('proxy_ready' if durable or ready else 'preparing' if preparing else
                    {'local':'local_source','cloud':'icloud_required','unavailable':'temporarily_unavailable'}.get(source,'unknown'))
+            # Lightweight catalog information only: never probe PhotoKit here.
+            representation=None
+            if durable:
+                meta=durable[1]
+                representation={'id':meta.get('digest'),'revision':meta.get('encoder'),
+                    'profile':meta.get('profile'),'container':'mp4','codec':'h264',
+                    'duration_ms':round(meta['source_duration']*1000),'bytes':meta.get('size'),
+                    'complete':True}
+                if isinstance(durable[0],DesktopRepresentation):
+                    representation['location']='desktop'
+                    representation['transport_availability']='unverified'
+            elif best:
+                key,entry=best
+                representation={'id':hashlib.sha256(json.dumps(key,separators=(',',':')).encode()).hexdigest(),
+                    'revision':key[5],'profile':key[4],'container':'mp4','codec':'h264',
+                    'duration_ms':round((key[3]-key[2])*1000),'bytes':entry['size'],
+                    'complete':window['complete_source']}
+            readiness={'schema_version':1,'asset_id':asset,'source_revision':revision,
+                'source_availability':source,'artwork':'unknown',
+                'playback':'UNKNOWN' if representation and representation.get('location')=='desktop' else
+                           'FULL_READY' if representation and representation['complete'] else
+                           'PREVIEW_READY' if representation else 'PREPARING' if preparing else 'UNKNOWN',
+                'representation':representation,'startup_bytes':None,'estimated_startup_ms':None}
             return {'source':source,'observed_at':row[1] if row and source!='unknown' else None,
-                    'preview':preview,'playback_state':state}
+                    'preview':preview,'playback_state':state,'cached_window':window,'readiness':readiness}
     def remove(self,key):
         with self.lock:
             s=self.sessions.pop(key,None)
@@ -170,7 +217,7 @@ class BrowserPreviews:
                     try:
                         if s.interactive and s.state!='ready':
                             self.native.acquisition.cancel_interactive(s.agent,s.acquisition['id'])
-                        else:self.native.acquisition.finish(s.agent,s.acquisition['id'],len(s.data),'completed' if s.state=='ready' else 'failed')
+                        else:self.native.acquisition.finish(s.agent,s.acquisition['id'],0,'completed' if s.state=='ready' else 'failed')
                     except ValueError:pass
                 s.data.clear()
                 if s.timer:s.timer.cancel()
@@ -212,10 +259,70 @@ class BrowserPreviews:
     def get(self,key,agent=None):
         s=self.sessions.get(key)
         if not s or (agent is not None and s.agent!=agent):raise HTTPException(404,'Preview unavailable')
-        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id)
+        if s.durable_path and (not self.durable or not self.durable.lookup(s.asset_id,s.revision)):
+            self.remove(key);raise HTTPException(410,'Durable representation unavailable')
+        valid_source=self.file_current(s) if s.file_path is not None else self.source(s.asset_id,s.revision,s.agent,s.local_id,online=not (s.cache_key or s.from_cached_source or s.state in ('waiting_indexed','waiting_shared')))
         if (s.interactive and not s.web_approval and not self.native.retrieval.can_access(s.asset_id,'personal_mcp')) or (s.acquisition and s.state!='unavailable' and not self.native.acquisition.active(s.agent,s.acquisition['id'])) or time.monotonic()>=s.expiry or not valid_source:
             self.remove(key);raise HTTPException(410,'Preview expired or source changed')
+        with self.lock:
+            if s.state=='waiting_indexed':
+                self.resume_indexed(s)
+            elif s.state=='waiting_shared':
+                hit=self.cache.acquire(s.flight_key) if s.flight_key else None
+                if hit:
+                    s.cache_key=s.flight_key;s.flight_key=None;s.ready_size=hit[0]
+                    s.state=s.phase='ready';s.phase_times['cache_hit_ms']=0
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                elif s.flight_key not in self.flights:
+                    s.flight_key=None;s.state=s.phase='unavailable';s.failure_reason='cancelled'
         return s
+
+    def cached_indexed_prefix(self,s):
+        """Read a bounded, already published prefix; never acquire the original."""
+        end=min(s.duration,PROXY_WINDOW)
+        if not s.profile or not 0<=s.start<s.end<=end:return None
+        key=representation_key(s.asset_id,s.revision,0,end,s.profile)
+        hit=self.cache.acquire(key)
+        if not hit:return None
+        try:return self.cache.read_range(key,0,hit[0])[0]
+        finally:self.cache.release(key)
+
+    def active_indexed(self,s):
+        if s.profile!='standard' or not 0<=s.start<s.end<=min(s.duration,PROXY_WINDOW):return False
+        service=getattr(self.native,'acquisition',None)
+        if not service:return False
+        with self.r.db() as db:
+            row=db.execute("""SELECT l.id FROM acquisition_leases l
+                JOIN native_jobs j ON j.agent_id=l.owner AND json_extract(j.payload,'$.acquisition.id')=l.id
+                JOIN media_analysis m ON m.key=j.key AND m.asset_id=l.asset AND m.revision=l.revision
+                WHERE l.owner=? AND l.asset=? AND l.revision=? AND l.purpose='visual'
+                AND l.state='active' AND l.expires>? AND m.state IN ('sampling','running','completed')
+                AND json_extract(j.payload,'$.purpose')='perception' LIMIT 1""",
+                (s.agent,s.asset_id,s.revision,time.time())).fetchone()
+            return bool(row and service.active_in(db,s.agent,row[0]))
+
+    def resume_indexed(self,s):
+        # A pending indexing acquisition can publish a proxy without a second
+        # download. Polling never grants a new acquisition while it is active.
+        ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
+        hit=self.cache.acquire(ck)
+        if hit:
+            if self.flights.get(ck)==s.key:self.flights.pop(ck,None)
+            s.flight_key=None;s.cache_key=ck;s.ready_size=hit[0]
+            s.state=s.phase='ready'
+            s.phase_times['cache_hit_ms']=0
+            s.phase_times['source_acquisition_avoided_ms']=0
+            return
+        raw=self.cached_indexed_prefix(s)
+        if raw:
+            s.from_cached_source=True;s.state='preparing_proxy';s.phase='preparing_preview'
+            s.phase_times['source_acquisition_avoided_ms']=0
+            threading.Thread(target=self.prepare_proxy,args=(s.key,raw),
+                             kwargs={'raw_start':s.start},daemon=True).start()
+            return
+        if self.active_indexed(s):return
+        s.state='network_required';s.phase='resolving_source'
+        if s.policy_managed and not s.web_approval:self.admit_policy(s)
 
     def file_current(self,s):
         try:
@@ -366,7 +473,8 @@ class BrowserPreviews:
                 except ImportError:from qoe_routes import server_stages
                 try:
                     source='cloud' if s.acquisition else 'local' if s.file_path else self.availability(s.asset_id,s.revision)['source']
-                    server_stages(store,s.qoe_id,s.asset_id,{**s.phase_times,**s.timings_ms},
+                    server_stages(store,s.qoe_id,s.asset_id,{**s.phase_times,**s.timings_ms,
+                                  **({'source_acquired_bytes':s.source_bytes} if s.source_bytes else {})},
                                   s.profile or 'standard','server' if 'cache_hit_ms' in s.phase_times else 'miss',source)
                 except Exception:pass
         return {'session_id':s.key,'asset_id':s.asset_id,'revision':s.revision,'state':s.state,
@@ -374,9 +482,10 @@ class BrowserPreviews:
                 'expires_in':max(0,int(s.expiry-time.monotonic())),
                 'url':'/api/media/browser-previews/'+s.key+'/video' if s.state=='ready' else None,
                 'representation':'temporary_local_preview','original_export':False,'network_allowed':s.network_allowed,'policy_managed':s.policy_managed,'failure_reason':s.failure_reason,'admission':s.admission,'profile':s.profile,
-                'preview_bytes':self.size(s) if s.state=='ready' else 0,'cache_state':'server_cached' if s.cache_key else 'uncached',
+                'durable_full':s.full_durable,'durable_duration':s.duration if s.full_durable else None,'preview_bytes':self.size(s) if s.state=='ready' else 0,'cache_state':'durable' if s.durable_path else 'server_cached' if s.cache_key else 'uncached',
                 'timings_ms':{**s.phase_times,**s.timings_ms}}
-    def open(self,b,*,local_only=False,interactive=False,web_approval=False,native_agent=None,max_bytes=MAX_BYTES):
+    def open(self,b,*,local_only=False,interactive=False,web_approval=False,native_agent=None,max_bytes=MAX_BYTES,
+             durable_window=False,background=False):
         began=time.monotonic()
         if type(max_bytes) is not int or not 0<max_bytes<=MAX_BYTES:
             raise ValueError('Invalid preview byte limit')
@@ -395,22 +504,60 @@ class BrowserPreviews:
             s.local_only=local_only
             s.interactive=interactive
             s.web_approval=web_approval
+            s.wait_full=bool(web_approval and native_agent is None and b.start==0
+                             and (b.end is None or b.end>=duration-.001))
             s.native_client=native_agent is not None
             s.max_bytes=max_bytes
             s.profile=b.profile
+            s.fragmented=durable_window
+            cached_raw=None
             if s.profile:
                 ck=representation_key(s.asset_id,s.revision,s.start,s.end,s.profile)
-                hit=self.cache.acquire(ck)
-                if hit:
+                lookup_started=time.monotonic()
+                durable=self.durable.lookup(s.asset_id,s.revision) if self.durable else None
+                lookup_ms=round((time.monotonic()-lookup_started)*1000,1)
+                if durable_window:
+                    if not durable or b.profile!='standard' or b.end is None:
+                        raise HTTPException(409,'Durable window unavailable')
+                    ck=fragment_key(s.asset_id,s.revision,s.start,s.end,s.profile)
+                # A complete, compatible durable MP4 can be transported directly.
+                # Never expose a whole file as a bounded window unless it fits.
+                full=bool(not durable_window and durable and b.profile=='standard' and b.start==0
+                          and (b.end is None or b.end>=duration-.001)
+                          and (web_approval and not interactive and native_agent is None
+                               or (interactive or local_only) and end>=duration-.001 and durable[1]['size']<=max_bytes))
+                hit=None if full else self.cache.acquire(ck)
+                if full:
+                    s.durable_path=durable[0];s.from_cached_source=True;s.full_durable=True
+                    s.state=s.phase='ready';s.ready_size=durable[1]['size']
+                    s.phase_times['cache_hit_ms']=lookup_ms
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                elif hit:
                     s.cache_key=ck;s.ready_size=hit[0];s.state='ready';s.phase='ready'
+                    s.phase_times['cache_hit_ms']=0
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                elif durable:
+                    s.durable_path=durable[0];s.from_cached_source=True
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                    if b.cache_only:
+                        raise HTTPException(409,'Preview is not cached')
+                    elif ck in self.flights:
+                        s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
+                    else:
+                        s.flight_key=ck;self.flights[ck]=key;s.state='preparing_proxy';s.phase='preparing_preview'
                 elif b.cache_only:
                     raise HTTPException(409,'Preview is not cached')
                 elif ck in self.flights:
                     s.flight_key=ck;s.state='waiting_shared';s.phase='preparing_preview'
                 else:
                     s.flight_key=ck;self.flights[ck]=key
+                    # A bounded indexed prefix can serve contained windows without Photos.
+                    cached_raw=self.cached_indexed_prefix(s)
+                    if cached_raw:
+                        s.from_cached_source=True;s.state='preparing_proxy';s.phase='preparing_preview'
+                        s.phase_times['source_acquisition_avoided_ms']=0
             s.timings_ms['source_catalog_and_cache_ms']=round((time.monotonic()-began)*1000,1)
-            if s.state!='ready' and s.state!='waiting_shared' and (
+            if s.state not in ('ready','waiting_shared','preparing_proxy') and (
                     time.monotonic()-self.workers.get(agent,float('-inf'))>120 or
                     not self.source(b.asset_id,b.revision,agent,local)):
                 if s.flight_key:self.flights.pop(s.flight_key,None)
@@ -422,7 +569,64 @@ class BrowserPreviews:
                 with self.r.db() as db:s.policy_managed=bool(service.read(db)['policy']['enabled'])
             self.sessions[key]=s
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
+            if s.state=='preparing_proxy' and s.durable_path:
+                threading.Thread(target=self.prepare_proxy,args=(key,None),
+                                 kwargs={'durable_path':s.durable_path,'background':background,'fragmented':durable_window},daemon=True).start()
+            elif s.state=='preparing_proxy' and s.from_cached_source:
+                threading.Thread(target=self.prepare_proxy,args=(key,cached_raw),
+                                 kwargs={'raw_start':s.start},daemon=True).start()
             return self.view(s)
+    def indexed_context(self,agent,key):
+        """Only reuse a live, already acquired visual source for its bounded prefix."""
+        with self.r.db() as db:
+            row=db.execute("""SELECT j.payload,m.state,m.asset_id,m.revision,j.lease_until
+                FROM native_jobs j JOIN media_analysis m ON m.key=j.key
+                WHERE j.key=? AND j.agent_id=?""",(key,agent)).fetchone()
+            if not row or row[1] not in ('running','completed') or row[4]<=time.time():return None
+            p=json.loads(row[0]); grant=p.get('acquisition') or {}
+            duration=p.get('duration')
+            if (p.get('purpose')!='perception' or p.get('asset_id')!=row[2] or p.get('revision')!=row[3] or
+                not isinstance(duration,(int,float)) or not math.isfinite(duration) or duration<=0 or
+                not p.get('sampling',{}).get('network_access') or not grant.get('id')):
+                return None
+            lease=db.execute("SELECT purpose,asset,revision FROM acquisition_leases WHERE id=? AND owner=?",
+                             (grant['id'],agent)).fetchone()
+            if (not lease or tuple(lease)!=("visual",row[2],row[3]) or
+                not self.native.acquisition.active_in(db,agent,grant['id'])):
+                return None
+        if not self.native.retrieval.can_access(row[2],'personal_mcp'):return None
+        return row[2],row[3],float(duration)
+
+    def indexed_offer(self,agent,key):
+        context=self.indexed_context(agent,key)
+        if not context:return False
+        asset,revision,duration=context
+        ck=representation_key(asset,revision,0,min(duration,PROXY_WINDOW),'standard')
+        with self.lock:
+            hit=self.cache.acquire(ck)
+            if hit:self.cache.release(ck);return False
+        return True
+
+    def publish_indexed(self,agent,key,raw):
+        if not 24<len(raw)<=3_000_000 or raw[4:8]!=b'ftyp':return False
+        if not self.indexed_preview_slot.acquire(blocking=False):return False
+        try:
+            context=self.indexed_context(agent,key)
+            if not context:return False
+            asset,revision,duration=context
+            end=min(duration,PROXY_WINDOW)
+            ck=representation_key(asset,revision,0,end,'standard')
+            hit=self.cache.acquire(ck)
+            if hit:self.cache.release(ck);return True
+            began=time.monotonic()
+            try:data=self.encoder.encode(raw,'standard',0,end,threading.Event(),background=True)
+            except (ProxyFailure,OSError,ValueError):return False
+            # Revocation or a changed revision during encoding must prevent publication.
+            if self.indexed_context(agent,key)!=context:return False
+            return self.cache.put(ck,data,duration,end,regeneration_ms=(time.monotonic()-began)*1000,
+                                  source_availability='acquired')
+        finally:self.indexed_preview_slot.release()
+
     def phase(self,agent,key,phase,source_bytes=0,preview_size=0,timings_ms=None):
         with self.lock:
             s=self.get(key,agent)
@@ -537,11 +741,66 @@ class BrowserPreviews:
                 return {'state':s.state,'offset':size}
             return {'state':s.state,'offset':len(s.data)}
     def size(self,s):
+        if s.full_durable:return s.ready_size
         return s.ready_size if s.cache_key else len(s.data)
     def read(self,s,offset,length):
+        if s.full_durable and isinstance(s.durable_path,DesktopRepresentation):
+            return s.durable_path.read(offset,length),s.ready_size
+        if s.full_durable and s.durable_path:
+            # get() revalidates authorization and the durable manifest before each read.
+            fd=os.open(s.durable_path,os.O_RDONLY|os.O_NOFOLLOW)
+            try:
+                if os.fstat(fd).st_size!=s.ready_size:raise HTTPException(410,'Durable representation changed')
+                return os.pread(fd,length,offset),s.ready_size
+            finally:os.close(fd)
         if s.cache_key:return self.cache.read_range(s.cache_key,offset,length)
         return bytes(s.data[offset:offset+length]),len(s.data)
-    def prepare_proxy(self,key,raw,file_path=None):
+    def schedule_durable_prefix(self,asset,revision):
+        """Prepare a bounded MCP window from durable bytes, never an original.
+
+        Share the existing background encoder admission, flight registry and
+        hot cache. A busy system skips this optional work.
+        """
+        if not self.indexed_preview_slot.acquire(blocking=False):return False
+        def run():
+            key=None
+            try:
+                with self.lock:
+                    found=self.durable.lookup(asset,revision) if self.durable else None
+                    if not found or not self.native.retrieval.can_access(asset,'personal_mcp'):return
+                    path,meta=found
+                    # This explicit background job reads only an authorized durable representation.
+                    # Search and viewport prefetch never start remote preparation.
+                    duration=meta['source_duration']
+                    if duration<=PROXY_WINDOW and meta['size']<=8*1024*1024:return
+                    source=self.source(asset,revision,online=False)
+                    if not source or len(self.sessions)>=4:return
+                    agent,local,_=source
+                    end=min(duration,PROXY_WINDOW)
+                    ck=representation_key(asset,revision,0,end,'standard')
+                    hit=self.cache.acquire(ck)
+                    if hit:self.cache.release(ck);return
+                    if ck in self.flights:return
+                    key=secrets.token_hex(24)
+                    s=Session(key,asset,revision,agent,local,0,end,duration,time.monotonic()+TTL)
+                    s.profile='standard';s.interactive=True;s.from_cached_source=True
+                    s.durable_path=path;s.flight_key=ck;s.state='preparing_proxy';s.phase='preparing_preview'
+                    s.phase_times['source_acquisition_avoided_ms']=0
+                    self.sessions[key]=s;self.flights[ck]=key
+                self.prepare_proxy(key,None,durable_path=path,background=True)
+            except (HTTPException, OSError, ValueError):
+                # Optional preparation must not affect the durable asset.
+                pass
+            finally:
+                try:
+                    if key:self.remove(key)
+                finally:self.indexed_preview_slot.release()
+        try:threading.Thread(target=run,daemon=True).start()
+        except RuntimeError:
+            self.indexed_preview_slot.release();return False
+        return True
+
+    def prepare_proxy(self,key,raw,file_path=None,raw_start=0,durable_path=None,*,background=False,fragmented=False):
         with self.lock:
             s=self.sessions.get(key)
             if not s or not s.flight_key:return
@@ -550,19 +809,40 @@ class BrowserPreviews:
         def timing(stage,ms):
             with self.lock:s.timings_ms[stage]=ms
         try:
-            if file_path is not None:
+            if isinstance(durable_path,DesktopRepresentation):
+                with durable_path.encoder_gateway() as url:
+                    data=self.encoder.encode(None,profile,s.start,duration,cancel,timing,
+                                             background=background,fragmented=fragmented,remote_url=url,canonical=True)
+            elif durable_path is not None:
+                fd=os.open(durable_path,os.O_RDONLY|os.O_NOFOLLOW)
+                try:
+                    if fragmented:
+                        data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=background,fragmented=True,canonical=True)
+                    elif background:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing,background=True)
+                    else:data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
+                finally:os.close(fd)
+            elif file_path is not None:
                 with self.verified_file(file_path,s.file_stamp) as fd:
                     data=self.encoder.encode(fd,profile,s.start,duration,cancel,timing)
-            else:data=self.encoder.encode(raw,profile,0,duration,cancel,timing)
+            else:data=self.encoder.encode(raw,profile,raw_start,duration,cancel,timing)
             if file_path is not None and not self.file_current(s):
                 data=None;reason='source_changed'
         except ProxyFailure as exc:reason=str(exc)
+        except HTTPException:reason='desktop_unavailable'
         except (OSError,ValueError):reason='encoder_failed'
         with self.lock:
             if self.flights.get(ck)!=key:return
+            if data and not cancel.is_set():
+                try:self.get(key)
+                except HTTPException:return
             self.flights.pop(ck,None)
             publishing=time.monotonic()
-            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp):
+            regeneration_ms=sum(s.timings_ms.get(stage,0) for stage in
+                                ('proxy_encoding_ms','cloud_acquisition_ms','native_source_ms'))
+            source_class=('acquired' if s.acquisition else
+                          'local' if s.file_path else self.availability(s.asset_id,s.revision,s.start)['source'])
+            if data and not cancel.is_set() and not self.cache.put(ck,data,s.duration,s.end,source_stamp=s.file_stamp,
+                    regeneration_ms=regeneration_ms,source_availability=source_class):
                 # A concurrent publisher may already have supplied the same representation.
                 with self.cache.lock:
                     exists=ck in self.cache.entries
@@ -585,7 +865,16 @@ class BrowserPreviews:
                 if p['agent']==agent:self.probes.pop(key)
             for key,s in list(self.sessions.items()):
                 if s.agent==agent:self.remove(key)
+    def failed_cloud_attempt(self,s):
+        if not self.durable:return False
+        with self.r.db() as db:
+            return bool(db.execute("""SELECT 1 FROM cloud_materialization_jobs
+                WHERE asset=? AND revision=? AND state='failed'""",(s.asset_id,s.revision)).fetchone())
+
     def admit_policy(self,s):
+        # A playback request cannot reopen a failed qualified cloud attempt.
+        if self.failed_cloud_attempt(s):
+            s.state='unavailable';s.failure_reason='previous_acquisition_failed';return
         service=self.native.acquisition
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -609,15 +898,28 @@ class BrowserPreviews:
             if s.local_only:
                 s.state='unavailable';s.failure_reason='source_network_required'
                 return self.view(s)
+            if self.active_indexed(s):
+                s.state='waiting_indexed';s.phase='preparing_preview'
+                return self.view(s)
             s.state='network_required'
             if s.policy_managed:self.admit_policy(s)
             return self.view(s)
     def approve_network(self,key):
         with self.lock:
             s=self.get(key)
+            if self.failed_cloud_attempt(s):
+                raise HTTPException(409,'Previous acquisition requires separate recovery authorization')
             if s.web_approval:
                 if s.state!='network_required' or s.network_allowed:
                     raise HTTPException(409,'No pending network approval')
+                # Only prioritize a separately authorized, eligible background job.
+                # This does not unpause or grant foreground acquisition.
+                cloud=getattr(getattr(self.native,'durable',None),'cloud',None)
+                if s.wait_full and cloud and cloud.prioritize_playback(
+                        s.agent,s.local_id,s.asset_id,s.revision):
+                    s.state='waiting_materialization';s.phase='waiting_materialization'
+                    s.policy_managed=True
+                    return self.view(s)
                 s.interactive=True;s.policy_managed=True
                 self.admit_policy(s)
                 return self.view(s)
@@ -631,6 +933,19 @@ class BrowserPreviews:
             s.expiry=time.monotonic()+TTL
             s.timer=threading.Timer(TTL,self.remove,args=(key,));s.timer.daemon=True;s.timer.start()
             return self.view(s)
+    def refresh_materialized(self,s):
+        if s.state!='waiting_materialization':return
+        found=self.durable.lookup(s.asset_id,s.revision) if self.durable else None
+        if found:
+            s.durable_path=found[0];s.from_cached_source=True;s.full_durable=True
+            s.ready_size=found[1]['size'];s.state=s.phase='ready'
+            s.phase_times['source_acquisition_avoided_ms']=0
+            if s.flight_key and self.flights.get(s.flight_key)==s.key:
+                self.flights.pop(s.flight_key,None)
+            s.flight_key=None
+        elif time.monotonic()-s.created>90:
+            s.state='unavailable';s.failure_reason='materialization_pending'
+
     def fail(self,agent,key,reason='unavailable',details=None):
         with self.lock:
             s=self.get(key,agent)
@@ -644,7 +959,15 @@ class BrowserPreviews:
         began=time.monotonic()
         with self.lock:
             s=self.get(key)
+            req.state.net_trace_id=s.qoe_id
             if s.state!='ready':raise HTTPException(409,'Preview not ready')
+            if s.full_durable:
+                from fastapi.responses import FileResponse
+                found=self.durable.lookup(s.asset_id,s.revision)
+                if not found:raise HTTPException(410,'Durable representation unavailable')
+                if isinstance(found[0],DesktopRepresentation):
+                    return found[0].response(req,HEADERS)
+                return FileResponse(found[0],media_type='video/mp4',headers=HEADERS)
             length=self.size(s);lo=0;hi=length-1;status=200
             headers={**HEADERS,'Accept-Ranges':'bytes'}
             r=req.headers.get('range')
@@ -670,9 +993,44 @@ class BrowserPreviews:
                 except Exception:pass
             return Response(data,status_code=status,media_type='video/mp4',headers=headers)
 
+class PreviewDeliveryHeaders:
+    """Correlate preview delivery without changing other API responses."""
+    def __init__(self, app):
+        self.app=app
+
+    async def __call__(self, scope, receive, send):
+        if scope['type']!='http' or not scope.get('path','').startswith('/api/media/browser-previews'):
+            return await self.app(scope,receive,send)
+        import re, uuid
+        from starlette.datastructures import MutableHeaders
+        began=time.monotonic()
+        request_id=uuid.uuid4().hex
+        async def deliver(message):
+            if message['type']=='http.response.start':
+                headers=MutableHeaders(scope=message)
+                content_range=headers.get('Content-Range','')
+                if message['status']==416 and re.fullmatch(r'\*/[0-9]+',content_range):
+                    headers['Content-Range']='bytes '+content_range
+                trace=scope.get('state',{}).get('net_trace_id')
+                headers['X-Request-ID']=request_id
+                headers['X-BlackBox-Trace-ID']=trace if isinstance(trace,str) and re.fullmatch(r'[0-9a-f]{32}',trace) else request_id
+                headers['Server-Timing']='app;dur=%.1f'%((time.monotonic()-began)*1000)
+                headers['Access-Control-Expose-Headers']='X-Request-ID, X-BlackBox-Trace-ID, Server-Timing, Content-Range, Accept-Ranges'
+            await send(message)
+        await self.app(scope,receive,deliver)
+
+
 def install(app,native,require_auth):
+    app.add_middleware(PreviewDeliveryHeaders)
     broker=BrowserPreviews(native.r,native)
     native.browser_previews=broker
+    try:from .durable_representations import install as install_durable
+    except ImportError:from durable_representations import install as install_durable
+    install_durable(app,native,require_auth)
+    broker.durable=getattr(native,'durable',None)
+    try:from .playback_preparation import install as install_preparation
+    except ImportError:from playback_preparation import install as install_preparation
+    install_preparation(app,native,broker,require_auth)
     def native_session(req,key):
         agent=native.authenticate(req)
         s=broker.get(key,agent)
@@ -712,6 +1070,7 @@ def install(app,native,require_auth):
     def open_preview(req:Request,b:OpenPreview):
         began=time.monotonic()
         require_auth(req)
+        req.state.net_trace_id=b.qoe_session_id
         authorized=time.monotonic()
         try:
             if b.profile and native.r.get(b.asset_id)['source']!='apple_photos':
@@ -727,7 +1086,11 @@ def install(app,native,require_auth):
     @app.get('/api/media/browser-previews/{key}')
     def status(req:Request,key:str):
         require_auth(req)
-        with broker.lock:return broker.view(broker.get(key))
+        with broker.lock:
+            session=broker.get(key)
+            broker.refresh_materialized(session)
+            req.state.net_trace_id=session.qoe_id
+            return broker.view(session)
     @app.delete('/api/media/browser-previews/{key}')
     def close(req:Request,key:str):
         require_auth(req);broker.remove(key);return {'closed':True}
@@ -741,6 +1104,28 @@ def install(app,native,require_auth):
     @app.api_route('/api/media/browser-previews/{key}/video',methods=['GET','HEAD'])
     def video(req:Request,key:str):
         require_auth(req);return broker.video(key,req)
+    @app.post('/api/media/agent/jobs/{key}/preview-offer')
+    def indexed_offer(req:Request,key:str):
+        agent=native.authenticate(req)
+        return {'needed':broker.indexed_offer(agent,key)}
+
+    @app.post('/api/media/agent/jobs/{key}/preview-cache')
+    async def indexed_cache(req:Request,key:str):
+        agent=await asyncio.to_thread(native.authenticate,req)
+        if not await asyncio.to_thread(broker.indexed_offer,agent,key):
+            return {'cached':False}
+        body=bytearray()
+        async for chunk in req.stream():
+            if len(body)+len(chunk)>4_100_000:raise HTTPException(413,'Preview exceeds policy limit')
+            body.extend(chunk)
+        try:
+            value=json.loads(body)
+            if not isinstance(value,dict) or set(value)!={'data'} or not isinstance(value['data'],str):
+                raise ValueError()
+            raw=base64.b64decode(value['data'],validate=True)
+        except (ValueError,TypeError):raise HTTPException(422,'Invalid preview')
+        return {'cached':await asyncio.to_thread(broker.publish_indexed,agent,key,raw)}
+
     @app.post('/api/media/agent/browser-previews/claim')
     def claim(req:Request):
         return broker.claim(native.authenticate(req))

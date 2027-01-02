@@ -16,6 +16,8 @@ import json
 import os
 import sqlite3
 import time
+import subprocess
+from contextlib import ExitStack
 
 from PIL import Image
 
@@ -205,6 +207,35 @@ class MediaProvider:
 
     async def thumbnail(self, asset, runtime):
         raise NotImplementedError
+
+
+def canonical_poster(runtime, asset_id, revision):
+    """Extract one bounded frame from a verified derivative; never acquire a source."""
+    store=getattr(getattr(runtime,'native',None),'durable',None)
+    if not store:return None
+    try:
+        found=store.lookup(asset_id,revision)
+        if not found:return None
+        media,_=found
+        with ExitStack() as stack:
+            if hasattr(media,'encoder_gateway'):
+                source=stack.enter_context(media.encoder_gateway())
+                fds=()
+            else:
+                fd=os.open(media,os.O_RDONLY|os.O_NOFOLLOW)
+                stack.callback(os.close,fd)
+                source='/dev/fd/'+str(fd);fds=(fd,)
+            result=subprocess.run(['ffmpeg','-nostdin','-v','error','-threads','1','-ss','0','-i',source,
+                '-frames:v','1','-vf',"scale='min(640,iw)':'min(640,ih)':force_original_aspect_ratio=decrease",
+                '-an','-c:v','mjpeg','-f','image2pipe','pipe:1'],
+                stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,pass_fds=fds,timeout=12,check=True)
+        data=result.stdout
+        if not data or len(data)>500_000 or not store.current(asset_id,revision):return None
+        with Image.open(BytesIO(data)) as image:
+            if image.format!='JPEG' or max(image.size)>640:return None
+            image.verify()
+        return data
+    except (OSError,ValueError,subprocess.SubprocessError):return None
 
 
 class PhotoKitProvider(MediaProvider):
@@ -405,8 +436,41 @@ class MediaPresentation:
         if asset['revision']!=revision:return None,'source_changed'
         try:provider=self.provider(asset)
         except ValueError:return None,'unavailable'
-        # Photos owns its own cache and rechecks agent grants on every request.
-        if provider.name=='apple_photos':return await provider.thumbnail(asset,self.runtime)
+        # Check the current grant and existing artwork before considering a
+        # bounded frame extraction from an already verified playback copy.
+        if provider.name=='apple_photos':
+            data,state=await asyncio.to_thread(provider.read,asset,self.runtime,False)
+            if data or not asset.get('_photo_source'):return data,state
+            key=(asset['source'],asset_id,revision)
+            if key in self.cache:
+                self.cache.move_to_end(key)
+                return self.cache[key],'ready'
+            if not getattr(getattr(getattr(self.runtime,'native',None),'durable',None),'root',None):
+                return await provider.thumbnail(asset,self.runtime)
+            miss=('canonical',asset_id,revision)
+            if self.misses.get(miss,0)>time.monotonic():
+                return await provider.thumbnail(asset,self.runtime)
+            if key not in self.tasks:
+                if len(self.tasks)>=self.max_pending:return None,'capacity'
+                async def photo_work():
+                    try:
+                        async with self.slots:
+                            frame=await asyncio.to_thread(canonical_poster,self.runtime,asset_id,revision)
+                        current=await asyncio.to_thread(self.asset_ref,asset_id)
+                        if current['revision']!=revision or not current.get('_photo_source') or current['_photo_source'][:2]!=asset['_photo_source'][:2]:return
+                        if frame:
+                            self.cache[key]=frame;self.bytes+=len(frame)
+                            while self.bytes>self.budget or len(self.cache)>2048:
+                                _,old=self.cache.popitem(last=False);self.bytes-=len(old)
+                        else:
+                            now=time.monotonic()
+                            self.misses={k:v for k,v in self.misses.items() if v>now}
+                            if len(self.misses)>=2048:self.misses.pop(next(iter(self.misses)))
+                            self.misses[miss]=now+60
+                    except (ValueError,KeyError,OSError):pass
+                    finally:self.tasks.pop(key,None)
+                self.tasks[key]=asyncio.create_task(photo_work())
+            return None,'queued'
         key=(asset['source'],asset_id,revision)
         if key in self.cache:
             self.cache.move_to_end(key)
@@ -439,7 +503,12 @@ class MediaPresentation:
         if not asset:return None,'not_found'
         if asset['revision']!=revision:return None,'source_changed'
         if asset['source']=='apple_photos':
-            return self.providers['apple_photos'].read(asset,self.runtime,False)
+            data,state=self.providers['apple_photos'].read(asset,self.runtime,False)
+            if data:return data,state
+            if asset.get('_photo_source'):
+                cached=self.cache.get((asset['source'],asset['asset_id'],revision))
+                if cached:return cached,'ready'
+            return None,state
         if asset['source'] in self.runtime.sources():
             data=self.cache.get((asset['source'],asset['asset_id'],revision))
             if not data and self.disk:data=self.disk.read('filesystem:'+asset['source'],asset)
@@ -448,25 +517,21 @@ class MediaPresentation:
 
     async def atlas_tiles(self,refs):
         import asyncio
-        # Batch PhotoKit cache hits and queue admission in one worker, rather
-        # than issuing up to 64 synchronous database lookups on the server loop.
-        def photos():
+        # Read existing artwork in a batch; resolve misses through the same
+        # authorized path as individual cards, including canonical frame reuse.
+        def cached_tiles():
             assets=self.asset_refs([r['asset_id'] for r in refs])
-            tiles=[];missing=0;fs=[]
+            tiles=[];pending=[]
             for i,ref in enumerate(refs):
                 asset=assets.get(ref['asset_id'])
                 if not asset or asset['revision']!=ref['revision']:
                     tiles.append(None);continue
-                if asset['source']=='apple_photos':
-                    data,state=self.providers['apple_photos'].read(asset,self.runtime,missing<8)
-                    if not data and state in ('queued','claimed','capacity'):missing+=1
-                else:
-                    data,state=self.cached_sync(asset,ref['revision'])
-                    if not data and len(fs)<8:fs.append((i,asset,ref['revision']))
+                data,_=self.cached_sync(asset,ref['revision'])
+                if not data and len(pending)<8:pending.append((i,asset,ref['revision']))
                 tiles.append(data)
-            return tiles,fs,missing
-        tiles,fs,missing=await asyncio.to_thread(photos)
-        for i,asset,revision in fs[:max(0,8-missing)]:
+            return tiles,pending
+        tiles,pending=await asyncio.to_thread(cached_tiles)
+        for i,asset,revision in pending:
             tiles[i],_=await self.get(asset['asset_id'],revision,asset)
         return tiles
 
@@ -494,9 +559,15 @@ def install_presentation(app,runtime,require_auth):
         return FileResponse(Path(__file__).with_name('library_grid.js'),media_type='text/javascript',headers={'Cache-Control':'private, no-store'})
 
     @app.get('/api/media/library/index')
-    def library_index(req:Request,offset:int=0,limit:int=512,media_type:str='all'):
+    def library_index(req:Request,offset:int=0,limit:int=512,media_type:str='all',sort:str='filename',
+                      query:str='',exclude:str='',orientation:str|None=None):
         require_auth(req)
-        if offset<0 or not 1<=limit<=1024 or media_type not in ('all','video','image'):
+        excluded=exclude.split(',') if exclude else []
+        if (offset<0 or not 1<=limit<=1024 or media_type not in ('all','video','image')
+                or sort not in ('filename','captured_desc') or len(query)>1000
+                or len(excluded)>50 or any(len(x) not in (32,64) or
+                    any(c not in '0123456789abcdef' for c in x) for x in excluded)
+                or orientation not in (None,'portrait','landscape','square')):
             raise HTTPException(422,'Invalid library window')
         # No media reads, semantic projections, locator paths or per-row get calls.
         where="""WHERE (a.source!='apple_photos' OR EXISTS(SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
@@ -504,11 +575,24 @@ def install_presentation(app,runtime,require_auth):
         if media_type!='all':
             where+=" AND coalesce(json_extract((SELECT n.payload FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision LIMIT 1),'$.media_type'),'video')=?"
         args=[] if media_type=='all' else [media_type]
+        if query.strip():
+            where+=' AND instr(lower(a.filename),lower(?))>0';args.append(query.strip())
+        if excluded:
+            where+=' AND a.id NOT IN ('+','.join('?' for _ in excluded)+')';args.extend(excluded)
+        if orientation:
+            where+=' AND EXISTS(SELECT 1 FROM asset_geometry g WHERE g.asset_id=a.id AND g.orientation=?)'
+            args.append(orientation)
+        order=' ORDER BY a.filename DESC,a.id'
+        if sort=='captured_desc':
+            order=""" ORDER BY (SELECT max(json_extract(n.payload,'$.creation_date_ms'))
+                FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                WHERE n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision) DESC,
+                a.filename DESC,a.id"""
         with runtime.db() as db:
             count=db.execute('SELECT count(*) FROM media_assets a '+where,args).fetchone()[0]
             rows=db.execute("""SELECT a.id,a.revision,a.filename,a.source,
                 coalesce((SELECT json_extract(n.payload,'$.media_type') FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision LIMIT 1),'video')
-                FROM media_assets a """+where+' ORDER BY a.filename DESC,a.id LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
+                FROM media_assets a """+where+order+' LIMIT ? OFFSET ?',args+[limit,offset]).fetchall()
         return {'total':count,'offset':offset,'items':[dict(zip(('asset_id','revision','filename','source','media_type'),row)) for row in rows]}
 
     @app.get('/api/media/library/thumbnail/{asset_id}')

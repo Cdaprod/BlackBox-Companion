@@ -500,10 +500,23 @@ def install(app, require_auth):
             index_task=asyncio.create_task(native.reconcile_index())
             context_task=asyncio.create_task(native.curation.run())
             progressive_task=asyncio.create_task(native.indexer.run())
+            durable=getattr(native,'durable',None)
+            publication_task=asyncio.create_task(durable.run_publications()) if durable else None
+            discovery_task=None
+            if os.getenv('MEDIA_DISCOVERY_SOURCES','[]') != '[]':
+                try:from .filesystem_discovery import FilesystemDiscovery
+                except ImportError:from filesystem_discovery import FilesystemDiscovery
+                discovery_task=asyncio.create_task(FilesystemDiscovery(assets).run())
             await portal.start()
             try:
                 yield
             finally:
+                if publication_task is not None:
+                    publication_task.cancel()
+                    await asyncio.gather(publication_task,return_exceptions=True)
+                if discovery_task is not None:
+                    discovery_task.cancel()
+                    await asyncio.gather(discovery_task,return_exceptions=True)
                 progressive_task.cancel()
                 await asyncio.gather(progressive_task,return_exceptions=True)
                 context_task.cancel()

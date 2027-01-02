@@ -394,15 +394,39 @@ next_retry=excluded.next_retry,job=excluded.job WHERE prepared.state!='ready'"""
                 UNION ALL SELECT 1 FROM semantic_enrichment WHERE asset_id=? AND revision=? AND state='stopped'
                 UNION ALL SELECT 1 FROM temporal_depth_jobs WHERE asset_id=? AND revision=? AND state='stopped'""",
                 (asset,revision,asset,revision,asset,revision)).fetchone():return 'policy_excluded'
+        # Renew demand for an already admitted local thumbnail, including a
+        # one-time recovery whose background record deliberately stays blocked.
+        with self.n.thumbnails.lock:
+            self.n.thumbnails._prune(time.monotonic())
+            key=(owner,asset,revision)
+            if key in self.n.thumbnails.misses:return 'not_local'
+            if key in self.n.thumbnails.requests:
+                return self.n.thumbnails.request(agent=owner,asset_id=asset,revision=revision,local_id=local)['state']
         with self.lock:
             with self.db() as db:
                 row=db.execute("SELECT state,attempts,next_retry FROM prepared WHERE owner=? AND asset=? AND revision=? AND kind='poster'",
                     (owner,asset,revision)).fetchone()
-                if row and (row[0] in ('ready','blocked','queued') or row[1]>=3 or row[2]>now):
-                    return row[0]
+                if row and (row[0] in ('ready','queued') or row[2]>now):return row[0]
                 self._visible_poster_admissions=[t for t in self._visible_poster_admissions if now-t<15]
                 if len(self._visible_poster_admissions)>=4:return 'capacity'
-                db.execute("""INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry)
+                if row and (row[0]=='blocked' or row[1]>=3):
+                    # A visible poster gets at most one additional local-only
+                    # probe per revision. Keep the exhausted background record
+                    # intact; a successful thumbnail can still be saved.
+                    db.execute('BEGIN IMMEDIATE')
+                    budget=self.poster_recovery_budget(owner)
+                    used=db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND recovered>?',
+                                    (owner,now-60)).fetchone()[0]
+                    if used>=budget:return 'blocked'
+                    inserted=db.execute('INSERT OR IGNORE INTO prepared_poster_legacy_recovery VALUES(?,?,?,?,?)',
+                                        (owner,asset,revision,row[1],now)).rowcount
+                    if not inserted:return 'blocked'
+                    # The thumbnail broker uses network-disabled PhotoKit.
+                    # Its completion saves a valid poster without reopening
+                    # source acquisition or resetting the attempt count.
+                    recovery=True
+                else:recovery=False
+                if not recovery:db.execute("""INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry)
                     VALUES(?,?,?,'poster','retry_pending',0,?) ON CONFLICT(owner,asset,revision,kind)
                     DO UPDATE SET state='retry_pending',next_retry=excluded.next_retry""",
                     (owner,asset,revision,now+30))

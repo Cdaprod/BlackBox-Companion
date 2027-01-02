@@ -214,6 +214,31 @@ def test_workspace_objects_and_contextual_inspection(photo_playback):
     assert not errors
 
 
+@pytest.mark.parametrize('size', [(390, 844), (1440, 900)])
+@pytest.mark.parametrize('action,banner', [('Create a production', 'Create a production'),
+                                          ('Monetize footage', 'Prepare stock footage')])
+def test_home_intent_uses_shared_assets(photo_playback, size, action, banner):
+    page, errors = photo_playback
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    page.get_by_role('button', name=action).click()
+    expect(page.locator('.mf-app-nav [data-primary="assets"]')).to_have_attribute('aria-current', 'page')
+    expect(page.locator('.mf-intent-banner').get_by_text(banner, exact=True)).to_be_visible()
+    tile = page.locator('.mf-catalog-artwork .mf-tile').first
+    tile.locator('.media-visual').click()
+    page.get_by_role('button', name='Media actions').click()
+    page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Review interval').click()
+    expect(page.get_by_role('heading', name='Review footage')).to_be_visible()
+    if action == 'Monetize footage':
+        expect(page.get_by_text('Stock requires an independent interval', exact=False)).to_be_visible()
+    page.get_by_role('button', name='Go back').click()
+    page.get_by_role('button', name='Exit workflow').click()
+    expect(page.locator('.mf-intent-banner')).to_have_count(0)
+    assert not errors
+
+
 def test_home_resumes_unsaved_session(photo_playback):
     page, errors = photo_playback
     project_fixture(page, review=True)
@@ -252,6 +277,34 @@ def test_library_collection_failure_can_retry(photo_playback):
     page.get_by_role('button', name='Retry collections').click()
     expect(page.get_by_role('button', name='Space studies')).to_be_visible()
     assert len(attempts) == 2
+    assert not errors
+
+
+def test_portfolio_lifecycle_recovers_sections_independently(photo_playback):
+    page, errors = photo_playback
+    attempts = []
+    held = []
+    def receipts(route):
+        attempts.append(1)
+        if len(attempts) == 1:
+            route.fulfill(status=503, json={'detail': 'Unavailable'})
+        else:
+            route.fulfill(json={'receipts': []})
+    page.route('**/api/media/destination-receipts?*', receipts)
+    page.route('**/api/media/destination-delivery', lambda route: held.append(route))
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Portfolio')
+    page.get_by_text('Publication & destination activity').click()
+    expect(page.get_by_role('button', name='Prepare delivery').first).to_be_visible()
+    expect(page.get_by_role('button', name='Retry Local destination receipts')).to_be_visible()
+    assert held
+    page.get_by_role('button', name='Retry Local destination receipts').click()
+    expect(page.get_by_text('No local destination receipts.')).to_be_visible()
+    assert len(attempts) == 2
+    held[0].fulfill(json={'youtube': {'state': 'not_connected'}})
+    expect(page.get_by_text('YouTube: not_connected', exact=False)).to_be_visible()
     assert not errors
 
 
@@ -355,7 +408,8 @@ def test_independent_project_timeline_restoration(photo_playback):
     assert not errors
 
 
-def test_project_reload_recovery_is_explicit_and_revision_bound(photo_playback):
+@pytest.mark.parametrize('entry_workspace', ['Home', 'Projects'])
+def test_project_reload_recovery_is_explicit_and_revision_bound(photo_playback, entry_workspace):
     page, errors = photo_playback
     project_fixture(page, review=True)
     writes = []
@@ -377,8 +431,18 @@ def test_project_reload_recovery_is_explicit_and_revision_bound(photo_playback):
     page.reload()
     page.get_by_role('button', name='Open media library').click()
     page.locator('[data-view="media-first"]').click()
-    primary(page, 'Projects')
+    primary(page, entry_workspace)
     expect(panel).to_have_count(0)
+    attempts = []
+    def fail_first(route):
+        attempts.append(1)
+        if len(attempts) == 1:
+            route.fulfill(status=503, json={'detail': 'Temporary failure'})
+        else:
+            route.fallback()
+    page.route('**/api/media/clips', fail_first)
+    page.get_by_role('button', name='Recover · Local studio edit').click()
+    expect(page.get_by_text('Recovery unavailable', exact=False)).to_be_visible()
     page.get_by_role('button', name='Recover · Local studio edit').click()
     expect(panel).to_be_visible()
     expect(panel.locator('.edit-project-name')).to_have_value('Local studio edit')
@@ -789,4 +853,60 @@ def test_workspace_artwork_reveals_after_decode_without_legacy_menu(photo_playba
     page.get_by_label('Open workspace menu').click()
     expect(page.get_by_role('button', name='Source library manager')).to_be_visible()
     assert page.get_by_role('button', name='Legacy asset tools').count() == 0
+    assert not errors
+
+@pytest.mark.parametrize('size', [(390, 844), (1440, 900)])
+@pytest.mark.parametrize('motion', ['reduce', 'no-preference'])
+def test_pending_artwork_reveals_without_layout_shift(photo_playback, tmp_path, size, motion):
+    from io import BytesIO
+    from PIL import Image
+    from test_visual_contracts import PHOTOS
+
+    page, errors = photo_playback
+    project_fixture(page, review=True)
+    page.set_viewport_size(dict(width=size[0], height=size[1]))
+    page.emulate_media(reduced_motion=motion)
+    tile = Image.open(PHOTOS / 'coffee.jpg').convert('RGB').resize((128, 128))
+    atlas = Image.new('RGB', (1024, 512))
+    for i in range(32):
+        atlas.paste(tile, ((i % 8) * 128, (i // 8) * 128))
+    buffer = BytesIO()
+    atlas.save(buffer, format='JPEG')
+    held, holding = [], [True]
+
+    def respond(route):
+        count = len(route.request.post_data_json['items'])
+        route.fulfill(body=buffer.getvalue(), content_type='image/jpeg',
+                      headers={'X-Atlas-Ready': '1' * count})
+
+    def intercept(route):
+        if holding[0]:
+            held.append(route)
+        else:
+            respond(route)
+
+    page.route('**/api/media/library/atlas', intercept)
+    page.goto('https://companion.test/')
+    page.get_by_role('button', name='Open media library').click()
+    page.locator('[data-view="media-first"]').click()
+    primary(page, 'Assets')
+    pending = page.locator('#view-media-first [data-artwork-state=pending]:visible').first
+    expect(pending).to_be_visible()
+    assert pending.get_attribute('aria-busy') == 'true'
+    animation = pending.locator('.media-visual').evaluate(
+        "(n) => getComputedStyle(n, '::before').animationName")
+    assert animation == ('none' if motion == 'reduce' else 'mf-artwork-wait')
+    before = pending.locator('.media-visual').bounding_box()
+    page.screenshot(path=str(tmp_path / 'artwork-pending.png'), animations='disabled')
+    holding[0] = False
+    for route in held:
+        respond(route)
+    ready = page.locator('#view-media-first img.mf-poster-ready:visible').first
+    expect(ready).to_be_visible()
+    assert ready.evaluate('(n) => n.complete && n.naturalWidth > 0')
+    assert ready.locator('xpath=ancestor::*[@data-artwork-state][1]').get_attribute('aria-busy') == 'false'
+    after = ready.locator('xpath=ancestor::*[contains(@class,"media-visual")][1]').bounding_box()
+    assert abs(before['width'] - after['width']) < 1
+    assert abs(before['height'] - after['height']) < 1
+    page.screenshot(path=str(tmp_path / 'artwork-ready.png'), animations='disabled')
     assert not errors

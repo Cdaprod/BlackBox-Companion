@@ -1721,8 +1721,7 @@ CREATE TABLE IF NOT EXISTS render_requests(revision_id TEXT PRIMARY KEY,request_
                 if not original['start']<=interval['start']<interval['end']<=original['end']:raise ValueError('Trim must remain within the saved source selection')
                 if interval!=original:
                     # A current, non-revoked source must still support the requested bounds.
-                    rows=db.execute("SELECT n.payload FROM native_assets n JOIN media_agents a ON a.id=n.agent_id WHERE n.asset_id=? AND a.revoked=0 AND json_extract(n.payload,'$.revision')=?",(clip['asset_id'],clip['revision'])).fetchall()
-                    if not any(interval['end']<=ticks(json.loads(r[0])['duration']) for r in rows):raise ValueError('Trim source duration unavailable or changed')
+                    if interval['end']>ticks(self.r.source_duration(clip['asset_id'],clip['revision'])):raise ValueError('Trim source duration unavailable or changed')
                 item={'selection_id':clip_id,'source':source,'source_interval':interval,'original':original,'clip_start':clip['start'],'clip_end':clip['end']}
                 # Legacy clients may submit the effective trimmed selection ID.
                 # Preserve its original selection provenance on settings-only edits.

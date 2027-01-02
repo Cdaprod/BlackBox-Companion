@@ -818,3 +818,26 @@ def test_adaptive_poster_budget_is_based_on_retained_owner_outcomes(native,monke
             db.execute('INSERT INTO prepared_poster_legacy_recovery VALUES(?,?,?,?,?)',(agent,asset,'r1',3,time.time()))
     assert native.prepared.poster_recovery_budget(agent)==12
     assert native.prepared.poster_recovery_budget('unrelated-owner')==8
+
+
+def test_visible_blocked_poster_gets_one_local_only_recheck(native,monkeypatch):
+    monkeypatch.setenv('MEDIA_PREPARED_BUDGET_BYTES','10000000')
+    native.prepared=PreparedMedia(native)
+    agent=native.pair('Mac')['agent_id']
+    asset=native.discover(agent,reference())['assets'][0]['asset_id']
+    with native.r.db() as db:
+        db.execute('UPDATE indexing_policy SET payload=? WHERE id=1',
+                   (IndexingPolicy(enabled=True,prepared_media=True,include_screen_media=True).model_dump_json(),))
+        db.execute('UPDATE media_agents SET last_seen=? WHERE id=?',(time.time(),agent))
+    with native.prepared.db() as db:
+        db.execute("INSERT INTO prepared(owner,asset,revision,kind,state,attempts,next_retry) VALUES(?,?,'r1','poster','blocked',3,0)",(agent,asset))
+    assert native.prepared.request_visible_poster(agent,asset,'r1','local1')=='queued'
+    assert native.prepared.request_visible_poster(agent,asset,'r1','local1')=='queued'
+    job=native.thumbnails.claim(agent)['items'][0]
+    native.thumbnails.complete(agent,[{**job,'jpeg':None}],lambda *args:True)
+    assert native.prepared.request_visible_poster(agent,asset,'r1','local1')=='not_local'
+    native.thumbnails.misses.clear()
+    assert native.prepared.request_visible_poster(agent,asset,'r1','local1')=='blocked'
+    with native.prepared.db() as db:
+        assert db.execute("SELECT state,attempts FROM prepared WHERE owner=? AND asset=? AND revision='r1' AND kind='poster'",(agent,asset)).fetchone()==('blocked',3)
+        assert db.execute('SELECT count(*) FROM prepared_poster_legacy_recovery WHERE owner=? AND asset=?',(agent,asset)).fetchone()[0]==1

@@ -113,7 +113,7 @@ def test_read_tunnel_discovery_and_search(native, monkeypatch):
         assert result["structuredContent"]["results"] == []
 
 
-def test_photo_preview_uses_scoped_cloud_grant_and_rechecks_scope(native):
+def test_photo_preview_defers_cloud_and_rechecks_scope(native):
     from bridge.acquisition_policy import AcquisitionPolicy
     asset, agent = shared_asset(native)
     native.acquisition = AcquisitionPolicy(native)
@@ -125,18 +125,11 @@ def test_photo_preview_uses_scoped_cloud_grant_and_rechecks_scope(native):
         job = broker.claim(agent)["job"]
         assert job and not job["network_allowed"]
         admitted = broker.network_required(agent, job["session_id"])
-        assert admitted["state"] == "queued" and admitted["network_allowed"]
-        assert browser.status(key)["phase"] == "retrieving_cloud"
-        cloud = broker.claim(agent)["job"]
-        assert cloud["network_allowed"] and cloud["acquisition"]["network_allowed"]
-        grant = cloud["acquisition"]["id"]
-        assert native.acquisition.active(agent, grant)
-        assert not native.acquisition.active("other-agent", grant)
-        native.acquisition.finish(agent, grant, 1024, "active")
-        broker.phase(agent, cloud["session_id"], "preparing_preview", source_bytes=1024)
-        assert browser.status(key)["phase"] == "preparing_preview"
+        assert admitted["state"] == "unavailable" and not admitted["network_allowed"]
+        assert browser.status(key)["unavailable_reason"] == "local_source_requires_network"
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0] == 0
         browser.close(key)
-        assert not native.acquisition.active(agent, grant)
         preview = await browser.open(asset, "r1", 2)
         key = preview["session_id"]
         job = broker.claim(agent)["job"]
@@ -607,6 +600,9 @@ def test_proxy_single_flight_shared_cache_and_revocation(native,monkeypatch):
     broker.remove(one);broker.remove(two)
     three=broker.open(request,interactive=True)["session_id"]
     assert broker.get(three).state=="ready" and broker.claim(agent)["job"] is None
+    with native.r.db() as db:
+        db.execute("UPDATE media_agents SET last_seen=0 WHERE id=?",(agent,))
+    assert broker.get(three).state=="ready"  # Cached bytes do not need a live worker.
     native.retrieval.set_scope(asset,"private")
     with pytest.raises(HTTPException):broker.get(three)
     broker.remove(three)
@@ -632,3 +628,93 @@ def test_native_proxy_failure_keeps_measured_admission(native):
     result=broker.fail(agent,key,"source_size_limit",details)
     assert result["failure_reason"]=="source_size_limit" and result["admission"]==details
     broker.remove(key)
+
+
+
+@pytest.mark.parametrize("release", ["cancelled", "expired"])
+@pytest.mark.parametrize("measurement,observed,charged", [
+    ("pre_transfer", 0, 0),
+    ("partial", 1234, 1234),
+    ("unknown", 1234, None),
+])
+def test_cancelled_preview_reconciles_late_source_receipt(native, measurement, observed, charged, release):
+    from bridge.acquisition_policy import AcquisitionPolicy
+    from bridge.browser_previews import OpenPreview
+    asset, agent = shared_asset(native)
+    policy = native.acquisition = AcquisitionPolicy(native)
+    broker = native.browser_previews
+    key = broker.open(OpenPreview(asset_id=asset, revision="r1", start=0.0),
+                      interactive=True)["session_id"]
+    broker.claim(agent)
+    broker.network_required(agent, key)
+    grant = broker.claim(agent)["job"]["acquisition"]
+    if release == "expired":
+        with native.r.db() as db:
+            db.execute("UPDATE acquisition_leases SET state='expired',expires=0 WHERE id=?", (grant["id"],))
+    broker.remove(key)
+    assert not policy.active(agent, grant["id"])
+    with pytest.raises(ValueError):
+        policy.finish("other-agent", grant["id"], observed, "cancelled", measurement)
+    policy.finish(agent, grant["id"], observed, "cancelled", measurement)
+    expected = grant["max_source_bytes"] if charged is None else charged
+    assert policy.status()["daily_accounted_source_bytes"] == expected
+    policy.finish(agent, grant["id"], observed, "cancelled", measurement)
+    assert policy.status()["daily_accounted_source_bytes"] == expected
+    conflicting = policy.finish(agent, grant["id"], 0, "cancelled", "unknown")
+    if measurement != "unknown":
+        assert not conflicting["recorded"]
+    assert policy.status()["daily_accounted_source_bytes"] == expected
+    assert not policy.active(agent, grant["id"])
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_cloud_preview_reopen_reuses_source_charge(native, monkeypatch, receipt):
+    from bridge.acquisition_policy import AcquisitionPolicy
+    from bridge.browser_previews import OpenPreview, Chunk
+    asset, agent = shared_asset(native)
+    policy = native.acquisition = AcquisitionPolicy(native)
+    broker = native.browser_previews
+    monkeypatch.setattr(broker.encoder, "encode",
+                        lambda *args, **kwargs: b"\x00\x00\x00\x18ftyp" + b"proxy" * 50)
+    request = OpenPreview(asset_id=asset, revision="r1", start=0.0, end=5.0, profile="standard")
+    key = broker.open(request, interactive=True)["session_id"]
+    broker.claim(agent)
+    broker.network_required(agent, key)
+    grant = broker.claim(agent)["job"]["acquisition"]
+    if receipt:
+        policy.finish(agent, grant["id"], 4096, "active")
+    broker.phase(agent, key, "preparing_preview", source_bytes=4096 if receipt else 0)
+    raw = b"\x00\x00\x00\x18ftyp" + b"source" * 30
+    broker.receive(agent, key, Chunk(offset=0, data=base64.b64encode(raw).decode(), final=True))
+    deadline = time.monotonic() + 5
+    while broker.get(key).state != "ready" and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert broker.get(key).state == "ready"
+    broker.remove(key)
+    for _ in range(3):
+        reopened = broker.open(request, interactive=True)["session_id"]
+        assert broker.get(reopened).state == "ready"
+        assert broker.read(broker.get(reopened), 0, 1000)[0].endswith(b"proxy" * 50)
+        assert broker.claim(agent)["job"] is None
+        broker.remove(reopened)
+    assert policy.status()["daily_accounted_source_bytes"] == (4096 if receipt else grant["max_source_bytes"])
+    with native.r.db() as db:
+        assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 1
+
+
+
+def test_unmeasured_preview_bytes_are_not_source_receipts(native):
+    from bridge.acquisition_policy import AcquisitionPolicy
+    from bridge.browser_previews import OpenPreview, Chunk
+    asset, agent = shared_asset(native)
+    policy = native.acquisition = AcquisitionPolicy(native)
+    broker = native.browser_previews
+    key = broker.open(OpenPreview(asset_id=asset, revision="r1", start=0.0),
+                      interactive=True)["session_id"]
+    broker.claim(agent)
+    broker.network_required(agent, key)
+    grant = broker.claim(agent)["job"]["acquisition"]
+    raw = bytes.fromhex("0000001866747970") + b"preview" * 20
+    broker.receive(agent, key, Chunk(offset=0, data=base64.b64encode(raw).decode(), final=True))
+    broker.remove(key)
+    assert policy.status()["daily_accounted_source_bytes"] == grant["max_source_bytes"]

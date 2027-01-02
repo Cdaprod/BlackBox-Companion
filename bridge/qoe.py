@@ -32,7 +32,7 @@ PIPELINE = {'REQUESTED','CACHE_LOOKUP','SOURCE_RESOLUTION','ADMISSION','ACQUIRIN
             'ENCODING','TRANSFERRING','DECODING'}
 STAGES = {'authorization','cache_lookup','agent_dispatch','agent_queue','photokit_resolution',
           'local_availability','cloud_admission','icloud_retrieval','source_staging','encoder_admission',
-          'encoder_queue','encoding','proxy_validation','native_upload','source_catalog','cache_publication','http_response',
+          'encoder_queue','encoding','proxy_validation','native_upload','source_catalog','cache_publication','http_response','source_acquisition_avoided',
           'mcp_transfer','client_assembly','decoder','first_frame','cleanup','search','seek','replay'}
 EVENTS = {'state','stage','first_frame','seek','replay','frames','transfer','poster','fullscreen','visual','resources','terminal'}
 ERRORS = {'none','admission_denied','source_unavailable','source_budget','disk_budget','authorization',
@@ -64,6 +64,11 @@ class Event(BaseModel):
     duration_ms: float|None=Field(default=None,ge=0,le=86400000)
     position_ms: float|None=Field(default=None,ge=0,le=86400000)
     bytes: int|None=Field(default=None,ge=0,le=2**40)
+    prefetch_hit: bool|None=None
+    prefetch_bytes: int|None=Field(default=None,ge=0,le=2**40)
+    prefetch_waste_bytes: int|None=Field(default=None,ge=0,le=2**40)
+    # PhotoKit resource bytes staged, distinct from proxy transport bytes.
+    source_bytes: int|None=Field(default=None,ge=0,le=2**40)
     requests: int|None=Field(default=None,ge=0,le=100000)
     encoded_bytes: int|None=Field(default=None,ge=0,le=2**40)
     concurrency: int|None=Field(default=None,ge=1,le=64)
@@ -126,7 +131,11 @@ def aggregate(rows):
     posters=[r['poster'] for r in rows if r.get('poster') in ('success','failure')]
     fullscreen=[r['fullscreen'] for r in rows if r.get('fullscreen') in ('success','failure')]
     bitrates=[8*r['bytes']*1000/r['duration_ms'] for r in rows if r.get('bytes') is not None and r.get('duration_ms',0)>0]
+    prefetch=[r['prefetch_hit'] for r in rows if r.get('prefetch_hit') is not None]
     return {'sessions':n,'outcomes':dict(outcomes),'eligible':eligible,
+            'prefetch_samples':len(prefetch),'prefetch_hit_rate':rate(sum(prefetch),len(prefetch)),
+            'prefetch_bytes':sum(r.get('prefetch_bytes',0) for r in rows),
+            'prefetch_waste_bytes':sum(r.get('prefetch_waste_bytes',0) for r in rows),
             'visual_vmaf':distribution(visual),'effective_bitrate_bps':distribution(bitrates),
             'poster_available':rate(posters.count('success'),len(posters)),'poster_samples':len(posters),
             'fullscreen_success':rate(fullscreen.count('success'),len(fullscreen)),'fullscreen_samples':len(fullscreen),
@@ -140,6 +149,7 @@ def aggregate(rows):
             'ttff_ms':dist('ttff_ms'),'startup_ms':dist('startup_ms'),'seek_ms':dist('seek_ms'),'replay_ms':dist('replay_ms'),
             'source_ms':dist('source_ms'),'cloud_ms':dist('cloud_ms'),'encoding_ms':dist('encoding_ms'),
             'transfer_bytes':dist('bytes'),'encoded_bytes':dist('encoded_bytes'),
+            'source_acquired_bytes':dist('source_bytes'),
             'requests':dist('requests'),'request_attempts':dist('request_attempts'),
             'request_p95_ms':dist('request_p95_ms'),'concurrency':dist('concurrency'),
             'transfer_ms':dist('transfer_ms'),
@@ -150,6 +160,7 @@ def aggregate(rows):
             'buffer_count':sum(r.get('buffer_count',0) for r in rows),
             'buffer_ms':buffering,'rebuffer_ratio':rate(buffering,playback+buffering),
             'dropped_frame_ratio':rate(dropped,total),
+            'source_acquisition_avoided':sum('source_acquisition_avoided' in r.get('stages_ms',{}) for r in rows),
             'cache_observed':sum(r.get('cache','unknown')!='unknown' for r in rows),
             'cache_reuse_ratio':rate(sum(r.get('cache') in ('browser','server') for r in rows),
                                     sum(r.get('cache','unknown')!='unknown' for r in rows)),
@@ -227,6 +238,7 @@ def reduce_events(events):
             if k=='platform' and e.get('platform') in ('proxy','photokit') and 'platform' in row:continue
             if e.get(k) not in (None,'unknown'):row[k]=e[k]
         kind=e['kind']; ms=e.get('elapsed_ms')
+        if e.get('source_bytes') is not None:row['source_bytes']=e['source_bytes']
         if kind=='first_frame' and ms is not None:
             measurement=e.get('measurement','unknown')
             if 'startup_ms' not in row:row.update(startup_ms=ms,measurement=measurement)
@@ -247,7 +259,7 @@ def reduce_events(events):
         if kind in ('poster','fullscreen') and e.get('outcome') is not None:row[kind]=e['outcome']
         if kind=='visual' and e.get('quality_model')=='vmaf_v0_6_1':row['visual_vmaf']=e.get('quality_score')
         if kind=='resources':
-            for k in ('cpu_ms','peak_rss_bytes','temporary_bytes'):
+            for k in ('cpu_ms','peak_rss_bytes','temporary_bytes','prefetch_hit','prefetch_bytes','prefetch_waste_bytes'):
                 if e.get(k) is not None:row[k]=e[k]
         if kind=='transfer':
             if ms is not None:row['transfer_ms']=ms

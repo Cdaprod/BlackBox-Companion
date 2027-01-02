@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Photos
 import XCTest
 @testable import AppleMediaCore
 
@@ -135,5 +136,15 @@ final class AudioEvidenceTests: XCTestCase {
             XCTAssertLessThan(abs(rms-0.1768),0.01)
         }
         print("Native PCM fixture: two timestamped bins, dominant-frequency and RMS checks passed. Wall time: \(t.duration(to:.now))")
+    }
+}
+
+final class MediaLocalityTests: XCTestCase {
+    func testOriginalFallbackRequiresExactlyOneVideoResource() {
+        XCTAssertTrue(MediaAccess.isSingleOriginalVideoResource([.video]))
+        XCTAssertFalse(MediaAccess.isSingleOriginalVideoResource([]))
+        XCTAssertFalse(MediaAccess.isSingleOriginalVideoResource([.video,.adjustmentData]))
+        XCTAssertFalse(MediaAccess.isSingleOriginalVideoResource([.video,.fullSizeVideo]))
+        XCTAssertFalse(MediaAccess.isSingleOriginalVideoResource([.audio]))
     }
 }

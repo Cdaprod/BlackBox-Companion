@@ -6,6 +6,7 @@ struct IntelligenceStudioView: View {
     let now: Date
     var posterEvidence: IntelligenceOverview.PosterEvidence? = nil
     var unifiedCoverage: IntelligenceOverview.UnifiedCoverage? = nil
+    var playbackPreparation: IntelligenceOverview.PlaybackPreparation? = nil
 
     var body: some View {
         ScrollView {
@@ -71,6 +72,21 @@ struct IntelligenceStudioView: View {
                                 LabeledContent("Active poster vectors", value: poster.vectors.formatted())
                                 LabeledContent("Active vectors committed in last hour", value: poster.committedLastHour.formatted())
                                 Text("Poster similarity only. No source timestamp, video caption, motion or interval coverage.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    if let playback = playbackPreparation, playback.valid {
+                        GroupBox("Playback preparation · current agent") {
+                            VStack(alignment: .leading, spacing: 8) {
+                                LabeledContent("Complete representations", value: "\(playback.complete.formatted()) / \(playback.eligible.formatted())")
+                                if playback.eligible > 0 {
+                                    ProgressView(value: Double(playback.complete) / Double(playback.eligible))
+                                }
+                                LabeledContent("Published to desktop", value: playback.desktop.formatted())
+                                LabeledContent("Direct MCP candidates", value: playback.directMcp.formatted())
+                                LabeledContent("Cloud publications · 24h", value: playback.cloudVerified24h.formatted())
+                                Text("Manifest evidence; direct candidates do not include temporary MCP windows.")
                                     .font(.caption).foregroundStyle(.secondary)
                             }.frame(maxWidth: .infinity, alignment: .leading)
                         }

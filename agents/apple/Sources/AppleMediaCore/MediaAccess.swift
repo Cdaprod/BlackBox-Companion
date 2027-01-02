@@ -144,6 +144,22 @@ public enum MediaAccess {
         return (access == .originalItemResolved ? value as? AVURLAsset:nil,access == .networkRequired)
     }
 
+    /// A sole original video resource is a conservative signal that no edited
+    /// full-size or adjustment resource must be preserved. Never substitute an
+    /// original for an edited or ambiguous current representation.
+    static func isSingleOriginalVideoResource(_ types:[PHAssetResourceType]) -> Bool {
+        types.count == 1 && types[0] == .video
+    }
+
+    /// Local-only fallback for unadjusted videos whose current representation
+    /// is unavailable. A resolved file URL is still validated by the exporter.
+    @MainActor public static func localUnadjustedOriginalVideo(_ asset:PHAsset) async -> AVURLAsset? {
+        guard asset.mediaType == .video,
+              isSingleOriginalVideoResource(PHAssetResource.assetResources(for:asset).map(\.type)),
+              let result=try? await scopedLocalOriginal(asset,seconds:8) else {return nil}
+        return result.0
+    }
+
     private static func advertisedH264Encoder() -> Bool? {
         #if os(macOS)
         var list: CFArray?
