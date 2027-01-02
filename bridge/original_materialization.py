@@ -33,6 +33,9 @@ class OriginalMaterialization:
                 state TEXT NOT NULL, due REAL NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
                 receipt TEXT, compatible INTEGER NOT NULL DEFAULT 0, cleaned INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(asset,revision))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS original_dispatch_probes(
+                asset TEXT NOT NULL, revision TEXT NOT NULL, attempted REAL NOT NULL,
+                PRIMARY KEY(asset,revision))""")
             db.execute("""CREATE TABLE IF NOT EXISTS original_recovery_attempts(
                 token TEXT PRIMARY KEY, attempts INTEGER NOT NULL, due REAL NOT NULL)""")
             db.execute("""CREATE TABLE IF NOT EXISTS cloud_materialization_history(
@@ -106,10 +109,12 @@ class OriginalMaterialization:
                 LEFT JOIN asset_scopes s ON s.asset_id=a.id
                 LEFT JOIN original_publications o ON o.asset=i.asset AND o.revision=i.revision
                 LEFT JOIN durable_pilot p ON p.asset=i.asset AND p.revision=i.revision
+                LEFT JOIN original_dispatch_probes q ON q.asset=i.asset AND q.revision=i.revision
                 WHERE a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
                 AND json_extract(n.payload,'$.media_type')='video' AND o.asset IS NULL
                 AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
-                AND (p.asset IS NULL OR p.state='complete')
+                AND q.asset IS NULL AND (p.asset IS NULL OR p.state='complete'
+                  OR (p.kind='local_queue' AND p.state IN ('failed','expired','interrupted','source_unavailable')))
                 AND NOT EXISTS(SELECT 1 FROM acquisition_leases l WHERE l.asset=i.asset
                     AND l.revision=i.revision AND l.state IN ('active','retained'))
                 ORDER BY i.priority DESC,i.created LIMIT 32""").fetchall()
@@ -125,6 +130,7 @@ class OriginalMaterialization:
                                (old[4], json.dumps(list(old))))
                     db.execute("DELETE FROM cloud_materialization_jobs WHERE asset=? AND revision=?",
                                (asset, rev))
+                db.execute("INSERT INTO original_dispatch_probes VALUES(?,?,?)",(asset,rev,time.time()))
                 db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,kind)
                     VALUES(?,?,'pending',?,'local_queue')
                     ON CONFLICT(asset,revision) DO UPDATE SET state='pending',agent=excluded.agent,

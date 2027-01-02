@@ -45,6 +45,7 @@ def test_existing_playback_still_queues_original_without_resetting_ledger(native
     monkeypatch.setattr(DesktopStore,'configured',classmethod(lambda cls:Remote()))
     with native.r.db() as db:
         db.execute('UPDATE durable_local_control SET enabled=0 WHERE id=1')
+        db.execute("UPDATE durable_pilot SET state='failed',kind='local_queue' WHERE asset=? AND revision='r1'",(asset,))
     original.dispatch()
     job=store.claim(owner,scan_local=False)
     assert job and not job['network_allowed'] and original.needed(owner,job['token'])['required']
