@@ -504,7 +504,8 @@ class BrowserPreviews:
             s.local_only=local_only
             s.interactive=interactive
             s.web_approval=web_approval
-            s.wait_full=bool(web_approval and b.start==0 and (b.end is None or b.end>=duration-.001))
+            s.wait_full=bool(web_approval and native_agent is None and b.start==0
+                             and (b.end is None or b.end>=duration-.001))
             s.native_client=native_agent is not None
             s.max_bytes=max_bytes
             s.profile=b.profile
