@@ -13,6 +13,8 @@ const assert=require('node:assert/strict');
 assert.equal(matchesVisualConcept('A river between mountains',railConcepts.nature),true);
 assert.equal(matchesVisualConcept('A person in an indoor room with a mountain painting',railConcepts.nature),false);
 assert.equal(matchesVisualConcept('A person at a desk',railConcepts.nature),false);
+assert.equal(matchesVisualConcept('A view of mountains through a doorway',railConcepts.nature),false);
+assert.equal(matchesVisualConcept('A window overlooking a meadow',railConcepts.nature),false);
 assert.equal(matchesVisualConcept('A printed circuit board with soldering',railConcepts.engineering),true);
 assert.equal(matchesVisualConcept('A person holding a game controller',railConcepts.engineering),false);
 assert.equal(matchesVisualConcept(null,railConcepts.nature),false);
