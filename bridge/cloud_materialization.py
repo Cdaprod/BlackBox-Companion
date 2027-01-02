@@ -17,6 +17,8 @@ BACKGROUND = 5 * GIB
 HEADROOM = 15 * GIB
 PURPOSE = "background_materialization"
 STAGES = (1, 3, 10)
+UNKNOWN_LIMIT = 512 * 1024**2
+UNKNOWN_ALLOCATION = GIB
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cloud_materialization_control(
@@ -31,6 +33,14 @@ CREATE TABLE IF NOT EXISTS cloud_materialization_jobs(
 CREATE INDEX IF NOT EXISTS cloud_materialization_state ON cloud_materialization_jobs(state);
 CREATE INDEX IF NOT EXISTS cloud_local_outcome_identity ON durable_local_outcomes(asset,revision,agent,reason);
 CREATE TABLE IF NOT EXISTS cloud_materialization_starts(lease TEXT PRIMARY KEY, started REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS unknown_size_pilot_control(
+ id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, epoch INTEGER NOT NULL,
+ target_asset TEXT, target_revision TEXT, stop_reason TEXT);
+INSERT OR IGNORE INTO unknown_size_pilot_control VALUES(1,0,0,NULL,NULL,NULL);
+CREATE TABLE IF NOT EXISTS unknown_size_pilot_jobs(
+ lease TEXT PRIMARY KEY, asset TEXT NOT NULL, revision TEXT NOT NULL,
+ limit_bytes INTEGER NOT NULL, observed INTEGER NOT NULL DEFAULT 0,
+ UNIQUE(asset,revision));
 """
 
 
@@ -64,10 +74,106 @@ class CloudMaterialization:
                        (int(enabled), epoch, time.time()))
         return self.status()
 
+    def configure_unknown(self, epoch, confirmed, target_asset=None, target_revision=None, enabled=True):
+        """Authorize one fixed pilot; never reset its history or enlarge its limits."""
+        import re
+        if type(epoch) is not int or confirmed is not True or type(enabled) is not bool:
+            raise ValueError("Explicit scoped authorization required")
+        if enabled and (not isinstance(target_asset, str) or not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{64})", target_asset)
+                        or not isinstance(target_revision, str) or not 0 < len(target_revision) <= 200):
+            raise ValueError("A current target identity is required")
+        with self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy = self.broker.read(db)
+            control = db.execute("SELECT enabled,epoch,stop_reason FROM unknown_size_pilot_control WHERE id=1").fetchone()
+            if epoch != policy["epoch"] or self.r.native.maintenance:
+                raise ValueError("Policy changed or maintenance active")
+            if not enabled:
+                db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='owner_paused' WHERE id=1")
+                db.execute("UPDATE acquisition_leases SET state='revoked' WHERE id IN (SELECT lease FROM unknown_size_pilot_jobs) AND state='active'")
+            else:
+                if (not self.control(db)[0] or self.control(db)[1] != epoch or not policy["policy"]["enabled"]
+                        or policy["policy"]["daily_source_bytes"] != 20*GIB
+                        or policy["policy"]["max_concurrent"] != 1 or control[0] or control[2]
+                        or db.execute("SELECT 1 FROM unknown_size_pilot_jobs LIMIT 1").fetchone()):
+                    raise ValueError("Pilot already used or existing policy is not eligible")
+                if not db.execute("SELECT 1 FROM media_assets WHERE id=? AND revision=?", (target_asset,target_revision)).fetchone():
+                    raise ValueError("Target revision changed")
+                db.execute("UPDATE unknown_size_pilot_control SET enabled=1,epoch=?,target_asset=?,target_revision=?,stop_reason=NULL WHERE id=1",
+                           (epoch,target_asset,target_revision))
+        return self.status()
+
+    def unknown_status(self, db, now):
+        control=db.execute("SELECT enabled,epoch,stop_reason FROM unknown_size_pilot_control WHERE id=1").fetchone()
+        used=db.execute("""SELECT coalesce(sum(CASE WHEN m.kind='unknown' THEN max(l.reserved,u.observed)
+            WHEN l.state='unused' THEN 0 WHEN l.actual>0 THEN l.actual ELSE l.reserved END),0)
+            FROM unknown_size_pilot_jobs u JOIN acquisition_leases l ON l.id=u.lease
+            LEFT JOIN acquisition_measurements m ON m.acquisition=l.id WHERE l.created>?""", (now-WINDOW,)).fetchone()[0]
+        counts=dict(db.execute("""SELECT j.state,count(*) FROM unknown_size_pilot_jobs u
+            JOIN cloud_materialization_jobs j ON j.lease=u.lease GROUP BY j.state"""))
+        verified=counts.get("verified",0)
+        return {"enabled":bool(control[0] and control[1]==self.broker.read(db)["epoch"]),
+                "stop_reason":control[2],"allocation_bytes":UNKNOWN_ALLOCATION,"limit_bytes":UNKNOWN_LIMIT,
+                "accounted_bytes":used,"remaining_bytes":max(0,UNKNOWN_ALLOCATION-used),
+                "jobs":counts,"verified":verified,"stage":sum(verified>=n for n in STAGES),
+                "network_wire_bytes":None}
+
+    def finish_unknown(self, db, owner, lease, actual, state, measurement):
+        """Handle native receipts for the fixed pilot, including callback overshoot."""
+        row=db.execute("""SELECT l.reserved,l.state,l.actual,u.limit_bytes,j.state FROM acquisition_leases l
+            JOIN unknown_size_pilot_jobs u ON u.lease=l.id JOIN cloud_materialization_jobs j ON j.lease=l.id
+            WHERE l.id=? AND l.owner=?""",(lease,owner)).fetchone()
+        if not row or type(actual) is not int or not 0<=actual<=2**63-1:
+            raise ValueError("Invalid pilot receipt")
+        reserved,old,prior,limit,job_state=row
+        if state=='retained':
+            if old!='active' or not 0<actual<limit or not self.broker.active_in(db,owner,lease):
+                raise ValueError("Invalid pilot source receipt")
+            db.execute("UPDATE acquisition_leases SET actual=?,state='retained',expires=? WHERE id=?",(actual,time.time()+900,lease))
+        elif state=='completed':
+            if old!='retained' or not 0<actual<limit or actual!=prior:
+                raise ValueError("Pilot completion requires retained source")
+            db.execute("UPDATE acquisition_leases SET state='completed' WHERE id=?",(lease,))
+        elif state in ('failed','cancelled'):
+            # A callback can exceed the threshold before cancellation takes effect.
+            # Charge at least the full reservation and any observed overshoot.
+            if old in ('failed','cancelled'):
+                # A late receipt may reveal overshoot after crash recovery.
+                observed=max(actual,prior)
+                db.execute("UPDATE unknown_size_pilot_jobs SET observed=max(observed,?) WHERE lease=?",(observed,lease))
+                db.execute("UPDATE acquisition_leases SET reserved=max(reserved,?) WHERE id=?",(observed,lease))
+                db.execute("UPDATE acquisition_measurements SET observed=max(observed,?) WHERE acquisition=?",(observed,lease))
+                total,bg=self.accounting(db,time.time())
+                if total>20*GIB-HEADROOM or bg>BACKGROUND or self.unknown_status(db,time.time())["accounted_bytes"]>UNKNOWN_ALLOCATION:
+                    db.execute("UPDATE cloud_materialization_control SET enabled=0 WHERE id=1")
+                return {"recorded":True,"state":old}
+            if old in ('completed','unused'):
+                return {"recorded":False,"state":old}
+            observed=max(actual,prior)
+            db.execute("UPDATE unknown_size_pilot_jobs SET observed=max(observed,?) WHERE lease=?",(observed,lease))
+            db.execute("UPDATE acquisition_leases SET reserved=max(reserved,?),actual=0,state=? WHERE id=?",(observed,state,lease))
+            db.execute("INSERT OR REPLACE INTO acquisition_measurements VALUES(?,'unknown',?,?)",(lease,observed,time.time()))
+            reason='received_limit' if observed>=limit else 'interrupted_or_failed'
+            db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason=? WHERE id=1",(reason,))
+            db.execute("UPDATE cloud_materialization_jobs SET state='failed',updated=? WHERE lease=? AND state IN ('claimed','preempting','staged')",(time.time(),lease))
+            total,bg=self.accounting(db,time.time())
+            if total>20*GIB-HEADROOM or bg>BACKGROUND or self.unknown_status(db,time.time())["accounted_bytes"]>UNKNOWN_ALLOCATION:
+                db.execute("UPDATE cloud_materialization_control SET enabled=0 WHERE id=1")
+        else:
+            raise ValueError("Invalid pilot receipt state")
+        if state in ('retained','completed'):
+            db.execute("UPDATE unknown_size_pilot_jobs SET observed=max(observed,?) WHERE lease=?",(actual,lease))
+        return {"recorded":True}
+
     def valid(self, db, owner, lease):
         c = self.control(db)
         if not c[0] or c[1] != self.broker.read(db)["epoch"] or self.r.native.maintenance:
             return False
+        unknown=db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE lease=?",(lease,)).fetchone()
+        if unknown:
+            u=db.execute("SELECT enabled,epoch FROM unknown_size_pilot_control WHERE id=1").fetchone()
+            if not u[0] or u[1]!=self.broker.read(db)["epoch"]:
+                return False
         return bool(db.execute("""SELECT 1 FROM cloud_materialization_jobs j
             JOIN durable_pilot p ON p.token=j.token AND p.asset=j.asset AND p.revision=j.revision
             WHERE j.owner=? AND j.lease=? AND j.state='claimed' AND p.state='claimed'
@@ -142,6 +248,7 @@ class CloudMaterialization:
             backlog = cached[2]["source_evidence_within_cap"]
             return {"enabled": bool(c[0] and c[1] == policy["epoch"]),
                     "source_evidence": cached[2], "unknown_size_grants": unknown_grants,
+                    "unknown_size_pilot":self.unknown_status(db,now),
                     "network_wire_bytes": None,
                     "estimated_hours_for_evidenced_backlog": round(backlog*24/daily, 1) if daily else (0 if not backlog else None),
                     "estimate_note": "24h verified rate; evidenced backlog only, excludes budget waits and unknown sizes.",
@@ -196,7 +303,7 @@ class CloudMaterialization:
                 "duration": row[5], "max_bytes": self.store_item_limit, "network_allowed": True,
                 "acquisition": {"id": row[1], "max_source_bytes": row[3],
                   "unmetered_only": self.broker.read(db)["policy"]["unmetered_only"],
-                  "expected_source_bytes": row[2], "purpose": PURPOSE}}
+                  "expected_source_bytes": row[2], "unknown_size":row[2]==0, "purpose": PURPOSE}}
 
     def begin(self, owner, token):
         # The native agent must obtain this one-shot grant immediately before
@@ -298,6 +405,58 @@ class CloudMaterialization:
         # The cloud worker still independently checks every admission constraint.
         return self.r.native.record_interest(owner, local, revision, "play")
 
+    def claim_unknown(self, db, owner, policy, now):
+        """Called under the same writer lock as normal cloud admission."""
+        u=db.execute("SELECT enabled,epoch,target_asset,target_revision FROM unknown_size_pilot_control WHERE id=1").fetchone()
+        if not u[0] or u[1]!=policy["epoch"]:
+            return None
+        status=self.unknown_status(db,now)
+        if status["verified"]>=STAGES[-1] or status["remaining_bytes"]<UNKNOWN_LIMIT:
+            return None
+        total,bg=self.accounting(db,now)
+        if total+UNKNOWN_LIMIT>20*GIB-HEADROOM or bg+UNKNOWN_LIMIT>BACKGROUND:
+            return None
+        p=policy["policy"]
+        if UNKNOWN_LIMIT>p["temporary_budget_bytes"] or db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]>=p["max_per_hour"]:
+            return None
+        first=not db.execute("SELECT 1 FROM unknown_size_pilot_jobs LIMIT 1").fetchone()
+        rows=db.execute("""SELECT a.id,a.revision,n.local_id,json_extract(n.payload,'$.duration')
+            FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+            JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+            LEFT JOIN asset_scopes s ON s.asset_id=a.id
+            WHERE n.agent_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
+              AND json_extract(n.payload,'$.media_type')='video' AND json_extract(n.payload,'$.duration')>0
+              AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+              AND (?=0 OR (a.id=? AND a.revision=?))
+              AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
+              AND NOT EXISTS(SELECT 1 FROM acquisition_leases l WHERE l.asset=a.id AND l.revision=a.revision AND l.owner=n.agent_id
+                AND (l.state IN ('active','retained') OR (l.state='completed' AND l.actual>0 AND l.purpose IN ('visual','native_render','render_source','interactive_preview','preview'))))
+              AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
+              AND NOT EXISTS(SELECT 1 FROM unknown_size_pilot_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
+              AND NOT EXISTS(SELECT 1 FROM durable_pilot d WHERE d.asset=a.id AND d.revision=a.revision
+                AND (d.kind!='local_queue' OR d.state NOT IN ('failed','expired','interrupted','source_unavailable')))
+            ORDER BY a.rowid LIMIT 128""",(owner,int(first),u[2],u[3])).fetchall()
+        try:from .durable_representations import identity
+        except ImportError:from durable_representations import identity
+        for asset,revision,local,duration in rows:
+            if (self.store.root/identity(asset,revision)).exists() or not self.r.native.retrieval.can_access(asset,"personal_mcp"):
+                continue
+            token,lease=os.urandom(24).hex(),os.urandom(24).hex()
+            db.execute("""INSERT INTO acquisition_leases
+              (id,owner,asset,revision,purpose,epoch,state,reserved,created,expires)
+              VALUES(?,?,?,?,?,?,'active',?,?,?)""",(lease,owner,asset,revision,PURPOSE,policy["epoch"],UNKNOWN_LIMIT,now,now+180))
+            db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,token,expires,kind)
+              VALUES(?,?,'claimed',?,?,?,'cloud_queue') ON CONFLICT(asset,revision) DO UPDATE SET
+              state='claimed',agent=excluded.agent,token=excluded.token,expires=excluded.expires,kind='cloud_queue',source_job=NULL""",
+              (asset,revision,owner,token,now+900))
+            db.execute("INSERT INTO cloud_materialization_jobs VALUES(?,?,?,?,?,0,'claimed',?,?)",(asset,revision,owner,token,lease,now,now))
+            db.execute("INSERT INTO unknown_size_pilot_jobs(lease,asset,revision,limit_bytes) VALUES(?,?,?,?)",(lease,asset,revision,UNKNOWN_LIMIT))
+            return {"token":token,"local_identifier":local,"revision":revision,"duration":duration,
+                    "max_bytes":self.store_item_limit,"network_allowed":True,
+                    "acquisition":{"id":lease,"max_source_bytes":UNKNOWN_LIMIT,"unknown_size":True,
+                     "unmetered_only":p["unmetered_only"],"expected_source_bytes":0,"purpose":PURPOSE}}
+        return None
+
     def claim(self, owner):
         # Desktop availability is checked before granting any cloud acquisition.
         try:
@@ -330,6 +489,9 @@ class CloudMaterialization:
             if not admission:
                 return None
             policy, cap = admission
+            unknown=self.claim_unknown(db,owner,policy,now)
+            if unknown:
+                return unknown
             # A completed full source acquisition of this revision and owner
             # provides a conservative size observation. Unknowns remain deferred.
             rows = db.execute("""SELECT a.id,a.revision,n.local_id,
@@ -427,6 +589,18 @@ class CloudMaterialization:
             from durable_representations import MAX_ITEM
         return MAX_ITEM
 
+    def recover_unknown(self):
+        # A lost native process cannot prove its final received-byte count.
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            stale=db.execute("""SELECT u.lease FROM unknown_size_pilot_jobs u
+                JOIN cloud_materialization_jobs j ON j.lease=u.lease JOIN acquisition_leases l ON l.id=u.lease
+                WHERE j.state IN ('claimed','preempting') AND
+                (l.state IN ('revoked','expired','failed','cancelled') OR (l.state='active' AND l.expires<=?))""",(time.time(),)).fetchall()
+            for (lease,) in stale:
+                self.finish_unknown(db,db.execute("SELECT owner FROM acquisition_leases WHERE id=?",(lease,)).fetchone()[0],
+                                    lease,0,"failed","unknown")
+
     def reconcile(self):
         """Finish only newly staged jobs after full authenticated remote verification."""
         try:
@@ -438,6 +612,7 @@ class CloudMaterialization:
         if not self.store.root:
             return
         self.revoke_paused()
+        self.recover_unknown()
         with self.r.db() as db:
             jobs = db.execute("""SELECT asset,revision,token,lease,state,updated
                 FROM cloud_materialization_jobs WHERE state IN ('claimed','staged')""").fetchall()
@@ -495,6 +670,11 @@ class CloudMaterialization:
                     count = db.execute("SELECT count(*) FROM cloud_materialization_jobs WHERE state='verified'").fetchone()[0]
                     stage = sum(count >= n for n in STAGES)
                     db.execute("UPDATE cloud_materialization_control SET stage=? WHERE id=1", (stage,))
+                    if db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE lease=?",(lease,)).fetchone():
+                        count=db.execute("""SELECT count(*) FROM unknown_size_pilot_jobs u JOIN cloud_materialization_jobs j
+                            ON j.lease=u.lease WHERE j.state='verified'""").fetchone()[0]
+                        if count>=STAGES[-1]:
+                            db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='qualification_complete' WHERE id=1")
             except (OSError, ValueError, KeyError, HTTPException):
                 # Leave both copies intact and retry after the next poll.
                 continue

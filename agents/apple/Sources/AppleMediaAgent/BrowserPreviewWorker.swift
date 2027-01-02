@@ -156,10 +156,13 @@ import AppleMediaCore
                   let lease=grant["id"] as? String,lease.count==48,
                   lease.allSatisfy({"0123456789abcdef".contains($0)}),
                   let maximum=grant["max_source_bytes"] as? Int,
-                  let expected=grant["expected_source_bytes"] as? Int,expected>0,expected<=maximum,
+                  let expected=grant["expected_source_bytes"] as? Int,
+                  ((grant["unknown_size"] as? Bool == true && expected==0 && maximum==512*1024*1024) ||
+                   (grant["unknown_size"] as? Bool != true && expected>0 && expected<=maximum)),
                   let unmetered=grant["unmetered_only"] as? Bool else {return}
             let route="api/media/agent/acquisition/"+lease
             var sourceBytes=0
+            let meter=ManagedAcquisition.Meter()
             do {
                 guard current(),let asset=AssetDiscovery.asset(localIdentifier:local),
                       (try await client.post(route+"/active",timeout:5))["active"] as? Bool == true
@@ -186,7 +189,7 @@ import AppleMediaCore
                 guard start["started"] as? Bool == true else {return}
                 let worker=Task {
                     try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,
-                        unmeteredOnly:unmetered,renderLease:lease)
+                        unmeteredOnly:unmetered,renderLease:lease,meter:meter,stopAtLimit:expected==0)
                 }
                 let watchdog=Task {
                     while !Task.isCancelled {
@@ -202,7 +205,7 @@ import AppleMediaCore
                 } catch {watchdog.cancel();throw error}
                 watchdog.cancel()
                 sourceBytes=source.bytes
-                guard sourceBytes==expected,current() else {throw Failure.inactive}
+                guard (expected==0 ? sourceBytes>0 && sourceBytes<maximum : sourceBytes==expected),current() else {throw Failure.inactive}
                 let receipt=try await client.post(route+"/receipt",
                     ["actual_bytes":sourceBytes,"state":"retained"],timeout:5)
                 guard receipt["recorded"] as? Bool == true else {throw Failure.inactive}
@@ -214,8 +217,9 @@ import AppleMediaCore
                 // Unknown transfers retain the full reservation. Never acknowledge
                 // cleanup until the exact private staging directory is removed.
                 if ManagedAcquisition.removeRenderCopy(lease) {
-                    _=try? await client.post(route+"/receipt",
-                        ["actual_bytes":sourceBytes,"state":"failed","measurement":"unknown"],timeout:5)
+                    let receipt = expected==0 ? meter.observedReceipt(state:"failed") :
+                        ["actual_bytes":sourceBytes,"state":"failed","measurement":"unknown"] as [String:Any]
+                    _=try? await client.post(route+"/receipt",receipt,timeout:5)
                 }
                 _=try? await client.post("api/media/agent/durable/"+token+"/abort",timeout:5)
             }

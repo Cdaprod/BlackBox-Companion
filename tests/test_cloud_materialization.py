@@ -182,6 +182,83 @@ def test_source_evidence_reports_deferrals_and_changes(cloud):
         assert store.cloud.source_evidence(db, cap)["source_exceeds_byte_cap"] == 1
 
 
+def enable_unknown(cloud):
+    store, broker, owner, asset, _ = cloud
+    epoch=broker.status()["epoch"]
+    with store.r.db() as db:
+        db.execute("UPDATE acquisition_leases SET actual=0 WHERE id='prior'")
+    store.cloud.configure(True,epoch,True)
+    store.cloud.configure_unknown(epoch,True,asset,"r1")
+    return epoch
+
+
+def test_unknown_pilot_reserves_and_stops_on_overshoot(cloud):
+    store, broker, owner, asset, _ = cloud
+    epoch=enable_unknown(cloud)
+    job=store.cloud.claim(owner)
+    grant=job["acquisition"]
+    assert grant["unknown_size"] and grant["expected_source_bytes"]==0
+    assert grant["max_source_bytes"]==512*1024**2
+    assert store.cloud.claim(owner)["token"]==job["token"]
+    assert store.cloud.begin(owner,job["token"])["started"]
+    assert store.cloud.claim(owner) is None
+    assert store.cloud.status()["unknown_size_pilot"]["accounted_bytes"]==grant["max_source_bytes"]
+    observed=grant["max_source_bytes"]+123
+    assert broker.finish(owner,grant["id"],observed,"failed","unknown")["recorded"]
+    status=store.cloud.status()["unknown_size_pilot"]
+    assert not status["enabled"] and status["stop_reason"]=="received_limit"
+    assert status["accounted_bytes"]==observed
+    with pytest.raises(ValueError): store.cloud.configure_unknown(epoch,True,asset,"r1")
+    assert store.cloud.claim(owner) is None
+
+
+def test_unknown_pilot_recovery_charges_reservation(cloud):
+    store, broker, owner, _, _ = cloud
+    enable_unknown(cloud)
+    job=store.cloud.claim(owner)
+    lease=job["acquisition"]["id"]
+    with store.r.db() as db: db.execute("UPDATE acquisition_leases SET expires=0 WHERE id=?",(lease,))
+    store.cloud.recover_unknown()
+    status=store.cloud.status()["unknown_size_pilot"]
+    assert not status["enabled"] and status["accounted_bytes"]==512*1024**2
+    assert broker.finish(owner,lease,512*1024**2+10,"failed","unknown")["recorded"]
+    assert store.cloud.status()["unknown_size_pilot"]["accounted_bytes"]==512*1024**2+10
+
+
+def test_unknown_pilot_stops_after_ten_verified(cloud,monkeypatch):
+    from bridge.native_agents import Discovery
+    store, broker, owner, asset, remote = cloud
+    enable_unknown(cloud)
+    monkeypatch.setattr(store.r.native.retrieval,"can_access",lambda *_:True)
+    extra=store.r.native.discover(owner,Discovery(assets=[dict(local_identifier=f"local-{i}",
+        cloud_identifier=f"cloud-{i}",revision="r1",filename=f"clip-{i}.mov",duration=10,
+        width=1920,height=1080) for i in range(10)]))["assets"]
+    with store.r.db() as db:
+        for i,item in enumerate(extra):
+            db.execute("INSERT INTO durable_local_outcomes VALUES(?,?,?,'r1','cloud_only',?)",
+                (f"extra-{i}",owner,item["asset_id"],time.time()))
+    remote.data=b"synthetic pilot output"
+    digest=hashlib.sha256(remote.data).hexdigest()
+    for i in range(10):
+        job=store.cloud.claim(owner)
+        assert job and job["acquisition"]["unknown_size"]
+        lease,token=job["acquisition"]["id"],job["token"]
+        assert store.cloud.begin(owner,token)["started"]
+        broker.finish(owner,lease,1000,"retained")
+        broker.finish(owner,lease,1000,"completed")
+        with store.r.db() as db:
+            asset_id,revision=db.execute("SELECT asset,revision FROM cloud_materialization_jobs WHERE token=?",(token,)).fetchone()
+            db.execute("UPDATE cloud_materialization_jobs SET state='staged' WHERE token=?",(token,))
+        folder=store.root / identity(asset_id,revision);folder.mkdir()
+        (folder/"manifest.json").write_text(json.dumps(dict(asset=asset_id,revision=revision,cloud_job=token,digest=digest,size=len(remote.data))))
+        (folder/"desktop.json").write_text(json.dumps(dict(store_id=remote.identity,digest=digest,size=len(remote.data))))
+        store.cloud.reconcile()
+        assert store.cloud.status()["unknown_size_pilot"]["verified"]==i+1
+    status=store.cloud.status()["unknown_size_pilot"]
+    assert not status["enabled"] and status["stage"]==3 and status["stop_reason"]=="qualification_complete"
+    assert store.cloud.claim(owner) is None
+
+
 def test_long_recording_uses_source_evidence_not_duration_cap(cloud):
     store, broker, owner, asset, _ = cloud
     with store.r.db() as db:

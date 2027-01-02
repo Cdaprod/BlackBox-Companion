@@ -333,7 +333,12 @@ class AcquisitionPolicy:
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT reserved,state,actual,purpose FROM acquisition_leases WHERE id=? AND owner=?',(key,owner)).fetchone()
-            if not row or actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
+            if not row:raise ValueError('Unknown acquisition')
+            if row[3]=='background_materialization':
+                cloud=getattr(getattr(self.n,'durable',None),'cloud',None)
+                if cloud and db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE lease=?",(key,)).fetchone():
+                    return cloud.finish_unknown(db,owner,key,actual,state,measurement)
+            if actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
             if row[3]=='background_materialization':
                 job=db.execute("SELECT expected FROM cloud_materialization_jobs WHERE lease=? AND owner=?",(key,owner)).fetchone()
                 if not job:raise ValueError('Unknown background acquisition')

@@ -685,6 +685,15 @@ def install(app,native,require_auth):
         if set(body)!={"enabled","expected_epoch","confirmed"}:raise HTTPException(422,"Invalid scoped authorization")
         try:return store.cloud.configure(body["enabled"],body["expected_epoch"],body["confirmed"])
         except ValueError as exc:raise HTTPException(409,str(exc)) from exc
+    @app.post("/api/media/durable/cloud-unknown-control")
+    def cloud_unknown_control(req:Request,body:dict):
+        require_auth(req)
+        if set(body)!={"enabled","expected_epoch","confirmed","target_asset","target_revision"}:
+            raise HTTPException(422,"Invalid scoped authorization")
+        try:
+            return store.cloud.configure_unknown(body["expected_epoch"],body["confirmed"],
+                body["target_asset"],body["target_revision"],body["enabled"])
+        except ValueError as exc:raise HTTPException(409,str(exc)) from exc
     @app.get("/api/media/durable/pilot")
     def pilot_status(req:Request):
         require_auth(req);store.reap()

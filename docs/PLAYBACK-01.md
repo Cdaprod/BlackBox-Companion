@@ -18,7 +18,34 @@ Operations reports distinguish current-revision intelligence evidence, full mani
 
 
 
-## Scope and provenance
+## ACQUISITION-02: bounded unknown-size pilot
+
+The owner authorized one concurrent unknown-size acquisition, a 512 MiB
+received-byte cancellation threshold and 1 GiB rolling pilot allocation inside
+the existing 5 GiB background allocation. The 20 GiB rolling ledger and 15 GiB
+foreground headroom remain authoritative. These are application accounting
+limits; PhotoKit may consume more network traffic. No wire-byte measurement or
+hard network ceiling is available through PhotoKit.
+
+The fixed pilot is opt-in and starts with an explicitly selected current asset
+revision. It reserves the full threshold atomically, rechecks local availability
+without network access, and uses the existing durable publication path. It stops
+on an interrupted or oversized request, retains the reservation on uncertain
+completion, and records observed callback overshoot when available. Late receipts
+can increase the charge. An expired grant cannot restart a transfer. Completed
+sources charge their received bytes; staging and derivative storage retain their
+separate safeguards. An overshoot beyond a budget suspends cloud admission.
+
+Qualification counts verified desktop publications at 1, 3 and 10. The pilot
+stops after ten verified publications and never expands its limits automatically.
+The normal known-size cohort remains independently governed. If the preferred
+source is now local, the worker uses it without network acquisition. If the
+preferred revision no longer qualifies, no substitute is selected for the first
+grant. Use the authenticated cloud-unknown-control endpoint with the current
+policy epoch and target revision; disabling it revokes active pilot authority.
+Review unknown_size_pilot in the cloud status for counts and stop reasons.
+Do not infer network consumption from callback or reservation counts.
+
 
 Candidate based on `ef441da` on `review/product-delivery-backend`. Issue #68 tracks
 qualification. This is a review candidate, not an activated production release.
