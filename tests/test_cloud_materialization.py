@@ -167,6 +167,18 @@ def test_pause_revokes_unfinished_grants_without_refund(cloud):
     assert store.cloud.status()["jobs"]["failed"] == 1
     assert store.cloud.status()["background_accounted_bytes"] == job["acquisition"]["max_source_bytes"]
 
+def test_source_evidence_reports_deferrals_and_changes(cloud):
+    store, broker, owner, asset, _ = cloud
+    cap = broker.status()["policy"]["max_source_bytes"]
+    with store.r.db() as db:
+        db.execute("UPDATE native_assets SET payload=json_set(payload,'$.duration',430.287) WHERE asset_id=?", (asset,))
+        assert store.cloud.source_evidence(db, cap)["over_120_seconds_within_cap"] == 1
+        db.execute("UPDATE acquisition_leases SET actual=0 WHERE id='prior'")
+        assert store.cloud.source_evidence(db, cap)["source_size_unverified"] == 1
+        db.execute("UPDATE acquisition_leases SET actual=? WHERE id='prior'", (cap+1,))
+        assert store.cloud.source_evidence(db, cap)["source_exceeds_byte_cap"] == 1
+
+
 def test_long_recording_uses_source_evidence_not_duration_cap(cloud):
     store, broker, owner, asset, _ = cloud
     with store.r.db() as db:

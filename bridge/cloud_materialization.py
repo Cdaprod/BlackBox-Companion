@@ -38,6 +38,7 @@ class CloudMaterialization:
     def __init__(self, store):
         self.store = store
         self.r = store.r
+        self._evidence_cache = None
         with self.r.db() as db:
             db.executescript(SCHEMA)
 
@@ -82,6 +83,40 @@ class CloudMaterialization:
           WHERE l.created>?""", (now-WINDOW,)).fetchall()
         return sum(r[2] for r in rows), sum(r[2] for r in rows if r[1] == PURPOSE)
 
+    @staticmethod
+    def source_evidence(db, cap):
+        """Classify observed cloud candidates without acquiring any source.
+
+        These are revision-bound evidence counts, not admission grants. The
+        worker rechecks authorization, capacity and the ledger before claiming.
+        """
+        row = db.execute("""WITH candidates AS (
+          SELECT DISTINCT a.id,a.revision,n.agent_id,json_extract(n.payload,'$.duration') duration
+          FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+          JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+          LEFT JOIN asset_scopes s ON s.asset_id=a.id
+          WHERE a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
+            AND json_extract(n.payload,'$.media_type')='video'
+            AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+            AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id
+              AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
+            AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j
+              WHERE j.asset=a.id AND j.revision=a.revision)
+            AND NOT EXISTS(SELECT 1 FROM durable_pilot p WHERE p.asset=a.id AND p.revision=a.revision
+              AND (p.kind!='local_queue' OR p.state NOT IN ('failed','expired','interrupted','source_unavailable')))
+        ), evidence AS (
+          SELECT c.*, (SELECT max(l.actual) FROM acquisition_leases l
+            WHERE l.asset=c.id AND l.revision=c.revision AND l.owner=c.agent_id
+              AND l.state='completed' AND l.actual>0
+              AND l.purpose IN ('visual','native_render','render_source','interactive_preview','preview')) size
+          FROM candidates c
+        ) SELECT count(*),coalesce(sum(size IS NULL),0),coalesce(sum(size>?),0),
+          coalesce(sum(size<=?),0),coalesce(sum(duration>120 AND size<=?),0) FROM evidence""",
+          (cap, cap, cap)).fetchone()
+        return {"observed_cloud_candidates": row[0], "source_size_unverified": row[1],
+                "source_exceeds_byte_cap": row[2], "source_evidence_within_cap": row[3],
+                "over_120_seconds_within_cap": row[4]}
+
     def status(self):
         with self.r.db() as db:
             c = self.control(db)
@@ -96,7 +131,14 @@ class CloudMaterialization:
                 WHERE purpose=? AND state='completed' AND created>?""", (PURPOSE, now-WINDOW)).fetchone()[0]
             next_release = db.execute("""SELECT min(created+?) FROM acquisition_leases
                 WHERE created>? AND state!='unused'""", (WINDOW, now-WINDOW)).fetchone()[0]
-            return {"enabled": bool(c[0] and c[1] == self.broker.read(db)["epoch"]),
+            policy = self.broker.read(db)
+            cap = policy["policy"]["max_source_bytes"]
+            cached = self._evidence_cache
+            if not cached or cached[1] != cap or time.monotonic()-cached[0] > 60:
+                cached = (time.monotonic(), cap, self.source_evidence(db, cap))
+                self._evidence_cache = cached
+            return {"enabled": bool(c[0] and c[1] == policy["epoch"]),
+                    "source_evidence": cached[2],
                     "verified_last_hour": recent, "verified_last_24h": daily,
                     "first_verified_job_created_at": first, "last_verified_at": last,
                     "completed_source_bytes_24h": measured,
