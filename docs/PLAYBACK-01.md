@@ -1,6 +1,6 @@
 # PLAYBACK-01: bounded predictive playback
 
-## ACQUISITION-01: unknown-size admission decision
+## ACQUISITION-01: historical unknown-size admission decision
 
 PhotoKit's public [requestData](https://developer.apple.com/documentation/photos/phassetresourcemanager/requestdata(for:options:datareceivedhandler:completionhandler:)) delivers resource chunks while reading or downloading. [cancelDataRequest](https://developer.apple.com/documentation/photos/phassetresourcemanager/canceldatarequest(_:)) cancels a request; neither API promises a network-byte ceiling or immediate cancellation. The [progress handler](https://developer.apple.com/documentation/photos/phassetresourceprogresshandler) reports a fraction, not wire bytes. [Network access](https://developer.apple.com/documentation/photos/phassetresourcerequestoptions/isnetworkaccessallowed) can be disabled for local-only requests. Public [dataSize](https://developer.apple.com/documentation/photos/phassetresource/datasize-5lxva) is optional and requires newer OS availability than the current Mac host. Do not use private KVC fields.
 
@@ -36,8 +36,11 @@ can increase the charge. An expired grant cannot restart a transfer. Completed
 sources charge their received bytes; staging and derivative storage retain their
 separate safeguards. An overshoot beyond a budget suspends cloud admission.
 
-Qualification counts verified desktop publications at 1, 3 and 10. The pilot
-stops after ten verified publications and never expands its limits automatically.
+Qualification requires ordered gates at 1, 3 and 10 verified desktop publications.
+Record authenticated range, integrity, seek and replay checks with
+`cloud-unknown-qualify` before the next gate. Decoder probes are not presented
+frames. The pilot stops after ten verified publications and never expands its
+limits automatically.
 The normal known-size cohort remains independently governed. If the preferred
 source is now local, the worker uses it without network acquisition. If the
 preferred revision no longer qualifies, no substitute is selected for the first
@@ -45,6 +48,31 @@ grant. Use the authenticated cloud-unknown-control endpoint with the current
 policy epoch and target revision; disabling it revokes active pilot authority.
 Review unknown_size_pilot in the cloud status for counts and stop reasons.
 Do not infer network consumption from callback or reservation counts.
+
+The unknown-size request has a 300-second timeout and a 360-second lease;
+known-size requests retain their 90-second timeout. After the initial
+90-second zero-delivery interruption, one distinct recovery attempt may be
+authorized with cloud-unknown-resume. It requires the original full charge,
+no observed overshoot, an unchanged policy epoch and a fresh source identity.
+It never retries the original source or clears the ledger.
+
+### Production qualification snapshot
+
+Revision d42c032 includes the guarded recovery. 82 focused tests passed and the
+Swift agent built and was signed for the controlled release. The initial
+430.287-second source ended after 90.36 seconds with zero observed callback
+bytes; timeout is inferred from timing, not a typed PhotoKit error. It was
+charged 512 MiB and produced no publication. The distinct recovery delivered
+173,005 source bytes and published a 32,749-byte derivative. Desktop range,
+checksum, seek and replay probes passed without additional source leases.
+Chrome presented a frame in 345.2 ms in one trial; the source was only 33 ms
+(two frames), so this does not qualify longer recordings or physical iOS.
+
+Gate 1 passed. The remaining 536,697,907 bytes are below the full 512 MiB
+reservation required for another grant. The worker waits for rolling capacity;
+it must not reduce the reservation or erase the failed attempt to proceed.
+Gates 3 and 10 remain unqualified. The known-size worker continues independently.
+
 
 
 Candidate based on `ef441da` on `review/product-delivery-backend`. Issue #68 tracks
