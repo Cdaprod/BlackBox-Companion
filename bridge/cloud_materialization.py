@@ -138,7 +138,8 @@ class CloudMaterialization:
                     AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
                   AND NOT EXISTS(SELECT 1 FROM acquisition_leases l WHERE l.asset=a.id AND l.revision=a.revision)
                   AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
-                  AND NOT EXISTS(SELECT 1 FROM durable_pilot p WHERE p.asset=a.id AND p.revision=a.revision)
+                  AND NOT EXISTS(SELECT 1 FROM durable_pilot p WHERE p.asset=a.id AND p.revision=a.revision
+                    AND (p.kind!='local_queue' OR p.state NOT IN ('failed','expired','interrupted','source_unavailable')))
                 ORDER BY json_extract(n.payload,'$.duration'),a.id LIMIT 128""").fetchall()
             try:from .durable_representations import identity
             except ImportError:from durable_representations import identity

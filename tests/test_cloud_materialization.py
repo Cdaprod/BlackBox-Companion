@@ -242,6 +242,8 @@ def test_unknown_timeout_recovery_keeps_charge_and_uses_distinct_source(cloud,mo
     with store.r.db() as db:
         db.execute("INSERT INTO durable_local_outcomes VALUES(?,?,?,'r1','cloud_only',?)",
                    ("recovery",owner,extra,time.time()))
+    with store.r.db() as db:
+        db.execute("INSERT INTO durable_pilot(asset,revision,state,kind) VALUES(?,'r1','source_unavailable','local_queue')",(extra,))
     status=store.cloud.resume_unknown_after_timeout(epoch,True)["unknown_size_pilot"]
     assert status["enabled"] and status["accounted_bytes"]==512*1024**2
     second=store.cloud.claim(owner)
