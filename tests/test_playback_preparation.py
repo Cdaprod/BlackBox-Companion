@@ -24,6 +24,28 @@ def preparation_fixture(native, tmp_path, monkeypatch):
     return PlaybackPreparation(native, native.browser_previews), owner, asset
 
 
+def test_readiness_batch_distinguishes_reachable_desktop_and_never_acquires(native,tmp_path,monkeypatch):
+    import io
+    from fastapi import HTTPException
+    from bridge.desktop_representations import DesktopRepresentation
+    service,_,asset=preparation_fixture(native,tmp_path,monkeypatch)
+    class Store:
+        offline=False
+        def playback_range(self,*args):
+            if self.offline:raise HTTPException(503,'Unavailable')
+            return io.BytesIO(b'x')
+    store=Store()
+    found=(DesktopRepresentation(store,'a'*64,100),{'digest':'a'*64,'size':100})
+    monkeypatch.setattr(native.durable,'lookup',lambda *args:found)
+    assert service.readiness_batch([asset])[0]['state']=='full_ready'
+    store.offline=True
+    assert service.readiness(asset)['state']=='delivery_unavailable'
+    native.retrieval.set_scope(asset,'private')
+    assert service.readiness(asset)['state']=='unavailable'
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+
+
 def test_explicit_intent_persists_and_uses_existing_local_worker(native, tmp_path, monkeypatch):
     from bridge.playback_preparation import PlaybackPreparation, PreparationRequest
     service, owner, asset = preparation_fixture(native, tmp_path, monkeypatch)
@@ -345,5 +367,43 @@ def test_mcp_widget_reuses_prefetch_without_second_transfer(tmp_path):
             assert len(opens) == 1 and opens[0]["args"]["cache_only"] is True
             assert sum(c["name"] == "footage_preview_chunk" for c in calls) == 1
             assert any(c["name"] == "footage_availability" for c in calls)
+        finally:
+            browser.close()
+
+
+def test_web_full_durable_uses_persistent_range_route():
+    import os
+    from playwright.sync_api import sync_playwright
+    html = (Path(__file__).resolve().parents[1] / 'blackbox-portable-dashboard.html').read_text()
+    fn = 'function nativeBrowserPreview(' + html.split('function nativeBrowserPreview(', 1)[1].split(
+        '// Preparation only reads', 1)[0]
+    core = (Path(__file__).resolve().parents[1] / 'bridge/playback_core.js').read_text()
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'))
+        try:
+            page = browser.new_page()
+            page.set_content('<main></main>')
+            page.add_script_tag(content=core + """
+              const id='a'.repeat(64),revision='r1',session='b'.repeat(48);
+              let complete=true;
+              async function requestBridge(path,options){
+                if(options?.method==='DELETE')return {};
+                return {session_id:session,asset_id:id,revision,network_allowed:false,
+                  original_export:false,start:0,end:20,source_duration:430,
+                  durable_full:complete,durable_duration:complete?430:null,
+                  preview_bytes:100,state:'ready',url:'/api/media/browser-previews/'+session+'/video'}
+              }
+            """ + fn + """
+              window.check=async full=>{
+                complete=full;const t=nativeBrowserPreview(id,revision);
+                const s=await t.ready;t.close();return s
+              };
+            """)
+            full = page.evaluate('check(true)')
+            partial = page.evaluate('check(false)')
+            assert full['complete'] and not full['temporary'] and full['end'] == 430
+            assert full['url'] == '/api/media/durable/' + 'a' * 64 + '/video?revision=r1'
+            assert not partial['complete'] and partial['temporary'] and partial['end'] == 20
+            assert '/browser-previews/' in partial['url']
         finally:
             browser.close()

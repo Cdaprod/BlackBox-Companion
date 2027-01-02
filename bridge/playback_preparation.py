@@ -1,6 +1,8 @@
 """Persistent explicit playback intent; acquisition authority stays with existing workers."""
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,6 +18,7 @@ class PreparationRequest(BaseModel):
 class PlaybackPreparation:
     def __init__(self, native, broker):
         self.n, self.r, self.broker = native, native.r, broker
+        self.readiness_slots = BoundedSemaphore(2)
         with self.r.db() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS playback_preparation_intents(
                 asset TEXT NOT NULL, revision TEXT NOT NULL, requested REAL NOT NULL,
@@ -105,6 +108,40 @@ class PlaybackPreparation:
                                         not cooldown and not (pilot and pilot[0] in ('claimed', 'pending'))),
                 'local_check_at': intent[1] if intent else None}
 
+    def readiness(self, asset):
+        """Read current full playback readiness without requesting an original."""
+        try:
+            item = self.r.get(asset)
+            self.validate(asset, item['revision'])
+            store = getattr(self.n, 'durable', None)
+            found = store.lookup(asset, item['revision']) if store else None
+            if found:
+                try:
+                    from .desktop_representations import DesktopRepresentation
+                except ImportError:
+                    from desktop_representations import DesktopRepresentation
+                if isinstance(found[0], DesktopRepresentation):
+                    try:
+                        with found[0].store.playback_range(found[1]['digest'], found[1]['size'], 0, 1) as response:
+                            if len(response.read(1)) != 1: raise OSError('Incomplete range')
+                    except (HTTPException, OSError):
+                        return {'asset_id': asset, 'revision': item['revision'], 'state': 'delivery_unavailable'}
+                return {'asset_id': asset, 'revision': item['revision'], 'state': 'full_ready'}
+            state = self.status(asset, item['revision'])['state']
+            return {'asset_id': asset, 'revision': item['revision'],
+                    'state': 'preview_ready' if state == 'ready' else state}
+        except (HTTPException, ValueError, KeyError):
+            return {'asset_id': asset, 'state': 'unavailable'}
+
+    def readiness_batch(self, assets):
+        if not self.readiness_slots.acquire(blocking=False):
+            raise HTTPException(429, 'Playback readiness checks are busy')
+        try:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                return list(pool.map(self.readiness, assets))
+        finally:
+            self.readiness_slots.release()
+
     def request(self, body):
         item = self.validate(body.asset_id, body.revision)
         if self.status(body.asset_id, body.revision)['state'] == 'ready':
@@ -142,6 +179,15 @@ class PlaybackPreparation:
 def install(app, native, broker, require_auth):
     service = PlaybackPreparation(native, broker)
     native.playback_preparation = service
+    @app.get('/api/media/playback-readiness')
+    def readiness(req: Request, asset_ids: str):
+        require_auth(req)
+        ids = list(dict.fromkeys(asset_ids.split(',')))
+        import re
+        if len(ids) > 16 or any(not re.fullmatch(r'(?:[0-9a-f]{32}|[0-9a-f]{64})', x) for x in ids):
+            raise HTTPException(422, 'Invalid bounded asset list')
+        return {'assets': service.readiness_batch(ids), 'source_acquisition': False}
+
     @app.post('/api/media/playback-preparation')
     def request_preparation(req: Request, body: PreparationRequest):
         require_auth(req)

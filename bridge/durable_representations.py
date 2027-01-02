@@ -406,8 +406,8 @@ class DurableRepresentations:
         return self.cloud.claim(agent)
 
     def indexed_source(self,agent,key):
-        broker=self.r.native.browser_previews
-        cloud=broker.indexed_context(agent,key)
+        broker=getattr(self.r.native,"browser_previews",None)
+        cloud=broker.indexed_context(agent,key) if broker else None
         if cloud:return cloud
         with self.r.db() as db:
             row=db.execute("""SELECT m.asset_id,m.revision,j.payload,n.payload FROM native_jobs j
@@ -427,6 +427,11 @@ class DurableRepresentations:
         return row[0],row[1],float(duration)
 
     def claim_indexed(self,agent,asset,rev,source_job):
+        # Borrow only a source owned by this current indexing job. This path
+        # never acquires a PhotoKit resource or creates an acquisition lease.
+        context=self.indexed_source(agent,source_job)
+        if not context or context[:2]!=(asset,rev):return None
+        access=self.r.native.retrieval.can_access(asset,"personal_mcp")
         with self.lock,self.r.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT state,kind FROM durable_pilot WHERE asset=? AND revision=?",(asset,rev)).fetchone()
@@ -434,13 +439,16 @@ class DurableRepresentations:
             if not self.current(asset,rev,agent):return None
             token=secrets.token_hex(24)
             if not row:
-                # Only assets discovered after commissioning can be materialized
-                # automatically, and only after a real pilot has succeeded.
+                # Reuse an already authorized indexing source when local
+                # materialization is enabled, including older catalog entries.
+                # The forward policy still governs new discoveries.
                 eligible=db.execute("""SELECT 1 FROM media_assets a JOIN durable_policy p ON p.id=1
-                    WHERE a.id=? AND a.rowid>p.discovery_cutoff AND p.forward_enabled=1""",(asset,)).fetchone()
+                    WHERE a.id=? AND ((a.rowid>p.discovery_cutoff AND p.forward_enabled=1)
+                    OR (EXISTS(SELECT 1 FROM durable_local_control WHERE id=1 AND enabled=1)
+                        AND ?=1 AND ?=1))""",(asset,int(os.getenv("BLACKBOX_LOCAL_MATERIALIZATION")=="1"),int(access))).fetchone()
                 if not eligible:return None
                 db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,token,expires,source_job,kind)
-                    VALUES(?,?,'claimed',?,?,?,?,'forward')""",
+                    VALUES(?,?,'claimed',?,?,?,?,'indexed')""",
                     (asset,rev,agent,token,time.time()+LEASE_SECONDS,source_job))
             else:
                 if row[0]!="pending":return None
@@ -459,7 +467,7 @@ class DurableRepresentations:
                                  (token,agent)).fetchone()
                 if not lease or not self.r.native.acquisition.active_in(db,agent,lease[0]):
                     raise HTTPException(410,"Background acquisition grant revoked")
-        if row[3] in ("local_queue","cloud_queue") and not self.r.native.retrieval.can_access(row[0],"personal_mcp"):
+        if row[3] in ("local_queue","cloud_queue","indexed") and not self.r.native.retrieval.can_access(row[0],"personal_mcp"):
             raise HTTPException(410,"Local preparation access revoked")
         if row[2]:
             context=self.indexed_source(agent,row[2])
@@ -803,7 +811,7 @@ def install(app,native,require_auth):
     @app.post("/api/media/agent/durable/{token}/abort")
     def abort(req:Request,token:str,body:DurableAbort|None=None):
         return store.abort(agent_token(req,token),token,cloud_only=bool(body and body.reason=="cloud_only"))
-    @app.get("/api/media/durable/{asset}/video")
+    @app.api_route("/api/media/durable/{asset}/video",methods=["GET","HEAD"])
     def video(req:Request,asset:str,revision:str):
         require_auth(req)
         if not IDENTITY.fullmatch(asset) or len(revision)>200:raise HTTPException(404)

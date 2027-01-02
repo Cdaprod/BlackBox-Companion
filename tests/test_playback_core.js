@@ -79,3 +79,26 @@ test('reset invalidates a late result without changing newer state',async()=>{
  s.pump();await tick();const flight=s.flights.get('a').promise;s.reset();complete();await flight;s.suspend();
  assert.equal(disposed,1);assert.equal(s.snapshot().entries,0);assert.equal(s.snapshot().reserved,0);
 });
+test('presentation requires a frame, handles blocked play, and cleans up',async()=>{
+ const {observePresentation}=require('../bridge/playback_core.js');
+ class Video extends EventTarget{
+  requestVideoFrameCallback(fn){this.frame=fn;return 1}
+  cancelVideoFrameCallback(){this.frame=null}
+  async play(){if(this.blocked){const e=Error('gesture');e.name='NotAllowedError';throw e}}
+ }
+ const video=new Video(),states=[];
+ const observer=observePresentation(video,state=>states.push(state),{timeout:20});
+ video.blocked=true;await observer.play();assert.deepEqual(states,['manual']);
+ video.blocked=false;await observer.play();video.dispatchEvent(new Event('playing'));
+ assert.deepEqual(states,['manual']);
+ video.frame();assert.deepEqual(states,['manual','presented']);
+ observer.stop();assert.equal(video.frame,null);
+});
+test('missing frame fails within the deadline and stopped observers stay silent',async()=>{
+ const {observePresentation}=require('../bridge/playback_core.js');
+ class Video extends EventTarget{requestVideoFrameCallback(fn){this.frame=fn;return 1}async play(){}}
+ const video=new Video(),states=[];
+ const observer=observePresentation(video,state=>states.push(state),{timeout:10});
+ await observer.play();await new Promise(r=>setTimeout(r,25));assert.deepEqual(states,['failed']);
+ observer.stop();video.frame();assert.deepEqual(states,['failed']);
+});

@@ -39,6 +39,41 @@
     return Promise.race([Promise.resolve().then(()=>work(controller.signal)),limit])
       .finally(()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort)})
   }
+  // Observe presentation independently from metadata, transport and play() success.
+  function observePresentation(video,onState,{timeout=12000}={}){
+    let stopped=false,shown=false,timer=null,frame=null,attempt=0;
+    const listeners=[];
+    const clear=()=>{clearTimeout(timer);timer=null};
+    const emit=(state,reason='')=>{if(!stopped)onState(state,reason)};
+    const listen=(name,fn)=>{video.addEventListener(name,fn);listeners.push([name,fn])};
+    const arm=()=>{clear();if(!shown&&!stopped)timer=setTimeout(()=>{
+      emit('failed','No video frame was presented. Retry playback or inspect the source.');
+    },timeout)};
+    const presented=state=>{if(stopped||shown)return;shown=true;clear();emit(state)};
+    if(typeof video.requestVideoFrameCallback==='function'){
+      frame=video.requestVideoFrameCallback(()=>presented('presented'));
+    }else listen('playing',()=>presented('estimated'));
+    listen('play',arm);
+    listen('error',()=>{clear();emit('failed','The video could not be decoded or delivered. Retry playback.')});
+    return {
+      async play(){
+        if(stopped)return;
+        const token=++attempt;arm();
+        try{await video.play()}
+        catch(error){
+          if(stopped||token!==attempt)return;
+          clear();
+          if(error?.name==='NotAllowedError')emit('manual','Press Play to start the video.');
+          else emit('failed','Playback could not start. Retry playback or inspect the source.');
+        }
+      },
+      stop(){
+        if(stopped)return;stopped=true;attempt++;clear();
+        for(const [name,fn] of listeners)video.removeEventListener(name,fn);
+        if(frame!==null&&typeof video.cancelVideoFrameCallback==='function')video.cancelVideoFrameCallback(frame);
+      }
+    }
+  }
   class Generation{
     constructor(){this.value=0}
     next(){return ++this.value}
@@ -150,5 +185,5 @@
     snapshot(){return {...this.metrics,spent:this.spent,reserved:this.reserved,cacheBytes:this.cacheBytes,
       flights:this.flights.size,entries:this.entries.size}}
   }
-  return {Scheduler,Generation,PlaybackError,withDeadline,failureClass,score,defaults};
+  return {Scheduler,Generation,PlaybackError,withDeadline,failureClass,score,defaults,observePresentation};
 });

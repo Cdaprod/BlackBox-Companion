@@ -150,6 +150,29 @@ def test_forward_only_after_pilot_and_discovery_watermark(native,pilot,movie):
     with pytest.raises(HTTPException):store.grant(agent,token)
     native.browser_previews.cache.close()
 
+def test_existing_indexed_source_reuse_requires_local_policy_and_access(native,pilot,monkeypatch):
+    from bridge.browser_previews import BrowserPreviews
+    store,agent,asset,_=pilot
+    native.browser_previews=BrowserPreviews(native.r,native)
+    with native.r.db() as db:
+        local=db.execute("SELECT local_id FROM native_assets WHERE asset_id=? AND agent_id=?",(asset,agent)).fetchone()[0]
+        payload={'asset_id':asset,'revision':'r1','duration':10.,'local_identifier':local,
+                 'purpose':'perception','sampling':{'network_access':False}}
+        db.execute('INSERT INTO media_analysis VALUES(?,?,?,?,?,?,?)',('existing-job',asset,'r1','completed',time.time(),None,None))
+        db.execute('INSERT INTO native_jobs VALUES(?,?,?,?)',('existing-job',agent,json.dumps(payload),time.time()+180))
+    monkeypatch.setenv('BLACKBOX_LOCAL_MATERIALIZATION','1')
+    with native.r.db() as db:db.execute('UPDATE durable_local_control SET enabled=1 WHERE id=1')
+    native.retrieval.set_scope(asset,'private')
+    assert store.claim_indexed(agent,asset,'r1','existing-job') is None
+    native.retrieval.set_scope(asset,'personal')
+    token=store.claim_indexed(agent,asset,'r1','existing-job')
+    assert token and store.grant(agent,token)==(asset,'r1')
+    assert store.claim_indexed(agent,asset,'r1','existing-job') is None
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==0
+    native.browser_previews.cache.close()
+
+
 def test_local_pilot_is_bounded_and_never_uses_indexed_cloud_grants(native,pilot):
     store,agent,asset,_=pilot
     with native.r.db() as db:
@@ -192,6 +215,24 @@ def test_mcp_can_read_complete_durable_without_prior_window(native,pilot,movie,m
     browser.close(key);native.browser_previews.cache.close()
     with native.r.db() as db:
         assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0]==before
+
+
+def test_full_durable_http_range_and_head(native,pilot,movie,monkeypatch):
+    store,agent,asset,root=pilot
+    publish(store,agent,asset,movie)
+    monkeypatch.setenv('BLACKBOX_DURABLE_DIR',str(root))
+    app=FastAPI()
+    install_previews(app,native,lambda req: None)
+    with TestClient(app) as client:
+        url=f'/api/media/durable/{asset}/video?revision=r1'
+        response=client.get(url,headers={'Range':'bytes=0-15'})
+        assert response.status_code==206 and response.content==movie[:16]
+        assert response.headers['content-range']==f'bytes 0-15/{len(movie)}'
+        head=client.head(url)
+        assert head.status_code==200 and int(head.headers['content-length'])==len(movie)
+        assert not head.content
+        assert client.get(url.replace('r1','stale')).status_code==404
+    native.browser_previews.cache.close()
 
 
 def test_durable_prefix_background_reuses_source_without_acquisition(native,pilot,movie,monkeypatch):
