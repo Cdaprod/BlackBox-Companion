@@ -544,7 +544,7 @@ def test_compilation_does_not_approve_cloud_retrieval(surface):
     page.route('**/api/media/browser-previews', cloud)
     navigate(page, 'Projects')
     preview_production(page, 'Cloud cut')
-    expect(page.get_by_text('Clip 1 unavailable · iCloud retrieval not approved')).to_be_visible()
+    expect(page.get_by_text('Clip 1 unavailable · This video needs preparation before it can play.')).to_be_visible()
     assert not any('/allow-network' in path or '/renders' in path for _, path in requests)
     assert not errors
 
@@ -968,7 +968,7 @@ def test_inline_play_review_keep_and_compose(surface):
     assert not errors
 
 
-def test_selected_inline_play_approves_only_its_cloud_preview(surface, media):
+def test_selected_inline_play_offers_preparation_without_cloud_retrieval(surface, media):
     page, requests, errors = surface
     video, _ = media
     opened, approved, attempts = {}, [], []
@@ -996,8 +996,11 @@ def test_selected_inline_play_approves_only_its_cloud_preview(surface, media):
     assert all(a.get('cache_only') is True for a in attempts)
     assert not approved
     card.locator('.media-visual').click()
-    page.wait_for_function("document.querySelector('.mf-tile[data-preview=true] video')?.readyState >= 2")
-    assert approved == [ASSET]
+    active = page.locator('.mf-tile[data-preview=true]')
+    active.get_by_role('button', name='Media actions').click()
+    expect(page.locator('.mf-preview-menu:popover-open').get_by_role('button', name='Prepare for playback')).to_be_visible()
+    assert not approved
+    assert all(a.get('asset_id') == ASSET for a in attempts if not a.get('cache_only'))
     assert not errors
 
 

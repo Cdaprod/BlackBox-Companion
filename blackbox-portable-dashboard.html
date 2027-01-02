@@ -4007,8 +4007,18 @@ function attachImmersiveMedia(card,visual,image,options={}){
     else if(options.resolveStream)inline.stream=await options.resolveStream();
    }
    if(epoch!==inlineEpoch||!inline)return;
-   if(!inline.stream){endInline();inlineStatus.textContent='Video is not prepared for playback.';inlineStatus.hidden=false;
-    mountPlaybackPreparation(card,source,()=>void playInline());return}
+   if(!inline.stream){endInline();
+    const menu=card.querySelector('.mf-preview-menu');
+    if(menu){
+     // Catalog tiles have no room for a status panel. Keep recovery in the
+     // existing actions menu, with the full preparation UI in the inspector.
+     if(!menu.querySelector('.prepare-playback-action')){
+      const action=document.createElement('button');action.type='button';
+      action.className='mf-button prepare-playback-action';action.textContent='Prepare for playback';
+      action.onclick=()=>{menu.hidePopover();openInspector()};menu.append(action)
+     }
+    }else mountPlaybackPreparation(card,source,()=>void playInline());
+    return}
    const stream=inline.stream;
    inlineStatus.hidden=!stream.temporary;
    if(stream.temporary)inlineStatus.textContent='Playable preview · '+stream.start.toFixed(2)+'–'+stream.end.toFixed(2)+'s of '+stream.duration.toFixed(2)+'s';
