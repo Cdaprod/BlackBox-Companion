@@ -503,7 +503,12 @@ class MediaPresentation:
         if not asset:return None,'not_found'
         if asset['revision']!=revision:return None,'source_changed'
         if asset['source']=='apple_photos':
-            return self.providers['apple_photos'].read(asset,self.runtime,False)
+            data,state=self.providers['apple_photos'].read(asset,self.runtime,False)
+            if data:return data,state
+            if asset.get('_photo_source'):
+                cached=self.cache.get((asset['source'],asset['asset_id'],revision))
+                if cached:return cached,'ready'
+            return None,state
         if asset['source'] in self.runtime.sources():
             data=self.cache.get((asset['source'],asset['asset_id'],revision))
             if not data and self.disk:data=self.disk.read('filesystem:'+asset['source'],asset)
@@ -512,25 +517,21 @@ class MediaPresentation:
 
     async def atlas_tiles(self,refs):
         import asyncio
-        # Batch PhotoKit cache hits and queue admission in one worker, rather
-        # than issuing up to 64 synchronous database lookups on the server loop.
-        def photos():
+        # Read existing artwork in a batch; resolve misses through the same
+        # authorized path as individual cards, including canonical frame reuse.
+        def cached_tiles():
             assets=self.asset_refs([r['asset_id'] for r in refs])
-            tiles=[];missing=0;fs=[]
+            tiles=[];pending=[]
             for i,ref in enumerate(refs):
                 asset=assets.get(ref['asset_id'])
                 if not asset or asset['revision']!=ref['revision']:
                     tiles.append(None);continue
-                if asset['source']=='apple_photos':
-                    data,state=self.providers['apple_photos'].read(asset,self.runtime,missing<8)
-                    if not data and state in ('queued','claimed','capacity'):missing+=1
-                else:
-                    data,state=self.cached_sync(asset,ref['revision'])
-                    if not data and len(fs)<8:fs.append((i,asset,ref['revision']))
+                data,_=self.cached_sync(asset,ref['revision'])
+                if not data and len(pending)<8:pending.append((i,asset,ref['revision']))
                 tiles.append(data)
-            return tiles,fs,missing
-        tiles,fs,missing=await asyncio.to_thread(photos)
-        for i,asset,revision in fs[:max(0,8-missing)]:
+            return tiles,pending
+        tiles,pending=await asyncio.to_thread(cached_tiles)
+        for i,asset,revision in pending:
             tiles[i],_=await self.get(asset['asset_id'],revision,asset)
         return tiles
 

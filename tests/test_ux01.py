@@ -69,7 +69,53 @@ def test_library_capture_order_is_explicit(tmp_path):
 def test_dashboard_shell_cannot_be_cached():
     html=(ROOT / 'blackbox-portable-dashboard.html').read_text()
     caddy=(ROOT / 'bridge/Caddyfile').read_text()
-    assert '<meta name="blackbox-ui-build" content="ux01-shell-2">' in html
-    assert 'header X-BlackBox-UI-Build "ux01-shell-2"' in caddy
+    assert '<meta name="blackbox-ui-build" content="ux01-shell-4">' in html
+    assert 'header X-BlackBox-UI-Build "ux01-shell-4"' in caddy
     assert 'header Cache-Control "no-store, max-age=0"' in caddy
     assert "method:'HEAD',cache:'no-store'" in html
+
+
+def test_home_paints_before_optional_intelligence():
+    html=(ROOT / 'blackbox-portable-dashboard.html').read_text()
+    start="  void assetCatalog('/api/media/library/index?media_type=video&limit=8&sort=captured_desc').then(index=>{"
+    body=html.split(start,1)[1].split("\n  })\n   .catch",1)[0]
+    script=r"""
+const assert=require('node:assert/strict');
+const run=new Function('index','assetId','assetRevision','sourceObject','current',
+  'reconcileHome','hydrateCardContexts',BODY);
+const events=[];
+run({items:[{asset_id:'a',revision:'r'}]},()=>true,()=>true,x=>x,()=>true,
+  ()=>events.push(['paint',global.mediaRows.length]),
+  ()=>{events.push(['hydrate']);return new Promise(()=>{})});
+assert.deepEqual(events,[['paint',1],['hydrate']]);
+""".replace('BODY', __import__('json').dumps(body))
+    subprocess.run(['node','-e',script],check=True)
+
+
+def test_atlas_resolves_missing_artwork_without_eager_photokit_requests():
+    import asyncio
+    from collections import OrderedDict
+    from bridge.photo_thumbnails import MediaPresentation
+    presentation=MediaPresentation.__new__(MediaPresentation)
+    assets={str(i):{'asset_id':str(i),'source':'apple_photos','revision':'r',
+                    '_photo_source':('agent','local',0)} for i in range(11)}
+    reads=[];resolved=[]
+    class Photos:
+        def read(self,asset,runtime,admit):
+            reads.append(admit)
+            return (b'poster','ready') if asset['asset_id']=='0' else (None,'missing')
+    presentation.runtime=None
+    presentation.providers={'apple_photos':Photos()}
+    presentation.cache=OrderedDict([(('apple_photos','1','r'),b'canonical')])
+    presentation.asset_refs=lambda ids:{i:assets[i] for i in ids}
+    async def resolve(asset_id,revision,asset):
+        resolved.append(asset_id)
+        return b'frame','ready'
+    presentation.get=resolve
+    refs=[{'asset_id':str(i),'revision':'r'} for i in range(11)]
+    refs.append({'asset_id':'0','revision':'old'})
+    tiles=asyncio.run(presentation.atlas_tiles(refs))
+    assert not any(reads)
+    assert tiles[:2]==[b'poster',b'canonical']
+    assert resolved==[str(i) for i in range(2,10)]
+    assert tiles[10:]==[None,None]

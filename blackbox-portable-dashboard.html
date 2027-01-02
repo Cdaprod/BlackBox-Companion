@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="blackbox-ui-build" content="ux01-shell-3">
+<meta name="blackbox-ui-build" content="ux01-shell-4">
 <script>
 // A restored mobile tab can outlive a deployment. Offer a safe reload rather
 // than discarding an in-progress edit.
@@ -8588,16 +8588,12 @@ const MediaFirst=(()=>{
   // Each result paints independently; a slow composition request cannot block footage.
   void assetCatalog('/api/media/compositions').then(r=>{if(!current())return;savedRows=r.compositions||[];reconcileHome()})
    .catch(()=>{if(current()){savedRows=[];reconcileHome()}});
-  void assetCatalog('/api/media/library/index?media_type=video&limit=8&sort=captured_desc').then(async index=>{
-   const r={rows:(index.items||[]).filter(a=>assetId(a.asset_id)&&assetRevision(a.revision)).map(sourceObject)};
-   // Prefer existing semantic evidence for the feature without requiring source availability.
-   try{
-    const {assets}=await cardContexts(r.rows.map(a=>a.asset_id));
-    const byKey=new Map(assets.map(a=>[exactSource(a),a]));
-    r.rows=r.rows.map(a=>({...a,context:byKey.get(exactSource(a))?.context||a.context}));
-    r.rows.sort((a,b)=>Number(!!b.context?.description)-Number(!!a.context?.description))
-   }catch{}
-   if(!current())return;mediaDone=true;mediaRows=r.rows;reconcileHome()
+  void assetCatalog('/api/media/library/index?media_type=video&limit=8&sort=captured_desc').then(index=>{
+   const rows=(index.items||[]).filter(a=>assetId(a.asset_id)&&assetRevision(a.revision)).map(sourceObject);
+   if(!current())return;
+   // Paint the catalog immediately. Optional intelligence must not block artwork or browsing.
+   mediaDone=true;mediaRows=[...rows];reconcileHome();
+   hydrateCardContexts(rows)
   })
    .catch(()=>{if(current()){mediaDone=true;mediaFailed=true;mediaRows=[];reconcileHome()}});
 
