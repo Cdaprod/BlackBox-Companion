@@ -71,7 +71,9 @@ class OriginalMaterialization:
 
     def dispatch(self):
         """Feed the existing local/cloud worker; never start an acquisition here."""
-        if not self.enabled() or os.getenv("BLACKBOX_LOCAL_MATERIALIZATION") != "1":
+        local_enabled = os.getenv("BLACKBOX_LOCAL_MATERIALIZATION") == "1"
+        queue_enabled = os.getenv("BLACKBOX_LOCAL_QUEUE_CONSUMER") == "1"
+        if not self.enabled() or not (local_enabled or queue_enabled):
             return
         try:
             from .desktop_representations import DesktopStore
@@ -95,7 +97,7 @@ class OriginalMaterialization:
             return
         with self.r.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            if not db.execute("SELECT enabled FROM durable_local_control WHERE id=1").fetchone()[0]:
+            if not queue_enabled and not db.execute("SELECT enabled FROM durable_local_control WHERE id=1").fetchone()[0]:
                 return
             rows = db.execute("""SELECT i.asset,i.revision,n.agent_id FROM materialization_intents i
                 JOIN media_assets a ON a.id=i.asset AND a.revision=i.revision

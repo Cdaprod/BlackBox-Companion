@@ -34,8 +34,9 @@ def test_existing_playback_still_queues_original_without_resetting_ledger(native
     from test_durable_representations import publish
     store, owner, asset, _ = pilot
     publish(store,owner,asset,movie)
-    for key in ('BLACKBOX_ORIGINAL_MATERIALIZATION','BLACKBOX_DESKTOP_PREFER','BLACKBOX_LOCAL_MATERIALIZATION'):
+    for key in ('BLACKBOX_ORIGINAL_MATERIALIZATION','BLACKBOX_DESKTOP_PREFER','BLACKBOX_LOCAL_QUEUE_CONSUMER'):
         monkeypatch.setenv(key,'1')
+    monkeypatch.setenv('BLACKBOX_LOCAL_MATERIALIZATION','0')
     intents=MaterializationIntents(native)
     intents.record(IntentBatch(action='select',assets=[{'asset_id':asset,'revision':'r1'}]))
     original=store.original=OriginalMaterialization(store)
@@ -43,7 +44,7 @@ def test_existing_playback_still_queues_original_without_resetting_ledger(native
         def capacity(self):return {'used_bytes':0,'available_bytes':10*1024**3}
     monkeypatch.setattr(DesktopStore,'configured',classmethod(lambda cls:Remote()))
     with native.r.db() as db:
-        db.execute('UPDATE durable_local_control SET enabled=1 WHERE id=1')
+        db.execute('UPDATE durable_local_control SET enabled=0 WHERE id=1')
     original.dispatch()
     job=store.claim(owner,scan_local=False)
     assert job and not job['network_allowed'] and original.needed(owner,job['token'])['required']
