@@ -1,0 +1,64 @@
+"""UX-01: category evidence must support the displayed category."""
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def test_visual_category_evidence():
+    html = (ROOT / 'blackbox-portable-dashboard.html').read_text()
+    helper = html.split('/* UX01_EVIDENCE_BEGIN */', 1)[1].split('/* UX01_EVIDENCE_END */', 1)[0]
+    concepts = 'const railConcepts=' + html.split('const railConcepts=', 1)[1].split(' const railDefaults=', 1)[0]
+    script = helper + concepts + r"""
+const assert=require('node:assert/strict');
+assert.equal(matchesVisualConcept('A river between mountains',railConcepts.nature),true);
+assert.equal(matchesVisualConcept('A person in an indoor room with a mountain painting',railConcepts.nature),false);
+assert.equal(matchesVisualConcept('A person at a desk',railConcepts.nature),false);
+assert.equal(matchesVisualConcept('A printed circuit board with soldering',railConcepts.engineering),true);
+assert.equal(matchesVisualConcept('A person holding a game controller',railConcepts.engineering),false);
+assert.equal(matchesVisualConcept(null,railConcepts.nature),false);
+"""
+    subprocess.run(['node', '-e', script], check=True)
+
+def test_canonical_poster_uses_only_verified_derivative(tmp_path):
+    import shutil
+    from types import SimpleNamespace
+    import pytest
+    from bridge.photo_thumbnails import canonical_poster, poster_dimensions
+    if not shutil.which('ffmpeg'):
+        pytest.skip('ffmpeg not installed')
+    video = tmp_path / 'derivative.mp4'
+    subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                    'color=c=blue:s=320x180:d=1', '-c:v', 'mpeg4', str(video)], check=True)
+    class Store:
+        valid = True
+        def lookup(self, asset, revision):
+            return (video, {}) if self.valid and (asset, revision)==('asset','r1') else None
+        def current(self, asset, revision):
+            return self.valid
+    store = Store()
+    runtime = SimpleNamespace(native=SimpleNamespace(durable=store))
+    jpeg = canonical_poster(runtime, 'asset', 'r1')
+    assert jpeg and poster_dimensions(jpeg)==(320,180)
+    assert canonical_poster(runtime, 'asset', 'r2') is None
+    store.valid=False
+    assert canonical_poster(runtime, 'asset', 'r1') is None
+
+def test_library_capture_order_is_explicit(tmp_path):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from bridge.assets import Runtime, install as install_assets
+    from bridge.inventory import Inventory
+    from bridge.native_agents import NativeAgents, Discovery, install as install_native
+    runtime=Runtime(Inventory(tmp_path/'catalog.sqlite3'))
+    native=NativeAgents(runtime);runtime.native=native
+    app=FastAPI()
+    def owner(req):return None
+    install_assets(app,runtime,owner);install_native(app,native,owner)
+    with TestClient(app) as client:
+        agent=native.pair('Fixture')['agent_id']
+        native.discover(agent,Discovery.model_validate({'assets':[
+            {'local_identifier':'old','revision':'r1','filename':'z.mov','duration':2,'width':1920,'height':1080,'creation_date_ms':1000},
+            {'local_identifier':'new','revision':'r1','filename':'a.mov','duration':2,'width':1920,'height':1080,'creation_date_ms':2000}]}))
+        rows=client.get('/api/media/library/index?media_type=video&sort=captured_desc').json()['items']
+        assert [r['filename'] for r in rows]==['a.mov','z.mov']
+        assert client.get('/api/media/library/index?sort=invalid').status_code==422
