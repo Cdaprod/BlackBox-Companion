@@ -55,6 +55,24 @@ def test_report_counts_current_evidence_and_presented_frames_only(setup):
     assert f"{1:032x}" not in json.dumps(report)
 
 
+def test_report_intelligence_evidence_is_revision_scoped(setup):
+    db, _, root = setup
+    db.execute("CREATE TABLE media_analysis(asset_id TEXT,revision TEXT,state TEXT,result TEXT)")
+    db.execute("CREATE TABLE retrieval_records(asset_id TEXT,revision TEXT,space TEXT,vector BLOB)")
+    a, b, c = (f"{i:032x}" for i in (1, 2, 3))
+    db.executemany("INSERT INTO media_analysis VALUES(?,?,?,?)", [
+        (a, "r1", "completed", '{}'), (b, "old", "completed", '{}'),
+        (c, "r1", "completed", '{"purpose":"quality"}')])
+    db.executemany("INSERT INTO retrieval_records VALUES(?,?,?,?)", [
+        (a, "r1", '{"modality":"shared_text_visual"}', b"v"),
+        (b, "r1", '{"modality":"shared_text_visual"}', b"v"),
+        (c, "old", '{"modality":"shared_text_visual"}', b"v")])
+    evidence = summarize(db, root, None, None, owner="agent")["intelligence_evidence"]
+    assert evidence["semantic_analysis_videos"] == 1
+    assert evidence["shared_vector_videos"] == 2
+    assert evidence["any_evidence_videos"] == 2
+
+
 def test_eviction_audit_requires_remote_integrity_and_never_deletes(tmp_path, desktop):
     store, _ = desktop
     root = tmp_path / "durable"

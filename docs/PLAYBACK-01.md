@@ -1,5 +1,15 @@
 # PLAYBACK-01: bounded predictive playback
 
+## ACQUISITION-01: unknown-size admission decision
+
+PhotoKit's public [requestData](https://developer.apple.com/documentation/photos/phassetresourcemanager/requestdata(for:options:datareceivedhandler:completionhandler:)) delivers resource chunks while reading or downloading. [cancelDataRequest](https://developer.apple.com/documentation/photos/phassetresourcemanager/canceldatarequest(_:)) cancels a request; neither API promises a network-byte ceiling or immediate cancellation. The [progress handler](https://developer.apple.com/documentation/photos/phassetresourceprogresshandler) reports a fraction, not wire bytes. [Network access](https://developer.apple.com/documentation/photos/phassetresourcerequestoptions/isnetworkaccessallowed) can be disabled for local-only requests. Public [dataSize](https://developer.apple.com/documentation/photos/phassetresource/datasize-5lxva) is optional and requires newer OS availability than the current Mac host. Do not use private KVC fields.
+
+The existing Swift gate caps bytes accepted by Companion and requests cancellation on overflow or timeout. Photos may buffer or download ahead; callback bytes and ledger charges are not measured network traffic. Historical completed acquisitions are revision-bound evidence, not guaranteed future wire sizes. No supported per-request hard network limit was established, so unknown-size cloud acquisitions remain deferred; no unknown-size pilot is authorized under a hard wire ceiling. The 7:10 case remains subject to the same evidence and resource admission as other videos.
+
+A separate owner decision would be required to accept a policy that bounds received/staged bytes rather than wire traffic. Such a policy would reserve the full per-source cap atomically, allow one acquisition, charge the full reservation on uncertain cancellation or crash, suppress oversized retries, and retain the 20 GiB rolling ceiling, 5 GiB background allocation and 15 GiB protected headroom. It could not guarantee a wire ceiling. If a hard wire ceiling is required, use a provider with a verified enforceable transfer limit or defer. Do not enable this proposed policy without authorization and qualification.
+
+Operations reports distinguish current-revision intelligence evidence, full manifests, size-unverified candidates, grants and the received-byte ledger. The backlog estimate uses the last 24 hours of verified cloud publications for evidenced candidates only; it excludes unknown sizes and budget waits. Wire bytes and a whole-library ETA remain unknown.
+
 ## Scope and provenance
 
 Candidate based on `ef441da` on `review/product-delivery-backend`. Issue #68 tracks

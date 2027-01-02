@@ -36,6 +36,20 @@ def summarize(db, root, progress_path, broker, now=None, cache=None, owner=None)
         AND json_extract(n.payload,'$.revision')=a.revision
         AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
         AND (? IS NULL OR n.agent_id=?)""", (owner, owner)))
+    # Count current-revision evidence without consulting PhotoKit.
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('media_analysis','retrieval_records')")}
+    def current_evidence(sql):
+        return {(a, r) for a, r in db.execute(sql) if a in eligible and eligible[a] == r}
+    analyzed = (current_evidence("""SELECT DISTINCT asset_id,revision FROM media_analysis
+        WHERE state='completed' AND coalesce(json_extract(result,'$.purpose'),'') NOT IN ('direct_perception','quality')""")
+        if 'media_analysis' in tables else None)
+    vectors = (current_evidence("""SELECT DISTINCT asset_id,revision FROM retrieval_records
+        WHERE vector IS NOT NULL AND CASE WHEN json_valid(space) THEN json_extract(space,'$.modality') END='shared_text_visual'""")
+        if 'retrieval_records' in tables else None)
+    intelligence = {"semantic_analysis_videos": len(analyzed) if analyzed is not None else None,
+        "shared_vector_videos": len(vectors) if vectors is not None else None,
+        "any_evidence_videos": len((analyzed or set()) | (vectors or set())) if analyzed is not None or vectors is not None else None,
+        "note": "Current revision evidence, not complete intelligence coverage."}
     progress = read_progress(Path(progress_path)) if progress_path else None
     attempts, plan, recent, gates, direct = {}, {}, 0, [], set()
     last_verified = None
@@ -142,6 +156,7 @@ def summarize(db, root, progress_path, broker, now=None, cache=None, owner=None)
     except OSError:
         free = None
     return {"schema": 1, "observed_at": now, "eligible_videos": len(eligible),
+        "intelligence_evidence": intelligence,
         "source_observations": {"last_cloud_only": cloud, "last_local_success": local,
             "unknown_or_unclassified": len(eligible)-cloud-local,
             "note": "Historical outcomes, not a current PhotoKit availability check."},
@@ -152,7 +167,8 @@ def summarize(db, root, progress_path, broker, now=None, cache=None, owner=None)
         "storage": {"local_payload_bytes": local_bytes, "desktop_published_payload_bytes": remote_bytes,
             "duplicate_payload_bytes": duplicate_bytes, "local_free_bytes": free,
             "local_ceiling_bytes": CEILING},
-        "preparation": {"verified_last_24h": recent, "verified_per_hour_24h": recent/24,
+        "preparation": {"without_full_duration_manifest": len(eligible)-full,
+            "verified_last_24h": recent, "verified_per_hour_24h": recent/24,
             "last_verified_at": last_verified, "qualified_stages": gates, "cloud_plan": plan,
-            "completion_eta": None, "eta_reason": "Cloud acquisition disabled; eligibility and throughput vary."},
+            "completion_eta": None, "eta_reason": "Eligibility, budget and throughput vary."},
         "retrieval": budget, "presented_ttff_ms_last_24h": {k: distribution(v) for k,v in frames.items()}}

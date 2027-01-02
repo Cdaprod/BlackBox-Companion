@@ -6107,7 +6107,10 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
   busy=true;refresh.disabled=true;
   try{
    const r=await requestBridge('/api/media/durable/operations'), p=r.representations,c=r.cloud_materialization,s=r.storage;
-   status.textContent=r.eligible_videos.toLocaleString()+' eligible · '+p.full_duration.toLocaleString()+' complete · '+p.desktop_published.toLocaleString()+' desktop published · '+p.mcp_startup_candidates.toLocaleString()+' current MCP candidates. Cloud: '+(c.enabled?'enabled':'paused')+' · '+c.verified_last_hour+' verified in 1h · '+c.completed_source_bytes_24h.toLocaleString()+' received bytes in 24h · '+gib(c.background_accounted_bytes)+' background accounted / '+gib(c.background_cap_bytes)+'. Desktop payload '+gib(s.desktop_published_payload_bytes)+'. Physical PhotoKit traffic is not measured here.';
+   const evidence=r.intelligence_evidence, sizes=c.source_evidence, prep=r.preparation;
+   const count=n=>Number.isFinite(n)?n.toLocaleString():'unknown';
+   const eta=Number.isFinite(c.estimated_hours_for_evidenced_backlog)?c.estimated_hours_for_evidenced_backlog+' h':'unavailable';
+   status.textContent=count(r.eligible_videos)+' eligible videos · '+count(evidence?.any_evidence_videos)+' with current intelligence evidence · '+count(p.full_duration)+' complete · '+count(p.desktop_published)+' desktop published · '+count(p.mcp_startup_candidates)+' MCP candidates · '+count(prep?.without_full_duration_manifest)+' without a full manifest. Cloud: '+(c.enabled?'enabled':'paused')+' · '+count(sizes?.source_size_unverified)+' size unverified · '+count(sizes?.source_evidence_within_cap)+' with size evidence · '+count(c.unknown_size_grants)+' unknown-size grants · '+count(c.verified_last_hour)+' verified in 1h. '+gib(c.background_accounted_bytes)+' background accounted / '+gib(c.background_cap_bytes)+' · '+gib(c.remaining_ceiling_bytes)+' rolling headroom. Desktop payload '+gib(s.desktop_published_payload_bytes)+'. Evidenced backlog estimate: '+eta+' (24h rate, excludes budget waits and unknown sizes). Physical PhotoKit traffic is not measured.';
    last=Date.now();
   }catch(e){status.textContent='Playback status unavailable: '+e.message}
   finally{busy=false;refresh.disabled=false}

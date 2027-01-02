@@ -170,6 +170,9 @@ def test_pause_revokes_unfinished_grants_without_refund(cloud):
 def test_source_evidence_reports_deferrals_and_changes(cloud):
     store, broker, owner, asset, _ = cloud
     cap = broker.status()["policy"]["max_source_bytes"]
+    status = store.cloud.status()
+    assert status["unknown_size_grants"] == 0
+    assert status["network_wire_bytes"] is None
     with store.r.db() as db:
         db.execute("UPDATE native_assets SET payload=json_set(payload,'$.duration',430.287) WHERE asset_id=?", (asset,))
         assert store.cloud.source_evidence(db, cap)["over_120_seconds_within_cap"] == 1

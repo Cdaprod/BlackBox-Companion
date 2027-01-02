@@ -127,6 +127,8 @@ class CloudMaterialization:
                 WHERE state='verified' AND updated>?""", (now-3600,)).fetchone()[0]
             daily, first, last = db.execute("""SELECT count(*),min(created),max(updated)
                 FROM cloud_materialization_jobs WHERE state='verified' AND updated>?""", (now-WINDOW,)).fetchone()
+            unknown_grants = db.execute("""SELECT count(*) FROM cloud_materialization_jobs
+                WHERE expected IS NULL OR expected<=0""").fetchone()[0]
             measured = db.execute("""SELECT coalesce(sum(actual),0) FROM acquisition_leases
                 WHERE purpose=? AND state='completed' AND created>?""", (PURPOSE, now-WINDOW)).fetchone()[0]
             next_release = db.execute("""SELECT min(created+?) FROM acquisition_leases
@@ -137,8 +139,12 @@ class CloudMaterialization:
             if not cached or cached[1] != cap or time.monotonic()-cached[0] > 60:
                 cached = (time.monotonic(), cap, self.source_evidence(db, cap))
                 self._evidence_cache = cached
+            backlog = cached[2]["source_evidence_within_cap"]
             return {"enabled": bool(c[0] and c[1] == policy["epoch"]),
-                    "source_evidence": cached[2],
+                    "source_evidence": cached[2], "unknown_size_grants": unknown_grants,
+                    "network_wire_bytes": None,
+                    "estimated_hours_for_evidenced_backlog": round(backlog*24/daily, 1) if daily else (0 if not backlog else None),
+                    "estimate_note": "24h verified rate; evidenced backlog only, excludes budget waits and unknown sizes.",
                     "verified_last_hour": recent, "verified_last_24h": daily,
                     "first_verified_job_created_at": first, "last_verified_at": last,
                     "completed_source_bytes_24h": measured,
