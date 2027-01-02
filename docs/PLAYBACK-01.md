@@ -9,6 +9,14 @@ The existing Swift gate caps bytes accepted by Companion and requests cancellati
 A separate owner decision would be required to accept a policy that bounds received/staged bytes rather than wire traffic. Such a policy would reserve the full per-source cap atomically, allow one acquisition, charge the full reservation on uncertain cancellation or crash, suppress oversized retries, and retain the 20 GiB rolling ceiling, 5 GiB background allocation and 15 GiB protected headroom. It could not guarantee a wire ceiling. If a hard wire ceiling is required, use a provider with a verified enforceable transfer limit or defer. Do not enable this proposed policy without authorization and qualification.
 
 Operations reports distinguish current-revision intelligence evidence, full manifests, size-unverified candidates, grants and the received-byte ledger. The backlog estimate uses the last 24 hours of verified cloud publications for evidenced candidates only; it excludes unknown sizes and budget waits. Wire bytes and a whole-library ETA remain unknown.
+### Source-size evidence alternatives
+
+- Public `PHAssetResource.dataSize` is available from macOS/iOS 27 and can still be nil. The current macOS 15 host cannot use it. An authorized provider on a newer OS could report the exact resource size when present; verify asset, resource type and revision before using it. An iPhone's local availability does not establish MacBook availability.
+- With network access disabled, a successful resource read or local export can be counted exactly. A network-required error is evidence for that request, not a permanent cloud-only guarantee. Existing staged files and completed same-revision acquisition records are reusable evidence without another download.
+- [AVAssetTrack estimatedDataRate](https://developer.apple.com/documentation/avfoundation/avpartialasyncproperty/estimateddatarate) multiplied by duration is an estimate, not a resource or wire bound. Track sample sizes omit other tracks and container overhead. Loading an AVAsset must itself remain network-disabled for a local-only probe.
+- [URLSession transaction metrics](https://developer.apple.com/documentation/foundation/urlsessiontasktransactionmetrics/countofresponsebodybytesreceived) describe that URLSession's transfers; PhotoKit does not expose its iCloud requests as Companion URLSession tasks. Network-path status is not a per-asset byte meter. Aggregate interface counters may help an isolated experiment but cannot attribute or enforce a PhotoKit limit.
+
+
 
 ## Scope and provenance
 
