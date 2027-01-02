@@ -112,6 +112,9 @@ def surface(media, request):
                                      value=name)) for i, name, score in
                     [(ASSET, 'Workshop footage', 2), ('d'*64, 'Workshop detail', 1)]] if 'woodworking' in term else []
                 return r.fulfill(json={'matches': matches})
+            if path.startswith('/api/media/library/thumbnail/'):
+                return r.fulfill(body=base64.b64decode(poster), content_type='image/jpeg',
+                                 headers={'X-Thumbnail-State':'ready'})
             if path.endswith('/thumbnail'):
                 return r.fulfill(json={'state': 'ready', 'jpeg': poster, 'quality': 'full', 'width': 320, 'height': 180})
             if path == '/api/media/browser-previews':
@@ -226,7 +229,8 @@ def test_media_first_responsive_and_legacy_navigation(surface):
     for width in (320, 390, 430, 768, 1440):
         page.set_viewport_size({'width': width, 'height': 900})
         page.get_by_role('button', name='Create a production').click()
-        expect(page.get_by_role('heading', name='Discover footage')).to_be_visible()
+        expect(page.get_by_role('heading', name='Assets', exact=True)).to_be_visible()
+        expect(page.get_by_text('Open a recording to review an interval and add it to a project.')).to_be_visible()
         expect(page.get_by_role('button', name='Open Workshop footage', exact=True)).to_be_visible()
         assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth')
         navigate(page, 'Home')
@@ -426,7 +430,7 @@ def test_library_curated_references_recall_without_writes(surface):
     expect(page.locator('.mf-tile')).to_have_count(1)
     page.get_by_role('button', name='Collection shelf').click()
     expect(page.get_by_role('heading', name='Collection shelf')).to_be_visible()
-    assert not any(method != 'GET' and path != '/api/media/library/atlas' for method, path in requests)
+    assert not any(method not in ('GET','HEAD') and path != '/api/media/library/atlas' for method, path in requests)
     assert not errors
 
 
@@ -1551,4 +1555,34 @@ def test_home_renders_while_semantic_context_is_pending(surface):
     for route in held:
         route.fulfill(json={'assets': [{**asset, 'context': {'description': 'Workshop footage'}}]})
     expect(page.get_by_text('Workshop footage', exact=True).first).to_be_visible()
+    assert not errors
+
+def test_assets_search_and_multiselect_across_source_types(surface):
+    page, requests, errors = surface
+    from urllib.parse import parse_qs
+    phone_id='b'*64
+    phone=dict(asset_id=phone_id, revision=REV, filename='Workshop phone.mov',
+               source='apple_photos', media_type='video', duration=4,
+               context={'description':'Workshop phone'})
+    desktop=dict(asset_id='d'*64, revision=REV, filename='Workshop desktop.mov',
+                 source='desktop_files', media_type='video', duration=4,
+                 context={'description':'Workshop desktop'})
+    page.route('**/api/media/search?**', lambda r:r.fulfill(json={'matches':[
+        dict(asset_id=phone_id,revision=REV,filename=phone['filename'],provider='apple_photos',
+             duration=4,observation={'value':'Workshop phone'})]}))
+    def catalog(route):
+        params=parse_qs(urlsplit(route.request.url).query)
+        if params.get('query'):
+            assert params.get('exclude')==[phone_id]
+            return route.fulfill(json={'items':[desktop],'total':1})
+        return route.fulfill(json={'items':[phone,desktop],'total':2})
+    page.route('**/api/media/library/index?**',catalog)
+    page.route('**/api/media/card-context?**',lambda r:r.fulfill(json={'assets':[phone,desktop]}))
+    navigate(page,'Assets')
+    search=page.locator('#mf-workspace-toolbar').get_by_label('Search assets')
+    search.fill('Workshop');search.press('Enter')
+    for title in ('Workshop phone','Workshop desktop'):
+        select_asset(page,title)
+    expect(page.get_by_text('2 selected')).to_be_visible()
+    assert not any('allow-network' in path for _,path in requests)
     assert not errors

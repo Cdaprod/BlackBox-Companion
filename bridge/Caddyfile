@@ -40,7 +40,7 @@
         # The dashboard shell contains the playback UI. Never reuse an old
         # document after a release, including on mobile browsers.
         header Cache-Control "no-store, max-age=0"
-        header X-BlackBox-UI-Build "ux01-shell-4"
+        header X-BlackBox-UI-Build "ux01-shell-5"
         root * /srv/dashboard
         try_files {path} /blackbox-portable-dashboard.html
         file_server

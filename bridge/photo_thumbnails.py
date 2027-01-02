@@ -559,9 +559,15 @@ def install_presentation(app,runtime,require_auth):
         return FileResponse(Path(__file__).with_name('library_grid.js'),media_type='text/javascript',headers={'Cache-Control':'private, no-store'})
 
     @app.get('/api/media/library/index')
-    def library_index(req:Request,offset:int=0,limit:int=512,media_type:str='all',sort:str='filename'):
+    def library_index(req:Request,offset:int=0,limit:int=512,media_type:str='all',sort:str='filename',
+                      query:str='',exclude:str='',orientation:str|None=None):
         require_auth(req)
-        if offset<0 or not 1<=limit<=1024 or media_type not in ('all','video','image') or sort not in ('filename','captured_desc'):
+        excluded=exclude.split(',') if exclude else []
+        if (offset<0 or not 1<=limit<=1024 or media_type not in ('all','video','image')
+                or sort not in ('filename','captured_desc') or len(query)>1000
+                or len(excluded)>50 or any(len(x) not in (32,64) or
+                    any(c not in '0123456789abcdef' for c in x) for x in excluded)
+                or orientation not in (None,'portrait','landscape','square')):
             raise HTTPException(422,'Invalid library window')
         # No media reads, semantic projections, locator paths or per-row get calls.
         where="""WHERE (a.source!='apple_photos' OR EXISTS(SELECT 1 FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
@@ -569,6 +575,13 @@ def install_presentation(app,runtime,require_auth):
         if media_type!='all':
             where+=" AND coalesce(json_extract((SELECT n.payload FROM native_assets n JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0 WHERE n.asset_id=a.id AND json_extract(n.payload,'$.revision')=a.revision LIMIT 1),'$.media_type'),'video')=?"
         args=[] if media_type=='all' else [media_type]
+        if query.strip():
+            where+=' AND instr(lower(a.filename),lower(?))>0';args.append(query.strip())
+        if excluded:
+            where+=' AND a.id NOT IN ('+','.join('?' for _ in excluded)+')';args.extend(excluded)
+        if orientation:
+            where+=' AND EXISTS(SELECT 1 FROM asset_geometry g WHERE g.asset_id=a.id AND g.orientation=?)'
+            args.append(orientation)
         order=' ORDER BY a.filename DESC,a.id'
         if sort=='captured_desc':
             order=""" ORDER BY (SELECT max(json_extract(n.payload,'$.creation_date_ms'))

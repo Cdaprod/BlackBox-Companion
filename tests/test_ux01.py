@@ -69,8 +69,8 @@ def test_library_capture_order_is_explicit(tmp_path):
 def test_dashboard_shell_cannot_be_cached():
     html=(ROOT / 'blackbox-portable-dashboard.html').read_text()
     caddy=(ROOT / 'bridge/Caddyfile').read_text()
-    assert '<meta name="blackbox-ui-build" content="ux01-shell-4">' in html
-    assert 'header X-BlackBox-UI-Build "ux01-shell-4"' in caddy
+    assert '<meta name="blackbox-ui-build" content="ux01-shell-5">' in html
+    assert 'header X-BlackBox-UI-Build "ux01-shell-5"' in caddy
     assert 'header Cache-Control "no-store, max-age=0"' in caddy
     assert "method:'HEAD',cache:'no-store'" in html
 
@@ -119,3 +119,35 @@ def test_atlas_resolves_missing_artwork_without_eager_photokit_requests():
     assert tiles[:2]==[b'poster',b'canonical']
     assert resolved==[str(i) for i in range(2,10)]
     assert tiles[10:]==[None,None]
+
+
+def test_catalog_search_includes_unindexed_filesystem_and_photos(tmp_path,monkeypatch):
+    import json
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from bridge.assets import Runtime, install as install_assets
+    from bridge.inventory import Inventory
+    from bridge.native_agents import NativeAgents, Discovery, install as install_native
+    monkeypatch.setenv('MEDIA_SOURCE_ROOTS',json.dumps({'share':str(tmp_path)}))
+    runtime=Runtime(Inventory(tmp_path/'catalog.sqlite3'))
+    native=NativeAgents(runtime);runtime.native=native
+    app=FastAPI()
+    def owner(req):pass
+    install_assets(app,runtime,owner);install_native(app,native,owner)
+    (tmp_path/'Workshop desktop.mp4').write_bytes(b'catalog-only')
+    file=runtime.register('share','Workshop desktop.mp4')
+    with TestClient(app) as client:
+        agent=native.pair('Fixture')['agent_id']
+        found=native.discover(agent,Discovery.model_validate({'assets':[
+            {'local_identifier':'photo','revision':'r1','filename':'Workshop phone.mov',
+             'duration':12,'width':1920,'height':1080}]}))
+        photo=found['assets'][0]['asset_id']
+        route='/api/media/library/index'
+        page=client.get(route,params={'query':'Workshop','media_type':'video','limit':1}).json()
+        assert page['total']==2 and len(page['items'])==1
+        rest=client.get(route,params={'query':'Workshop','media_type':'video','exclude':photo}).json()
+        assert [(a['asset_id'],a['revision'],a['source']) for a in rest['items']]==[
+            (file['asset_id'],file['revision'],'share')]
+        assert client.get(route,params={'exclude':'bad'}).status_code==422
+        assert client.get(route,params={'orientation':'invalid'}).status_code==422
+        assert client.get(route,params={'query':'%'}).json()['total']==0

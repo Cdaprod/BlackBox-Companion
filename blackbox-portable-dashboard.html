@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="blackbox-ui-build" content="ux01-shell-4">
+<meta name="blackbox-ui-build" content="ux01-shell-5">
 <script>
 // A restored mobile tab can outlive a deployment. Offer a safe reload rather
 // than discarding an in-progress edit.
@@ -1222,7 +1222,7 @@ body:has(#view-media-first:not(.hidden):not([hidden])){overflow:hidden;overscrol
 #view-media-first[data-stage=home] .mf-home-hero .mf-tile > :is(.mf-tile-title,.mf-asset-caption,.mf-art-kind){display:none}
 @container (min-width: 900px){
  #view-media-first[data-stage=home] #mf-content:has(.mf-home-feature:not([hidden])){
-  grid-template-columns:minmax(0,min(62%,720px)) minmax(180px,1fr);
+  grid-template-columns:minmax(0,min(62%,680px)) minmax(180px,1fr);
   grid-template-areas:"title title" "feature controls" "recentTitle recentTitle" "recent recent"
  }
  #view-media-first[data-stage=home] #mf-content:has(.mf-home-feature:not([hidden])) .mf-home-actions{
@@ -6900,12 +6900,28 @@ const MediaFirst=(()=>{
    if(term){
     const path=(method==='visual'?'/api/media/search/visual':'/api/media/search')+'?media_type=video&limit=50&query='+encodeURIComponent(term)+
      (orientation?'&orientation='+encodeURIComponent(orientation):'');
-    const r=await assetCatalog(path,'search:'+path);
-    rows=(r.matches||[]).map(m=>sourceObject({asset_id:m.asset_id,revision:m.revision,filename:m.filename,
+    let r;
+    try{r=await assetCatalog(path,'search:'+path)}
+    catch(e){if(kind==='moments'||e.status===401||e.status===403)throw e;r={matches:[]}}
+    const ranked=(r.matches||[]).map(m=>sourceObject({asset_id:m.asset_id,revision:m.revision,filename:m.filename,
      source:m.provider,media_type:'video',duration:m.duration,geometry:m.geometry,observation:m.observation,
      context:{description:typeof m.observation?.value==='string'?m.observation.value:''}}));
-    if(kind==='moments')rows=rows.filter(a=>a.kind==='moment');
-    more=rows.length>(index+1)*size;rows=rows.slice(index*size,(index+1)*size);
+    if(kind==='moments'){
+     const moments=ranked.filter(a=>a.kind==='moment');
+     more=moments.length>(index+1)*size;rows=moments.slice(index*size,(index+1)*size)
+    }else{
+     // Catalog filename matches include registered sources without intelligence.
+     // Exclude ranked identities before paging, so each source appears once.
+     const seen=new Set(),unique=ranked.filter(a=>{const key=exactSource(a);if(!key||seen.has(key))return false;seen.add(key);return true});
+     const start=index*size,selected=unique.slice(start,start+size);
+     const params=new URLSearchParams({media_type:'video',query:term,limit:String(size),
+      offset:String(Math.max(0,start-unique.length)),exclude:[...new Set(unique.map(a=>a.asset_id))].slice(0,50).join(',')});
+     if(orientation)params.set('orientation',orientation);
+     const catalog=await assetCatalog('/api/media/library/index?'+params.toString());
+     const extra=(catalog.items||[]).filter(a=>assetId(a.asset_id)&&assetRevision(a.revision)).map(sourceObject);
+     rows=[...selected,...extra.slice(0,size-selected.length)];more=start+size<unique.length+catalog.total;
+     hydrateCardContexts(extra)
+    }
    }else if(kind==='moments'){rows=[];more=false}
    else{
      // The library index includes registered sources without semantic indexing.
