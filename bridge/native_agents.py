@@ -106,6 +106,7 @@ class NativeAsset(Strict):
 
 class Discovery(Strict):
     assets:list[NativeAsset]=Field(max_length=100)
+    event_id:str|None=Field(default=None,pattern='^[0-9a-f]{64}$')
     scan_id:str|None=Field(default=None,min_length=1,max_length=64)
     offset:int=Field(default=0,ge=0)
     scanned_count:int|None=Field(default=None,ge=0,le=100)
@@ -116,6 +117,7 @@ class Discovery(Strict):
 
     @model_validator(mode='after')
     def valid_page(self):
+        if self.event_id and not self.baseline_scan_id:raise ValueError('Event receipt requires a completed baseline')
         if self.baseline_scan_id is not None and self.scan_id is not None:raise ValueError('Delta cannot replace full scan progress')
         if self.removed_local_identifiers and (not self.baseline_scan_id or any(not x or len(x)>500 for x in self.removed_local_identifiers)):raise ValueError('Invalid delta removal')
         if self.scan_id is not None:
@@ -280,6 +282,11 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
                 agent_id TEXT NOT NULL,asset_id TEXT NOT NULL,revision TEXT NOT NULL,
                 observed REAL NOT NULL,PRIMARY KEY(agent_id,asset_id,revision))""")
             db.execute('CREATE TABLE IF NOT EXISTS native_discovery(agent_id TEXT PRIMARY KEY,scan_id TEXT,processed INTEGER,total INTEGER,complete INTEGER,updated REAL)')
+            db.execute('CREATE TABLE IF NOT EXISTS native_metadata_pending(asset_id TEXT PRIMARY KEY)')
+            db.execute("""CREATE TABLE IF NOT EXISTS native_discovery_events(
+                agent_id TEXT NOT NULL,event_id TEXT NOT NULL,scan_id TEXT NOT NULL,
+                digest TEXT NOT NULL,response TEXT NOT NULL,
+                PRIMARY KEY(agent_id,event_id))""")
             # A crashed bridge cannot finish transient frame inference. Reconcile
             # expired running jobs on startup without touching completed evidence.
             # The scheduler can retry the same revision and analysis identity.
@@ -341,7 +348,18 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             if row[1]<now-5:db.execute('UPDATE media_agents SET last_seen=? WHERE id=? AND last_seen<?',(now,row[0],now-5))
         return row[0]
 
+    def flush_discovery_metadata(self):
+        # A receipt can be committed before metadata indexing completes. Retry
+        # that outbox even when the incoming page is a duplicate.
+        with self.r.db() as db:pending=[r[0] for r in db.execute('SELECT asset_id FROM native_metadata_pending LIMIT 100')]
+        for asset_id in pending:
+            self.retrieval.upsert_metadata(self.r.get(asset_id))
+            with self.r.db() as db:db.execute('DELETE FROM native_metadata_pending WHERE asset_id=?',(asset_id,))
+
     def discover(self,agent,body):
+        self.flush_discovery_metadata()
+        digest=hashlib.sha256(json.dumps(body.model_dump(exclude={'event_id'}),sort_keys=True,
+            separators=(',',':'),ensure_ascii=False).encode()).hexdigest() if body.event_id else None
         result=[]
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -349,6 +367,12 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             if body.baseline_scan_id:
                 baseline=db.execute('SELECT scan_id,complete FROM native_discovery WHERE agent_id=?',(agent,)).fetchone()
                 if not baseline or baseline[0]!=body.baseline_scan_id or not baseline[1]:raise ValueError('Discovery baseline unavailable; recovery snapshot required')
+                if body.event_id:
+                    receipt=db.execute('SELECT scan_id,digest,response FROM native_discovery_events WHERE agent_id=? AND event_id=?',
+                        (agent,body.event_id)).fetchone()
+                    if receipt:
+                        if receipt[0]!=body.baseline_scan_id or receipt[1]!=digest:raise ValueError('Discovery event identity conflict')
+                        return json.loads(receipt[2])
                 # Detach only this agent's removed source references. Keep catalog,
                 # evidence, recipes and rights history; never delete Photos content.
                 for local in body.removed_local_identifiers:
@@ -388,11 +412,14 @@ CREATE TABLE IF NOT EXISTS virtual_clips(id TEXT PRIMARY KEY,payload TEXT);''')
             if body.scan_id:
                 processed=max(expected,body.offset+body.scanned_count)
                 db.execute('INSERT OR REPLACE INTO native_discovery VALUES(?,?,?,?,?,?)',(agent,body.scan_id,processed,body.total,int(body.complete or processed==body.total),time.time()))
-        with self.r.db() as db:pending=[r[0] for r in db.execute('SELECT asset_id FROM native_metadata_pending LIMIT 100')]
-        for asset_id in pending:
-            self.retrieval.upsert_metadata(self.r.get(asset_id))
-            with self.r.db() as db:db.execute('DELETE FROM native_metadata_pending WHERE asset_id=?',(asset_id,))
-        return {'assets':result,'coverage':'authorized Photos changes' if body.baseline_scan_id else 'authorized Photos metadata snapshot' if body.scan_id else 'legacy recent-video discovery','next_offset':body.offset+(body.scanned_count or len(body.assets))}
+                if body.complete or processed==body.total:
+                    db.execute('DELETE FROM native_discovery_events WHERE agent_id=? AND scan_id!=?',(agent,body.scan_id))
+            response={'assets':result,'coverage':'authorized Photos changes' if body.baseline_scan_id else 'authorized Photos metadata snapshot' if body.scan_id else 'legacy recent-video discovery','next_offset':body.offset+(body.scanned_count or len(body.assets))}
+            if body.event_id:
+                db.execute('INSERT INTO native_discovery_events VALUES(?,?,?,?,?)',
+                    (agent,body.event_id,body.baseline_scan_id,digest,json.dumps(response)))
+        self.flush_discovery_metadata()
+        return response
 
     def inspect_page(self,agent,body):
         """Read only this agent's own current-revision sampling results; never operator context."""

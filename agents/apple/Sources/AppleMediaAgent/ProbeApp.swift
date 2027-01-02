@@ -1012,19 +1012,33 @@ private final class PhotoDiscoveryWakeup: NSObject, PHPhotoLibraryChangeObserver
                             return
                         }
                         let count=delta.ids.count+delta.removed.count
+                        // A retry from the same persistent token must carry the same
+                        // receipt identity even after the agent or bridge restarts.
+                        func postDelta(_ page:[String:Any]) async throws {
+                            let encoded=try JSONSerialization.data(withJSONObject:page,options:[.sortedKeys])
+                            var identity=Data(SHA256.hash(data:data))
+                            identity.append(contentsOf:SHA256.hash(data:encoded))
+                            var request=page
+                            request["event_id"]=SHA256.hash(data:identity).map {String(format:"%02x",$0)}.joined()
+                            _=try await client.post("api/media/agent/discover",request)
+                        }
+                        if count>0 && delta.token==nil {
+                            discoveryStatus="Photos changes lack a checkpoint · recovery required"
+                            return
+                        }
                         if count>0 {discoveryStatus="Photos changes · \(count) references"}
                         for start in stride(from:0,to:delta.ids.count,by:100) {
                             guard !updateRequested else { discoveryStatus="Discovery paused · uncommitted change token retained for replay"; return }
                             try Task.checkCancellation()
                             let ids=Array(delta.ids[start..<min(start+100,delta.ids.count)])
                             let records=AssetDiscovery.page(localIdentifiers:ids,includeLocation:includeLocation)
-                            _=try await client.post("api/media/agent/discover",["assets":records,"baseline_scan_id":stored.scan])
+                            try await postDelta(["assets":records,"baseline_scan_id":stored.scan])
                             try await Task.sleep(nanoseconds:100_000_000)
                         }
                         for start in stride(from:0,to:delta.removed.count,by:100) {
                             guard !updateRequested else { discoveryStatus="Discovery paused · uncommitted change token retained for replay"; return }
                             try Task.checkCancellation()
-                            _=try await client.post("api/media/agent/discover",["assets":[],"baseline_scan_id":stored.scan,"removed_local_identifiers":Array(delta.removed[start..<min(start+100,delta.removed.count)])])
+                            try await postDelta(["assets":[],"baseline_scan_id":stored.scan,"removed_local_identifiers":Array(delta.removed[start..<min(start+100,delta.removed.count)])])
                         }
                         if let advanced=delta.token {
                             try JSONEncoder().encode(Checkpoint(scan:stored.scan,token:advanced)).write(to:tokenURL,options:[.atomic,.completeFileProtection])

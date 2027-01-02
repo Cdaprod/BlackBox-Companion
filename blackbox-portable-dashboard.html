@@ -8190,7 +8190,7 @@ const MediaFirst=(()=>{
    browser.append(view,menu);
    if(assetKind==='kept')browser.append(button('All media',()=>scope('library'),'mf-link'))
   }
-  if(contextual){
+  if(contextual||assetSurface==='assets'){
    const filter=el('details','mf-search-filter'),toggle=el('summary','','☷'),label=el('label','','Search orientation'),select=el('select');
    toggle.setAttribute('aria-label','Search filters');select.setAttribute('aria-label','Search orientation');
    for(const [v,t] of [['','All orientations'],['landscape','Landscape'],['portrait','Portrait'],['square','Square']]){
@@ -8198,7 +8198,7 @@ const MediaFirst=(()=>{
    }
    select.value=orientation;select.onchange=()=>changeAssets(()=>{orientation=select.value;query=input.value.trim();page=0;relatedRows=null});
    label.append(select);filter.append(toggle,label);form.append(filter)
-   if(relatedRows){
+   if(contextual&&relatedRows){
     browser.append(el('p','mf-muted',relatedRows.length+' related candidates · shared evidence, event unverified'),
      button('Return to library',()=>changeAssets(()=>{relatedRows=null;query='';page=0}),'mf-link'))
    }
@@ -8794,7 +8794,8 @@ const MediaFirst=(()=>{
     else for(const x of ranges)rows.push({...a,observation:{coverage:'evidence_interval',start_seconds:x.start_us/1e6,end_seconds:x.end_us/1e6,excerpt:x.excerpt}});
    }
    if(!rows.length){message.textContent='Related source revisions are unavailable in the current catalog.';return}
-   backToDiscovery();relatedRows=rows;query='';page=0;go('discover')
+   backToDiscovery();assetsActive=true;assetSurface='discovery';assetMode='grid';
+   assetKind=category='all';relatedRows=rows;query='';page=0;go('discover')
   }catch(e){if(g===epoch)message.textContent='Related footage unavailable · '+e.message}
  }
  function compose(){
