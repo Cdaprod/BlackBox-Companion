@@ -130,6 +130,9 @@ class DurableRepresentations:
             if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
                 raise RuntimeError("Durable store must be a private owned directory")
         with self.r.db() as db:
+            db.execute('''CREATE TABLE IF NOT EXISTS playback_preparation_intents(
+                asset TEXT NOT NULL, revision TEXT NOT NULL, requested REAL NOT NULL,
+                local_check REAL, PRIMARY KEY(asset,revision))''')
             db.execute("""CREATE TABLE IF NOT EXISTS durable_pilot(
                 asset TEXT NOT NULL, revision TEXT NOT NULL, state TEXT NOT NULL,
                 agent TEXT, token TEXT, expires REAL, source_job TEXT, kind TEXT NOT NULL DEFAULT 'pilot', PRIMARY KEY(asset,revision))""")
@@ -378,7 +381,9 @@ class DurableRepresentations:
                   AND (?=1 OR (SELECT enabled FROM durable_local_control WHERE id=1)=1) AND NOT EXISTS (
                     SELECT 1 FROM asset_scopes s WHERE s.asset_id=p.asset
                     AND s.visibility NOT IN ('personal','commercial_candidate'))))
-                ORDER BY CASE WHEN p.kind='local_queue' THEN 1 ELSE 0 END,p.rowid LIMIT 3""",
+                ORDER BY CASE WHEN EXISTS(SELECT 1 FROM playback_preparation_intents i
+                  WHERE i.asset=p.asset AND i.revision=p.revision) THEN 0 ELSE 1 END,
+                  CASE WHEN p.kind='local_queue' THEN 1 ELSE 0 END,p.rowid LIMIT 3""",
                 (agent,agent,int(enabled or consumer),int(consumer))).fetchall()
             for asset,rev,kind in rows:
                 if not self.current(asset,rev,agent):continue

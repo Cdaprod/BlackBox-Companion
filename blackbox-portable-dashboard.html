@@ -3657,9 +3657,7 @@ function nativeBrowserPreview(asset,revision,start=0,end=null,askNetwork=null,ca
     if(state.policy_managed===true)approved=state.network_allowed===true;
     if(state.original_export!==false||state.network_allowed!==approved){release();return null}
     if(state.state==='network_required'&&!approved){
-     if(!askNetwork||!await askNetwork()||closed){qoe?.finish('cancelled','cancelled','user');failure='iCloud retrieval not approved';release();return null}
-     state=await request('/api/media/browser-previews/'+key+'/allow-network',{method:'POST'});
-     approved=state.network_allowed===true;i=-1;continue
+     failure='This video needs preparation before it can play.';break
     }
     if(state.state==='ready'){
      const expected='/api/media/browser-previews/'+key+'/video';
@@ -3774,6 +3772,44 @@ if('MutationObserver' in window)new MutationObserver(records=>{
 }).observe(document.documentElement,{childList:true,subtree:true});
 window.addEventListener('scroll',updateWebPlayback,{passive:true,capture:true});
 window.addEventListener('resize',updateWebPlayback);
+// Status reads never authorize a download. Only the explicit action persists intent.
+function mountPlaybackPreparation(host,source,onReady){
+ if(!source?.asset_id||!source?.revision||!host.isConnected)return;
+ host.querySelector('.playback-preparation')?.remove();
+ const box=document.createElement('div');box.className='playback-preparation';
+ box.setAttribute('role','status');host.append(box);
+ const body={asset_id:source.asset_id,revision:source.revision};
+ const query=new URLSearchParams(body).toString();let timer=null,busy=false,requested=false;
+ const call=(path,options={})=>BlackBoxPlayback.withDeadline(signal=>requestBridge(path,{...options,signal}),15000);
+ const labels={queued:'Queued for preparation.',awaiting_capacity:'Waiting for preparation capacity.',
+  awaiting_authorization:'Preparation needs authorization or an eligible source.',acquiring:'Acquiring source.',
+  preparing:'Preparing playback.',failed:'Preparation failed. Check for a local copy or review source authorization.',ready:'Ready to play.'};
+ const button=(label,fn)=>{const b=document.createElement('button');b.type='button';b.className='btn small';b.textContent=label;b.onclick=fn;box.append(b)};
+ const stop=()=>{clearTimeout(timer);timer=null};
+ const render=s=>{
+  stop();if(!box.isConnected)return;box.replaceChildren(document.createTextNode(labels[s.state]||'Preparation status unavailable.'));
+  if(s.state==='ready'){
+   if(requested){box.remove();onReady();return}
+   button('Play',()=>{box.remove();onReady()});return
+  }
+  if(!requested)button('Prepare for playback',()=>void submit(false));
+  else if(s.state==='failed'||s.state==='awaiting_authorization')button('View preparation status',()=>void inspect());
+  if(s.can_check_local&&(s.state==='failed'||s.state==='awaiting_authorization'))button('Check for local copy',()=>void submit(true));
+  if(s.reason){const detail=document.createElement('small');detail.textContent=s.reason;box.append(detail)}
+  if(requested&&['queued','awaiting_capacity','acquiring','preparing','awaiting_authorization'].includes(s.state))
+   timer=setTimeout(()=>void inspect(),10000);
+ };
+ async function inspect(){if(busy||!box.isConnected)return;busy=true;
+  try{const s=await call('/api/media/playback-preparation?'+query);if(s.requested&&s.state!=='ready')requested=true;render(s)}catch{if(box.isConnected){box.textContent='Preparation status unavailable.';button('View preparation status',()=>void inspect())}}
+  finally{busy=false}
+ }
+ async function submit(check_local){if(busy)return;busy=true;requested=true;stop();
+  try{render(await call('/api/media/playback-preparation',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,check_local})}))}
+  catch{if(box.isConnected){box.textContent='Could not save preparation request.';button('Try again',()=>void submit(check_local))}}
+  finally{busy=false}
+ }
+ void inspect()
+}
 function openPreparedWeb(asset,start,end,ask){
  if(start!==0||end!==null||window.BLACKBOX_PREDICTIVE_PLAYBACK===false)
   return nativeBrowserPreview(asset.asset_id,asset.revision,start,end,ask);
@@ -3956,6 +3992,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
  function inlineAsk(){return Promise.resolve(true)}
  async function playInline(resume=null){
   if(inline||!card.isConnected||card.sourceStale||card.dataset.frameState==='stale')return;
+  card.querySelector('.playback-preparation')?.remove();
   sharedSampleOwner?.stopImmersive?.();
   activeInlineMedia?.();stop();
   const epoch=++inlineEpoch;
@@ -3970,7 +4007,8 @@ function attachImmersiveMedia(card,visual,image,options={}){
     else if(options.resolveStream)inline.stream=await options.resolveStream();
    }
    if(epoch!==inlineEpoch||!inline)return;
-   if(!inline.stream){const reason=inline.transport?.failure||'Source video unavailable';endInline();inlineStatus.textContent=reason;inlineStatus.hidden=false;return}
+   if(!inline.stream){endInline();inlineStatus.textContent='Video is not prepared for playback.';inlineStatus.hidden=false;
+    mountPlaybackPreparation(card,source,()=>void playInline());return}
    const stream=inline.stream;
    inlineStatus.hidden=!stream.temporary;
    if(stream.temporary)inlineStatus.textContent='Playable preview · '+stream.start.toFixed(2)+'–'+stream.end.toFixed(2)+'s of '+stream.duration.toFixed(2)+'s';
@@ -4126,7 +4164,9 @@ function attachImmersiveMedia(card,visual,image,options={}){
       return
      }
     }
-    playbackStatus.textContent=(nativeFailure?nativeFailure+' · ':'')+'Source video unavailable · poster only. Close and reopen to retry.';
+    playbackStatus.textContent='Video is not prepared for playback.';
+    if(options.openStream&&!footer.querySelector('.playback-preparation'))
+     mountPlaybackPreparation(footer,source,()=>{if(!alive())return;attemptedNative=false;nativeFailure='';void refresh()});
    }catch(error){if(alive())playbackStatus.textContent='Video unavailable · '+error.message}
    finally{loading=false}
   };

@@ -743,3 +743,36 @@ pilot allocation; the failed reservation remains charged. Other failures,
 overshoot and a second timeout stop the pilot. The existing known-size worker
 remains independently eligible. Restart and rolling-budget waits do not grant
 additional authority.
+
+### PLAYBACK-01 / UX-01: explicit preparation intent
+
+The web player and MCP widget offer **Prepare for playback** after resolving
+existing representations. An authenticated request records the asset revision
+in `playback_preparation_intents`; repeated requests join the same record.
+The existing durable worker prioritizes that intent, and the existing cloud
+worker may prioritize it only if its own policy admits the source. Neither
+the status endpoint nor a preview open authorizes a cloud download. The UI
+reads status and reopens playback when a complete representation is ready.
+Partial cached windows remain previews, not complete playback.
+
+For a failed cloud job, the UI offers a separate network-disabled local-copy
+check when the local worker is enabled. It does not clear the cloud job or
+its lease, restart the unknown-size pilot, or change budgets. Local checks
+are limited to one per five minutes. If the original is still cloud-only,
+make it available in Photos on the Mac or obtain separate authorization under
+the existing acquisition policy. An unavailable source is never a playable
+poster. A pending intent survives a bridge restart; worker availability and
+authorization still determine whether it can progress.
+
+The catalog has a 430-second candidate matching the identifier in the earlier
+source-evidence screenshot. The latest screenshot contains no identifier, so
+its identity is not independently established. The candidate's recorded cloud
+job failed after about 90.4 seconds from worker start, with zero received
+resource bytes and a conservative 512 MiB reservation. No first-byte or wire
+measurement establishes why Photos delivered no bytes. The Swift worker uses
+`PHAssetResourceManager.requestData`; Apple documents asynchronous delivery and
+cancellation, and permits network downloads when enabled. `PHImageManager`
+also offers `requestAVAsset` with progress and network options, but may itself
+download the video and does not guarantee a smaller transfer or faster first
+byte. Do not switch APIs or retry the failed resource without qualifying and
+authorizing the attempt. See Apple’s [resource request documentation](https://developer.apple.com/documentation/photos/phassetresourcemanager/requestdata(for:options:datareceivedhandler:completionhandler:)) and [video asset request documentation](https://developer.apple.com/documentation/photos/phimagemanager/requestavasset(forvideo:options:resulthandler:)).

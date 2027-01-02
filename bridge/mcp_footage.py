@@ -439,7 +439,7 @@ class FootageBrowser:
             if item["source"]=="apple_photos":
                 try:
                     view=r.native.browser_previews.open(OpenPreview(asset_id=asset,revision=revision,
-                        start=float(start),end=float(end),profile=profile),interactive=True,
+                        start=float(start),end=float(end),profile=profile),local_only=True,
                         max_bytes=24*1024*1024 if profile else MAX_BYTES)
                 except HTTPException as exc:
                     raise ValueError("Source unavailable or preview capacity reached") from exc
@@ -690,6 +690,28 @@ def register(server, runtime):
     async def footage_availability(asset_id: str, revision: str, check_local: bool = False, start: float = 0) -> dict[str, object]:
         """Recheck access or request a network-disabled local representation check."""
         return await browser.check_availability(asset_id, revision, check_local, start)
+
+    @server.tool(name="footage_preparation_status", meta=app_only, annotations=read)
+    async def footage_preparation_status(asset_id: str, revision: str) -> dict[str, object]:
+        """Read persistent preparation status without acquiring source media."""
+        browser.authorized(asset_id, revision)
+        service = getattr(browser.runtime().native, 'playback_preparation', None)
+        if not service:raise ValueError('Preparation service unavailable')
+        return service.status(asset_id, revision)
+
+    @server.tool(name="footage_prepare", meta=app_only,
+                 annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
+                 )
+    async def footage_prepare(asset_id: str, revision: str, check_local: bool = False) -> dict[str, object]:
+        """Save explicit playback intent; existing acquisition policy remains authoritative."""
+        browser.authorized(asset_id, revision)
+        service = getattr(browser.runtime().native, 'playback_preparation', None)
+        if not service:raise ValueError('Preparation service unavailable')
+        try:
+            from .playback_preparation import PreparationRequest
+        except ImportError:
+            from playback_preparation import PreparationRequest
+        return service.request(PreparationRequest(asset_id=asset_id, revision=revision, check_local=check_local))
 
     @server.tool(name="footage_preview_open", meta=app_only, annotations=read)
     async def footage_preview_open(asset_id: str, revision: str, start: float = 0,

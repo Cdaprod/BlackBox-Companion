@@ -670,8 +670,10 @@ class CloudMaterialization:
                 AND NOT EXISTS(SELECT 1 FROM acquisition_leases x WHERE x.asset=a.id AND x.revision=a.revision
                   AND x.state IN ('active','retained'))
               GROUP BY a.id,a.revision,n.local_id HAVING max(l.actual)<=?
-              ORDER BY CASE WHEN ? THEN min(l.created) END ASC,6 DESC,7 ASC,a.id LIMIT 128""",
-              (now, owner, cap, self.oldest_turn(db))).fetchall()
+              ORDER BY CASE WHEN ? THEN 0 WHEN EXISTS(SELECT 1 FROM playback_preparation_intents i
+                WHERE i.asset=a.id AND i.revision=a.revision) THEN 0 ELSE 1 END,
+                CASE WHEN ? THEN min(l.created) END ASC,6 DESC,7 ASC,a.id LIMIT 128""",
+              (now, owner, cap, self.oldest_turn(db), self.oldest_turn(db))).fetchall()
             try:
                 from .durable_representations import identity
             except ImportError:

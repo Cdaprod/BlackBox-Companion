@@ -759,6 +759,53 @@ class DurableWindowPlayer {
   }
 }
 
+async function preparePlayback(item,start,checkLocal=false){
+  const g=playback,valid=()=>g===playback&&!disposed&&selected===item;
+  const show=s=>{
+    if(!valid())return;
+    if(s.state==='ready'){void play(item,start);return}
+    const labels={queued:'Queued for preparation.',awaiting_capacity:'Waiting for preparation capacity.',
+      awaiting_authorization:'Preparation is awaiting authorization or an eligible source.',
+      acquiring:'Acquiring source…',preparing:'Preparing playback…',failed:'Previous preparation failed.'};
+    const message=(labels[s.state]||'Preparation status unavailable.')+(s.reason?' '+s.reason:'');
+    if(s.can_check_local&&['failed','awaiting_authorization'].includes(s.state)){
+      state('preparation',message,{label:'Check for local copy',run:()=>void preparePlayback(item,start,true)});return
+    }
+    if(s.state==='failed'||s.state==='awaiting_authorization'){
+      state('preparation',message,{label:'View preparation status',run:()=>void watchPreparation(item,start,g)});return
+    }
+    state('preparation',message,{label:'View preparation status',run:()=>void watchPreparation(item,start,g)});
+    setTimeout(()=>void watchPreparation(item,start,g,true),10000)
+  };
+  try{
+    const s=await call('footage_prepare',{asset_id:item.asset_id,revision:item.revision,check_local:checkLocal},15000);
+    show(s)
+  }catch{if(valid())state('failed','Could not save preparation request.',{label:'Try again',run:()=>void preparePlayback(item,start,checkLocal)})}
+}
+async function watchPreparation(item,start,g,allowReady=false){
+  const valid=()=>g===playback&&!disposed&&selected===item;
+  if(!valid())return;
+  try{
+    const s=await call('footage_preparation_status',{asset_id:item.asset_id,revision:item.revision},15000);
+    if(!valid())return;
+    if(s.state==='ready'){
+      if(allowReady){void play(item,start);return}
+      state('preparation','Playback is ready.',{label:'Retry playback',run:()=>play(item,start)});return
+    }
+    if(!s.requested){state('failed','Video is not prepared for playback.',
+      {label:'Prepare for playback',run:()=>void preparePlayback(item,start)});return}
+    const labels={queued:'Queued for preparation.',awaiting_capacity:'Waiting for preparation capacity.',
+      awaiting_authorization:'Preparation needs authorization or an eligible source.',acquiring:'Acquiring source…',
+      preparing:'Preparing playback…',failed:'Previous preparation failed.'};
+    const action=s.can_check_local&&['failed','awaiting_authorization'].includes(s.state)
+      ?{label:'Check for local copy',run:()=>void preparePlayback(item,start,true)}
+      :{label:'View preparation status',run:()=>void watchPreparation(item,start,g,true)};
+    state('preparation',(labels[s.state]||'Preparation status unavailable.')+(s.reason?' '+s.reason:''),action);
+    if(['queued','awaiting_capacity','acquiring','preparing'].includes(s.state))
+      setTimeout(()=>void watchPreparation(item,start,g,true),10000)
+  }catch{if(valid())state('failed','Preparation status unavailable.',{label:'View preparation status',run:()=>void watchPreparation(item,start,g)})}
+}
+
 async function play(item,start,position=0,allowWindows=true){
   if(video&&selected===item&&preparedStart===start){replay();return}
   stopChecks();release();const g=playback,began=performance.now();let key=null;
@@ -877,7 +924,9 @@ async function play(item,start,position=0,allowWindows=true){
     v.play().catch(()=>{if(g===playback)state('ready')});
   }catch(e){
     if(g!==playback||disposed)return;
-    qoe?.finish('failure','transport');release();state('failed',e.message||'Preview unavailable.',{label:'Retry',run:()=>play(item,start)});
+    qoe?.finish('failure','transport');release();state('failed','Video is not prepared for playback.',
+      {label:'Prepare for playback',run:()=>void preparePlayback(item,start)});
+    void watchPreparation(item,start,playback);
   }finally{scheduleSize()}
 }
 $('play').onclick=()=>{

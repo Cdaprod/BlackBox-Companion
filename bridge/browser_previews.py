@@ -525,7 +525,7 @@ class BrowserPreviews:
                 full=bool(not durable_window and durable and b.profile=='standard' and b.start==0
                           and (b.end is None or b.end>=duration-.001)
                           and (web_approval and not interactive and native_agent is None
-                               or interactive and end>=duration-.001 and durable[1]['size']<=max_bytes))
+                               or (interactive or local_only) and end>=duration-.001 and durable[1]['size']<=max_bytes))
                 hit=None if full else self.cache.acquire(ck)
                 if full:
                     s.durable_path=durable[0];s.from_cached_source=True;s.full_durable=True
@@ -865,7 +865,16 @@ class BrowserPreviews:
                 if p['agent']==agent:self.probes.pop(key)
             for key,s in list(self.sessions.items()):
                 if s.agent==agent:self.remove(key)
+    def failed_cloud_attempt(self,s):
+        if not self.durable:return False
+        with self.r.db() as db:
+            return bool(db.execute("""SELECT 1 FROM cloud_materialization_jobs
+                WHERE asset=? AND revision=? AND state='failed'""",(s.asset_id,s.revision)).fetchone())
+
     def admit_policy(self,s):
+        # A playback request cannot reopen a failed qualified cloud attempt.
+        if self.failed_cloud_attempt(s):
+            s.state='unavailable';s.failure_reason='previous_acquisition_failed';return
         service=self.native.acquisition
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -898,6 +907,8 @@ class BrowserPreviews:
     def approve_network(self,key):
         with self.lock:
             s=self.get(key)
+            if self.failed_cloud_attempt(s):
+                raise HTTPException(409,'Previous acquisition requires separate recovery authorization')
             if s.web_approval:
                 if s.state!='network_required' or s.network_allowed:
                     raise HTTPException(409,'No pending network approval')
@@ -1017,6 +1028,9 @@ def install(app,native,require_auth):
     except ImportError:from durable_representations import install as install_durable
     install_durable(app,native,require_auth)
     broker.durable=getattr(native,'durable',None)
+    try:from .playback_preparation import install as install_preparation
+    except ImportError:from playback_preparation import install as install_preparation
+    install_preparation(app,native,broker,require_auth)
     def native_session(req,key):
         agent=native.authenticate(req)
         s=broker.get(key,agent)

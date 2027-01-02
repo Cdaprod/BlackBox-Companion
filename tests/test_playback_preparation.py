@@ -9,6 +9,178 @@ from test_mcp_footage import shared_asset
 from test_native_agents import native
 
 
+def preparation_fixture(native, tmp_path, monkeypatch):
+    from bridge.browser_previews import BrowserPreviews
+    from bridge.durable_representations import DurableRepresentations
+    from bridge.playback_preparation import PlaybackPreparation
+    from test_acquisition_policy import setup
+    _, owner, asset = setup(native)
+    monkeypatch.setenv('BLACKBOX_LOCAL_MATERIALIZATION', '1')
+    root = tmp_path / 'durable'
+    root.mkdir(mode=0o700)
+    native.durable = DurableRepresentations(native.r, root)
+    native.browser_previews = BrowserPreviews(native.r, native)
+    native.browser_previews.durable = native.durable
+    return PlaybackPreparation(native, native.browser_previews), owner, asset
+
+
+def test_explicit_intent_persists_and_uses_existing_local_worker(native, tmp_path, monkeypatch):
+    from bridge.playback_preparation import PlaybackPreparation, PreparationRequest
+    service, owner, asset = preparation_fixture(native, tmp_path, monkeypatch)
+    body = PreparationRequest(asset_id=asset, revision='r1')
+    assert service.status(asset, 'r1')['state'] == 'awaiting_authorization'
+    assert service.request(body)['state'] == 'queued'
+    assert service.request(body)['state'] == 'queued'
+    restarted = PlaybackPreparation(native, native.browser_previews)
+    assert restarted.status(asset, 'r1')['requested']
+    job = native.durable.claim(owner, scan_local=False)
+    assert job and job['network_allowed'] is False
+    assert restarted.status(asset, 'r1')['state'] == 'preparing'
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM playback_preparation_intents').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0] == 0
+    native.retrieval.set_scope(asset, 'private')
+    with pytest.raises(Exception):
+        restarted.status(asset, 'r1')
+
+
+def test_failed_cloud_attempt_never_retries_without_separate_authority(native, tmp_path, monkeypatch):
+    import time
+    from bridge.playback_preparation import PreparationRequest
+    service, owner, asset = preparation_fixture(native, tmp_path, monkeypatch)
+    with native.r.db() as db:
+        db.execute("INSERT INTO durable_pilot(asset,revision,state,agent,kind) VALUES(?,'r1','failed',?,'cloud_queue')", (asset, owner))
+        db.execute("INSERT INTO cloud_materialization_jobs VALUES(?,'r1',?,'token','lease',1,'failed',?,?)",
+                   (asset, owner, time.time(), time.time()))
+    body = PreparationRequest(asset_id=asset, revision='r1')
+    assert service.request(body)['state'] == 'failed'
+    assert native.durable.claim(owner, scan_local=False) is None
+    checked = service.request(body.model_copy(update={'check_local': True}))
+    assert checked['state'] == 'queued'
+    job = native.durable.claim(owner, scan_local=False)
+    assert job and job['network_allowed'] is False
+    with native.r.db() as db:
+        assert db.execute('SELECT state FROM cloud_materialization_jobs WHERE asset=?', (asset,)).fetchone()[0] == 'failed'
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0] == 0
+
+
+def test_preparation_rejects_stale_revision(native, tmp_path, monkeypatch):
+    from fastapi import HTTPException
+    from bridge.playback_preparation import PreparationRequest
+    service, _, asset = preparation_fixture(native, tmp_path, monkeypatch)
+    with pytest.raises(HTTPException) as error:
+        service.request(PreparationRequest(asset_id=asset, revision='old'))
+    assert error.value.status_code == 409
+
+
+def test_cached_prefix_is_not_reported_as_complete(native, tmp_path, monkeypatch):
+    from bridge.media_representations import representation_key, PROXY_WINDOW
+    service, _, asset = preparation_fixture(native, tmp_path, monkeypatch)
+    with native.r.db() as db:
+        db.execute("UPDATE native_assets SET payload=json_set(payload,'$.duration',100) WHERE asset_id=?", (asset,))
+    end = min(100, PROXY_WINDOW)
+    key = representation_key(asset, 'r1', 0, end, 'standard')
+    assert service.broker.cache.put(key, b'synthetic prefix', 100, end)
+    assert service.status(asset, 'r1')['state'] != 'ready'
+    with native.r.db() as db:
+        assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0] == 0
+
+
+def test_old_preview_approval_cannot_retry_failed_cloud_job(native, tmp_path, monkeypatch):
+    import time
+    from fastapi import HTTPException
+    from bridge.browser_previews import OpenPreview
+    service, owner, asset = preparation_fixture(native, tmp_path, monkeypatch)
+    with native.r.db() as db:
+        db.execute("INSERT INTO cloud_materialization_jobs VALUES(?,'r1',?,'token','lease',1,'failed',?,?)",
+                   (asset, owner, time.time(), time.time()))
+    broker = service.broker
+    broker.workers[owner] = time.monotonic()
+    view = broker.open(OpenPreview(asset_id=asset, revision='r1', start=0, profile='standard'), web_approval=True)
+    key = view['session_id']
+    try:
+        job = broker.claim(owner)['job']
+        assert job
+        assert broker.network_required(owner, key)['state'] == 'network_required'
+        with pytest.raises(HTTPException) as error:
+            broker.approve_network(key)
+        assert error.value.status_code == 409
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0] == 0
+    finally:
+        broker.remove(key)
+
+
+def test_web_preparation_requires_action_and_resumes_when_ready():
+    import os
+    from playwright.sync_api import sync_playwright, expect
+    html = (Path(__file__).resolve().parents[1] / 'blackbox-portable-dashboard.html').read_text()
+    helper = html.split('function mountPlaybackPreparation(', 1)[1].split('function openPreparedWeb(', 1)[0]
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'))
+        try:
+            page = browser.new_page()
+            page.set_content('<main id="host"></main>')
+            page.add_script_tag(content="""
+              window.calls=[];window.resumed=false;
+              const BlackBoxPlayback={withDeadline:fn=>fn(new AbortController().signal)};
+              const originalTimeout=window.setTimeout;
+              window.setTimeout=(fn,ms)=>originalTimeout(fn,ms===10000?25:ms);
+              async function requestBridge(path,opts={}){
+                calls.push(opts.method||'GET');
+                if(opts.method==='POST')return {state:'queued',requested:true};
+                return calls.includes('POST')?{state:'ready',complete:true}:
+                  {state:'awaiting_authorization',requested:false};
+              }
+            """ + 'function mountPlaybackPreparation(' + helper + """
+              mountPlaybackPreparation(document.querySelector('#host'),
+                {asset_id:'a'.repeat(64),revision:'r1'},()=>window.resumed=true);
+            """)
+            expect(page.get_by_role('button', name='Prepare for playback')).to_be_visible()
+            assert page.evaluate('calls') == ['GET']
+            page.get_by_role('button', name='Prepare for playback').click()
+            page.wait_for_function('window.resumed === true')
+            assert page.evaluate('calls') == ['GET', 'POST', 'GET']
+        finally:
+            browser.close()
+
+
+def test_mcp_preparation_action_does_not_retry_cloud():
+    import os
+    from playwright.sync_api import sync_playwright, expect
+    html = (Path(__file__).resolve().parents[1] / 'bridge/footage_browser.html').read_text()
+    helper = html.split('async function preparePlayback(', 1)[1].split('async function play(', 1)[0]
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'))
+        try:
+            page = browser.new_page()
+            page.set_content('<main id="host"></main>')
+            page.add_script_tag(content="""
+              const item={asset_id:'a'.repeat(64),revision:'r1'};
+              const selected=item,playback=1,disposed=false;
+              window.calls=[];window.resumed=false;
+              async function call(name,args){calls.push({name,args});
+                if(name==='footage_prepare')return {state:'failed',can_check_local:true};
+                return {state:'failed',requested:false};}
+              function state(name,message,action){const h=document.querySelector('#host');h.textContent=message;
+                if(action){const b=document.createElement('button');b.textContent=action.label;b.onclick=action.run;h.append(b)}}
+              function play(){window.resumed=true}
+            """ + 'async function preparePlayback(' + helper + """
+              void watchPreparation(item,0,playback);
+            """)
+            expect(page.get_by_role('button', name='Prepare for playback')).to_be_visible()
+            assert page.evaluate('calls.map(x=>x.name)') == ['footage_preparation_status']
+            page.get_by_role('button', name='Prepare for playback').click()
+            expect(page.get_by_role('button', name='Check for local copy')).to_be_visible()
+            assert page.evaluate('calls[1].args.check_local') is False
+            page.get_by_role('button', name='Check for local copy').click()
+            page.wait_for_function('calls.length === 3')
+            assert page.evaluate('calls[2].args.check_local') is True
+            assert page.evaluate('calls.map(x=>x.name)') == ['footage_preparation_status','footage_prepare','footage_prepare']
+        finally:
+            browser.close()
+
+
 def test_cache_only_miss_cannot_acquire(native, monkeypatch):
     asset, _ = shared_asset(native)
     monkeypatch.setattr(native.r, "native", native, raising=False)

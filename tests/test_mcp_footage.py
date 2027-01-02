@@ -113,7 +113,7 @@ def test_read_tunnel_discovery_and_search(native, monkeypatch):
         assert result["structuredContent"]["results"] == []
 
 
-def test_photo_preview_uses_scoped_cloud_grant_and_rechecks_scope(native):
+def test_photo_preview_defers_cloud_and_rechecks_scope(native):
     from bridge.acquisition_policy import AcquisitionPolicy
     asset, agent = shared_asset(native)
     native.acquisition = AcquisitionPolicy(native)
@@ -125,18 +125,11 @@ def test_photo_preview_uses_scoped_cloud_grant_and_rechecks_scope(native):
         job = broker.claim(agent)["job"]
         assert job and not job["network_allowed"]
         admitted = broker.network_required(agent, job["session_id"])
-        assert admitted["state"] == "queued" and admitted["network_allowed"]
-        assert browser.status(key)["phase"] == "retrieving_cloud"
-        cloud = broker.claim(agent)["job"]
-        assert cloud["network_allowed"] and cloud["acquisition"]["network_allowed"]
-        grant = cloud["acquisition"]["id"]
-        assert native.acquisition.active(agent, grant)
-        assert not native.acquisition.active("other-agent", grant)
-        native.acquisition.finish(agent, grant, 1024, "active")
-        broker.phase(agent, cloud["session_id"], "preparing_preview", source_bytes=1024)
-        assert browser.status(key)["phase"] == "preparing_preview"
+        assert admitted["state"] == "unavailable" and not admitted["network_allowed"]
+        assert browser.status(key)["unavailable_reason"] == "local_source_requires_network"
+        with native.r.db() as db:
+            assert db.execute('SELECT count(*) FROM acquisition_leases').fetchone()[0] == 0
         browser.close(key)
-        assert not native.acquisition.active(agent, grant)
         preview = await browser.open(asset, "r1", 2)
         key = preview["session_id"]
         job = broker.claim(agent)["job"]
