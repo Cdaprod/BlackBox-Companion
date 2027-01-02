@@ -3752,7 +3752,7 @@ async function prepareWebPlayback(asset,ctx){
  const cancel=()=>transport.close();ctx.signal.addEventListener('abort',cancel,{once:true});
  try{
   const stream=await transport.ready;
-  if(!stream||ctx.signal.aborted||!Number.isSafeInteger(stream.size)||stream.size>ctx.limit)return null;
+  if(!stream||!stream.complete||ctx.signal.aborted||!Number.isSafeInteger(stream.size)||stream.size>ctx.limit)return null;
   ctx.reserve(stream.size);
   const response=await fetch(stream.url,{credentials:'same-origin',signal:ctx.signal});
   if(!response.ok||Number(response.headers.get('Content-Length'))!==stream.size||!response.body)return null;
@@ -3850,27 +3850,68 @@ function mountPlaybackPreparation(host,source,onReady){
  }
  void inspect()
 }
+// Resolve a complete, revision-bound stream without opening a temporary preview.
+// A bounded range probe checks delivery without requesting a PhotoKit original.
 function openPreparedWeb(asset,start,end,ask){
- if(start!==0||end!==null||window.BLACKBOX_PREDICTIVE_PLAYBACK===false)
-  return nativeBrowserPreview(asset.asset_id,asset.revision,start,end,ask);
- const key=webPlaybackKey(asset),intent=webPlayback.begin(key);let closed=false,inner=null,lease=null;
- const close=()=>{if(closed)return;closed=true;inner?.close();lease?.release();webPlayback.finish(key,intent)};
+ if(start!==0||end!==null)
+  return nativeBrowserPreview(asset.asset_id,asset.revision,start,end,ask,true);
+ const lifetime=new AbortController();let closed=false,lease=null,fallback=null,failure='';
+ const close=()=>{if(closed)return;closed=true;lifetime.abort();fallback?.close();lease?.release()};
  const ready=(async()=>{
-  lease=await webPlayback.promote(key,intent);
-  if(closed||!webPlayback.current(key,intent)){lease?.release();return null}
-  // Revalidate the current authorization and revision before using local bytes.
-  if(lease){
-   inner=nativeBrowserPreview(asset.asset_id,asset.revision,0,null,null,true,true);
-   const verified=await inner.ready;
-   if(closed||!webPlayback.current(key,intent)){inner.close();lease?.release();return null}
-   if(verified){verified.qoe?.emit('resources',webPlayback.report(true));return {...verified,url:lease.value.url}}
-   lease.release();lease=null;inner.close();inner=null
+  try{
+   const duration=Number(asset.duration);
+   if(!Number.isFinite(duration)||duration<=0)throw Error('Video duration is unavailable.');
+   const probe=async url=>{
+    const r=await BlackBoxPlayback.withDeadline(signal=>fetch(url,{credentials:'same-origin',
+      headers:{Range:'bytes=0-0'},signal}),8000,lifetime.signal);
+    const range=r.headers.get('Content-Range')||'',type=r.headers.get('Content-Type')||'';
+    const match=/^bytes 0-0\/(\d+)$/.exec(range);
+    await r.body?.cancel().catch(()=>{});
+    if(r.status===401||r.status===403){const error=Error('Access expired');error.status=r.status;throw error}
+    if(r.status===503){const error=Error('Desktop media delivery is unavailable');error.status=503;throw error}
+    if(r.status!==206||!match||!type.toLowerCase().startsWith('video/'))return null;
+    const size=Number(match[1]);if(!Number.isSafeInteger(size)||size<1)return null;
+    return {url,size,start:0,end:duration,duration,temporary:false,complete:true}
+   };
+   const canonical='/api/media/durable/'+encodeURIComponent(asset.asset_id)+'/video?revision='+encodeURIComponent(asset.revision);
+   let stream=await probe(canonical);
+   if(!stream&&asset.source!=='apple_photos'){
+    const info=await BlackBoxPlayback.withDeadline(signal=>requestBridge(
+      '/api/assets/'+encodeURIComponent(asset.asset_id)+'/playback',{signal}),8000,lifetime.signal);
+    const expected='/api/assets/'+encodeURIComponent(asset.asset_id)+'/stream?revision='+encodeURIComponent(asset.revision);
+    if(info.revision===asset.revision&&info.url===expected)stream=await probe(expected)
+   }
+   if(!stream){
+    // Reuse a complete cached preview only; never start an original acquisition here.
+    fallback=nativeBrowserPreview(asset.asset_id,asset.revision,0,null,null,true);
+    const cached=await fallback.ready;
+    if(closed){fallback.close();return null}
+    if(cached&&cached.start===0&&cached.end>=duration-.001){
+     stream={...cached,temporary:false,complete:true};
+    }else{
+     fallback.close();fallback=null;
+     failure='No complete playable copy is available. Inspect or prepare this video.';return null
+    }
+   }
+   if(closed)return null;
+   if(window.BLACKBOX_PREDICTIVE_PLAYBACK!==false){
+    const key=webPlaybackKey(asset),intent=webPlayback.begin(key);
+    try{
+     lease=await webPlayback.promote(key,intent);
+     if(closed||!webPlayback.current(key,intent)){lease?.release();lease=null;return null}
+     if(lease)stream={...stream,url:lease.value.url};
+    }finally{webPlayback.finish(key,intent)}
+   }
+   return stream
+  }catch(error){
+   if(!closed)failure=error.status===401||error.status===403
+    ?'Playback access has expired. Sign in and retry.'
+    :error.status===503?'Desktop media storage is unavailable. Retry when it reconnects.'
+    :'The playable copy is unavailable. Check the source or retry.';
+   return null
   }
-  inner=nativeBrowserPreview(asset.asset_id,asset.revision,start,end,ask);
-  const result=await inner.ready;if(closed||!webPlayback.current(key,intent)){inner.close();return null}
-  if(result)result.qoe?.emit('resources',webPlayback.report(false));return result
  })();
- return {ready,close,get failure(){return inner?.failure||'Video preview unavailable'}}
+ return {ready,close,get failure(){return failure||'Video is unavailable. Inspect or retry the source.'}}
 }
 
 function observePreviewTiming(video,stream,signal){
@@ -3973,6 +4014,9 @@ function attachImmersiveMedia(card,visual,image,options={}){
  const playable=document.createElement('video');
  playable.muted=true;playable.playsInline=true;playable.preload='none';playable.hidden=true;
  playable.setAttribute('aria-label','Authorized source playback · '+label);
+ playable.addEventListener('companion:request-play',event=>{
+  if(inline?.presentation){event.preventDefault();void inline.presentation.play()}
+ });
  // Keep the decoder element detached until an authorized playback is requested.
  const tools=document.createElement('div');tools.className='immersive-tools';
  const inspect=document.createElement('button');inspect.type='button';inspect.textContent='⛶';
@@ -4056,7 +4100,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
     endInline();
     if(inlineStatus){inlineStatus.textContent=reason;inlineStatus.hidden=false}
     if(inlineRecovery){inlineRecovery.textContent='Inspect or prepare video';inlineRecovery.hidden=false;
-      inlineRecovery.onclick=()=>openInspector({skipPlayback:true})}
+      inlineRecovery.onclick=()=>openInspector({skipPlayback:true,reason,retry:()=>void playInline(resume)})}
     return
    }
    const stream=inline.stream;
@@ -4065,6 +4109,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
    playable.preload=resume?'metadata':'none';
    inline.unbind=bindPlayback(playable,stream,'inline');
    visual.append(playable);
+   playable.dataset.playbackScope=stream.complete?'full':'interval';
    playable.src=stream.url;playable.hidden=false;image.hidden=true;card.dataset.previewMotion='video';
    playable.controls=!card.closest('.mf-tile');playable.loop=false;
    playable.onended=()=>{
@@ -4085,7 +4130,9 @@ function attachImmersiveMedia(card,visual,image,options={}){
     }else{
      inlineStatus.textContent=reason;inlineStatus.hidden=false;inlineRecovery.hidden=false;
      inlineRecovery.textContent=state==='manual'?'Play video':'Retry playback';
-     inlineRecovery.onclick=state==='manual'?()=>void owner.presentation.play():()=>{endInline();void playInline()};
+     inlineRecovery.onclick=state==='manual'?()=>void owner.presentation.play():()=>{
+      const time=playable.currentTime;endInline();void playInline({...resume,time})
+     };
     }
    });
    if(!resume?.paused)await owner.presentation.play();
@@ -4093,7 +4140,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
      inlineRecovery.onclick=()=>void owner.presentation.play()}
   }catch{
    if(epoch===inlineEpoch){endInline();if(inlineStatus){inlineStatus.textContent='Playback could not start. Inspect or retry the video.';inlineStatus.hidden=false}
-    if(inlineRecovery){inlineRecovery.textContent='Inspect video';inlineRecovery.hidden=false;inlineRecovery.onclick=()=>openInspector({skipPlayback:true})}}
+    if(inlineRecovery){inlineRecovery.textContent='Inspect video';inlineRecovery.hidden=false;inlineRecovery.onclick=()=>openInspector({skipPlayback:true,reason:'Playback could not start.',retry:()=>void playInline(resume)})}}
   }
  }
  function start(){
@@ -4141,7 +4188,7 @@ function attachImmersiveMedia(card,visual,image,options={}){
   if(e.pointerType==='touch'&&e.detail===0)return;
   inspect.click()
  });
- function openInspector({skipPlayback=false}={}){
+ function openInspector({skipPlayback=false,reason='',retry=null}={}){
   if(inspector?.modal.open)return;
   sharedSampleOwner?.stopImmersive?.();
   const transferred=inline?.stream?endInline(true):(inline?endInline():null);
@@ -4284,7 +4331,11 @@ function attachImmersiveMedia(card,visual,image,options={}){
    video.addEventListener('loadedmetadata',()=>{if(video)video.currentTime=Math.min(transferred.time,video.duration)},{once:true});
    presentation=BlackBoxPlayback.observePresentation(video,(state,reason)=>{if(!alive())return;playbackStatus.textContent=state==='presented'||state==='estimated'?'Continuing video':reason;if(state==='manual'||state==='failed'){retryNeeded=state==='failed';toggle.textContent=retryNeeded?'Retry video':'Play video'}});
    video.src=transferred.stream.url;playbackStatus.textContent='Continuing video';if(!paused)void presentation.play();
-  }else if(skipPlayback&&options.openStream){playbackStatus.textContent='Video is not prepared for playback.';mountPlaybackPreparation(footer,source,()=>{if(!alive())return;attemptedNative=false;nativeFailure='';void refresh()})}
+  }else if(skipPlayback&&options.openStream){
+   playbackStatus.textContent=reason||'Video is not prepared for playback.';
+   if(retry){const again=document.createElement('button');again.type='button';again.className='btn';
+    again.textContent='Retry playback';again.onclick=()=>{modal.close();retry()};footer.append(again)}
+   mountPlaybackPreparation(footer,source,()=>{if(!alive())return;attemptedNative=false;nativeFailure='';void refresh()})}
   else if(options.openStream||options.resolveStream)void refresh();else playbackStatus.textContent='Poster only · no browser video source available'
  }
  inspect.addEventListener('click',()=>openInspector());
@@ -4355,6 +4406,10 @@ function attachImmersiveMedia(card,visual,image,options={}){
  card.stopImmersive=()=>{endInline();stop()};
  // Seek only within an already authorized inline stream; never acquire on scrub.
  card.pauseImmersive=()=>{if(inline&&!playable.paused)playable.pause()};
+ card.playFullImmersive=(seconds=0)=>{
+  if(!Number.isFinite(seconds)||seconds<0||!options.openStream)return;
+  endInline();void playInline({time:seconds})
+ };
  card.playImmersiveAt=(seconds,end)=>{
   if(!Number.isFinite(seconds)||seconds<0||(!options.openStream&&!options.resolveStream))return;
   endInline();void playInline({windowStart:seconds,windowEnd:end,time:options.openStream?0:seconds})
@@ -6637,7 +6692,7 @@ function companionMediaSurface(surface,{video=null,bounds=()=>null,start=null,se
   const icon=running?'pause':'play';
   if(play.dataset.glyph!==icon){play.dataset.glyph=icon;play.replaceChildren(glyph(icon))}
   play.setAttribute('aria-label',running?'Pause video':'Play video');
-  const b=bounds(),duration=ready&&Number.isFinite(v.duration)?v.duration:0;
+  const b=v?.dataset.playbackScope==='full'?null:bounds(),duration=ready&&Number.isFinite(v.duration)?v.duration:0;
   const lo=ready?Math.max(0,(b?.start??offset)-offset):0;
   const hi=ready?Math.min(duration,Number.isFinite(b?.end)?b.end-offset:duration):0;
   slider.min=sequence?'0':String(Math.min(lo,Math.max(0,hi)));slider.max=sequence?String(sequence.duration):String(Math.max(0,hi));
@@ -6659,10 +6714,13 @@ function companionMediaSurface(surface,{video=null,bounds=()=>null,start=null,se
   if(e.detail?.schema_version===1&&Number.isFinite(e.detail.start_seconds)){offset=e.detail.start_seconds;paint()}
  });
  play.onclick=()=>{const sequence=timeline();if(sequence){sequence.toggle();paint();return}const v=getVideo();if(v&&!v.hidden&&v.getAttribute('src')){
-  if(!v.paused)v.pause();else{if(v.ended||v.currentTime>=Number(slider.max)-.01)v.currentTime=Number(slider.min);void v.play().catch(()=>{})}
+  if(!v.paused)v.pause();else{
+   if(v.ended||v.currentTime>=Number(slider.max)-.01)v.currentTime=Number(slider.min);
+   if(v.dispatchEvent(new Event('companion:request-play',{cancelable:true})))void v.play().catch(()=>{})
+  }
  }else if(start)start()};
  slider.oninput=()=>{const sequence=timeline();if(sequence){sequence.seek(Number(slider.value));paint();return}const v=getVideo();if(!v||slider.disabled)return;
-  const t=Number(slider.value);if(seek)seek(t+offset);else v.currentTime=t;paint()
+  const t=Number(slider.value);if(!seek||seek(t+offset)===false)v.currentTime=t;paint()
  };
  sound.onclick=()=>{const v=getVideo();if(v){v.muted=!v.muted;paint()}};
  expand.onclick=()=>void toggleMediaViewport(surface);
@@ -7657,7 +7715,7 @@ const MediaFirst=(()=>{
   // existing stream authorization and any required approval prompt.
   if(a.media_type!=='image'){
    if(card.classList.contains('mf-production-card'))card.querySelector('.mf-production-play')?.click();
-   else {const b=card.spatialBounds?.();card.playImmersiveAt?.(b?.start||0,b?.end??a.duration)}
+   else card.playFullImmersive?.()
   }
   card.companionTransport?.refresh();
   if(keyboardFocus)(card.companionTransport?.bar.querySelector('button')||actionsButton).focus({preventScroll:true})
@@ -7860,7 +7918,7 @@ const MediaFirst=(()=>{
    always:()=>!!card.editorRange||stage==='review'&&reviewCard===card||assetOverlay?.card===card,
    start:()=>{if(card.editorRange){const b=card.editorRange();card.playImmersiveAt?.(b.start,b.end)}
     else if(stage==='review'&&reviewCard===card){if(selection?.end>selection?.start)card.playImmersiveAt?.(selection.start,selection.end)}
-    else if(assetOverlay?.card===card){const b=card.spatialBounds?.();card.playImmersiveAt?.(b?.start||0,b?.end??a.duration)}
+    else if(assetOverlay?.card===card)card.playFullImmersive?.()
     else play?.click()},
    seek:t=>card.seekImmersive?.(t)
   });return card

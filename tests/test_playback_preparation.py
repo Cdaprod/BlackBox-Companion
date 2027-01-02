@@ -407,3 +407,111 @@ def test_web_full_durable_uses_persistent_range_route():
             assert '/browser-previews/' in partial['url']
         finally:
             browser.close()
+
+
+def test_dashboard_full_playback_and_scrub_beyond_preview_window(tmp_path):
+    import os
+    import shutil
+    import subprocess
+    from playwright.sync_api import sync_playwright
+
+    if not shutil.which('ffmpeg'):
+        pytest.skip('ffmpeg required')
+    movie = tmp_path / 'playback.mp4'
+    subprocess.run([
+        'ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+        'testsrc2=size=160x90:rate=8:duration=40', '-an', '-c:v', 'libx264',
+        '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(movie),
+    ], check=True)
+    data = movie.read_bytes()
+    root = Path(__file__).resolve().parents[1]
+    html = (root / 'blackbox-portable-dashboard.html').read_text()
+    core = (root / 'bridge/playback_core.js').read_text()
+    full = html[html.index('function openPreparedWeb('):html.index('let activeInlineMedia=null')]
+    immersive = html[html.index('function attachImmersiveMedia('):html.index('// END immersive media surface')]
+    transport = html[html.index('function companionMediaSurface('):html.index('const MediaFirst=')]
+    requests = []
+    offline = False
+
+    def route_request(route):
+        url = route.request.url
+        requests.append(url)
+        if '/api/media/durable/' in url:
+            if offline:
+                route.fulfill(status=503, body='Unavailable')
+                return
+            value = route.request.headers.get('range')
+            start, end = 0, len(data) - 1
+            if value:
+                left, right = value.removeprefix('bytes=').split('-')
+                start = int(left or 0)
+                end = min(int(right) if right else end, end)
+            headers = {'Accept-Ranges': 'bytes', 'Content-Type': 'video/mp4',
+                       'Content-Length': str(end - start + 1)}
+            if value:
+                headers['Content-Range'] = f'bytes {start}-{end}/{len(data)}'
+            route.fulfill(status=206 if value else 200, headers=headers, body=data[start:end + 1])
+        elif url == 'http://blackbox.test/':
+            route.fulfill(status=200, content_type='text/html',
+                          body='<article id="card"><div class="media-visual"><img></div></article>')
+        else:
+            route.fulfill(status=404, body='Unavailable')
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(executable_path=os.getenv('CHROMIUM_EXECUTABLE'))
+        try:
+            page = browser.new_page()
+            errors = []
+            page.on('pageerror', lambda error: errors.append(str(error)))
+            page.route('http://blackbox.test/**', route_request)
+            page.goto('http://blackbox.test/')
+            page.add_script_tag(content=core + """
+              window.BLACKBOX_PREDICTIVE_PLAYBACK=false;
+              let activeInlineMedia=null,sharedSampleOwner=null;
+              function spatialSceneState(){}
+              function mediaViewportActive(){return false}
+            """ + full + immersive + transport + """
+              const card=document.querySelector('#card'),visual=card.firstElementChild;
+              const asset={asset_id:'a'.repeat(64),revision:'r1',source:'apple_photos',duration:40};
+              attachImmersiveMedia(card,visual,visual.querySelector('img'),{
+                source:asset,bounds:{start:5,end:10},
+                openStream:(ask,at,end)=>{
+                  window.lastOpen={at:at??null,end:end??null};
+                  return openPreparedWeb(asset,0,null,ask)
+                }
+              });
+              companionMediaSurface(card,{always:true,bounds:()=>card.spatialBounds(),
+                start:()=>card.playFullImmersive(),seek:t=>card.seekImmersive(t)});
+              window.framesShown=0;
+              card.addEventListener('companion:playback',e=>{
+                if(e.detail.state==='playing')window.framesShown++
+              });
+              window.start=()=>card.playFullImmersive();
+            """)
+            page.evaluate('start()')
+            try:
+                page.wait_for_function('window.framesShown > 0', timeout=7000)
+            except Exception:
+                state = page.evaluate("""() => ({text:document.body.innerText,
+                  video:document.querySelector('video') && {src:document.querySelector('video').currentSrc,
+                  error:document.querySelector('video').error?.message,
+                  ready:document.querySelector('video').readyState,
+                  paused:document.querySelector('video').paused}})""")
+                raise AssertionError((state, errors, requests))
+            assert page.evaluate('window.lastOpen') == {'at': None, 'end': None}
+            assert page.locator('input[aria-label="Playback position"]').get_attribute('max') == '40'
+            page.locator('input[aria-label="Playback position"]').evaluate(
+                "(s)=>{s.value='35';s.dispatchEvent(new Event('input',{bubbles:true}))}")
+            page.wait_for_function("document.querySelector('video').currentTime >= 35", timeout=10000)
+            page.get_by_role('button', name='Pause video').click()
+            page.wait_for_function("document.querySelector('video').paused")
+            page.get_by_role('button', name='Play video').click()
+            page.wait_for_function("!document.querySelector('video').paused")
+            assert not any('browser-previews' in url for url in requests)
+            offline = True
+            page.evaluate("card.stopImmersive(); start()")
+            page.get_by_role('button', name='Inspect or prepare video').click()
+            assert page.get_by_role('button', name='Retry playback').is_visible()
+            assert page.get_by_role('dialog').get_by_text('Desktop media storage is unavailable.', exact=False).is_visible()
+        finally:
+            browser.close()
