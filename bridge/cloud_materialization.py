@@ -577,6 +577,8 @@ class CloudMaterialization:
                 WHERE n.agent_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
                   AND json_extract(n.payload,'$.media_type')='video' AND json_extract(n.payload,'$.duration')>0
                   AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+                  AND (?=0 OR EXISTS(SELECT 1 FROM materialization_intents i
+                    WHERE i.asset=a.id AND i.revision=a.revision))
                   AND (?=0 OR (a.id=? AND a.revision=?))
                   AND (? IS NULL OR CASE
                     WHEN json_extract(n.payload,'$.duration')>=10 AND json_extract(n.payload,'$.duration')<30 THEN '10_30'
@@ -591,7 +593,7 @@ class CloudMaterialization:
                   AND NOT EXISTS(SELECT 1 FROM unknown_size_pilot_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
                   AND NOT EXISTS(SELECT 1 FROM durable_pilot d WHERE d.asset=a.id AND d.revision=a.revision
                     AND (d.kind!='local_queue' OR d.state NOT IN ('failed','expired','interrupted','source_unavailable')))
-                ORDER BY a.rowid LIMIT 128""",(owner,int(first),u[2],u[3],wanted,wanted)).fetchall()
+                ORDER BY a.rowid LIMIT 128""",(owner,int(os.getenv('BLACKBOX_ORIGINAL_MATERIALIZATION') == '1'),int(first),u[2],u[3],wanted,wanted)).fetchall()
             try:from .durable_representations import identity
             except ImportError:from durable_representations import identity
             for asset,revision,local,duration in rows:
@@ -666,6 +668,8 @@ class CloudMaterialization:
                 AND json_type(n.payload,'$.duration') IN ('integer','real')
                 AND json_extract(n.payload,'$.duration')>0
                 AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+                AND (?=0 OR EXISTS(SELECT 1 FROM materialization_intents i
+                  WHERE i.asset=a.id AND i.revision=a.revision))
                 AND l.state='completed' AND l.actual>0
                 AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id
                   AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
@@ -681,7 +685,8 @@ class CloudMaterialization:
                 CASE WHEN EXISTS(SELECT 1 FROM playback_preparation_intents i
                 WHERE i.asset=a.id AND i.revision=a.revision) THEN -5 ELSE 0 END) END,
                 CASE WHEN ? THEN min(l.created) END ASC,6 DESC,7 ASC,a.id LIMIT 128""",
-              (now, owner, cap, self.oldest_turn(db), self.oldest_turn(db))).fetchall()
+              (now, owner, int(os.getenv('BLACKBOX_ORIGINAL_MATERIALIZATION') == '1'),
+               cap, self.oldest_turn(db), self.oldest_turn(db))).fetchall()
             try:
                 from .durable_representations import identity
             except ImportError:

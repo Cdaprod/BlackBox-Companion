@@ -43,6 +43,18 @@ def cloud(native, tmp_path, monkeypatch):
     return store, broker, owner, asset, remote
 
 
+def test_original_materialization_cloud_admits_only_recorded_intent(cloud, monkeypatch):
+    from bridge.materialization_intents import IntentBatch, MaterializationIntents
+    store, broker, owner, asset, _ = cloud
+    monkeypatch.setenv('BLACKBOX_ORIGINAL_MATERIALIZATION','1')
+    intents=MaterializationIntents(store.r.native)
+    store.cloud.configure(True, broker.status()['epoch'], True)
+    assert store.cloud.claim(owner) is None
+    intents.record(IntentBatch(action='query',assets=[{'asset_id':asset,'revision':'r1'}]))
+    job=store.cloud.claim(owner)
+    assert job and job['local_identifier'] and broker.active(owner,job['acquisition']['id'])
+
+
 def test_scoped_authorization_and_revocation(cloud):
     store, broker, owner, asset, _ = cloud
     assert store.cloud.claim(owner) is None
@@ -190,6 +202,18 @@ def enable_unknown(cloud):
     store.cloud.configure(True,epoch,True)
     store.cloud.configure_unknown(epoch,True,asset,"r1")
     return epoch
+
+
+def test_unknown_pilot_respects_materialization_intent(cloud, monkeypatch):
+    from bridge.materialization_intents import IntentBatch, MaterializationIntents
+    store, broker, owner, asset, _ = cloud
+    monkeypatch.setenv('BLACKBOX_ORIGINAL_MATERIALIZATION','1')
+    intents=MaterializationIntents(store.r.native)
+    enable_unknown(cloud)
+    assert store.cloud.claim(owner) is None
+    intents.record(IntentBatch(action='play',assets=[{'asset_id':asset,'revision':'r1'}]))
+    job=store.cloud.claim(owner)
+    assert job and job['acquisition']['unknown_size']
 
 
 def test_unknown_pilot_reserves_and_stops_on_overshoot(cloud):
