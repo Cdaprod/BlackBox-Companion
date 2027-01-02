@@ -260,6 +260,8 @@ def test_preferred_desktop_uses_verified_local_replica_on_transport_failure(nati
     assert response.status_code == 206
     assert asyncio.run(collect()) == movie[5:17]
 
+    # Simulate the origin becoming reachable again before testing rejection.
+    DesktopStore._playback_failures.clear()
     def rejected(*args):
         raise HTTPException(503, "Desktop storage request rejected")
     monkeypatch.setattr(DesktopStore, "open_range", rejected)
@@ -387,3 +389,32 @@ def test_background_prefix_reuses_authenticated_desktop_media(
             assert db.execute("SELECT count(*) FROM acquisition_leases").fetchone()[0] == 0
     finally:
         broker.cache.close()
+
+
+def test_playback_origin_outage_is_bounded_without_caching_auth_errors(monkeypatch):
+    from bridge.desktop_representations import DesktopUnavailable
+    store = DesktopStore.__new__(DesktopStore)
+    store.base, store.identity = "https://test.invalid", "test-store"
+    monkeypatch.setattr(DesktopStore, "_playback_failures", {})
+    calls = []
+
+    def unavailable(*args):
+        calls.append(args)
+        raise DesktopUnavailable(503, "Desktop storage unavailable")
+
+    monkeypatch.setattr(store, "open_range", unavailable)
+    for _ in range(2):
+        with pytest.raises(DesktopUnavailable):
+            store.playback_range("a" * 64, 100, 0, 1)
+    assert len(calls) == 1 and calls[0][-1] == 3
+    store._playback_failures.clear()
+
+    def rejected(*args):
+        calls.append(args)
+        raise HTTPException(503, "Desktop storage request rejected")
+
+    monkeypatch.setattr(store, "open_range", rejected)
+    for _ in range(2):
+        with pytest.raises(HTTPException):
+            store.playback_range("a" * 64, 100, 0, 1)
+    assert len(calls) == 3 and not store._playback_failures

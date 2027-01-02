@@ -10,6 +10,7 @@ import secrets
 import ssl
 import hmac
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +36,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 class DesktopStore:
     """The configured service is a trusted TLS endpoint, never a media URL."""
+    _playback_failures = {}
+    _playback_lock = threading.Lock()
     def __init__(self, origin, identity, read_token, write_token=None, ca_file=None, ca_sha256=None):
         url = urllib.parse.urlsplit(origin)
         if (url.scheme not in ("https", "http") or not url.hostname or url.username
@@ -76,7 +79,7 @@ class DesktopStore:
         except ValueError:
             return None
 
-    def _request(self, path, method="GET", data=None, headers=None, write=False):
+    def _request(self, path, method="GET", data=None, headers=None, write=False, timeout=20):
         token = self._write if write else self._read
         if not token:
             raise HTTPException(503, "Desktop storage credential unavailable")
@@ -85,7 +88,7 @@ class DesktopStore:
         # Mark the credential as non-forwardable even if redirect handling changes.
         req.add_unredirected_header("Authorization", "Bearer " + token)
         try:
-            return self._http.open(req, timeout=20)
+            return self._http.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
             code = exc.code
             exc.close()
@@ -143,12 +146,13 @@ class DesktopStore:
                 raise HTTPException(503, "Desktop object verification failed")
         return {"store_id": self.identity, "digest": digest, "size": size}
 
-    def open_range(self, digest, size, start, length):
+    def open_range(self, digest, size, start, length, timeout=20):
         if not SHA.fullmatch(digest) or not 0 <= start < size <= MAX_ITEM or not 0 < length <= size-start:
             raise HTTPException(416, "Invalid desktop range")
         end = start+length-1
-        response = self._request("/objects/" + digest, headers={"Range": f"bytes={start}-{end}",
-                                                               "If-Range": '"' + digest + '"'})
+        response = self._request("/objects/" + digest, timeout=timeout,
+                                 headers={"Range": f"bytes={start}-{end}",
+                                          "If-Range": '"' + digest + '"'})
         expected = f"bytes {start}-{end}/{size}"
         if (response.status != 206 or response.headers.get("Content-Range") != expected
                 or response.headers.get("Content-Length") != str(length)
@@ -157,6 +161,28 @@ class DesktopStore:
             response.close()
             raise HTTPException(503, "Invalid desktop range response")
         return response
+
+    def playback_range(self, digest, size, start, length):
+        """Bound playback stalls after a transient origin failure.
+
+        Authentication and integrity errors remain visible and are never cached
+        as outages. Upload and capacity operations retain their own timeouts.
+        """
+        key = (self.base, self.identity)
+        now = time.monotonic()
+        with self._playback_lock:
+            until = self._playback_failures.get(key, 0)
+            if until > now:
+                raise DesktopUnavailable(503, "Desktop storage unavailable")
+            self._playback_failures.pop(key, None)
+        try:
+            return self.open_range(digest, size, start, length, 3)
+        except DesktopUnavailable:
+            with self._playback_lock:
+                if len(self._playback_failures) >= 64:
+                    self._playback_failures.clear()
+                self._playback_failures[key] = time.monotonic() + 5
+            raise
 
 
 @dataclass(frozen=True)
@@ -178,7 +204,7 @@ class DesktopRepresentation:
 
     def open_range(self, offset, length):
         try:
-            return self.store.open_range(self.digest, self.size, offset, length)
+            return self.store.playback_range(self.digest, self.size, offset, length)
         except DesktopUnavailable:
             return self._local_range(offset)
 
