@@ -1288,6 +1288,10 @@ body:has(#view-media-first:not(.hidden):not([hidden])){overflow:hidden;overscrol
 :is(#view-media-first,#mf-session-layer) .media-visual:has(.mf-poster-ready) > :is(.media-artwork-placeholder,.mf-production-placeholder){display:none!important}
 :is(#view-media-first,#mf-session-layer) .media-artwork-placeholder{color:var(--mf-muted);font-size:0;text-align:center}
 :is(#view-media-first,#mf-session-layer) .media-artwork-placeholder::before{content:"▧";font-size:24px;opacity:.65}
+/* Legacy interval cards also keep artwork status outside the image. */
+.story-card[data-presentation=interval] .media-visual>span:not(.immersive-motion-label){display:none!important}
+.story-card[data-presentation=interval] .media-visual:not(:has(img:not([hidden])))::before{content:"▧";color:#a5a5aa;font-size:24px;opacity:.65}
+
 #view-media-first[data-stage=home] .mf-home-hero .mf-tile > .mf-tile-title{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #view-media-first .mf-ux-subjects{grid-column:1/-1;min-width:0;display:grid;gap:14px}
 #view-media-first .mf-ux-subjects[hidden]{display:none}
@@ -1778,16 +1782,10 @@ const mediaPreviewCache=new Map(),mediaPreviewInflight=new Map(),mediaPreviewReq
 const MEDIA_PREVIEW_TTL=8*60*1000,MEDIA_PREVIEW_BUDGET=12*1024*1024;
 const photoPosterInflight=new Map(),photoPosterCache=new Map();
 function photoPosterStatus(result){
- switch(result.state){
-  case 'agent_offline':return 'PhotoKit agent offline · check Mac application';
-  case 'authorization_required':return 'Photos authorization required on Mac';
-  case 'updating':return 'Native PhotoKit agent updating';
-  case 'claimed':return 'PhotoKit worker processing poster';
-  case 'not_local':return 'Local PhotoKit poster unavailable';
-  case 'capacity':return 'PhotoKit poster queue at capacity';
-  case 'queued':return 'Poster queued · awaiting native worker';
-  default:return 'PhotoKit poster status unverified';
- }
+ const messages={agent_offline:'Artwork is temporarily unavailable.',authorization_required:'Photos access is required on the Mac.',
+  updating:'Artwork is updating.',claimed:'Artwork is being prepared.',not_local:'No local artwork is available.',
+  capacity:'Artwork will be retried when capacity is available.',queued:'Artwork is being prepared.'};
+ return messages[result?.state]||'Artwork is unavailable for this item.';
 }
 let artworkEpoch=0;
 async function photoPoster(assetId,revision){
@@ -6053,12 +6051,12 @@ async function loadIntervalSuggestions(query=$('assets-query').value.trim()){
       card.setPreviewFrames(saved);hint.hidden=true;card.dataset.frameState='ready';
       frameState.textContent='Previously sampled source';status.textContent='Previously sampled source frames; selection accuracy requires interval inspection';
      }else{
-      hint.textContent=photoPosterStatus(poster);
+      hint.hidden=true;status.textContent=photoPosterStatus(poster);
       card.dataset.frameState='pending';frameState.textContent='Source poster pending';
       pollPhotoPoster(card,poster.retry_after||8)
      }
     }
-   }catch(e){hint.textContent='Source poster unavailable';status.textContent=e.message;pollPhotoPoster(card,12)}
+   }catch(e){hint.hidden=true;status.textContent='Artwork is temporarily unavailable.';pollPhotoPoster(card,12)}
    card.mediaLoaded=true
   };lazyMediaObserver.observe(card);
  const addStory=document.createElement('button');addStory.type='button';addStory.className='btn small composition-add';addStory.textContent='Add to composition';addStory.setAttribute('aria-label','Add '+suggestion.filename+' to composition');addStory.disabled=!!suggestion.stale;addStory.onclick=()=>openCompositionSource({asset_id:suggestion.asset_id,revision:suggestion.revision,filename:suggestion.filename,source:'apple_photos',media_type:'video',duration:Math.max(Number(suggestion.duration||suggestion.source_duration||0),suggestion.end),context:suggestion.context||{}},{start:suggestion.start,end:suggestion.end},image.getAttribute('src'));body.append(addStory);
