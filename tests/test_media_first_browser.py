@@ -1533,3 +1533,22 @@ def test_shared_workspace_scroll_and_opaque_revision_artwork(surface, media):
     for node, box in zip((header, nav, toolbar), before):
         assert abs(node.bounding_box()['y'] - box['y']) < 2
     assert not errors
+
+def test_home_renders_while_semantic_context_is_pending(surface):
+    page, _, errors = surface
+    held = []
+    asset = dict(asset_id=ASSET, revision=REV, filename='Workshop.mov',
+                 source='apple_photos', media_type='video', duration=4)
+    page.route('**/api/media/library/index?**',
+               lambda r: r.fulfill(json={'items': [asset], 'total': 1}))
+    page.route('**/api/media/card-context?**', lambda r: held.append(r))
+    page.reload()
+    page.get_by_role('button', name='Open media library').click()
+    with page.expect_request('**/api/media/card-context?**'):
+        page.locator('[data-view="media-first"]').click()
+    expect(page.get_by_text('Featured footage', exact=True)).to_be_visible()
+    assert held
+    for route in held:
+        route.fulfill(json={'assets': [{**asset, 'context': {'description': 'Workshop footage'}}]})
+    expect(page.get_by_text('Workshop footage', exact=True).first).to_be_visible()
+    assert not errors
