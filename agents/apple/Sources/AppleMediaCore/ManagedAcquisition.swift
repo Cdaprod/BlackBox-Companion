@@ -189,19 +189,20 @@ public enum ManagedAcquisition {
                let date=value.contentModificationDate,Date().timeIntervalSince(date)>300 {try? FileManager.default.removeItem(at:old)}
         }
     }
-    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil,progress:((Int)->Void)?=nil,meter:Meter?=nil,stopAtLimit:Bool=false) async throws -> Source {
+    public static func acquire(_ asset:PHAsset,maximumBytes:Int,unmeteredOnly:Bool,renderLease:String?=nil,progress:((Int)->Void)?=nil,meter:Meter?=nil,stopAtLimit:Bool=false,networkAllowed:Bool=true,originalResource:Bool=false) async throws -> Source {
         guard maximumBytes>=8*1024*1024,maximumBytes<=1024*1024*1024 else {throw Failure.budget}
         if let renderLease {
             guard renderLease.count==48,renderLease.allSatisfy({"0123456789abcdef".contains($0)}) else {throw Failure.budget}
         }
-        if unmeteredOnly,!(await unmeteredNetwork()) {throw Failure.networkPolicy}
+        if networkAllowed && unmeteredOnly,!(await unmeteredNetwork()) {throw Failure.networkPolicy}
         try Task.checkCancellation()
         let resources=PHAssetResource.assetResources(for:asset)
         // Apple: fullSizeVideo is the modified version; never silently analyze
         // an original against timestamps belonging to a current adjusted asset.
         let modified=resources.first(where:{$0.type == .fullSizeVideo})
+        if originalResource && resources.contains(where:{$0.type == .adjustmentData}) {throw Failure.unavailable}
         if modified == nil,resources.contains(where:{$0.type == .adjustmentData}) {throw Failure.unavailable}
-        guard let resource=modified ?? resources.first(where:{$0.type == .video}) else {throw Failure.unavailable}
+        guard let resource=(originalResource ? nil : modified) ?? resources.first(where:{$0.type == .video}) else {throw Failure.unavailable}
         let root=FileManager.default.temporaryDirectory.appendingPathComponent("CompanionAcquisition",isDirectory:true)
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
         // Recover only our owned, stale processing directories after a process restart.
@@ -227,7 +228,7 @@ public enum ManagedAcquisition {
             let bytes=try await withTaskCancellationHandler(operation:{
                 try await withCheckedThrowingContinuation { (completion:CheckedContinuation<Int,Error>) in
                     let gate=Gate(file,maximumBytes,completion,progress,meter,stopAtLimit);box.set(gate)
-                    let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=true
+                    let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=networkAllowed
                     if stopAtLimit {options.progressHandler={value in meter?.progress(value)}}
                     meter?.start()
                     let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0,fromPhotos:true)})

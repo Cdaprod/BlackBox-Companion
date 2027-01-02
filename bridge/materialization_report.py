@@ -88,7 +88,7 @@ def summarize(db, root, progress_path, broker, now=None, cache=None, owner=None)
                 asset, rev, size = m["asset"], m["revision"], m["size"]
                 if eligible.get(asset) != rev:
                     continue
-                if (m["encoder"] != ENCODER or identity(asset, rev) != folder.name
+                if (m["encoder"] not in (ENCODER,"source-compatible-v1") or identity(asset, rev) != folder.name
                         or type(size) is not int or size <= 0 or not SHA.fullmatch(m["digest"])):
                     raise ValueError()
                 video, marker = folder / "video.mp4", folder / "desktop.json"

@@ -140,6 +140,98 @@ import AppleMediaCore
         }
     }
 
+    private static var originalRoot:URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/BlackBoxCompanion/MaterializationSources",isDirectory:true)
+    }
+    private static func originalDirectory(_ token:String) throws -> URL {
+        guard token.count==48,token.allSatisfy({"0123456789abcdef".contains($0)}) else {throw Failure.invalid}
+        return originalRoot.appendingPathComponent(token,isDirectory:true)
+    }
+    private static func saveOriginal(_ source:URL,token:String) throws -> URL {
+        let fm=FileManager.default,dir=try originalDirectory(token)
+        try fm.createDirectory(at:originalRoot,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        let rootValues=try originalRoot.resourceValues(forKeys:[.isSymbolicLinkKey])
+        guard rootValues.isSymbolicLink != true else {throw Failure.inactive}
+        try fm.createDirectory(at:dir,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+        guard (try dir.resourceValues(forKeys:[.isSymbolicLinkKey])).isSymbolicLink != true else {throw Failure.inactive}
+        let dest=dir.appendingPathComponent("source.mov"),partial=dir.appendingPathComponent("copy.partial")
+        let size=try source.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+        if fm.fileExists(atPath:dest.path) {
+            let values=try dest.resourceValues(forKeys:[.fileSizeKey,.isSymbolicLinkKey])
+            guard values.isSymbolicLink != true,values.fileSize==size else {throw Failure.inactive}
+            return dest
+        }
+        let dirs=try fm.contentsOfDirectory(at:originalRoot,includingPropertiesForKeys:[.isSymbolicLinkKey])
+        var retained:Int64=0
+        for entry in dirs where entry != dir {
+            guard (try entry.resourceValues(forKeys:[.isSymbolicLinkKey])).isSymbolicLink != true else {throw Failure.inactive}
+            for file in try fm.contentsOfDirectory(at:entry,includingPropertiesForKeys:[.fileSizeKey,.isSymbolicLinkKey]) {
+                let values=try file.resourceValues(forKeys:[.fileSizeKey,.isSymbolicLinkKey])
+                guard values.isSymbolicLink != true else {throw Failure.inactive}
+                retained+=Int64(values.fileSize ?? 0)
+            }
+        }
+        guard retained+Int64(size)<=2*1024*1024*1024 else {throw Failure.export}
+        let free=try dir.resourceValues(forKeys:[.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage ?? 0
+        guard size>0,size<=1024*1024*1024,free>Int64(size)+512*1024*1024 else {throw Failure.export}
+        if fm.fileExists(atPath:partial.path) {try fm.removeItem(at:partial)}
+        try fm.copyItem(at:source,to:partial)
+        try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:partial.path)
+        guard (try partial.resourceValues(forKeys:[.fileSizeKey])).fileSize==size else {throw Failure.export}
+        try fm.moveItem(at:partial,to:dest)
+        return dest
+    }
+    static func releaseOriginal(_ token:String) {
+        guard let dir=try? originalDirectory(token),
+              (try? dir.resourceValues(forKeys:[.isSymbolicLinkKey])).map({$0.isSymbolicLink != true})==true,
+              let names=try? FileManager.default.contentsOfDirectory(atPath:dir.path),
+              names.allSatisfy({$0=="source.mov" || $0=="copy.partial"}) else {return}
+        try? FileManager.default.removeItem(at:dir)
+    }
+    // Stage an already authorized source before its temporary copy is released.
+    // The bridge resumes desktop publication independently after staging.
+    static func stageOriginal(_ url:URL,token:String,client:CompanionClient,
+                              current:@escaping @MainActor () -> Bool) async throws -> Bool {
+        guard current() else {throw Failure.inactive}
+        let saved=try saveOriginal(url,token:token)
+        let size=try saved.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? 0
+        guard size>0,size<=1024*1024*1024 else {throw Failure.export}
+        let route="api/media/agent/durable/"+token+"/original"
+        let start=try await client.post(route+"/start",["size":size],timeout:8)
+        if start["complete"] as? Bool == true {return false}
+        guard var offset=start["offset"] as? Int,offset>=0,offset<=size else {throw Failure.inactive}
+        let file=try FileHandle(forReadingFrom:saved);defer {try? file.close()}
+        try file.seek(toOffset:UInt64(offset))
+        while offset<size {
+            guard current() else {throw Failure.inactive}
+            guard let data=try file.read(upToCount:min(2*1024*1024,size-offset)),!data.isEmpty else {throw Failure.export}
+            let next=try await client.uploadSourceChunk(route,offset:offset,data:data)
+            offset+=data.count
+            guard next==offset else {throw Failure.inactive}
+        }
+        let done=try await client.post(route+"/finish",timeout:120)
+        guard done["staged"] as? Bool == true else {throw Failure.inactive}
+        return done["playback_ready"] as? Bool == true
+    }
+
+    static func recoverOriginals(client:CompanionClient,permitted:@escaping @MainActor () -> Bool) async {
+        guard permitted(),let names=try? FileManager.default.contentsOfDirectory(atPath:originalRoot.path) else {return}
+        for token in names where token.count==48 && token.allSatisfy({"0123456789abcdef".contains($0)}) {
+            guard permitted(),let dir=try? originalDirectory(token) else {return}
+            let url=dir.appendingPathComponent("source.mov")
+            guard FileManager.default.fileExists(atPath:url.path) else {continue}
+            do {
+                let route="api/media/agent/durable/"+token+"/original"
+                let reply=try await client.post(route+"/resume",timeout:8)
+                if reply["state"] as? String == "complete" {releaseOriginal(token);continue}
+                guard reply["state"] as? String == "resume",let duration=reply["duration"] as? Double else {continue}
+                let ready=try await stageOriginal(url,token:token,client:client,current:permitted)
+                if !ready {try await durable(source:AVURLAsset(url:url),duration:duration,token:token,client:client,current:permitted)}
+                releaseOriginal(token)
+            } catch {continue} // Preserve the source for a later authorized retry.
+        }
+    }
+
     static func durablePilot(_ job:[String:Any],client:CompanionClient,
                              permitted:@escaping @MainActor () -> Bool) async {
         guard let token=job["token"] as? String,token.count==48,
@@ -150,6 +242,9 @@ import AppleMediaCore
             guard permitted(),let asset=AssetDiscovery.asset(localIdentifier:local) else {return false}
             return asset.mediaType == .video && AssetDiscovery.revision(asset)==revision
         }
+        let originalRoute="api/media/agent/durable/"+token+"/original/needed"
+        guard let originalReply=try? await client.post(originalRoute,timeout:5),
+              let retainOriginal=originalReply["required"] as? Bool else {return}
         if networkAllowed {
             guard let grant=job["acquisition"] as? [String:Any],
                   grant["purpose"] as? String == "background_materialization",
@@ -176,7 +271,16 @@ import AppleMediaCore
                 }
                 if let localSource {
                     _=try await client.post("api/media/agent/durable/"+token+"/local-probe",["local":true],timeout:5)
-                    try await durable(source:localSource,duration:duration,token:token,client:client,current:current)
+                    if retainOriginal {
+                        let source=try await ManagedAcquisition.acquire(asset,maximumBytes:1024*1024*1024,
+                            unmeteredOnly:false,renderLease:token,networkAllowed:false,originalResource:true)
+                        defer {_ = ManagedAcquisition.removeRenderCopy(token)}
+                        let ready=try await stageOriginal(source.url,token:token,client:client,current:current)
+                        if !ready {try await durable(source:AVURLAsset(url:source.url),duration:duration,token:token,client:client,current:current)}
+                        releaseOriginal(token)
+                    } else {
+                        try await durable(source:localSource,duration:duration,token:token,client:client,current:current)
+                    }
                     return
                 }
                 let (_,requiresNetwork)=try await MediaAccess.scopedLocalOriginal(asset,seconds:8)
@@ -189,7 +293,8 @@ import AppleMediaCore
                 guard start["started"] as? Bool == true else {return}
                 let worker=Task {
                     try await ManagedAcquisition.acquire(asset,maximumBytes:maximum,
-                        unmeteredOnly:unmetered,renderLease:lease,meter:meter,stopAtLimit:expected==0)
+                        unmeteredOnly:unmetered,renderLease:lease,meter:meter,stopAtLimit:expected==0,
+                        originalResource:retainOriginal)
                 }
                 let watchdog=Task {
                     while !Task.isCancelled {
@@ -210,8 +315,12 @@ import AppleMediaCore
                 if expected==0 {sourceReceipt["pilot_observation"]=meter.observation(outcome:"acquired")}
                 let receipt=try await client.post(route+"/receipt",sourceReceipt,timeout:5)
                 guard receipt["recorded"] as? Bool == true else {throw Failure.inactive}
-                try await durable(source:AVURLAsset(url:source.url),duration:duration,
-                                  token:token,client:client,current:current)
+                let ready=retainOriginal ? try await stageOriginal(source.url,token:token,client:client,current:current) : false
+                if !ready {
+                    try await durable(source:AVURLAsset(url:source.url),duration:duration,
+                                      token:token,client:client,current:current)
+                }
+                if retainOriginal {releaseOriginal(token)}
                 guard ManagedAcquisition.removeRenderCopy(lease) else {throw Failure.inactive}
                 _=try await client.post(route+"/receipt",["actual_bytes":sourceBytes,"state":"completed"],timeout:5)
             } catch {
@@ -241,7 +350,16 @@ import AppleMediaCore
                 }
                 throw Failure.sourceLocalityUnverified
             }
-            try await durable(source:source,duration:duration,token:token,client:client,current:current)
+            if retainOriginal {
+                let original=try await ManagedAcquisition.acquire(asset,maximumBytes:1024*1024*1024,
+                    unmeteredOnly:false,renderLease:token,networkAllowed:false,originalResource:true)
+                defer {_ = ManagedAcquisition.removeRenderCopy(token)}
+                let ready=try await stageOriginal(original.url,token:token,client:client,current:current)
+                if !ready {try await durable(source:AVURLAsset(url:original.url),duration:duration,token:token,client:client,current:current)}
+                releaseOriginal(token)
+            } else {
+                try await durable(source:source,duration:duration,token:token,client:client,current:current)
+            }
         } catch {
             _=try? await client.post("api/media/agent/durable/"+token+"/abort",timeout:5)
         }

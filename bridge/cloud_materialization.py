@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS cloud_materialization_jobs(
 CREATE INDEX IF NOT EXISTS cloud_materialization_state ON cloud_materialization_jobs(state);
 CREATE INDEX IF NOT EXISTS cloud_local_outcome_identity ON durable_local_outcomes(asset,revision,agent,reason);
 CREATE TABLE IF NOT EXISTS cloud_materialization_starts(lease TEXT PRIMARY KEY, started REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS cloud_materialization_history(lease TEXT PRIMARY KEY, record TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS unknown_size_pilot_control(
  id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, epoch INTEGER NOT NULL,
  target_asset TEXT, target_revision TEXT, stop_reason TEXT);
@@ -363,12 +364,15 @@ class CloudMaterialization:
         with self.r.db() as db:
             c = self.control(db)
             total, background = self.accounting(db, time.time())
-            counts = dict(db.execute("SELECT state,count(*) FROM cloud_materialization_jobs GROUP BY state"))
+            history="""WITH all_jobs AS (SELECT state,created,updated FROM cloud_materialization_jobs
+                UNION ALL SELECT json_extract(record,'$[6]'),json_extract(record,'$[7]'),
+                json_extract(record,'$[8]') FROM cloud_materialization_history) """
+            counts = dict(db.execute(history+"SELECT state,count(*) FROM all_jobs GROUP BY state"))
             now = time.time()
-            recent = db.execute("""SELECT count(*) FROM cloud_materialization_jobs
-                WHERE state='verified' AND updated>?""", (now-3600,)).fetchone()[0]
-            daily, first, last = db.execute("""SELECT count(*),min(created),max(updated)
-                FROM cloud_materialization_jobs WHERE state='verified' AND updated>?""", (now-WINDOW,)).fetchone()
+            recent = db.execute(history+"SELECT count(*) FROM all_jobs WHERE state='verified' AND updated>?",
+                                (now-3600,)).fetchone()[0]
+            daily, first, last = db.execute(history+"""SELECT count(*),min(created),max(updated) FROM all_jobs
+                WHERE state='verified' AND updated>?""", (now-WINDOW,)).fetchone()
             unknown_grants = db.execute("""SELECT count(*) FROM cloud_materialization_jobs
                 WHERE expected IS NULL OR expected<=0""").fetchone()[0]
             measured = db.execute("""SELECT coalesce(sum(actual),0) FROM acquisition_leases
@@ -491,7 +495,9 @@ class CloudMaterialization:
     def oldest_turn(db):
         # One in four admissions favors age over demand so low-ranked assets
         # can progress. This never changes the independent admission checks.
-        return db.execute("SELECT count(*) FROM cloud_materialization_jobs").fetchone()[0] % 4 == 3
+        total=db.execute("SELECT count(*) FROM cloud_materialization_jobs").fetchone()[0]
+        total+=db.execute("SELECT count(*) FROM cloud_materialization_history").fetchone()[0]
+        return total % 4 == 3
 
     def prioritize_playback(self, owner, local, asset, revision):
         """Hint an already eligible job; never grant or enlarge acquisition authority."""
@@ -670,8 +676,10 @@ class CloudMaterialization:
                 AND NOT EXISTS(SELECT 1 FROM acquisition_leases x WHERE x.asset=a.id AND x.revision=a.revision
                   AND x.state IN ('active','retained'))
               GROUP BY a.id,a.revision,n.local_id HAVING max(l.actual)<=?
-              ORDER BY CASE WHEN ? THEN 0 WHEN EXISTS(SELECT 1 FROM playback_preparation_intents i
-                WHERE i.asset=a.id AND i.revision=a.revision) THEN 0 ELSE 1 END,
+              ORDER BY CASE WHEN ? THEN 0 ELSE coalesce((SELECT -i.priority FROM materialization_intents i
+                WHERE i.asset=a.id AND i.revision=a.revision),
+                CASE WHEN EXISTS(SELECT 1 FROM playback_preparation_intents i
+                WHERE i.asset=a.id AND i.revision=a.revision) THEN -5 ELSE 0 END) END,
                 CASE WHEN ? THEN min(l.created) END ASC,6 DESC,7 ASC,a.id LIMIT 128""",
               (now, owner, cap, self.oldest_turn(db), self.oldest_turn(db))).fetchall()
             try:
@@ -679,7 +687,7 @@ class CloudMaterialization:
             except ImportError:
                 from durable_representations import identity
             for asset, revision, local, duration, expected, _, _ in rows:
-                if (self.store.root / identity(asset, revision)).exists():
+                if (self.store.root / identity(asset, revision)).exists() and not self.store.needs_original(asset, revision):
                     continue
                 if not self.r.native.retrieval.can_access(asset, "personal_mcp"):
                     continue
@@ -783,8 +791,15 @@ class CloudMaterialization:
                             db.execute("UPDATE cloud_materialization_control SET enabled=0 WHERE id=1")
                     continue
                 m = json.loads(manifest.read_bytes())
-                if m.get("cloud_job") != token or m.get("asset") != asset or m.get("revision") != revision:
+                if m.get("asset") != asset or m.get("revision") != revision:
                     continue
+                if m.get("cloud_job") != token:
+                    with self.r.db() as db:
+                        exists = db.execute("""SELECT 1 FROM original_publications
+                            WHERE asset=? AND revision=? AND token=? AND state='published'""",
+                            (asset, revision, token)).fetchone() if getattr(self.store,"original",None) else None
+                    if not exists:
+                        continue
                 with self.r.db() as db:
                     l = db.execute("SELECT state FROM acquisition_leases WHERE id=?", (lease,)).fetchone()
                 if not l or l[0] != "completed" or not marker.is_file():
@@ -793,10 +808,13 @@ class CloudMaterialization:
                 if not remote:
                     continue
                 loc = json.loads(marker.read_bytes())
-                if loc != {"store_id": remote.identity, "digest": m["digest"], "size": m["size"]}:
+                expected_location={"store_id": remote.identity, "digest": m["digest"], "size": m["size"]}
+                if m.get("encoder")=="source-compatible-v1":expected_location["kind"]="original"
+                if loc != expected_location:
                     continue
                 digest = hashlib.sha256()
-                with remote.open_range(m["digest"], m["size"], 0, m["size"]) as response:
+                opener=remote.open_original_range if m.get("encoder")=="source-compatible-v1" else remote.open_range
+                with opener(m["digest"], m["size"], 0, m["size"]) as response:
                     remaining = m["size"]
                     while remaining:
                         block = response.read(min(1024*1024, remaining))
@@ -807,7 +825,7 @@ class CloudMaterialization:
                 if digest.hexdigest() != m["digest"]:
                     continue
                 # Only the new, token-bound temporary copy is eligible for cleanup.
-                if video.exists():
+                if video.exists() and m.get('cloud_job') == token:
                     h = hashlib.sha256()
                     with video.open("rb") as f:
                         for block in iter(lambda: f.read(1024*1024), b""):
@@ -821,6 +839,7 @@ class CloudMaterialization:
                     db.execute("UPDATE cloud_materialization_jobs SET state='verified',updated=? WHERE token=?",
                                (time.time(), token))
                     count = db.execute("SELECT count(*) FROM cloud_materialization_jobs WHERE state='verified'").fetchone()[0]
+                    count += db.execute("SELECT count(*) FROM cloud_materialization_history WHERE json_extract(record,'$[6]')='verified'").fetchone()[0]
                     stage = sum(count >= n for n in STAGES)
                     db.execute("UPDATE cloud_materialization_control SET stage=? WHERE id=1", (stage,))
                     if db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE lease=?",(lease,)).fetchone():

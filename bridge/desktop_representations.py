@@ -79,7 +79,7 @@ class DesktopStore:
         except ValueError:
             return None
 
-    def _request(self, path, method="GET", data=None, headers=None, write=False, timeout=20):
+    def _request(self, path, method="GET", data=None, headers=None, write=False, timeout=20, missing_ok=False):
         token = self._write if write else self._read
         if not token:
             raise HTTPException(503, "Desktop storage credential unavailable")
@@ -92,6 +92,8 @@ class DesktopStore:
         except urllib.error.HTTPError as exc:
             code = exc.code
             exc.close()
+            if code == 404 and missing_ok:
+                return None
             if code in (429, 502, 503, 504):
                 raise DesktopUnavailable(503, "Desktop storage unavailable") from exc
             raise HTTPException(503, "Desktop storage request rejected") from exc
@@ -146,6 +148,20 @@ class DesktopStore:
                 raise HTTPException(503, "Desktop object verification failed")
         return {"store_id": self.identity, "digest": digest, "size": size}
 
+    def open_original_range(self, digest, size, start, length, timeout=20):
+        if not SHA.fullmatch(digest) or not 0 <= start < size <= 1024**3 or not 0 < length <= size-start:
+            raise HTTPException(416, 'Invalid original range')
+        end=start+length-1
+        response=self._request('/originals/'+digest, timeout=timeout,
+            headers={'Range':f'bytes={start}-{end}', 'If-Range':'"'+digest+'"'})
+        if (response.status!=206 or response.headers.get('Content-Range')!=f'bytes {start}-{end}/{size}'
+            or response.headers.get('Content-Length')!=str(length)
+            or response.headers.get('ETag')!='"'+digest+'"'
+            or response.headers.get('X-BlackBox-Store-ID')!=self.identity):
+            response.close()
+            raise HTTPException(503, 'Invalid original range response')
+        return response
+
     def open_range(self, digest, size, start, length, timeout=20):
         if not SHA.fullmatch(digest) or not 0 <= start < size <= MAX_ITEM or not 0 < length <= size-start:
             raise HTTPException(416, "Invalid desktop range")
@@ -191,6 +207,7 @@ class DesktopRepresentation:
     digest: str
     size: int
     local_path: Path | None = None
+    original: bool = False
 
     def _local_range(self, offset):
         if self.local_path is None:
@@ -204,6 +221,8 @@ class DesktopRepresentation:
 
     def open_range(self, offset, length):
         try:
+            if self.original:
+                return self.store.open_original_range(self.digest, self.size, offset, length, 3)
             return self.store.playback_range(self.digest, self.size, offset, length)
         except DesktopUnavailable:
             return self._local_range(offset)
@@ -352,9 +371,12 @@ def resolve_desktop(folder, meta):
         return None
     try:
         record = json.loads(marker.read_bytes())
-        if (record != {"store_id": store.identity, "digest": meta["digest"], "size": meta["size"]}
-                or not SHA.fullmatch(meta["digest"]) or not 0 < meta["size"] <= MAX_ITEM):
+        original=meta.get('encoder')=='source-compatible-v1'
+        expected={"store_id": store.identity, "digest": meta["digest"], "size": meta["size"]}
+        if original:expected['kind']='original'
+        if (record != expected
+                or not SHA.fullmatch(meta["digest"]) or not 0 < meta["size"] <= (1024**3 if original else MAX_ITEM)):
             return None
-        return DesktopRepresentation(store, meta["digest"], meta["size"])
+        return DesktopRepresentation(store, meta["digest"], meta["size"], original=original)
     except (OSError, ValueError, TypeError, KeyError):
         return None

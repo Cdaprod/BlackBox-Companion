@@ -178,6 +178,11 @@ class PlaybackPreparation:
 
 def install(app, native, broker, require_auth):
     service = PlaybackPreparation(native, broker)
+    try:
+        from .materialization_intents import install as install_materialization
+    except ImportError:
+        from materialization_intents import install as install_materialization
+    native.materialization_intents = install_materialization(app, native, require_auth)
     native.playback_preparation = service
     @app.get('/api/media/playback-readiness')
     def readiness(req: Request, asset_ids: str):

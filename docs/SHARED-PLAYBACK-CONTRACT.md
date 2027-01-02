@@ -73,3 +73,26 @@ A second run measured 1.80 s to first frame, 3.1 ms replay and 25.8 ms
 server-cache reopen. Its sampled process-tree RSS peaked at 641968 KiB
 (including the harness, browser, native worker and encoder; shared pages can
 be counted more than once). This is not a per-process memory allocation figure.
+
+## MATERIALIZE-01: intentional query to persistent CAS
+
+The specialized Companion records explicit search results and selection/Play
+as revision-bound intents through `POST /api/media/materialization/intents`.
+Explicit fetch clients may use the same endpoint with action `fetch`. Home,
+scrolling, hydration and prefetch do not create intents. Inspect state with
+`GET /api/media/materialization/status`. Intent does not grant retrieval access.
+
+The existing PhotoKit worker resolves local and in-flight sources under its
+existing reservations. It stages an original before releasing the source,
+reuses an authorized indexing source when possible, and publishes through the
+private desktop original-upload and materialization receipt contract. Compatible
+fast-start H.264/AAC MP4 originals can serve directly; other formats use the
+existing full-duration canonical encoder. Edited assets are deferred by the
+original-resource path until source/edited revision handling is qualified.
+
+Original staging and publication are bounded by existing storage and retrieval
+limits. A retained private source can resume after restart without another
+PhotoKit request. `BLACKBOX_ORIGINAL_MATERIALIZATION=1` is an opt-in release
+control; enable only after the desktop contract and joint qualification pass.
+See media-sync-api issue 179 for its independently versioned contract. Existing
+media, intelligence and acquisition accounting remain authoritative.

@@ -590,6 +590,9 @@ private final class PhotoDiscoveryWakeup: NSObject, PHPhotoLibraryChangeObserver
         do {
             if ContinuousClock.now>=nextDurableCleanup {
                 nextDurableCleanup=ContinuousClock.now.advanced(by:.seconds(60))
+                await BrowserPreviewWorker.recoverOriginals(client:client,permitted:{
+                    self.photosAuthorized && !self.previewLoading && !self.updateRequested && self.memoryPressureSafe()
+                })
                 await BrowserPreviewWorker.cleanupDurable(client:client)
             }
             let reply=try await client.post("api/media/agent/durable/claim",timeout:30)
@@ -1342,17 +1345,25 @@ private final class PhotoDiscoveryWakeup: NSObject, PHPhotoLibraryChangeObserver
                         return AssetDiscovery.revision(current)==revision
                     })
             }
-            // Only a nominated pilot can reuse this already acquired source.
+            // Reuse an authorized indexing source when its revision is unedited.
             // Leave time for the parent receipt and never extend its lease.
             if let source=managedVisual,asset.duration.isFinite,asset.duration>0,
                deadline>ContinuousClock.now.advanced(by:.seconds(90)),
                let offer=try? await client.post("api/media/agent/jobs/"+key+"/durable-offer",timeout:3),
                let token=offer["token"] as? String {
-                try? await BrowserPreviewWorker.durable(source:AVURLAsset(url:source.url),duration:asset.duration,
-                    token:token,client:client,seconds:45,current:{
-                        guard !Task.isCancelled,let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
-                        return AssetDiscovery.revision(current)==revision && ContinuousClock.now<deadline.advanced(by:.seconds(-10))
-                    })
+                let current:@MainActor () -> Bool = {
+                    guard !Task.isCancelled,let current=AssetDiscovery.asset(localIdentifier:local) else {return false}
+                    return AssetDiscovery.revision(current)==revision && ContinuousClock.now<deadline.advanced(by:.seconds(-10))
+                }
+                let route="api/media/agent/durable/"+token+"/original/needed"
+                let needed=(try? await client.post(route,timeout:5))?["required"] as? Bool == true
+                let unedited = !PHAssetResource.assetResources(for:asset).contains(where:{$0.type == .adjustmentData})
+                do {
+                    let ready=needed && unedited ? try await BrowserPreviewWorker.stageOriginal(source.url,token:token,client:client,current:current) : false
+                    if !ready {try await BrowserPreviewWorker.durable(source:AVURLAsset(url:source.url),duration:asset.duration,
+                        token:token,client:client,seconds:45,current:current)}
+                    if needed && unedited {BrowserPreviewWorker.releaseOriginal(token)}
+                } catch { /* The persisted source can resume independently. */ }
             }
             // A locally verified indexing source can also serve a newly
             // discovered asset. No Photos request is made for this derivative.

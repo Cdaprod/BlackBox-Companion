@@ -64,6 +64,18 @@ changes; it limits the expensive Codex session.
   Report untested paths and backend blockers separately from frontend completion.
   Publish only coherent reviewed changes under the existing release discipline.
 
+## MATERIALIZE-01 owner directive
+
+- Intentional semantic searches, explicit fetch, selection and Play create persistent,
+  revision-bound materialization intents. Passive Home, scrolling and prefetch do not.
+- Resolve existing CAS and in-flight work first. Preserve full source media and its
+  provenance in desktop CAS; publish a compatible full-duration representation only
+  when needed. Keep semantic intervals as references into the full video.
+- The existing PhotoKit governor remains authoritative. Preserve reservations,
+  retrieval limits, qualification and failed-retry restrictions; never expand access
+  or silently reacquire a source. Publish only through the authenticated desktop
+  contract after qualification. Keep originals and unrelated retained media intact.
+
 ## Owner product scope — 2026-12-13
 
 - AUD-05 (uninterrupted musical passages across recordings) is out of scope, not a verified or required feature. Do not schedule music-specific work or use it as a completion gate. Retain existing optional read-only music evidence; no music UI when qualifying evidence is absent.

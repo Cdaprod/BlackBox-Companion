@@ -42,6 +42,24 @@ def sync_dir(path):
     finally: os.close(fd)
 
 
+def fast_start_boxes(path):
+    """Check top-level MP4 boxes without reading the media payload."""
+    try:
+        total=Path(path).stat().st_size; boxes=[]
+        with open(path,'rb') as f:
+            while f.tell()+8<=total and len(boxes)<1000:
+                pos=f.tell(); head=f.read(8); size=int.from_bytes(head[:4],'big'); kind=head[4:]
+                header=8
+                if size==1:
+                    size=int.from_bytes(f.read(8),'big');header=16
+                if size==0:size=total-pos
+                if size<header or pos+size>total:return False
+                boxes.append(kind);f.seek(pos+size)
+        return bool(boxes and boxes[0]==b'ftyp' and b'moov' in boxes and b'mdat' in boxes
+                    and boxes.index(b'moov')<boxes.index(b'mdat'))
+    except (OSError,ValueError):return False
+
+
 def inspect_video(path, duration):
     """Reject truncated, incompatible and non fast-start exports before publication."""
     try:
@@ -131,6 +149,9 @@ class DurableRepresentations:
             if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
                 raise RuntimeError("Durable store must be a private owned directory")
         with self.r.db() as db:
+            try:from .materialization_intents import ensure_schema
+            except ImportError:from materialization_intents import ensure_schema
+            ensure_schema(db)
             db.execute('''CREATE TABLE IF NOT EXISTS playback_preparation_intents(
                 asset TEXT NOT NULL, revision TEXT NOT NULL, requested REAL NOT NULL,
                 local_check REAL, PRIMARY KEY(asset,revision))''')
@@ -198,8 +219,13 @@ class DurableRepresentations:
         import asyncio
         import sqlite3
         while True:
-            try:self.schedule_publication()
-            except (OSError,sqlite3.Error):pass
+            try:
+                self.schedule_publication()
+                original=getattr(self,'original',None)
+                if original:
+                    original.schedule()
+                    await asyncio.to_thread(original.dispatch)
+            except (OSError,sqlite3.Error,HTTPException):pass
             await asyncio.sleep(15)
 
     def schedule_publication(self):
@@ -249,7 +275,7 @@ class DurableRepresentations:
                 raise ValueError("Unsafe publication path")
             meta=json.loads(manifest.read_bytes())
             if (meta.get("asset")!=asset or meta.get("revision")!=revision
-                or meta.get("publication_job")!=job or not self.current(asset,revision)
+                or (job!="existing" and meta.get("publication_job")!=job) or not self.current(asset,revision)
                 or not self.r.native.retrieval.can_access(asset,"personal_mcp")):
                 raise ValueError("Publication source changed")
             expected={"store_id":remote.identity,"digest":meta["digest"],"size":meta["size"]}
@@ -300,7 +326,7 @@ class DurableRepresentations:
                     size=f.tell()
                 if size!=meta["size"] or local.hexdigest()!=meta["digest"]:
                     raise ValueError("Local staging integrity mismatch")
-                video.unlink();sync_dir(folder)
+                if job!="existing":video.unlink();sync_dir(folder)
             except FileNotFoundError:
                 pass
             with self.r.db() as db:
@@ -350,7 +376,8 @@ class DurableRepresentations:
         for p in self.root.iterdir():
             if re.fullmatch(r"[0-9a-f]{64}",p.name) and p.is_dir() and not p.is_symlink():
                 used+=sum(x.stat().st_size for x in p.iterdir() if x.is_file() and not x.is_symlink())
-        reserved=sum(x["limit"] for x in self.uploads.values())
+        original=getattr(self,"original",None)
+        reserved=sum(x["limit"] for x in self.uploads.values())+(original.reserved() if original else 0)
         free=shutil.disk_usage(self.root).free
         return {"enabled":True,"used_bytes":used,"reserved_bytes":reserved,"ceiling_bytes":self.ceiling,
                 "free_bytes":free,"reserve_bytes":self.reserve,
@@ -376,7 +403,7 @@ class DurableRepresentations:
             meta_path=folder/"manifest.json"; path=folder/"video.mp4"
             if folder.is_symlink() or meta_path.is_symlink() or path.is_symlink():return None
             meta=json.loads(meta_path.read_bytes())
-            if meta["asset"]!=asset or meta["revision"]!=revision or meta["encoder"]!=ENCODER:return None
+            if meta["asset"]!=asset or meta["revision"]!=revision or meta["encoder"] not in (ENCODER,"source-compatible-v1"):return None
             if not path.exists():
                 remote=resolve_desktop(folder,meta)
                 return (remote,meta) if remote else None
@@ -508,15 +535,17 @@ class DurableRepresentations:
                   AND (?=1 OR (SELECT enabled FROM durable_local_control WHERE id=1)=1) AND NOT EXISTS (
                     SELECT 1 FROM asset_scopes s WHERE s.asset_id=p.asset
                     AND s.visibility NOT IN ('personal','commercial_candidate'))))
-                ORDER BY CASE WHEN EXISTS(SELECT 1 FROM playback_preparation_intents i
-                  WHERE i.asset=p.asset AND i.revision=p.revision) THEN 0 ELSE 1 END,
+                ORDER BY coalesce((SELECT -i.priority FROM materialization_intents i
+                  WHERE i.asset=p.asset AND i.revision=p.revision),
+                  CASE WHEN EXISTS(SELECT 1 FROM playback_preparation_intents i
+                  WHERE i.asset=p.asset AND i.revision=p.revision) THEN -5 ELSE 0 END),
                   CASE WHEN p.kind='local_queue' THEN 1 ELSE 0 END,p.rowid LIMIT 3""",
                 (agent,agent,int(enabled or consumer),int(consumer))).fetchall()
             for asset,rev,kind in rows:
                 if not self.current(asset,rev,agent):continue
                 if kind=="local_queue" and (not (enabled or consumer) or
                         not self.r.native.retrieval.can_access(asset,"personal_mcp")):continue
-                if kind=="local_queue" and self.lookup(asset,rev):
+                if kind=="local_queue" and self.lookup(asset,rev) and not self.needs_original(asset,rev):
                     db.execute("UPDATE durable_pilot SET state='complete' WHERE asset=? AND revision=?",(asset,rev))
                     continue
                 row=db.execute("""SELECT n.local_id,json_extract(n.payload,'$.duration') FROM native_assets n
@@ -531,6 +560,10 @@ class DurableRepresentations:
         if scan_local and self.queue_next_local(agent):
             return self.claim(agent,scan_local=False)
         return self.cloud.claim(agent)
+
+    def needs_original(self,asset,rev):
+        original=getattr(self,'original',None)
+        return bool(original and original.needs(asset,rev))
 
     def indexed_source(self,agent,key):
         broker=getattr(self.r.native,"browser_previews",None)
@@ -562,7 +595,8 @@ class DurableRepresentations:
         with self.lock,self.r.db() as db:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT state,kind FROM durable_pilot WHERE asset=? AND revision=?",(asset,rev)).fetchone()
-            if row and row[1] in ('local','local_queue'):return None  # local pilot must use network-disabled worker
+            if row and row[1] in ('local','local_queue') and not (row[0]=='pending' and self.needs_original(asset,rev)):
+                return None  # Never take an active local worker's grant.
             if not self.current(asset,rev,agent):return None
             token=secrets.token_hex(24)
             if not row:
@@ -789,6 +823,9 @@ def install(app,native,require_auth):
     def agent_token(req,token):
         if not re.fullmatch(r"[0-9a-f]{48}",token):raise HTTPException(404)
         return native.authenticate(req)
+    try:from .original_materialization import install as install_original
+    except ImportError:from original_materialization import install as install_original
+    store.original=install_original(app,store,native,agent_token)
     @app.get("/api/media/durable/capacity")
     def capacity(req:Request):
         require_auth(req);return store.usage()
