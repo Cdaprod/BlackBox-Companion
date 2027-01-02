@@ -193,6 +193,15 @@ class DurableRepresentations:
         except ImportError:from cloud_materialization import CloudMaterialization
         self.cloud=CloudMaterialization(self)
 
+    async def run_publications(self):
+        # The bridge resumes staged uploads even if no Photos agent is polling.
+        import asyncio
+        import sqlite3
+        while True:
+            try:self.schedule_publication()
+            except (OSError,sqlite3.Error):pass
+            await asyncio.sleep(15)
+
     def schedule_publication(self):
         """Run at most one resumable publication outside the request thread."""
         if not self.root or os.getenv("BLACKBOX_DESKTOP_PREFER")!="1":
