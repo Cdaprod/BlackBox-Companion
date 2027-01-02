@@ -64,3 +64,12 @@ def test_library_capture_order_is_explicit(tmp_path):
         rows=client.get('/api/media/library/index?media_type=video&sort=captured_desc').json()['items']
         assert [r['filename'] for r in rows]==['a.mov','z.mov']
         assert client.get('/api/media/library/index?sort=invalid').status_code==422
+
+
+def test_dashboard_shell_cannot_be_cached():
+    html=(ROOT / 'blackbox-portable-dashboard.html').read_text()
+    caddy=(ROOT / 'bridge/Caddyfile').read_text()
+    assert '<meta name="blackbox-ui-build" content="ux01-shell-2">' in html
+    assert 'header X-BlackBox-UI-Build "ux01-shell-2"' in caddy
+    assert 'header Cache-Control "no-store, max-age=0"' in caddy
+    assert "method:'HEAD',cache:'no-store'" in html

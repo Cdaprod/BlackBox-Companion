@@ -2,6 +2,32 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="blackbox-ui-build" content="ux01-shell-2">
+<script>
+// A restored mobile tab can outlive a deployment. Offer a safe reload rather
+// than discarding an in-progress edit.
+(function(){
+ const build=document.querySelector('meta[name="blackbox-ui-build"]').content;
+ let last=0;
+ async function check(){
+  if(document.visibilityState==='hidden'||Date.now()-last<60000)return;
+  last=Date.now();
+  try{
+   const r=await fetch('/?__ui_check=1',{method:'HEAD',cache:'no-store',credentials:'same-origin'});
+   const next=r.headers.get('X-BlackBox-UI-Build');
+   if(!r.ok||!next||next===build||!/^[-a-z0-9]{1,64}$/.test(next)||document.getElementById('ui-update-notice'))return;
+   const box=document.createElement('div');box.id='ui-update-notice';box.setAttribute('role','status');
+   box.style.cssText='position:fixed;bottom:12px;right:12px;z-index:2147483647;background:#17211f;color:white;padding:12px;border:1px solid #8fa39a;border-radius:10px;max-width:90vw';
+   box.append('A newer dashboard is available. ');
+   const button=document.createElement('button');button.type='button';button.textContent='Reload when ready';
+   button.onclick=()=>location.assign('/?ui='+encodeURIComponent(next));
+   box.append(button);document.body.append(box);
+  }catch{}
+ }
+ window.addEventListener('pageshow',check);
+ document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')void check()});
+})();
+</script>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <script>window.PREVIEW_MODE = location.protocol === 'file:';if (!window.PREVIEW_MODE && /^https?:$/.test(location.protocol))document.documentElement.classList.add("hosted", "locked");</script>
 <meta name="color-scheme" content="dark">
