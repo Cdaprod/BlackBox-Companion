@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS unknown_size_pilot_jobs(
  lease TEXT PRIMARY KEY, asset TEXT NOT NULL, revision TEXT NOT NULL,
  limit_bytes INTEGER NOT NULL, observed INTEGER NOT NULL DEFAULT 0,
  UNIQUE(asset,revision));
+CREATE TABLE IF NOT EXISTS unknown_size_pilot_gates(
+ stage INTEGER PRIMARY KEY, evidence TEXT NOT NULL, verified_at REAL NOT NULL);
 """
 
 
@@ -116,7 +118,46 @@ class CloudMaterialization:
                 "stop_reason":control[2],"allocation_bytes":UNKNOWN_ALLOCATION,"limit_bytes":UNKNOWN_LIMIT,
                 "accounted_bytes":used,"remaining_bytes":max(0,UNKNOWN_ALLOCATION-used),
                 "jobs":counts,"verified":verified,"stage":sum(verified>=n for n in STAGES),
+                "qualified_gates":[r[0] for r in db.execute("SELECT stage FROM unknown_size_pilot_gates ORDER BY stage")],
                 "network_wire_bytes":None}
+
+    def qualify_unknown(self, stage, evidence):
+        """Record authenticated desktop playback probe receipts before advancing."""
+        import math
+        if type(stage) is not int or stage not in STAGES or not isinstance(evidence,list) or len(evidence)!=stage:
+            raise ValueError("Invalid qualification stage")
+        for e in evidence:
+            if (not isinstance(e,dict) or set(e)!={"digest","first_ms","seek_ms","replay_ms","source_leases_before","source_leases_after"}
+                or not isinstance(e["digest"],str) or len(e["digest"])!=64
+                or any(type(e[k]) not in (int,float) or not math.isfinite(e[k]) or e[k]<0 for k in ("first_ms","seek_ms","replay_ms"))
+                or type(e["source_leases_before"]) is not int or e["source_leases_before"]<0
+                or e["source_leases_before"]!=e["source_leases_after"]):
+                raise ValueError("Invalid playback qualification evidence")
+        try:from .durable_representations import identity
+        except ImportError:from durable_representations import identity
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            previous=[n for n in STAGES if n<stage]
+            gates={r[0] for r in db.execute("SELECT stage FROM unknown_size_pilot_gates")}
+            if stage in gates or any(n not in gates for n in previous):
+                raise ValueError("Qualification gates must be recorded in order")
+            rows=db.execute("""SELECT j.asset,j.revision,j.token FROM unknown_size_pilot_jobs u
+                JOIN cloud_materialization_jobs j ON j.lease=u.lease WHERE j.state='verified'
+                ORDER BY j.updated,j.token LIMIT ?""",(stage,)).fetchall()
+            expected=[]
+            for asset,revision,token in rows:
+                manifest=self.store.root/identity(asset,revision)/"manifest.json"
+                if manifest.is_symlink():raise ValueError("Invalid manifest")
+                m=json.loads(manifest.read_bytes())
+                if m.get("cloud_job")!=token or m.get("asset")!=asset or m.get("revision")!=revision:
+                    raise ValueError("Qualification manifest changed")
+                expected.append(m["digest"])
+            if len(expected)!=stage or sorted(expected)!=sorted(e["digest"] for e in evidence):
+                raise ValueError("Qualification does not match verified publications")
+            db.execute("INSERT INTO unknown_size_pilot_gates VALUES(?,?,?)",(stage,json.dumps(evidence),time.time()))
+            if stage==STAGES[-1]:
+                db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='qualification_complete' WHERE id=1 AND stop_reason='awaiting_final_qualification'")
+        return self.status()
 
     def finish_unknown(self, db, owner, lease, actual, state, measurement):
         """Handle native receipts for the fixed pilot, including callback overshoot."""
@@ -413,6 +454,9 @@ class CloudMaterialization:
         status=self.unknown_status(db,now)
         if status["verified"]>=STAGES[-1] or status["remaining_bytes"]<UNKNOWN_LIMIT:
             return None
+        # Each milestone needs a recorded playback qualification before more grants.
+        if any(status["verified"]>=n and n not in status["qualified_gates"] for n in STAGES):
+            return None
         total,bg=self.accounting(db,now)
         if total+UNKNOWN_LIMIT>20*GIB-HEADROOM or bg+UNKNOWN_LIMIT>BACKGROUND:
             return None
@@ -674,7 +718,7 @@ class CloudMaterialization:
                         count=db.execute("""SELECT count(*) FROM unknown_size_pilot_jobs u JOIN cloud_materialization_jobs j
                             ON j.lease=u.lease WHERE j.state='verified'""").fetchone()[0]
                         if count>=STAGES[-1]:
-                            db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='qualification_complete' WHERE id=1")
+                            db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='awaiting_final_qualification' WHERE id=1")
             except (OSError, ValueError, KeyError, HTTPException):
                 # Leave both copies intact and retry after the next poll.
                 continue

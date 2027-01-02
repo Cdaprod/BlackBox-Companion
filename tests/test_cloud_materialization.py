@@ -239,6 +239,7 @@ def test_unknown_pilot_stops_after_ten_verified(cloud,monkeypatch):
                 (f"extra-{i}",owner,item["asset_id"],time.time()))
     remote.data=b"synthetic pilot output"
     digest=hashlib.sha256(remote.data).hexdigest()
+    receipts=[]
     for i in range(10):
         job=store.cloud.claim(owner)
         assert job and job["acquisition"]["unknown_size"]
@@ -254,8 +255,13 @@ def test_unknown_pilot_stops_after_ten_verified(cloud,monkeypatch):
         (folder/"desktop.json").write_text(json.dumps(dict(store_id=remote.identity,digest=digest,size=len(remote.data))))
         store.cloud.reconcile()
         assert store.cloud.status()["unknown_size_pilot"]["verified"]==i+1
+        receipts.append(dict(digest=digest,first_ms=1,seek_ms=1,replay_ms=1,source_leases_before=0,source_leases_after=0))
+        if i+1 in (1,3,10):
+            assert store.cloud.claim(owner) is None
+            store.cloud.qualify_unknown(i+1,receipts.copy())
     status=store.cloud.status()["unknown_size_pilot"]
     assert not status["enabled"] and status["stage"]==3 and status["stop_reason"]=="qualification_complete"
+    assert status["qualified_gates"]==[1,3,10]
     assert store.cloud.claim(owner) is None
 
 

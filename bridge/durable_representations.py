@@ -694,6 +694,12 @@ def install(app,native,require_auth):
             return store.cloud.configure_unknown(body["expected_epoch"],body["confirmed"],
                 body["target_asset"],body["target_revision"],body["enabled"])
         except ValueError as exc:raise HTTPException(409,str(exc)) from exc
+    @app.post("/api/media/durable/cloud-unknown-qualify")
+    def cloud_unknown_qualify(req:Request,body:dict):
+        require_auth(req)
+        if set(body)!={"stage","evidence"}:raise HTTPException(422,"Invalid qualification receipt")
+        try:return store.cloud.qualify_unknown(body["stage"],body["evidence"])
+        except (ValueError,OSError,KeyError) as exc:raise HTTPException(409,str(exc)) from exc
     @app.get("/api/media/durable/pilot")
     def pilot_status(req:Request):
         require_auth(req);store.reap()
