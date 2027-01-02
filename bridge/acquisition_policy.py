@@ -328,7 +328,7 @@ class AcquisitionPolicy:
                 "SELECT id FROM acquisition_leases WHERE owner=? AND purpose IN ('native_render','background_materialization') "
                 "AND state IN ('active','retained','expired','revoked') AND created<? ORDER BY created LIMIT 20",
                 (owner,time.time()-3600))]
-    def finish(self,owner,key,actual,state='completed',measurement=None):
+    def finish(self,owner,key,actual,state='completed',measurement=None,pilot_observation=None):
         if type(actual) is not int or actual<0 or state not in ('completed','failed','cancelled','unused','active','retained'):raise ValueError('Invalid acquisition receipt')
         with self.r.db() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -337,6 +337,14 @@ class AcquisitionPolicy:
             if row[3]=='background_materialization':
                 cloud=getattr(getattr(self.n,'durable',None),'cloud',None)
                 if cloud and db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE lease=?",(key,)).fetchone():
+                    try:from . import unknown_pilot_qualification as representative
+                    except ImportError:import unknown_pilot_qualification as representative
+                    if state=="retained" and pilot_observation is not None and pilot_observation.get("outcome")!="acquired":
+                        raise ValueError("Successful source observation required")
+                    if pilot_observation is not None:
+                        representative.observation(db,owner,key,actual,pilot_observation)
+                    elif state=="retained" and representative.enabled(db):
+                        raise ValueError("Representative acquisition observation required")
                     return cloud.finish_unknown(db,owner,key,actual,state,measurement)
             if actual>row[0]:raise ValueError('Acquisition receipt exceeds reservation')
             if row[3]=='background_materialization':
@@ -560,6 +568,7 @@ class Receipt(BaseModel):
     actual_bytes:int=Field(ge=0)
     state:str='completed'
     measurement:Literal['pre_transfer','partial','unknown']|None=None
+    pilot_observation:dict|None=None
 
 class Control(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
@@ -606,4 +615,4 @@ def install(app,native,require_auth):
     @app.post('/api/media/agent/acquisition/{key}/active')
     def active(req:Request,key:str):return {'active':broker.active(native.authenticate(req),key)}
     @app.post('/api/media/agent/acquisition/{key}/receipt')
-    def receipt(req:Request,key:str,b:Receipt):return response(lambda:broker.finish(native.authenticate(req),key,b.actual_bytes,b.state,b.measurement))
+    def receipt(req:Request,key:str,b:Receipt):return response(lambda:broker.finish(native.authenticate(req),key,b.actual_bytes,b.state,b.measurement,b.pilot_observation))

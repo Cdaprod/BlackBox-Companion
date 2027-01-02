@@ -206,8 +206,9 @@ import AppleMediaCore
                 watchdog.cancel()
                 sourceBytes=source.bytes
                 guard (expected==0 ? sourceBytes>0 && sourceBytes<maximum : sourceBytes==expected),current() else {throw Failure.inactive}
-                let receipt=try await client.post(route+"/receipt",
-                    ["actual_bytes":sourceBytes,"state":"retained"],timeout:5)
+                var sourceReceipt:[String:Any]=["actual_bytes":sourceBytes,"state":"retained"]
+                if expected==0 {sourceReceipt["pilot_observation"]=meter.observation(outcome:"acquired")}
+                let receipt=try await client.post(route+"/receipt",sourceReceipt,timeout:5)
                 guard receipt["recorded"] as? Bool == true else {throw Failure.inactive}
                 try await durable(source:AVURLAsset(url:source.url),duration:duration,
                                   token:token,client:client,current:current)
@@ -217,8 +218,9 @@ import AppleMediaCore
                 // Unknown transfers retain the full reservation. Never acknowledge
                 // cleanup until the exact private staging directory is removed.
                 if ManagedAcquisition.removeRenderCopy(lease) {
-                    let receipt = expected==0 ? meter.observedReceipt(state:"failed") :
+                    var receipt = expected==0 ? meter.observedReceipt(state:"failed") :
                         ["actual_bytes":sourceBytes,"state":"failed","measurement":"unknown"] as [String:Any]
+                    if expected==0 {receipt["pilot_observation"]=meter.observation(outcome:ManagedAcquisition.pilotOutcome(error))}
                     _=try? await client.post(route+"/receipt",receipt,timeout:5)
                 }
                 _=try? await client.post("api/media/agent/durable/"+token+"/abort",timeout:5)

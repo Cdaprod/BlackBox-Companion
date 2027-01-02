@@ -30,7 +30,7 @@ public enum ManagedAcquisition {
         public let bytes: Int
         public func cleanup() { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
     }
-    public enum Failure: Error { case networkPolicy, unavailable, budget, sourceByteLimit(maximum:Int,observed:Int), diskReserve(available:Int64,required:Int64), cancelled, write }
+    public enum Failure: Error { case networkPolicy, unavailable, budget, timeout, sourceByteLimit(maximum:Int,observed:Int), diskReserve(available:Int64,required:Int64), cancelled, write }
     public static func wasCancelled(_ error:Error)->Bool {
         if error is CancellationError {return true}
         if let failure=error as? Failure,case .cancelled=failure {return true}
@@ -48,6 +48,21 @@ public enum ManagedAcquisition {
         if ["PHPhotosErrorDomain","AVFoundationErrorDomain","NSOSStatusErrorDomain","NSCocoaErrorDomain"].contains(value.domain) {return "photos_error_"+String(value.code)}
         return error is CancellationError ? "cancelled":"unavailable"
     }
+    public static func pilotOutcome(_ error:Error)->String {
+        if let failure=error as? Failure {
+            switch failure {
+            case .timeout:return "timeout"
+            case .cancelled:return "cancelled"
+            case .sourceByteLimit:return "source_size_limit"
+            case .diskReserve:return "filesystem_reserve"
+            case .networkPolicy:return "networkpolicy"
+            case .budget:return "budget"
+            case .write:return "write"
+            case .unavailable:return "unavailable"
+            }
+        }
+        return error is CancellationError ? "cancelled":"photos_error"
+    }
     public static func failureDetails(_ error:Error)->[String:Int64] {
         guard let failure=error as? Failure else {return [:]}
         switch failure {
@@ -60,10 +75,33 @@ public enum ManagedAcquisition {
     public final class Meter: @unchecked Sendable {
         private let lock=NSLock()
         private var started=false,settled=false,received=0,observed=0
+        private var startNS:UInt64=0,endNS:UInt64=0,firstNS:UInt64=0
+        private var samples:[[String:Double]]=[]
         public init() {}
-        fileprivate func start() {lock.lock();started=true;lock.unlock()}
+        fileprivate func start() {lock.lock();if endNS==0 {started=true;startNS=DispatchTime.now().uptimeNanoseconds};lock.unlock()}
+        fileprivate func end() {lock.lock();if endNS==0 {endNS=DispatchTime.now().uptimeNanoseconds};lock.unlock()}
         fileprivate func add(_ n:Int) {lock.lock();received+=n;lock.unlock()}
-        fileprivate func observe(_ n:Int) {lock.lock();observed+=n;lock.unlock()}
+        fileprivate func observe(_ n:Int) {
+            lock.lock();if firstNS==0 {firstNS=DispatchTime.now().uptimeNanoseconds}
+            observed+=n;lock.unlock()
+        }
+        fileprivate func progress(_ fraction:Double) {
+            guard fraction.isFinite, fraction>=0, fraction<=1 else {return}
+            lock.lock();defer {lock.unlock()}
+            guard startNS>0,endNS==0 else {return}
+            let ms=Double(DispatchTime.now().uptimeNanoseconds-startNS)/1_000_000
+            if let last=samples.last, fraction<last["fraction",default:0] {return}
+            let point=["elapsed_ms":ms,"fraction":fraction]
+            if samples.count<16 {samples.append(point)} else {samples[15]=point}
+        }
+        public func observation(outcome:String)->[String:Any] {
+            lock.lock();defer {lock.unlock()}
+            let end=endNS==0 ? DispatchTime.now().uptimeNanoseconds:endNS
+            let elapsed=startNS==0 || end<startNS ? 0:Double(end-startNS)/1_000_000
+            let first:Any=firstNS==0 || startNS==0 ? NSNull():Double(firstNS-startNS)/1_000_000
+            return ["elapsed_ms":elapsed,"first_byte_ms":first,"delivered_bytes":observed,
+                    "progress":samples,"outcome":outcome]
+        }
         public func observedReceipt(state:String)->[String:Any] {
             lock.lock();defer {lock.unlock()}
             return ["actual_bytes":observed,"state":state,"measurement":started ? "unknown":"pre_transfer"]
@@ -112,6 +150,7 @@ public enum ManagedAcquisition {
         }
         func finish(_ error:Error?=nil,fromPhotos:Bool=false) {
             lock.lock();guard !done else {lock.unlock();return};done=true
+            meter?.end()
             if fromPhotos {meter?.settle()}
             let request=self.request;let count=self.count
             try? file.close();lock.unlock()
@@ -189,12 +228,13 @@ public enum ManagedAcquisition {
                 try await withCheckedThrowingContinuation { (completion:CheckedContinuation<Int,Error>) in
                     let gate=Gate(file,maximumBytes,completion,progress,meter,stopAtLimit);box.set(gate)
                     let options=PHAssetResourceRequestOptions();options.isNetworkAccessAllowed=true
+                    if stopAtLimit {options.progressHandler={value in meter?.progress(value)}}
                     meter?.start()
                     let request=PHAssetResourceManager.default().requestData(for:resource,options:options,dataReceivedHandler:{gate.append($0)},completionHandler:{gate.finish($0,fromPhotos:true)})
                     gate.set(request)
                     // Unknown sizes may require PhotoKit to buffer before delivering bytes.
                     // The bridge lease allows 360 seconds; retain the usual limit for known sizes.
-                    DispatchQueue.global().asyncAfter(deadline:.now()+(stopAtLimit ? 300:90)) {gate.finish(Failure.cancelled)}
+                    DispatchQueue.global().asyncAfter(deadline:.now()+(stopAtLimit ? 300:90)) {gate.finish(stopAtLimit ? Failure.timeout : Failure.cancelled)}
                 }
             },onCancel:{box.cancel()})
             try Task.checkCancellation()

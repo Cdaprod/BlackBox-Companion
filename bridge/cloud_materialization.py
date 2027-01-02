@@ -10,6 +10,8 @@ import os
 import time
 
 from fastapi import HTTPException
+try:from . import unknown_pilot_qualification as representative
+except ImportError:import unknown_pilot_qualification as representative
 
 GIB = 1024 ** 3
 WINDOW = 86400
@@ -53,6 +55,7 @@ class CloudMaterialization:
         self._evidence_cache = None
         with self.r.db() as db:
             db.executescript(SCHEMA)
+            representative.install(db)
 
     @property
     def broker(self):
@@ -151,6 +154,39 @@ class CloudMaterialization:
                 stop_reason=NULL WHERE id=1""",target)
         return self.status()
 
+    def resume_representative(self, epoch, confirmed):
+        if type(epoch) is not int or confirmed is not True:
+            raise ValueError("Explicit scoped authorization required")
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            policy=self.broker.read(db)
+            control=db.execute("SELECT enabled,epoch,stop_reason FROM unknown_size_pilot_control WHERE id=1").fetchone()
+            gates=[r[0] for r in db.execute("SELECT stage FROM unknown_size_pilot_gates ORDER BY stage")]
+            active=db.execute("""SELECT 1 FROM unknown_size_pilot_jobs u JOIN acquisition_leases l
+                ON l.id=u.lease WHERE l.state IN ('active','retained') LIMIT 1""").fetchone()
+            if (epoch!=policy["epoch"] or tuple(control)!=(0,epoch,"owner_paused") or gates!=[1] or active
+                or self.r.native.maintenance or not self.control(db)[0] or self.control(db)[1]!=epoch
+                or not policy["policy"]["enabled"] or policy["policy"]["daily_source_bytes"]!=20*GIB
+                or policy["policy"]["max_concurrent"]!=1 or representative.enabled(db)):
+                raise ValueError("Representative pilot cannot resume in this state")
+            db.execute("UPDATE unknown_pilot_qualification_policy SET version=2 WHERE id=1")
+            db.execute("UPDATE unknown_size_pilot_control SET enabled=1,stop_reason=NULL WHERE id=1")
+        return self.status()
+
+    def qualify_representative(self, stage, evidence):
+        try:from .durable_representations import identity
+        except ImportError:from durable_representations import identity
+        with self.store.lock, self.r.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            gates=[r[0] for r in db.execute("SELECT stage FROM unknown_size_pilot_gates ORDER BY stage")]
+            if stage not in (3,10) or gates!=([1] if stage==3 else [1,3]):
+                raise ValueError("Representative gates must be recorded in order")
+            saved=representative.qualify(db,stage,evidence,self.store.root,identity)
+            db.execute("INSERT INTO unknown_size_pilot_gates VALUES(?,?,?)",(stage,json.dumps(saved),time.time()))
+            if stage==10:
+                db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='qualification_complete' WHERE id=1")
+        return self.status()
+
     def unknown_status(self, db, now):
         control=db.execute("SELECT enabled,epoch,stop_reason FROM unknown_size_pilot_control WHERE id=1").fetchone()
         used=db.execute("""SELECT coalesce(sum(CASE WHEN m.kind='unknown' THEN max(l.reserved,u.observed)
@@ -165,10 +201,13 @@ class CloudMaterialization:
                 "accounted_bytes":used,"remaining_bytes":max(0,UNKNOWN_ALLOCATION-used),
                 "jobs":counts,"verified":verified,"stage":sum(verified>=n for n in STAGES),
                 "qualified_gates":[r[0] for r in db.execute("SELECT stage FROM unknown_size_pilot_gates ORDER BY stage")],
-                "network_wire_bytes":None}
+                "network_wire_bytes":None, **({"representative":representative.status(db,self.store.root)} if representative.enabled(db) else {})}
 
     def qualify_unknown(self, stage, evidence):
         """Record authenticated desktop playback probe receipts before advancing."""
+        with self.r.db() as db:
+            v2=representative.enabled(db)
+        if v2:return self.qualify_representative(stage,evidence)
         import math
         if type(stage) is not int or stage not in STAGES or not isinstance(evidence,list) or len(evidence)!=stage:
             raise ValueError("Invalid qualification stage")
@@ -241,7 +280,17 @@ class CloudMaterialization:
             db.execute("UPDATE acquisition_leases SET reserved=max(reserved,?),actual=0,state=? WHERE id=?",(observed,state,lease))
             db.execute("INSERT OR REPLACE INTO acquisition_measurements VALUES(?,'unknown',?,?)",(lease,observed,time.time()))
             reason='received_limit' if observed>=limit else 'interrupted_or_failed'
-            db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason=? WHERE id=1",(reason,))
+            # Permit at most one observed timeout recovery on a different source.
+            # The failed reservation remains charged and the source cannot be retried.
+            sample=db.execute("SELECT observation FROM unknown_pilot_samples WHERE lease=?",(lease,)).fetchone()
+            timed_out=bool(representative.enabled(db) and state=="failed" and observed<limit
+                and sample and sample[0] and json.loads(sample[0]).get("outcome")=="timeout")
+            timeout_count=0
+            if timed_out:
+                timeout_count=sum(json.loads(r[0]).get("outcome")=="timeout" for r in db.execute(
+                    "SELECT observation FROM unknown_pilot_samples WHERE observation IS NOT NULL"))
+            if not (timed_out and timeout_count==1):
+                db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason=? WHERE id=1",(reason,))
             db.execute("UPDATE cloud_materialization_jobs SET state='failed',updated=? WHERE lease=? AND state IN ('claimed','preempting','staged')",(time.time(),lease))
             total,bg=self.accounting(db,time.time())
             if total>20*GIB-HEADROOM or bg>BACKGROUND or self.unknown_status(db,time.time())["accounted_bytes"]>UNKNOWN_ALLOCATION:
@@ -498,11 +547,15 @@ class CloudMaterialization:
         if not u[0] or u[1]!=policy["epoch"]:
             return None
         status=self.unknown_status(db,now)
-        if status["verified"]>=STAGES[-1] or status["remaining_bytes"]<UNKNOWN_LIMIT:
+        v2=representative.enabled(db)
+        progress=len(representative.representative_rows(db)) if v2 else status["verified"]
+        if progress>=STAGES[-1] or status["remaining_bytes"]<UNKNOWN_LIMIT:
             return None
-        # Each milestone needs a recorded playback qualification before more grants.
-        if any(status["verified"]>=n and n not in status["qualified_gates"] for n in STAGES):
+        # The accepted functional gate does not count toward representative gates.
+        if any((progress if v2 and n>1 else status["verified"])>=n
+               and n not in status["qualified_gates"] for n in STAGES):
             return None
+        wanted_bands=representative.candidate_bands(db) if v2 else [None]
         total,bg=self.accounting(db,now)
         if total+UNKNOWN_LIMIT>20*GIB-HEADROOM or bg+UNKNOWN_LIMIT>BACKGROUND:
             return None
@@ -510,41 +563,49 @@ class CloudMaterialization:
         if UNKNOWN_LIMIT>p["temporary_budget_bytes"] or db.execute("SELECT count(*) FROM acquisition_leases WHERE created>? AND state!='unused'",(now-3600,)).fetchone()[0]>=p["max_per_hour"]:
             return None
         first=not db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE asset=? AND revision=?",(u[2],u[3])).fetchone()
-        rows=db.execute("""SELECT a.id,a.revision,n.local_id,json_extract(n.payload,'$.duration')
-            FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
-            JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
-            LEFT JOIN asset_scopes s ON s.asset_id=a.id
-            WHERE n.agent_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
-              AND json_extract(n.payload,'$.media_type')='video' AND json_extract(n.payload,'$.duration')>0
-              AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
-              AND (?=0 OR (a.id=? AND a.revision=?))
-              AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
-              AND NOT EXISTS(SELECT 1 FROM acquisition_leases l WHERE l.asset=a.id AND l.revision=a.revision AND l.owner=n.agent_id
-                AND (l.state IN ('active','retained') OR (l.state='completed' AND l.actual>0 AND l.purpose IN ('visual','native_render','render_source','interactive_preview','preview'))))
-              AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
-              AND NOT EXISTS(SELECT 1 FROM unknown_size_pilot_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
-              AND NOT EXISTS(SELECT 1 FROM durable_pilot d WHERE d.asset=a.id AND d.revision=a.revision
-                AND (d.kind!='local_queue' OR d.state NOT IN ('failed','expired','interrupted','source_unavailable')))
-            ORDER BY a.rowid LIMIT 128""",(owner,int(first),u[2],u[3])).fetchall()
-        try:from .durable_representations import identity
-        except ImportError:from durable_representations import identity
-        for asset,revision,local,duration in rows:
-            if (self.store.root/identity(asset,revision)).exists() or not self.r.native.retrieval.can_access(asset,"personal_mcp"):
-                continue
-            token,lease=os.urandom(24).hex(),os.urandom(24).hex()
-            db.execute("""INSERT INTO acquisition_leases
-              (id,owner,asset,revision,purpose,epoch,state,reserved,created,expires)
-              VALUES(?,?,?,?,?,?,'active',?,?,?)""",(lease,owner,asset,revision,PURPOSE,policy["epoch"],UNKNOWN_LIMIT,now,now+360))
-            db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,token,expires,kind)
-              VALUES(?,?,'claimed',?,?,?,'cloud_queue') ON CONFLICT(asset,revision) DO UPDATE SET
-              state='claimed',agent=excluded.agent,token=excluded.token,expires=excluded.expires,kind='cloud_queue',source_job=NULL""",
-              (asset,revision,owner,token,now+900))
-            db.execute("INSERT INTO cloud_materialization_jobs VALUES(?,?,?,?,?,0,'claimed',?,?)",(asset,revision,owner,token,lease,now,now))
-            db.execute("INSERT INTO unknown_size_pilot_jobs(lease,asset,revision,limit_bytes) VALUES(?,?,?,?)",(lease,asset,revision,UNKNOWN_LIMIT))
-            return {"token":token,"local_identifier":local,"revision":revision,"duration":duration,
-                    "max_bytes":self.store_item_limit,"network_allowed":True,
-                    "acquisition":{"id":lease,"max_source_bytes":UNKNOWN_LIMIT,"unknown_size":True,
-                     "unmetered_only":p["unmetered_only"],"expected_source_bytes":0,"purpose":PURPOSE}}
+        for wanted in wanted_bands:
+            rows=db.execute("""SELECT a.id,a.revision,n.local_id,json_extract(n.payload,'$.duration')
+                FROM media_assets a JOIN native_assets n ON n.asset_id=a.id
+                JOIN media_agents g ON g.id=n.agent_id AND g.revoked=0
+                LEFT JOIN asset_scopes s ON s.asset_id=a.id
+                WHERE n.agent_id=? AND a.source='apple_photos' AND json_extract(n.payload,'$.revision')=a.revision
+                  AND json_extract(n.payload,'$.media_type')='video' AND json_extract(n.payload,'$.duration')>0
+                  AND (s.visibility IS NULL OR s.visibility IN ('personal','commercial_candidate'))
+                  AND (?=0 OR (a.id=? AND a.revision=?))
+                  AND (? IS NULL OR CASE
+                    WHEN json_extract(n.payload,'$.duration')>=10 AND json_extract(n.payload,'$.duration')<30 THEN '10_30'
+                    WHEN json_extract(n.payload,'$.duration')>=30 AND json_extract(n.payload,'$.duration')<120 THEN '30_120'
+                    WHEN json_extract(n.payload,'$.duration')>=120 AND json_extract(n.payload,'$.duration')<300 THEN '120_300'
+                    WHEN json_extract(n.payload,'$.duration')>=300 AND json_extract(n.payload,'$.duration')<=600 THEN '300_600'
+                    WHEN json_extract(n.payload,'$.duration')>600 THEN 'over_600' ELSE 'functional_only' END=?)
+                  AND EXISTS(SELECT 1 FROM durable_local_outcomes o WHERE o.asset=a.id AND o.revision=a.revision AND o.agent=n.agent_id AND o.reason='cloud_only')
+                  AND NOT EXISTS(SELECT 1 FROM acquisition_leases l WHERE l.asset=a.id AND l.revision=a.revision AND l.owner=n.agent_id
+                    AND (l.state IN ('active','retained') OR (l.state='completed' AND l.actual>0 AND l.purpose IN ('visual','native_render','render_source','interactive_preview','preview'))))
+                  AND NOT EXISTS(SELECT 1 FROM cloud_materialization_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
+                  AND NOT EXISTS(SELECT 1 FROM unknown_size_pilot_jobs j WHERE j.asset=a.id AND j.revision=a.revision)
+                  AND NOT EXISTS(SELECT 1 FROM durable_pilot d WHERE d.asset=a.id AND d.revision=a.revision
+                    AND (d.kind!='local_queue' OR d.state NOT IN ('failed','expired','interrupted','source_unavailable')))
+                ORDER BY a.rowid LIMIT 128""",(owner,int(first),u[2],u[3],wanted,wanted)).fetchall()
+            try:from .durable_representations import identity
+            except ImportError:from durable_representations import identity
+            for asset,revision,local,duration in rows:
+                if (self.store.root/identity(asset,revision)).exists() or not self.r.native.retrieval.can_access(asset,"personal_mcp"):
+                    continue
+                token,lease=os.urandom(24).hex(),os.urandom(24).hex()
+                db.execute("""INSERT INTO acquisition_leases
+                  (id,owner,asset,revision,purpose,epoch,state,reserved,created,expires)
+                  VALUES(?,?,?,?,?,?,'active',?,?,?)""",(lease,owner,asset,revision,PURPOSE,policy["epoch"],UNKNOWN_LIMIT,now,now+360))
+                db.execute("""INSERT INTO durable_pilot(asset,revision,state,agent,token,expires,kind)
+                  VALUES(?,?,'claimed',?,?,?,'cloud_queue') ON CONFLICT(asset,revision) DO UPDATE SET
+                  state='claimed',agent=excluded.agent,token=excluded.token,expires=excluded.expires,kind='cloud_queue',source_job=NULL""",
+                  (asset,revision,owner,token,now+900))
+                db.execute("INSERT INTO cloud_materialization_jobs VALUES(?,?,?,?,?,0,'claimed',?,?)",(asset,revision,owner,token,lease,now,now))
+                db.execute("INSERT INTO unknown_size_pilot_jobs(lease,asset,revision,limit_bytes) VALUES(?,?,?,?)",(lease,asset,revision,UNKNOWN_LIMIT))
+                if v2:representative.add_sample(db,lease,duration)
+                return {"token":token,"local_identifier":local,"revision":revision,"duration":duration,
+                        "max_bytes":self.store_item_limit,"network_allowed":True,
+                        "acquisition":{"id":lease,"max_source_bytes":UNKNOWN_LIMIT,"unknown_size":True,
+                         "unmetered_only":p["unmetered_only"],"expected_source_bytes":0,"purpose":PURPOSE}}
         return None
 
     def claim(self, owner):
@@ -761,8 +822,14 @@ class CloudMaterialization:
                     stage = sum(count >= n for n in STAGES)
                     db.execute("UPDATE cloud_materialization_control SET stage=? WHERE id=1", (stage,))
                     if db.execute("SELECT 1 FROM unknown_size_pilot_jobs WHERE lease=?",(lease,)).fetchone():
-                        count=db.execute("""SELECT count(*) FROM unknown_size_pilot_jobs u JOIN cloud_materialization_jobs j
-                            ON j.lease=u.lease WHERE j.state='verified'""").fetchone()[0]
+                        if representative.enabled(db):
+                            count=len(representative.representative_rows(db))
+                            sample=db.execute("SELECT observation FROM unknown_pilot_samples WHERE lease=?",(lease,)).fetchone()
+                            if not sample or not sample[0]:
+                                db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='missing_acquisition_observation' WHERE id=1")
+                        else:
+                            count=db.execute("""SELECT count(*) FROM unknown_size_pilot_jobs u JOIN cloud_materialization_jobs j
+                                ON j.lease=u.lease WHERE j.state='verified'""").fetchone()[0]
                         if count>=STAGES[-1]:
                             db.execute("UPDATE unknown_size_pilot_control SET enabled=0,stop_reason='awaiting_final_qualification' WHERE id=1")
             except (OSError, ValueError, KeyError, HTTPException):

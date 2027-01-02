@@ -718,3 +718,28 @@ failure. Local copies are retained. `tools/playback_eviction_audit.py` checks
 both copies and current catalog authorization in bounded pages; its output
 requires separate deletion authorization and playback quiescence. It never
 deletes files. Run it only with the enrolled private credentials and CA pin.
+
+### ACQUISITION-02 representative qualification
+
+The first accepted gate qualifies the functional pipeline only. Gates 3 and 10
+use separate, revision-bound cases, excluding recordings shorter than ten
+seconds. Gate 3 requires three distinct duration bands; gate 10 requires all
+five (10–<30 s, 30–<120 s, 120–<300 s, 300–600 s, and >600 s).
+If a band has no admissible candidate the pilot waits; it does not relax the
+budget or silently substitute a short clip. The original failed 7:10 case
+remains unresolved and is never automatically reacquired.
+
+The native agent records monotonic request duration, first delivered resource
+byte, delivered bytes and bounded PhotoKit progress samples. These are
+application observations, not wire-byte measurements. The managed host runner
+verifies the canonical hash, authenticated range response and full decode,
+then measures first, seek and replay presented frames in Chrome without a new
+source lease. This qualifies Chrome presentation, not physical iPhone or
+ChatGPT widget presentation. Historical observations that were not collected
+remain unknown.
+
+A typed timeout may be followed by one distinct source within the unchanged
+pilot allocation; the failed reservation remains charged. Other failures,
+overshoot and a second timeout stop the pilot. The existing known-size worker
+remains independently eligible. Restart and rolling-budget waits do not grant
+additional authority.
